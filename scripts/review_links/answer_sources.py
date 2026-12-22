@@ -21,7 +21,7 @@ from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records, list_settings
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_records, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
     AnswerRead as AnswerRead, Direction as Direction, ExchangeAnswer as ExchangeAnswer, Nate as Nate,
     QuestionWithoutAnswer as QuestionWithoutAnswer, RecordedAnswerer as RecordedAnswerer, Source as Source,
@@ -2157,7 +2157,7 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
 
 
 def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
-    key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
+    key = (update_registration.question_form_key(record)
            if "review_submission" in record.item else update_registration.staff_question_source_key(record))
     opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
     exchange = list_exchange.FiledExchange.from_exchange(opening)
@@ -2720,6 +2720,11 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
                 return shown
         return absent
 
+    if new_records.list_path(review_items.source_path(item)) or (
+            isinstance(source, review_items.ProposalSource) and source.record.value("record_key")):
+        # A moved record is its List item. Its history has no move event.
+        return next((entry.destination for entry in candidates
+                     if any(report.evidence_key == item.key for report in list_records.item_reports(entry.item))), absent)
     marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
     ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
     if not marker and not ledger_proposal:
@@ -3035,7 +3040,8 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
-                    if the_list.project_question_migration(item, submission_question=origin) != item:
+                    model = list_settings.read_model(list_records.folder(entry.keeper))
+                    if the_list.project_question_migration(item, model=model, submission_question=origin) != item:
                         try:
                             the_list.migrate_question_item(entry.keeper, item.id, origin)
                         except (OSError, ValueError) as error:

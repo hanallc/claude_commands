@@ -36,6 +36,7 @@ import re
 import socket
 import sys
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
@@ -50,7 +51,7 @@ from scripts.lib import conf
 
 from scripts.lib import urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
-from scripts.production import list_records, list_settings, new_records, staff
+from scripts.production import list_records, list_settings, new_records, proposal_issue, staff
 from scripts.review_links import efficiency_reviews, review_events
 
 
@@ -69,6 +70,9 @@ LINE = re.compile(
     r"^- (?P<night>\d{4}-\d{2}-\d{2}(?:-[a-z]+)?) (?P<scope>[^:,]+)(?:, (?P<kind>also found|noted))?: (?P<body>.+)$"
 )
 OPEN_END = re.compile(r" — (?P<state>proposed|deferred)\s*$")
+OUTCOME_WORD = r"(?:proposed|deferred|accepted|declined|done|relayed|shown|superseded|no proposal)"
+# An outcome with more text after a dash. A title can also hold these words, so punctuation or a date must follow.
+FIRST_OUTCOME = OUTCOME_WORD + r"(?:[,:;.]| \(| (?:by )?\d{4}-| — |$)"
 TAG = re.compile(r"\s*\[gain/week: (?P<gain>[^\]]+)\]\s*$")
 BY = re.compile(r"\s*\[by: (?P<by>[^\]]+)\]\s*$")
 GAIN = re.compile(r"^(?P<number>\d[\d,]*(?:\.\d+)?)\s*(?:(?P<minutes>min(?:utes?)?\b)|(?P<hours>h(?:ours?)?\b)|(?P<percent>%))")
@@ -110,15 +114,21 @@ class Candidate(NamedTuple):
     state: str
     # The source unit's fixed staff id; empty when the source is unknown.
     by: str = ""
+    identity: str = ""
+    waiting_why: str = ""
 
     @property
     def area(self) -> str:
         return f"{self.scope}, {self.kind}" if self.kind else self.scope
 
     @property
+    def report_prefix(self) -> str:
+        return f"{self.area}: "
+
+    @property
     def head(self) -> str:
         """The start of this candidate's ledger line, which no other candidate shares."""
-        return f"- {self.night} {self.area}: {self.title}"
+        return f"- {self.night} {self.report_prefix}{self.title}"
 
     @property
     def annotations(self) -> str:
@@ -137,35 +147,80 @@ class ListCandidate(NamedTuple):
     candidate: Candidate
     title: str
 
-    @property
-    def owner(self) -> staff.StaffId:
-        return staff.StaffId(self.key.split("/")[1])
+    owner: staff.StaffId
+    keeper: staff.StaffId
+    review: efficiency_reviews.EfficiencyReview
+    closing_words: str
 
 
 def moved() -> bool:
     return list_settings.is_moved(list_settings.Family.EFFICIENCY)
 
 
+def ledger_candidate(line: str) -> Candidate:
+    head, _, result = efficiency_reviews.split_efficiency_line(line)
+    state = result.partition(" ")[0]
+    parsed = open_candidate(head + " — proposed")
+    if parsed is None:
+        return Candidate(head[2:12], "", "", efficiency_reviews.efficiency_words(head), "", state)
+    return parsed._replace(state=state)
+
+
+def _saved(keeper: staff.StaffId, item: list_records.ListItem, key: str) -> ListCandidate:
+    report = list_records.report_with_key(item, key)
+    if not isinstance(report, list_records.ListReport) or key not in item.record_details:
+        raise OutcomeRefused(f"{item.id}: no efficiency for {key}")
+    details = cast(new_records.EfficiencyDetails, item.record_details[key])
+    if "line" in details:
+        candidate = ledger_candidate(details["line"])
+    else:
+        kind = details["kind"]
+        candidate = Candidate(details["night"], details["scope"], "" if kind == "proposal" else kind,
+                              "", details["gain"], "", details["source_unit"])
+        title = report.words.removeprefix(candidate.report_prefix).removesuffix(candidate.annotations)
+        candidate = candidate._replace(title=title)
+    state = "done" if item.state is list_records.ItemState.CLOSED else details.get("deferred", "proposed")
+    review = efficiency_reviews.item_review(item, key, details)
+    candidate = candidate._replace(state=state, identity=item.id, waiting_why=review.waiting_why)
+    owner = item.producer if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
+    return ListCandidate(list_records.item_store(keeper).path(item.id), key, candidate, item.title,
+                         owner, keeper, review, item.closing_words)
+
+
 def list_candidates(identity: str = "") -> Iterator[ListCandidate]:
-    """Read the candidate from its List report and the facts for that report."""
+    """Read each candidate from its report. Keep the ledger order for equal gains on the same night."""
     if not moved():
         return
     rows = list_records.scan_list_records(only_items=frozenset((identity,))) if identity else list_records.scan_list_records()
+    found: list[ListCandidate] = []
     for row in rows:
-        item = row.item
-        report = item.report
-        if (not isinstance(report, list_records.ListReport) or report.kind is not list_records.ReportKind.EFFICIENCY
-                or report.evidence_key not in item.record_details):
-            continue
-        details = cast(new_records.EfficiencyDetails, item.record_details[report.evidence_key])
-        state = "done" if item.state is list_records.ItemState.CLOSED else "proposed"
-        kind = details["kind"]
-        candidate = Candidate(details["night"], details["scope"], "" if kind == "proposal" else kind,
-                              "", details["gain"], state, details["source_unit"])
-        head = f"- {candidate.night[:10]} {report.words}"
-        title = head.removeprefix(candidate.head).removesuffix(candidate.annotations)
-        path = list_records.item_store(row.keeper).path(item.id)
-        yield ListCandidate(path, report.evidence_key, candidate._replace(title=title), item.title)
+        for report in list_records.item_reports(row.item):
+            if report.kind is list_records.ReportKind.EFFICIENCY and report.evidence_key in row.item.record_details:
+                found.append(_saved(row.keeper, row.item, report.evidence_key))
+
+    def position(saved: ListCandidate) -> tuple[bool, int]:
+        suffix = saved.key.rsplit("/", 1)[-1]
+        return (False, int(suffix)) if suffix.isdecimal() else (True, int(saved.path.stem[1:]))
+
+    yield from sorted(found, key=position)
+
+
+def efficiency_item(identity: str, ledger: Path | None = None) -> ListCandidate:
+    """Resolve the List number, ledger number or original report key."""
+    key = identity
+    number = identity.rsplit("/", 1)[-1]
+    if match := EFFICIENCY_ID.fullmatch(identity):
+        path = ledger if ledger and not new_records.list_path(ledger) else state_root() / "ledger.md"
+        key = f"efficiency/{path}/{int(match['number']) - 1}"
+    only = number if re.fullmatch(r"L[1-9][0-9]*", number) else ""
+    for saved in list_candidates(only):
+        if saved.key == key or only and not identity.startswith("efficiency/"):
+            return saved
+    raise OutcomeRefused(f"{identity}: no efficiency on the List")
+
+
+def active_lines(ledger: Path) -> list[str]:
+    return [] if moved() else read_lines(ledger)
 
 
 def read_gain(text: str) -> Gain:
@@ -232,9 +287,9 @@ def candidate_entry(candidate: Candidate) -> urgency.Entry[Candidate]:
 
 
 def entries(lines: list[str]) -> list[urgency.Entry[Candidate]]:
-    """Order open ledger and List candidates together."""
-    found = ranked(lines)
-    found.extend(saved.candidate for saved in list_candidates() if saved.candidate.state != "done")
+    """Read one source for the active route."""
+    found = ([saved.candidate for saved in list_candidates() if saved.candidate.state != "done"]
+             if moved() else ranked(lines))
     return [candidate_entry(each) for each in found]
 
 
@@ -254,7 +309,11 @@ def table(candidates: list[Candidate]) -> str:
     for index, candidate in enumerate(candidates):
         # With nothing measured there is no basis for a pick, so no row is marked.
         pick = "recommended" if index == 0 and rank(candidate)[0] < UNMEASURED_RANK else ""
-        cells = (pick, candidate.night, candidate.area, candidate.title, candidate.gain_text, candidate.state)
+        state = candidate.state
+        if state == "deferred" and candidate.waiting_why:
+            state += ": " + candidate.waiting_why
+        cells = (f"{pick} {candidate.identity}".strip(), candidate.night, candidate.area, candidate.title,
+                 candidate.gain_text, state)
         lines.append("| " + " | ".join(escaped(cell, width) for cell in cells) + " |")
     return "\n".join(lines)
 
@@ -272,7 +331,7 @@ def write_note(body: str) -> None:
             return
         moment = now().astimezone(user_zone())
         host = socket.gethostname().split(".", 1)[0]
-        origin = "the List and the ledger" if on_list else "the nightly review's ledger"
+        origin = "the List" if on_list else "the nightly review's ledger"
         read_line = (
             f"Read {moment:%Y-%m-%d %H:%M} {moment:%Z} from {origin} on {host}. "
             "The nightly review rewrites this note; edits made here are lost."
@@ -323,10 +382,11 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
 
 
 def _recorded_index(candidate: Candidate, lines: list[str]) -> int | None:
-    complete = re.compile(re.escape(candidate.head)
-                          + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
-                          + r"(?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
-    return next((index for index, line in enumerate(lines) if complete.fullmatch(line)), None)
+    """Find the line with this full title. A longer title can start with this title and a dash."""
+    stored = re.compile(re.escape(candidate.head) + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
+                        + rf"(?:{FIRST_OUTCOME}.*|{OUTCOME_WORD}\b(?:(?! — ).)*)")
+    return next((index for index, line in enumerate(lines) if stored.fullmatch(line)
+                 and ((found := open_candidate(line)) is None or found.head == candidate.head)), None)
 
 
 def record(report: Path) -> int:
@@ -360,13 +420,13 @@ def record(report: Path) -> int:
         if reasons:
             raise ValueError("\n".join(reasons))
         with efficiency_reviews.ledger_lock(ledger):
-            known = read_lines(ledger)
+            known = active_lines(ledger)
             decision_items = import_module(DECISION_ITEMS)
             new: list[str] = []
             if moved():
                 file_new = cast(Callable[[Path, Path, list[Candidate], staff.StaffSnapshot], list[str]],
                                 decision_items.file_new_efficiencies)
-                pending = [candidate for candidate, _ in reviewed if _recorded_index(candidate, known) is None]
+                pending = [candidate for candidate, _ in reviewed]
                 new = file_new(ledger, report, pending, members) if pending else []
             else:
                 for candidate, _ in reviewed:
@@ -420,23 +480,91 @@ def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, wai
     def save() -> tuple[bool, str]:
         return record_ledger_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
 
-    if state == "deferred":
+    if moved() or state == "deferred":
         return save()
     found = EFFICIENCY_ID.match(identity)
     if found is None:
-        raise OutcomeRefused(f"{identity}: this change of a List efficiency is not available.")
+        raise OutcomeRefused(f"{identity}: expected a ledger number.")
     close_line = cast(Callable[[Path, int, Callable[[], tuple[bool, str]]], tuple[bool, str]],
                       import_module(DECISION_ITEMS).close_ledger_line)
     return close_line(ledger, int(found["number"]) - 1, save)
+
+
+def _item_outcome(saved: ListCandidate, state: str, applied: str, reason: str) -> tuple[bool, str]:
+    candidate = saved.candidate
+    words = outcome_words(state, applied, now().date().isoformat())
+    line = candidate._replace(state=words).line
+    if reason:
+        if candidate.state == "deferred" and candidate.waiting_why == reason:
+            return False, line
+        draft = console_text.draft_key("nightly-deferral", saved.key, saved.path.stem)
+        console_text.require(reason, "efficiency candidate", identity=draft, refusal=OutcomeRefused)
+        changed = efficiency_reviews.record(saved.path, saved.path.stem, "Deferred: " + reason,
+                                            review_events.KeepMark(), who="filer", waiting_why=reason)
+        console_text.clear_refusal(draft)
+        return changed, line
+    closing = cast(Callable[[str], str], import_module(DECISION_ITEMS).efficiency_words)(line)
+    if candidate.state == "done":
+        if saved.closing_words == closing:
+            return False, line
+        raise OutcomeRefused(f"This candidate is no longer open: {candidate.line}")
+
+    def finish(item: list_records.ListItem) -> list_records.ListItem:
+        details = cast(new_records.EfficiencyDetails, item.record_details[saved.key]).copy()
+        _ = details.pop("deferred", "")
+        return replace(item, record_details={**item.record_details, saved.key: details})
+
+    _ = proposal_issue.list_writer().close(saved.keeper, saved.path.stem, closing, source="efficiency ledger", proposal_change=finish)
+    return True, line
+
+
+def save_review(ledger: Path, identity: str, update: Callable[[efficiency_reviews.EfficiencyReview],
+                efficiency_reviews.EfficiencyReview], deferred: bool) -> bool:
+    saved = efficiency_item(identity, ledger)
+    key = saved.key
+    changed = False
+
+    def edit(item: list_records.ListItem) -> list_records.ListItem:
+        nonlocal changed
+        before = _saved(saved.keeper, item, key).review
+        after = update(before)
+        if deferred and item.state is list_records.ItemState.CLOSED:
+            raise OutcomeRefused(f"This candidate is no longer open: {item.id}")
+        details = cast(new_records.EfficiencyDetails, item.record_details[key]).copy()
+        if deferred:
+            details["deferred"] = "deferred"
+        if after.waiting_why:
+            details["waiting_why"] = after.waiting_why
+        if isinstance(after.mark, review_events.ReviewMark):
+            details["review_mark"] = after.mark.value
+        else:
+            _ = details.pop("review_mark", "")
+        history = list(item.filed_exchanges)
+        for event in after.log[len(before.log):]:
+            position = proposal_issue.next_proposal_position(key, history)
+            history.append(proposal_issue.proposal_message(key, position, event.who, event.words, event.time))
+        result = replace(item, record_details={**item.record_details, key: details}, filed_exchanges=tuple(history))
+        changed = result != item
+        return result
+
+    proposal_issue.list_writer().save_proposal(saved.keeper, saved.path.stem, edit)
+    return changed
 
 
 def record_ledger_outcome(identity: str, state: str, applied: str, ledger: Path, *,
                           waiting_why: str = "") -> tuple[bool, str]:
     """Save the ledger outcome and return whether the line changed, and the line."""
     reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
+    if moved():
+        saved = efficiency_item(identity, ledger)
+        result = _item_outcome(saved, state, applied, reason)
+        if result[0]:
+            current = ordered([])
+            write_note(table(current) if current else "no open candidates")
+        return result
     found = EFFICIENCY_ID.match(identity)
     if found is None:
-        raise OutcomeRefused(f"{identity}: this change of a List efficiency is not available.")
+        raise OutcomeRefused(f"{identity}: expected a ledger number.")
     key = console_text.draft_key("nightly-deferral", str(ledger.resolve()), found["number"])
     with efficiency_reviews.ledger_lock(ledger):
         lines = read_lines(ledger)
@@ -481,7 +609,7 @@ def outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_wh
     return 0
 
 
-USAGE = ("usage: candidates.py [next | record <report> | outcome <E<n>> "
+USAGE = ("usage: candidates.py [next | record <report> | outcome <L<n>|E<n>> "
          "(accepted --applied '<repo> <sha>' | declined | deferred --waiting-why '<reason>' | done | relayed) [--ledger <path>]]")
 
 
@@ -497,15 +625,20 @@ def main(arguments: list[str]) -> int:
             return outcome(identity, state, settings.get("--applied", ""), ledger,
                            waiting_why=settings.get("--waiting-why", ""))
         case []:
-            candidates = ordered(read_lines(state_root() / "ledger.md"))
+            candidates = ordered(active_lines(state_root() / "ledger.md"))
             body = table(candidates) if candidates else "no open candidates"
             print(body)
             write_note(body)
             return 0
         case ["next"]:
             # One candidate only: the user asks for the next one when they want it (user, 2026-10-20).
-            shown = urgency.top(entries(read_lines(state_root() / "ledger.md")), QUEUE)
-            print(shown.item.line if shown is not None else "no open candidates")
+            shown = urgency.top(entries(active_lines(state_root() / "ledger.md")), QUEUE)
+            if shown is None:
+                print("no open candidates")
+            else:
+                item = shown.item
+                reason = ": " + item.waiting_why if item.state == "deferred" and item.waiting_why else ""
+                print(f"{item.identity} {item.line}{reason}".strip())
             return 0
         case ["record", report]:
             return record(Path(report).expanduser())

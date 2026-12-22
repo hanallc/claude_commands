@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_destination
+from scripts.production import list_destination, list_settings
 from scripts.review_links import console_paths
 from scripts.console_text import check as console_text
 
@@ -3587,7 +3587,7 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                     if decode(reviews[row]).mark == review_events.ReviewMark.WAITING:
                         return
             else:
-                issue = Issue(path, record_store.read_header(path, strict=True))
+                issue = proposal_issue.read_proposal(path)
                 if proposal_issue.pending_review_reply(issue):
                     submission = proposal_issue.review_submission(issue)
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)
@@ -4594,14 +4594,19 @@ def console_url() -> str:
 
 
 def page_url() -> str:
-    """Return the fixed Changes page path under the review root."""
+    """Open Studio after the changes move."""
     _ = console_folder(review_link.review_root().resolve())
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return page_frame.STUDIO_PAGE_PATH
     return f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 
 
 def questions_url() -> str:
-    """Return the Questions page: the same browser, limited to questions."""
-    return page_url() + "?type=questions"
+    """Use the question route even when changes have a different route."""
+    _ = console_folder(review_link.review_root().resolve())
+    if list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return page_frame.STUDIO_PAGE_PATH + "#type=question"
+    return f"/{CONSOLE_FOLDER}/{PAGE_NAME}?type=questions"
 
 
 def rebuilds_url() -> str:
@@ -4641,6 +4646,8 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
                 continue
             details = review_items.submission_origin(item)
             if isinstance(details, new_item_dialog.ReviewSubmission):
+                if isinstance(item.source, review_items.ProposalSource):
+                    identity = proposal_issue.submission_identity(item.source.record)
                 matches.append(new_item_dialog.submission_key(kinds[item.type], item.owner, identity, details.request_id))
         if not matches:
             raise question_record.AnswerRefused("No sent item has that ID.")
@@ -4656,14 +4663,15 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
             _ = require_report_list_item(saved.record)
         proof = review_submissions.current_reply_proof(saved.key)
         command = scoped_reply_message(saved.key, proof)
+        shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
         key = "console:resend-reply:" + secrets.token_hex(16)
         try:
-            outcome = send_to_staff(saved.owner, SENDER, f"Reply command for {saved.id}.\n\n{command.text}", action_key=key)
+            outcome = send_to_staff(saved.owner, SENDER, f"Reply command for {shown}.\n\n{command.text}", action_key=key)
             if isinstance(outcome, DeliveryUnconfirmed):
-                return ReplyCommandPending(saved.id)
+                return ReplyCommandPending(shown)
         except SEND_ERRORS as error:
             raise question_record.AnswerRefused(command.redact(str(error))) from None
-    return scoped.item_id
+    return shown
 
 
 def _change_answer_item(status: DeliveryStatus, page: ReviewPage, row: str,

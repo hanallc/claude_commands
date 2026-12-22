@@ -623,6 +623,8 @@ def resume_efficiency(item: review_items.ReviewItem) -> None:
     """Remove the deferred state when a new action replaces it."""
     source = item.source
     assert isinstance(source, review_items.EfficiencySource)
+    if candidates.moved():
+        return
     identity = decision_store.efficiency_identity(item)
     with efficiency_reviews.ledger_lock(source.path):
         lines = source.path.read_text().splitlines()

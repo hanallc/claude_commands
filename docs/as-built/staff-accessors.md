@@ -506,6 +506,12 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/family_move.py` | read | snapshot gives the staff names for the moved question history; StaffId names the keeper of the List. |
 | `scripts/production/family_move_proof.py` | read | StaffId names the keeper of the List in the sealed copy. |
+| `scripts/production/proposal_move.py` | read | StaffId (type) names the keeper of the List for each moved proposal. |
+| `scripts/production/proposal_move_proof.py` | read | snapshot and active select the showrunners for the proof in the sealed copy. |
+| `scripts/production/efficiency_move.py` | read | snapshot finds the owner of a nightly finding; StaffId names the keeper of the List. |
+| `scripts/production/efficiency_move_proof.py` | read | snapshot and active select a different showrunner for the proof in the sealed copy. |
+| `scripts/production/item_changes.py` | read | StaffSnapshot routes a new change. StaffId names the owner and the requester. |
+| `scripts/production/new_records.py` | read | StaffId (type) names the keeper, the owner, the producer and the author of a new record. |
 | `scripts/production/fast_track.py` | read | copies.source_owner |
 | `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
@@ -590,6 +596,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Mockups page; `review_submissions.page_owner` gives the last route for an answer |
 | `scripts/review_links/item_links.py` | read | StaffSnapshot and StaffId identify the main List producer and its folder aliases. |
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
+| `scripts/review_links/old_addresses.py` | read | StaffSnapshot and StaffRow (types) change an owner or producer name in an old address to a staff ID. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
 | `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a saved yes record |
@@ -612,6 +619,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/needs_me_items.py` | read | StaffId names the keeper of an item and the sender of an agent question. |
 | `scripts/review_links/list_question_delivery.py` | read | snapshot gives ListQuestionRouting the staff that route a List question; StaffId names the keeper and the recipient. |
 | `scripts/review_links/moved_saves.py` | read | snapshot and StaffId find the owner that gets the message of a moved record. |
+| `scripts/review_links/unapplied_saves.py` | read | snapshot supplies the staff names. StaffId names the keeper and the producer of a saved note. |
 | `scripts/review_links/move_question_history.py` | read | `local_snapshot` reads the staff file for the question history migration. |
 | `scripts/review_links/prove_list_conversation.py` | read | `local_snapshot` resolves staff on the copied Question records. |
 | `scripts/review_links/list_page_test_support.py` | write | StaffRow, StaffId, StaffRoot and StaffSnapshot build the List page fixture staff; snapshot reads it; set_producer_top_item, clear_producer_top_item and settle_priority_request change the private fixture staff file. |

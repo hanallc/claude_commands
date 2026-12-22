@@ -26,7 +26,7 @@ from pathlib import Path
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records, new_records
+from scripts.production import list_records, list_settings, new_records
 from scripts.console_text import check as console_text
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
@@ -144,6 +144,12 @@ def file_new_decision(filing: proposal_issue.NewProposal | NewEfficiency, member
             review_submissions.SubmissionKind.PROPOSAL, filing.owner, path.stem, submission.request_id)
         report = list_records.ListReport(decision.report, key, filing.words, scope)
         reserved = new_records.ReservedRecord(destination, {key: filing.details})
+        if submission is None and list_settings.read_model(path.parent) is list_settings.Model.NEW:
+            maker = (proposal_issue.proposal_proposer(Issue(path, filing.details["fields"]), members)
+                     if proposal else staff.StaffId(filing.details["source_unit"]))
+            member = members.by_id(maker) or members.by_current_session(staff.caller_identity())
+            requester = member.id if member is not None else filing.owner or route.producer
+            reserved = the_list.TypedRecord(destination, reserved.details, list_records.ItemType.ENHANCEMENT)
         state = list_records.ItemState.WORKING if proposal and filing.approved else list_records.ItemState.NEW
         with (filing.publication(path) if proposal else nullcontext()):
             _ = the_list.file_report(destination.keeper, report, filing.title, owner=owner, producer=route.producer,
@@ -220,7 +226,7 @@ def file_new_efficiencies(ledger: Path, report: Path, pending: list[candidates.C
             details = new_records.EfficiencyDetails(night=candidate.night, scope=candidate.scope,
                 kind=candidate.kind or "proposal", gain=candidate.gain_text, source_unit=candidate.by,
                 source_report=str(report.resolve()))
-            words = review_items.split_efficiency_line(candidate.line)[0][13:]
+            words = candidate.report_prefix + candidate.title + candidate.annotations
             title = " ".join(words.split())
             path = file_new_decision(NewEfficiency(owner, title, words, details), members)
             known.add(candidate.head)
@@ -232,6 +238,8 @@ def file_new_efficiencies(ledger: Path, report: Path, pending: list[candidates.C
 def file_efficiencies(ledger: Path, indexes: Iterable[int], lines: list[str],
                       members: staff.StaffSnapshot) -> None:
     """File each saved candidate with its stable ledger index."""
+    if candidates.moved():
+        return
     owner = efficiency_owner(ledger, members)
     reviews = efficiency_reviews.read(ledger)
     zone = user_zone()
@@ -353,6 +361,8 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
 
 
 def move(kind: str, *, write: bool) -> int:
+    if (kind == "proposal" and proposal_issue.moved()) or (kind == "efficiency" and candidates.moved()):
+        return 0
     decision = DECISIONS[kind]
     members = staff.snapshot()
     try:
@@ -383,6 +393,8 @@ def record_decision(item: list_records.ListItem, decision: the_list.ListDecision
 
 
 def record_efficiency_decision(item: list_records.ListItem, evidence_key: str, decision: the_list.ListDecision) -> None:
+    if candidates.moved():
+        return
     ledger_text, _, number = evidence_key.removeprefix("efficiency/").rpartition("/")
     ledger, index = Path(ledger_text), int(number)
     identity = f"E{index + 1}"
@@ -405,6 +417,9 @@ class ProposalAnswered(ValueError):
 
 
 def record_proposal_decision(item: list_records.ListItem, path: Path, decision: the_list.ListDecision) -> None:
+    if proposal_issue.moved():
+        return
+
     def unanswered(issue: Issue) -> bool:
         return (issue.value("status") == "open"
                 and isinstance(proposal_issue.decision_answer(issue), proposal_issue.UnansweredDecision))
@@ -431,6 +446,8 @@ def record_proposal_decision(item: list_records.ListItem, path: Path, decision: 
 
 def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, str]]) -> tuple[bool, str]:
     """Check the List rows before saving the outcome and closing the rows."""
+    if candidates.moved():
+        return False, ""
     with efficiency_reviews.improvement_ledger_lock(ledger):
         close_items = the_list.prepare_report_closure(list_records.ReportKind.EFFICIENCY, f"efficiency/{ledger}/{index}",
                                                      source=DECISIONS["efficiency"].source)

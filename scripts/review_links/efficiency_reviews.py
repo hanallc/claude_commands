@@ -7,6 +7,7 @@ It never holds a copy of the ledger line.
 from __future__ import annotations
 
 import json
+from importlib import import_module
 import logging
 import os
 import re
@@ -20,7 +21,7 @@ from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import new_records, record_store
+from scripts.production import list_records, list_settings, new_records, record_store
 from scripts.review_links import review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
@@ -38,7 +39,7 @@ class EfficiencyReview:
     waiting_why: str = ''
 
 
-EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d (?P<head>.*?) — (?P<status>.*)$')
+EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d(?:-[a-z]+)? (?P<head>.*?) — (?P<status>.*)$')
 EFFICIENCY_OUTCOME = re.compile(
     r' — (?=(?:proposed|deferred|accepted|declined|no proposal)\b'
     + r'|(?:done|relayed)(?: \d{4}-\d\d-\d\d\b|$))')
@@ -52,6 +53,11 @@ def split_efficiency_line(line: str) -> tuple[str, str, str]:
     return line[:match.start()], match[0], line[match.end():]
 
 
+def efficiency_words(head: str) -> str:
+    """Return the scope and title after the night, which can have a suffix."""
+    return head.split(' ', 2)[-1]
+
+
 class EfficiencyLedgerRow(NamedTuple):
     line_number: int
     offset: int
@@ -59,7 +65,7 @@ class EfficiencyLedgerRow(NamedTuple):
     outcome: str
 
 
-EFFICIENCY_INDEX = 'efficiency-ledger-rows-v1'
+EFFICIENCY_INDEX = 'efficiency-ledger-rows-v2'
 
 
 def _saved_efficiency_rows(path: Path, revision: record_store.FileStamp
@@ -135,8 +141,11 @@ def improvement_ledger_lock(ledger: Path, *, check: Callable[[], object] | None 
 @contextmanager
 def ledger_lock(ledger: Path, *, check: Callable[[], object] | None = None) -> Generator[None]:
     """Publish the index when an Efficiency writer changes the ledger."""
-    if new_records.list_path(ledger):
-        raise ValueError(f"{ledger.stem}: this change of a List efficiency is not available.")
+    if list_settings.is_moved(list_settings.Family.EFFICIENCY):
+        if check is not None:
+            _ = check()
+        yield
+        return
     with improvement_ledger_lock(ledger, check=check):
         try:
             before = record_store.file_stamp(ledger)
@@ -187,22 +196,38 @@ def read(ledger: Path, sources: list[Path] | None = None, *,
     return reviews
 
 
+def item_review(item: list_records.ListItem, key: str, details: new_records.EfficiencyDetails) -> EfficiencyReview:
+    events = tuple(ReviewLog(entry.asked_at, str(entry.asker), entry.question)
+                   for entry in item.filed_exchanges if entry.source_key == key
+                   and entry.exchange_id.startswith("efficiency-") and isinstance(entry.asked_at, datetime))
+    mark = ReviewMark(details["review_mark"]) if "review_mark" in details else NoMark()
+    return EfficiencyReview(events, mark, details.get("waiting_why", ""))
+
+
 def record(ledger: Path, identity: str, words: str | tuple[str, ...], change: MarkChange, who: str = 'nate',
            *, check: Callable[[], object] | None = None, waiting_why: str = '',
            check_state: Callable[[], None] = lambda: None) -> bool:
     """Append one log line and change the mark. Returns False for an exact repeat."""
-    if identity.startswith("L"):
-        raise ValueError(f"{identity}: this change of a List efficiency is not available.")
     reason = review_events.require_waiting_why(waiting_why) if change == ReviewMark.WAITING or waiting_why else ''
-    target = path(ledger)
-    with ledger_lock(ledger, check=check):
-        stored = stored_reviews(target)
-        before = decode(stored[identity]) if identity in stored else EfficiencyReview()
+
+    def update(before: EfficiencyReview) -> EfficiencyReview:
+        if check is not None:
+            _ = check()
         check_state()
         log = before.log
         for line in (words,) if isinstance(words, str) else words:
             log = review_events.append(log, ReviewLog(datetime.now(timezone.utc), who, line))
-        after = EfficiencyReview(log, review_events.changed_mark(before.mark, change), reason or before.waiting_why)
+        return EfficiencyReview(log, review_events.changed_mark(before.mark, change), reason or before.waiting_why)
+
+    if list_settings.is_moved(list_settings.Family.EFFICIENCY):
+        save = cast(Callable[[Path, str, Callable[[EfficiencyReview], EfficiencyReview], bool], bool],
+                    import_module("scripts.nightly_review.candidates").save_review)
+        return save(ledger, identity, update, who == "filer" and isinstance(words, str) and words.startswith("Deferred: "))
+    target = path(ledger)
+    with ledger_lock(ledger):
+        stored = stored_reviews(target)
+        before = decode(stored[identity]) if identity in stored else EfficiencyReview()
+        after = update(before)
         if after == before:
             return False
         entry: StoredReview = {'log': review_events.rows(after.log)}

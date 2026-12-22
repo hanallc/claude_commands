@@ -32,7 +32,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production.new_records import ListFilingRoute as ListFilingRoute, NoListFiling as NoListFiling
 from scripts.production import (
-    investigation, issues, list_settings, new_records, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, list_settings, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -293,7 +293,7 @@ class SavedSubmission(NativeSubmissionDestination):
             case investigation.Investigation(question=question):
                 return question
             case Issue(path=path) as issue:
-                if new_records.list_path(path):
+                if issue.value("record_key"):
                     return issue.value("body")
                 text = path.read_text(encoding="utf-8").removeprefix("---\n")
                 return text.partition("\n---\n")[2].removeprefix("\n").removesuffix("\n")
@@ -1198,7 +1198,7 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                 issue = proposal_issue.read_proposal(path)
                 if ("proposal" in issue.fields.get("tags", [])
                         and proposal_issue.proposal_owner(issue, members=members) == owner):
-                    return _located(address, path, owner, issue.value("proposal_id"), issue)
+                    return _located(address, path, owner, proposal_issue.submission_identity(issue), issue)
             case SubmissionKind.INVESTIGATION | SubmissionKind.BUG:
                 report = investigation.read_review_record(path)
                 if (report.owner == owner and report.kind.value == address.kind.value
@@ -2037,7 +2037,8 @@ def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
           before_write: Callable[[str, Path], None],
-          route: ListFilingRoute | ListFilingUnavailable | NoListFiling, *, moved_question: bool = False) -> NativeSubmittedRecord:
+          route: ListFilingRoute | ListFilingUnavailable | NoListFiling,
+          *, moved_question: bool = False) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
     why = f"{recipient.name} answers this"
     match kind:
@@ -3006,7 +3007,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     new_item_dialog.log_page_send(request.page, request_id)
                 if browser_draft and (not isinstance(hint, NoRequestFile) or (folder / "images").exists()):
                     _discard_unfiled_send(folder)
-                record = _file(kind, recipient, words, details, current, destination, before_write, route, moved_question=moved_question)
+                record = _file(kind, recipient, words, details, current, destination, before_write, route,
+                               moved_question=moved_question)
             except Exception:
                 if not browser_draft or not staging_started:
                     raise
@@ -3296,6 +3298,22 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
                     question.item["review_submission"] = new_item_dialog.stored_submission(details)
                     # TEMPORARY: removed in List 2973 phase 2
                     update_registration.write_question_record(question)
+            case Issue() if proposal_issue.moved() and identity.startswith("P"):
+                with proposal_issue.issue_lock(path):
+                    current = _read_native_submission(located.destination.address, path, owner)
+                    if not isinstance(current, LocatedSubmission) or current.destination.id != identity:
+                        raise SubmissionError("The selected Proposal changed.")
+                    origin = current.details
+                    details = _with_screenshot(origin, owner, image)
+                    if details == origin:
+                        return (ScreenshotAttachment.ALREADY_ATTACHED if PAGE_SCREENSHOT in origin.images
+                                else ScreenshotAttachment.UNAVAILABLE)
+                    assert isinstance(current.record, Issue)
+                    fields = cast(dict[str, object], json.loads(current.record.value("review_submission")))
+                    fields.update(new_item_dialog.stored_submission(details))
+                    text, _ = proposal_issue.set_fields(proposal_issue.read_issue(path),
+                                                        {"review_submission": json.dumps(fields)}, path)
+                    proposal_issue.write_issue(path, text)
             case investigation.Investigation(submission=origin) if isinstance(origin, ReviewSubmission):
                 details = _with_screenshot(origin, owner, image)
                 if details == origin:

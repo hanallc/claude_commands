@@ -138,6 +138,14 @@ def studio_link(match: item_links.ItemUrlMatch) -> StudioLink:
         if key:
             if len(key) != 1:
                 return StudioLink(match.text)
+            if field != "body":
+                from scripts.review_links import old_addresses
+
+                # Keep the owner, filters and linked set for the server.
+                kind = old_addresses.page_kind("review", old_addresses.place_fields(route.query, route.fragment))
+                family = old_addresses.reference_family(key[0], kind)
+                if family is not None and list_settings.is_moved(family):
+                    return StudioLink(match.text)
             shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
             place = review_actions.studio_card_url(key[0], shown_id=shown_id)
             if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
@@ -4533,7 +4541,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
-                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
+                               "late_reason": the_list.late_reason(item, local_today, zone=zone,
+                                                                   model=list_settings.read_model(list_records.folder(owner))),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "needs_me": str(the_list.needs_nate(item, members, parked=parked, asked_after_park=asked_after_park)).lower(),
                                "unpark_needs_me": str(the_list.needs_nate(item, members, parked=False, asked_after_park=False)).lower(),
@@ -6605,7 +6614,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        late_reason = the_list.late_reason(entry.item, today, zone=zone)
+        late_reason = the_list.late_reason(entry.item, today, zone=zone, model=model, followup=open_followup)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, labels, members=members, parked=parked, pill=reply.state_pill,

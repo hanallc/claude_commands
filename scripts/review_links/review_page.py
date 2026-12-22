@@ -41,6 +41,7 @@ from scripts.review_links import family_routes
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
+from scripts.nightly_review import candidates
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
@@ -1448,13 +1449,23 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
+def _efficiency_path(key: str) -> Path:
+    if candidates.moved():
+        try:
+            return candidates.efficiency_item(key).path
+        except candidates.OutcomeRefused:
+            pass
+    path, _, position = key.removeprefix("efficiency/").rpartition("/")
+    return Path(path) if position.isdecimal() else Path()
+
+
 def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
                                 zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
     """Use the main projection for linked proposals and efficiency ledger rows."""
     if kind == 'proposal':
         path, review_type = Path(value), ReviewType.PROPOSAL
-    elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
-        path, review_type = Path(value.rpartition('/')[0]), ReviewType.EFFICIENCY
+    elif kind == 'efficiency':
+        path, review_type = _efficiency_path(key), ReviewType.EFFICIENCY
     else:
         return []
     if not path.is_absolute():
@@ -1485,8 +1496,8 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
                 projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-        elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
-            path = Path(value.rpartition('/')[0])
+        elif kind == 'efficiency':
+            path = _efficiency_path(key)
             if path.is_absolute():
                 projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
@@ -1684,7 +1695,7 @@ def prepare_review_questions(root: Path, *,
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
-    ledgers = tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
+    ledgers = () if candidates.moved() else tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
     indexes: dict[Path, review_items.PreparedEfficiencyLedger] = {}
     for path, _ in ledgers:
         sources.append(path)
@@ -2559,11 +2570,25 @@ def legacy_number_item(root: Path, reference: str, legacy: str, snapshot: Review
     copies = review_items.records_by_key(root, reference, snapshot.members, kinds=kinds, states=(ReviewState.DONE,))
     if exact := pick_list_review(copies, snapshot.members):
         return exact
-    completed = review_items.completed_records_by_shown_id(root, reference, snapshot.members, kinds)
-    shown = reference.casefold()
-    matches = {item.key: item for item in chain(completed, snapshot.records.values())
-               if item.type in kinds and shown in (item.id.casefold(), item.id.rpartition("/")[2].casefold())}
+    matches = legacy_number_matches(root, reference, snapshot, kinds)
     return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def legacy_number_matches(root: Path, reference: str, snapshot: ReviewSnapshot,
+                          kinds: tuple[ReviewType, ...], *, owner: str = '', source: str = '',
+                          saved: Iterable[ReviewItem] = ()) -> dict[str, ReviewItem]:
+    """Match a displayed number in the active and completed records."""
+    def matches_owner(identity: str, wanted: str) -> bool:
+        return not wanted or wanted.casefold() in (identity.casefold(), snapshot.members.page_name(identity).casefold())
+
+    lookup = reference
+    if owner and '/' not in reference and not source:
+        lookup = snapshot.members.page_name(owner, owner) + '/' + reference
+    completed = review_items.completed_records_by_shown_id(root, lookup, snapshot.members, kinds)
+    shown = reference.casefold()
+    return {item.key: item for item in chain(saved, completed, snapshot.records.values())
+            if item.type in kinds and shown in (item.id.casefold(), item.id.rpartition("/")[2].casefold())
+            and matches_owner(item.owner, owner) and matches_owner(item.source_unit, source)}
 
 
 def legacy_completed_item(root: Path, path: str, query: str, snapshot: ReviewSnapshot) -> str:
@@ -2606,6 +2631,14 @@ def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[R
 
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
                    allow_shown_id: bool = False) -> ReviewItem | None:
+    if reference.startswith('action/'):
+        try:
+            action = ActionStore().get(reference)
+        except ActionStoreError:
+            return None
+        if action.status in ('done', 'withdrawn'):
+            return for_you.review_item(for_you.action_row(action, action.requested_by), members)
+        return None
     kinds = LEGACY_ITEM_TYPES.get(legacy, TYPES)
     copies = review_items.records_by_key(root, reference, members, kinds=kinds, states=(ReviewState.DONE,))
     item = pick_list_review(copies, members)
@@ -2954,6 +2987,8 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
     reason = section('Reason', row.reason) if row.reason else ''
+    if row.status in ('done', 'withdrawn'):
+        reason += section(row.status.capitalize(), row.evidence)
     link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
     if rebuild:
         why: list[str] = []

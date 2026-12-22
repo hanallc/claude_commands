@@ -207,6 +207,8 @@ def stop_answer(plan: family_move.Plan) -> StoppedAnswer:
     store = list_records.item_store(keeper)
     registered = {row["item"] for row in plan.moved() if row["group"] == "registered"}
     for identity in (*plan.writes, *(row["item"] for row in plan.moved())):
+        if identity == "new":
+            continue
         item = list_records.load(keeper, identity)
         producer = members.by_id(item.producer)
         if (identity not in registered and item.state is not list_records.ItemState.CLOSED
@@ -1111,6 +1113,46 @@ def investigation_place(plan: family_move.Plan) -> tuple[str, ...]:
     raise ValueError("The sealed copy has no queued investigation.")
 
 
+@dataclass(frozen=True)
+class MovedQueueView:
+    """What nate sees of a family: the /next answers, the status line, the Review page and the For you count."""
+    next_answers: dict[str, str]
+    status_line: dict[str, int]
+    review_page: frozenset[str]
+    for_you: int
+    hidden: int
+    visible: frozenset[str]
+
+    @classmethod
+    def read(cls, family: Family) -> MovedQueueView:
+        kind = review_items.ReviewType.PROPOSAL if family is Family.PROPOSALS else review_items.ReviewType.EFFICIENCY
+        count = review_items.proposals if family is Family.PROPOSALS else review_items.efficiency
+        members = staff.snapshot()
+        answers: dict[str, str] = {}
+        status: dict[str, int] = {}
+        for row in staff.active(members, "showrunner"):
+            doc = record_store.local_document(row)
+            if doc is None or not doc.is_file():
+                continue
+            # The command also pins the item that it shows. This read leaves the pins as they are.
+            entries = next_item.read_queue(kind, doc, record=members).entries
+            answers[row.name] = entries[0].item if entries else f"no {kind} is waiting for you"
+            status[row.name] = count(doc, record=members)
+        root = review_link.review_root()
+        cards = review_items.read(root, members=members, kinds=(kind,), show="active")
+        payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(root))
+        if payload["available"] is not True:
+            raise ValueError("The For you count is not available.")
+        return cls(answers, status, frozenset(item.key for item in review_items.read_open(root) if item.type is kind),
+                   payload["count"], sum(review_items.on_list(item) for item in cards),
+                   frozenset(item.key for item in cards if not review_items.on_list(item)))
+
+    def show(self, step: str) -> None:
+        print(f"NATE SEES | {step} | /next {dict(Counter(self.next_answers.values()))}"
+              + f" | status line {sum(self.status_line.values())} | Review page {len(self.review_page)}"
+              + f" | For you {self.for_you} | hidden cards on the List {self.hidden} | active cards on Review {sorted(self.visible)}")
+
+
 def main() -> int:
     if not SEALED.is_dir():
         print("family_move_proof: run this file on a sealed copy (list_copy.py run)", file=sys.stderr)
@@ -1127,6 +1169,10 @@ def main() -> int:
         die(family, APPROVED, sys.argv[2], sys.argv[3])
         return 1
     proof = Proof()
+    first = ""
+    if family is Family.EFFICIENCY:
+        from scripts.production import efficiency_move_proof
+        first = efficiency_move_proof.command("next")
     try:
         initial = family_move.make_plan(family)
         keys: set[str] = notice_keys(initial) if family is Family.INVESTIGATIONS else set()
@@ -1136,6 +1182,8 @@ def main() -> int:
     except family_move.MoveFault as error:
         print(f"FAIL before the first write: {error}", file=sys.stderr)
         return 1
+    queue_view = MovedQueueView.read(family) if family in (Family.PROPOSALS, Family.EFFICIENCY) else None
+    new = {row["key"] for row in plan.records if row["item"] == "new"}
     states: dict[str, list_records.ItemState] = {}
     place: tuple[str, str, tuple[str, ...]] = ("", "", ())
     if family is Family.QUESTIONS:
@@ -1160,6 +1208,7 @@ def main() -> int:
     baseline = snapshot(cache)
     print("FILES | step | kind | action | count | example | backup holds it | the restore brings it back")
     writes = family_move.missing_words(plan)
+    plan, _ = family_move.with_new_items(plan, writes)
     assert set(writes) == set(plan.writes)
     store = list_records.item_store(plan.keeper)
     targets = {"inventory-temp": family_move.inventory_path(family), "item-temp": store.path(next(iter(writes))),
@@ -1171,6 +1220,8 @@ def main() -> int:
         with subprocess.Popen([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, target, family],
                               cwd=CODE) as process:
             _ = process.communicate()
+        # The stopped program can leave a line without its end.
+        print(flush=True)
         record = admission.read()
         late = point in ("route", "release")
         expected = (StopState.SWITCHED if late or point == "route-temp" else
@@ -1272,6 +1323,23 @@ def main() -> int:
         actual_view = NateView.read(family)
         actual_view.show("after the release")
         expected_view.compare(actual_view, views, plan, seen, chips)
+    if queue_view is not None:
+        # A record that did not name its item shows before the move. Its item hides it after the move, as each other item does.
+        after_move = MovedQueueView.read(family)
+        queue_view.show("before the move")
+        after_move.show("after the release")
+        print(f"Records with no item before the move: {sorted(new)}")
+        proof.check("The For you count stays the same", queue_view.for_you == after_move.for_you, 0)
+        proof.check("The Review page shows the same cards", queue_view.review_page - new == after_move.review_page, 0)
+        if new:
+            proof.check("/next and the status line hide each record on the List",
+                        all(answer.startswith("no ") for answer in after_move.next_answers.values())
+                        and not any(after_move.status_line.values()), 0)
+        else:
+            proof.check("/next gives the same answer in each production", queue_view.next_answers == after_move.next_answers, 0)
+            proof.check("The status line gives the same counts", queue_view.status_line == after_move.status_line, 0)
+        proof.check("Each active card is hidden, and its item is on the List",
+                    not after_move.visible and after_move.hidden == queue_view.hidden + len(queue_view.visible) > 0, 0)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
     if trial is not None:
@@ -1320,6 +1388,22 @@ def main() -> int:
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
             question_writes(plan.keeper, proof, server)
         old_forms(proof)
+    else:
+        def post_form(fields: dict[str, str], headers: dict[str, str]) -> None:
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
+                _ = request(server, review_page.PAGE_PATH, fields, headers)
+
+        if family is Family.PROPOSALS:
+            from scripts.production import proposal_move_proof
+            proposal_move_proof.after_release(plan, proof, post_form)
+        elif family is Family.EFFICIENCY:
+            from scripts.production import efficiency_move_proof
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
+                def post_efficiency(fields: dict[str, str], headers: dict[str, str]) -> None:
+                    _ = request(server, review_page.PAGE_PATH, fields, headers)
+
+                efficiency_move_proof.after_release(family_move.read_plan(family), proof, first, post_efficiency,
+                                                    (BOX_ADDRESS, server.server_port))
     return 0 if proof.passed and views.passed else 1
 
 
