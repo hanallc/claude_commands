@@ -24,6 +24,7 @@ from unittest import mock
 
 from scripts.berth import work_name
 from scripts.direct import phase_reservation  # noqa: E402
+from scripts.direct.live_runs_test_support import refuse_live_runs
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
 from scripts.production import staff  # noqa: E402
 from scripts.agents import member_launch  # noqa: E402
@@ -153,6 +154,10 @@ class HookParent:
 
 
 BERTH = HookParent(str(HOOK), str(SHELL_HOOK), "scripts.hooks.berth_edit_check")
+
+
+def setUpModule() -> None:
+    unittest.enterModuleContext(refuse_live_runs())
 
 
 def tearDownModule() -> None:
@@ -1148,6 +1153,46 @@ class BerthHookTests(unittest.TestCase):
                       output["permissionDecisionReason"])
         self.assertNotIn("--phase 16", output["permissionDecisionReason"])
         self.assertEqual(self.berth_calls(), [])
+
+    def test_a_mapping_of_another_folder_is_no_lost_record_here(self) -> None:
+        # List 6018: each edit in a new folder was refused, and the printed repair took the reservation of the old one.
+        self.recorder_phases("15")
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        (directory / phase_reservation.STATE_FILE).unlink()
+        name = "design-unit.2026-12-04.00:33:25"
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": RESERVATION, "coordination_run_id": RUN}}}))
+        journal = ledger / phase_reservation.JOURNAL_FILE
+        for folder, refused in ((self.repo, True), (self.root / "other folder", False)):
+            with self.subTest(folder=folder.name):
+                _ = journal.write_text(json.dumps({"op": "claim", "reservation_id": RESERVATION,
+                                                   "worktree_root": str(folder)}) + "\n")
+                result = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual(("phase reservation record missing" in result.stdout, result.returncode),
+                                 (refused, 0), result.stderr)
+        self.assert_named_adhoc_claim()
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_a_waiting_phase_with_the_mapping_of_another_folder_takes_no_edit_here(self) -> None:
+        # List 6018: berth refuses the work name of the phase here, and a path that the old reservation covers was recorded on it.
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        name = "design-unit.2026-12-04.00:33:25"
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(HEAD + "\n")
+        self.board("active", reservation=RESERVATION)
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": RESERVATION, "coordination_run_id": RUN}}}))
+        _ = (ledger / phase_reservation.JOURNAL_FILE).write_text(json.dumps({
+            "op": "claim", "reservation_id": RESERVATION, "worktree_root": str(self.root / "other folder")}) + "\n")
+        result = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assert_named_adhoc_claim()
+        self.assertEqual(phase_reservation.read_state(directory), AWAITING)
 
     def test_a_missing_phase_record_refuses_with_the_ledger_repair_command(self) -> None:
         for sibling_open in (False, True):

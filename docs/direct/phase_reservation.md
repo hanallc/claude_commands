@@ -79,6 +79,13 @@ Use `repair` to restore a lost record.
 It reads the berth mapping under the stored work name.
 It can recover a legacy reservation that the director held under the session ID.
 It confirms `active` on the board, then restores `Active` and logs and posts the repair.
+The reservation must belong to the folder in `--repo`. Repair refuses a reservation of another folder and does not change the record.
+Repair reads the folder from the berth journal, or from the board if the journal gives none.
+If neither gives a folder, repair restores the record.
+The phase keeps the folder answer in `reservation_folder.json`. The next edit reads only the later journal events.
+The edit hook does not report a lost record for the mapping of another folder.
+A phase that waits for its first edit with such a mapping takes no edit and does not hold that reservation.
+The edit uses the ad hoc work of its own folder. Berth refuses a claim of the phase there and names the way to start new work.
 Without a live mapping, repair resets an `Active` record whose reservation has board status `outstanding` or `released_after_checkpoint`.
 The new state is `enrolled_awaiting_first_touch`.
 The kept board answer and baselines stay unchanged.
@@ -222,4 +229,7 @@ Do not dispatch until this contract reaches one of its four persisted states.
    These commands select the work name and the recorded reservation.
    Legacy work uses its original Berth key until release.
    Release removes the name from the unit's allocation list.
+6. Run a probe of phase or berth state only with
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/closed_copy.py --session-dir <run> --repo <repo> -- <program>`.
+   The probe reads the real paths. Its writes end with it and change no live run.
 </CoordinatePhaseReservation>
