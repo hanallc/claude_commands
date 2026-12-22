@@ -509,7 +509,7 @@ if(orgSwitch && orgView){{
   if(later) later.before(part); else orgView.querySelector('.org-queue').append(part);
   return [list,part];
  }}
- const ORG_PARTS=['Working','Queued','New'];
+ const ORG_PARTS=['Working','Queued','Scheduled','New'];
  // A queue button moves its row at the press. A failed save puts the row back.
  function moveByAction(row,action){{
   const back=orgPlace(row);

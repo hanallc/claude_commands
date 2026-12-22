@@ -27,6 +27,7 @@ _ITEM_ID = re.compile(r"L[1-9]\d*")
 _PARTS = (
     list_records.ItemState.WORKING,
     list_records.ItemState.QUEUED,
+    list_records.ItemState.SCHEDULED,
     list_records.ItemState.NEW,
 )
 _CHEVRON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor"'
