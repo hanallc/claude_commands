@@ -159,14 +159,21 @@ Verify runs nextest with `--no-fail-fast`. The gate reads the package name from 
 Only exit status zero proves that all packages in a call passed.
 The gate tests packages separately for exit status 77, negative statuses, and statuses of 125 or more.
 The gate ignores unfinished rows, including `SLOW`.
-After a failure, the gate records each package with a final failure row, including a signal.
+After a failure, the gate records packages with failure rows that it can read, including signals.
 It ignores rows for other packages and tests that passed on retry.
 It runs the remaining packages together again. If no failure row identifies a package, it tests each package separately.
-A batch notice names all packages with failure rows in the first failed call.
-The checkpoint uses only `FAIL` rows to select tests for retry. It retries those tests if all their names are known flakes.
+A batch notice names the selected packages with readable failure rows in the first failed call.
+The checkpoint requires one nextest run and one summary for a filtered retry.
+A partial count such as `3/10` prevents a filtered retry.
+The gate reads the final failure rows after the summary. It counts distinct test names without the binary names.
+The count must match all failures in the summary, including timeouts and execution failures.
+For a joined call, the gate checks the count before it separates the packages.
+If these checks pass, the gate retries individual tests only when all failures in that package name known flaky tests.
 Otherwise, it retries the whole failed package.
 A land group joins only consecutive packages in the authorized order that share a folder.
 It finishes the failed group before it stops. For separate calls, it stops at the first failure.
+The planner accepts a shorter result only for a failure on the authorized commit and tree.
+It keeps the authorized command order. Commands that did not run have no verdict or attempt in the ledger.
 Example checks and configured merge tests each keep their own step.
 
 `tested_main_push(production, tested_tip, retest, before_merge_tip, *, follow_main=True)` protects the final publication:

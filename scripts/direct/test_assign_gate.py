@@ -91,9 +91,9 @@ class AssignmentFormsTests(AssignLauncherFixture):
         row = fixture_worker("not-a-director", self.native.fixture.parent.id,
                              backend=staff.CodexBackend(self.native.fixture.root / "codex"))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session, "CLAUDE_CODE_SESSION_ID": ""}):
-            result = self.launch("review", "--new-worker", "consultation")
+            result = self.launch("review", "--new-worker", "review")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("caller is not a unit or showrunner", (self.session_dir / "phases/7/consultation_agent_1.log").read_text())
+        self.assertIn("caller is not a unit or showrunner", (self.session_dir / "phases/7/review_agent_1.log").read_text())
         self.assertEqual(self.native.fixture.world.launches, [])
 
     def test_no_worker_mode_refuses_before_any_run_state(self) -> None:
