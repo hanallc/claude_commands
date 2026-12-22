@@ -2,10 +2,11 @@
 
 import sqlite3
 import subprocess
-from types import SimpleNamespace
 from collections.abc import Callable
 from contextlib import closing
-from typing import final
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast, final
 from unittest import mock
 
 from scripts.direct import phase_reservation, recorder_state
@@ -70,13 +71,14 @@ class ClaimComparisons(LedgerTestCase):
             copy.ticket_drop_batch("999", owner)
             wrong = self.refused(lambda: copy.ticket_drop_batch("1", style_ledger.BatchOwner("other")))
             queued = self.refused(lambda: copy.ticket_base("1"))
+            premature = self.refused(lambda: copy.ticket_merge("1"))
             copy.ticket_assign("1", "main")
             assigned = self.refused(lambda: copy.ticket_drop("1", queued_only=True))
             base = copy.ticket_base("1")
             saved = copy.ticket_base("1")
             copy.ticket_drop_batch("1", owner)
             copy.ticket_drop("1")
-            return wrong, queued, assigned, base, saved, copy.ticket_get("1")
+            return wrong, queued, premature, assigned, base, saved, copy.ticket_get("1")
 
         queue = ("berth-drops-table", "berth-queue-drop")
         actions = ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation", "recover")
@@ -122,7 +124,12 @@ class ClaimComparisons(LedgerTestCase):
         seed.set_tip(self.initial_tip, "main")
 
         def exercise(copy: Ledger) -> object:
-            return copy.unsynced_merges(issue), copy.unsynced_merges(issue.with_suffix(".other"))
+            unsynced = copy.unsynced_merges(issue)
+            with mock.patch.object(copy, "_is_ancestor", return_value=True):
+                synced = copy.unsynced_merges(issue)
+            self.assertEqual(len(unsynced), 1)
+            self.assertEqual(synced, ())
+            return unsynced, synced, copy.unsynced_merges(issue.with_suffix(".other"))
 
         self.compare_ticket_writers(seed, (), exercise, read_only=True,
                                     proves=("decide-handoff/proposal", "decide-handoff/unsynced"))
@@ -194,13 +201,23 @@ class ClaimComparisons(LedgerTestCase):
             _ = target.write_text("conflict")
             conflict = self.refused(lambda: copy.migrate_staff_ids(references=(reference,)))
             target.unlink()
+            with mock.patch.object(copy, "_migration_owners", side_effect=[{"read": ticket_owner_id("read")}, {}]):
+                changed_owner = self.refused(lambda: copy.migrate_staff_ids(references=(reference,)))
+
+            def change_ticket(_owners: object) -> None:
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = db.execute("UPDATE tickets SET unit='changed'")
+
+            with mock.patch.object(copy, "_check_migration_owners", side_effect=change_ticket):
+                changed_ticket = self.refused(lambda: copy.migrate_staff_ids(references=(reference,)))
+            _ = reference.write_text(target.read_text().replace('"9"', '"old-unit-1"'))
             changes = copy.migrate_staff_ids(references=(reference,))
             self.assertEqual(changes, (str(reference), str(copy.database)))
-            return owner, missing, remote, conflict, target.read_text(), copy.ticket_get("9"), copy.migrate_staff_ids()
+            return owner, missing, remote, conflict, changed_owner, changed_ticket, target.read_text(), copy.ticket_get("9"), copy.migrate_staff_ids()
 
         self.compare_ticket_writers(seed, ("migrate-staff",), exercise, proves=(
             "decide-staff-bulk", "decide-staff-owners", "decide-staff-sources", "decide-staff-kind",
-            "decide-staff-location", "decide-staff-reference", "decide-staff-target"))
+            "decide-staff-current", "decide-staff-ownership", "decide-staff-location", "decide-staff-reference", "decide-staff-target"))
 
     def test_reconcile_release(self) -> None:
         seed = self.queued()
@@ -210,14 +227,17 @@ class ClaimComparisons(LedgerTestCase):
         _ = self.git("branch", "style/main")
 
         def exercise(copy: Ledger) -> object:
-            with mock.patch.object(style_ledger, "subprocess", SimpleNamespace(
-                    run=mock.Mock(return_value=subprocess.CompletedProcess([], 0, "released", "")))):
+            recorder = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "released", ""))
+            with mock.patch.object(style_ledger, "subprocess", SimpleNamespace(run=recorder)):
                 first = copy.reconcile("main", "style/main")
                 repeat = copy.reconcile("main", "style/main")
-                return first, repeat, copy.release_held_reservation("1")
+                recorder.assert_called_once_with(
+                    mock.ANY, capture_output=True, text=True, check=False)
+                command = cast(list[str], recorder.call_args.args[0])
+                return first, repeat, command, copy.release_held_reservation("1")
 
         self.compare_ticket_writers(seed, ("set-tip", "handoff", "release-berth", "handoff"), exercise,
-                                    proves=("decide-handoff/sync", "decide-handoff/release", "decide-claim-phase", "release-berth"))
+                                    proves=("decide-handoff/sync", "decide-handoff/release", "decide-claim-phase", "decide-style-branch", "release-berth"))
 
     def test_phase_release(self) -> None:
         seed = self.queued()
@@ -308,3 +328,133 @@ class ClaimComparisons(LedgerTestCase):
             "decide-claim-current", "decide-claim-release-board", "decide-claim-release-group",
             "decide-claim-release-save", "decide-claim-release-path", "decide-claim-release-exclusions",
             "decide-claim-release-next"))
+
+    def test_checkpoint_drop(self) -> None:
+        seed = self.queued()
+        seed.ticket_assign("1", "main")
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET reservation_session_dir=?,reservation_phase='7'", (str(self.root),))
+        checkpoint = phase_reservation.PendingPhaseRelease(CLAIM, self.initial_tip, "1", self.repo)
+        owner = ticket_owner_id("read")
+
+        def exercise(copy: Ledger) -> object:
+            with (mock.patch.object(phase_reservation, "saved_ticket_checkpoint", return_value=checkpoint),
+                  mock.patch.object(phase_reservation, "read_phase_work_name", return_value="seven"),
+                  mock.patch.object(recorder_state, "read_state", side_effect=[
+                      {"owner_staff_id": "other"},
+                      {"owner_staff_id": owner, "open_phases": [{"title": "1"}]},
+                      {"owner_staff_id": owner}]),
+                  mock.patch.object(recorder_state, "read_open_phase_ids", return_value=[]),
+                  mock.patch.object(phase_reservation, "clear", return_value=True),
+                  mock.patch.object(phase_reservation, "release_claim", return_value="released")):
+                wrong = self.refused(lambda: copy.ticket_drop("1"))
+                missing = self.refused(lambda: copy.ticket_drop("1"))
+                copy.ticket_drop("1")
+                return wrong, missing, copy.ticket_get("1")
+
+        queue = ("berth-drops-table", "berth-queue-drop")
+        tables = ("berth-claims-table", "berth-claims-index")
+        work = ("berth-work-table", "berth-save-work")
+        actions = ("drop",) + queue * 2 + tables + ("berth-save-claim",) + work + (queue + tables + work) * 2
+        self.compare_ticket_writers(seed, actions + ("berth-drop-claim", "berth-clear-phase", "berth-finish-drop"),
+                                    exercise, proves=("decide-claim-reference", "decide-claim-drop-checkpoint",
+                                                      "decide-claim-drop-phases", "decide-claim-drop-id"))
+
+    def test_deferred_merge(self) -> None:
+        seed, _, _, _, _ = self.checkpointed_decision_ticket()
+        journal = seed.git_common_directory(self.repo) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
+        journal.parent.mkdir(exist_ok=True, parents=True)
+        journal.touch()
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET reservation_session_dir=?,reservation_phase='7'", (str(self.root),))
+            _ = db.execute("UPDATE ticket_berth_worktrees SET worktree=?", (str(foreign),))
+
+        def exercise(copy: Ledger) -> object:
+            with mock.patch.object(phase_reservation, "saved_ticket_claim", side_effect=ValueError("bad phase")):
+                deferred = copy.ticket_merge("1")
+                self.assertEqual(copy.ticket_get("1")["state"], "checkpointed")
+            common = copy.git_common_directory(self.repo)
+
+            def directory(path: Path) -> Path:
+                return foreign if path == foreign else common
+
+            with (mock.patch.object(phase_reservation, "saved_ticket_claim", return_value=""),
+                  mock.patch.object(copy, "git_common_directory", side_effect=directory)):
+                merged = copy.ticket_merge("1")
+                self.assertIn("changed repositories", str(merged))
+                return deferred, merged
+
+        self.compare_ticket_writers(seed, ("merge",), exercise,
+                                    proves=("decide-pipeline-release", "decide-claim-release-root"))
+
+    def test_live_peer(self) -> None:
+        seed = self.queued()
+        seed.ticket_assign("1", "main")
+        seed.ticket_add("2", ticket_owner_id("modules"), "read", "names", "crates/beta",
+                        [self.sources[2]], [self.rule("peer")])
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET state='merged' WHERE id='1'")
+            _ = db.execute("CREATE TABLE ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT, worktree TEXT)")
+            _ = db.execute("INSERT INTO ticket_berth_releases VALUES (?, '1', ?)", (CLAIM, str(self.repo.resolve())))
+        _ = self.git("branch", "peer")
+
+        def exercise(copy: Ledger) -> object:
+            copy.ticket_assign("2", "peer")
+            with (closing(sqlite3.connect(copy.database)) as db,
+                  mock.patch.object(phase_reservation, "phase_claim_holders", return_value={}),
+                  mock.patch.object(phase_reservation, "release_claim", side_effect=ValueError("busy")),
+                  mock.patch.object(phase_reservation, "lifecycle", return_value="active")):
+                legacy = copy.retry_merged_berth_releases()
+                with db:
+                    _ = db.execute("INSERT OR REPLACE INTO ticket_berth_worktrees VALUES ('2',?)", (str(self.root),))
+                other = copy.retry_merged_berth_releases()
+                with db:
+                    _ = db.execute("UPDATE ticket_berth_worktrees SET worktree=? WHERE ticket='2'", (str(self.repo.resolve()),))
+                same = copy.release_merged_reservations()
+                self.assertEqual(same, ())
+                return legacy, other, same
+
+        self.compare_ticket_writers(seed, ("assign", "berth-finish-release"), exercise, proves=(
+            "decide-claim-staff-tree", "decide-claim-branch", "decide-claim-live", "decide-claim-release-peer",
+            "decide-claim-release-match", "decide-claim-release-next"))
+
+    def test_phase_exclusions(self) -> None:
+        seed = self.queued()
+        seed.ticket_assign("1", "main")
+        seed.record_berth_claim("1", CLAIM, self.repo)
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET state='dropped',reservation_session_dir='relative',reservation_phase='7'")
+            _ = db.execute("CREATE TABLE ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT, worktree TEXT)")
+        seed.ticket_add("2", ticket_owner_id("modules"), "read", "names", "crates/beta",
+                        [self.sources[2]], [self.rule("peer")])
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET state='merged' WHERE id='2'")
+            _ = db.executemany("INSERT INTO ticket_berth_releases VALUES (?, '2', ?)",
+                               [(claim, str(self.repo.resolve())) for claim in (CLAIM, OTHER)])
+            _ = db.execute("CREATE TRIGGER move_holder AFTER DELETE ON ticket_berth_releases BEGIN "
+                           + "UPDATE ticket_berth_releases SET worktree='moved'; END")
+
+        def exercise(copy: Ledger) -> object:
+            with (closing(sqlite3.connect(copy.database)) as db,
+                  mock.patch.object(phase_reservation, "saved_ticket_claim", return_value=OTHER),
+                  mock.patch.object(phase_reservation, "release_claim", return_value="released")):
+                relative = copy.retry_merged_berth_releases()
+                with db:
+                    _ = db.execute("UPDATE tickets SET reservation_session_dir=? WHERE id='1'", (str(self.root),))
+                with mock.patch.object(phase_reservation, "phase_claim_holders", return_value={CLAIM: self.root}):
+                    conflict = copy.retry_merged_berth_releases()
+                with mock.patch.object(phase_reservation, "phase_claim_holders", return_value={}):
+                    with db:
+                        _ = db.execute("UPDATE ticket_berth_claims SET ticket='missing'")
+                    orphan = copy.retry_merged_berth_releases()
+                    with db:
+                        _ = db.execute("UPDATE ticket_berth_claims SET ticket='1'")
+                    changed = copy.release_merged_reservations()
+                    self.assertIn("saved holder changed", str(changed))
+                    return relative, conflict, orphan, changed
+
+        self.compare_ticket_writers(seed, ("berth-finish-release",), exercise, proves=(
+            "decide-claim-exact", "decide-claim-exclusions", "decide-claim-release-current",
+            "decide-claim-release-exact", "decide-claim-release-reference", "decide-claim-release-ticket"))
