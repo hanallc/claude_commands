@@ -443,6 +443,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
                               started_at: datetime) -> ProvedSwitchDestination:
     """Bind a new launch or verify the native ID saved for this pane."""
     from scripts.agents import remote
+    from scripts.herdr import worker_panes
 
     start = launch.start
     if isinstance(start, UnreservedProfileStart) or start.pane.pane != pane:
@@ -478,6 +479,10 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             raise ValueError(started.outcome.reason)
         if started.pane != pane:
             raise ValueError("the launch pane does not match the saved switch")
+    if isinstance(start, NewProfileDestination) and launch.settings.kind == "codex":
+        # A fresh Codex reports its native ID only at its first turn.
+        start.pane.verify(client)
+        _ = worker_panes.codex_start_session(client, pane)
     expected = "" if isinstance(start, NewProfileDestination) else start.native
     native = start.pane.observe(client, launch.settings.kind, native=expected)
     identity = staff.native_id(native.process.current_identity)

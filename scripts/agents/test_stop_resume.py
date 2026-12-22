@@ -97,6 +97,8 @@ WRITE_MACHINE_CONFIG = write_machine_config
 PROFILE_SWITCH_TESTS = frozenset({
     "test_a_definite_destination_failure_recovers_the_original_profile_owner_once",
     "test_profile_switch_recovers_the_tab_opened_before_its_pane_was_saved",
+    "test_profile_switch_without_a_native_id_ends_and_closes_the_old_tab",
+    "test_a_failed_profile_switch_keeps_the_old_pane",
     "test_profile_switch_rolls_back_when_an_unbound_pane_is_missing",
     "test_profile_switch_settles_an_old_reservation_without_a_destination",
     "test_peer_restore_refusal_keeps_the_proved_switch_fenced_until_retry",
@@ -5702,6 +5704,94 @@ class StopResumeTests(unittest.TestCase):
         signal_process.assert_not_called()
         self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, source), journal)
 
+    def test_profile_switch_without_a_native_id_ends_and_closes_the_old_tab(self) -> None:
+        machine = remote.local_machine()
+        member = fixture_member("test_producer", name="i1716-l5997-fresh-codex",
+                                worktree=staff.PresentWorktree(machine, self.root))
+        member = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
+        member = staff.publish_owner(member, member.current_session, "claude", machine, started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("claude", "opus", "high", "")
+        target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
+        operation = sha256(member.name.encode()).hexdigest()[:32]
+        old, pane = "w1:p2", f"pane-{member.id}"
+        identity = staff.native_id(fixture_runtime_id(member.name + "-destination"))
+        entry = pane_record.launch(old, member.current_session, str(self.root),
+                                   {"CLAUDE_CONFIG_DIR": str(self.root / ".claude3")}, ["claude", "--model", "opus"])
+        entry["ended"] = True
+        pane_record.write(self.client.session, entry)
+        director = fixture_member("test_producer", name="i1716-l5997-director",
+                                  worktree=staff.PresentWorktree(machine, self.root))
+        shared = pane_record.launch("w1:p9", director.current_session, str(self.root),
+                                    {"CLAUDE_CONFIG_DIR": str(self.root / ".claude3")}, ["claude", "--model", "opus"])
+        pane_record.write(self.client.session, shared)
+        _ = shutil.copyfile(Path(__file__).parents[2] / "config" / "direct.conf", Path(os.environ["CONF_DIR"]) / "direct.conf")
+        _ = self.client.rows[0].pop("agent_session")
+        self.client.rows[0]["tab_id"] = "w1:t2"
+        self.client.rows.append({"pane_id": "w1:p9", "label": "director", "workspace_id": "w1", "tab_id": "w1:t2",
+                                 "terminal_id": "director-terminal"})
+        self.client.rows.append({"pane_id": pane, "label": "destination", "workspace_id": "w1",
+                                 "terminal_id": "fixture-terminal"})
+        peer = ProfileSwitchRevision(self)
+        real_start = restart.start_profile_destination
+        prompts: list[str] = []
+
+        def prompt(selected: str, terminal: str, text: str) -> None:
+            self.assertEqual((selected, terminal), (pane, "fixture-terminal"))
+            prompts.append(text)
+            self.client.rows[-1]["agent_session"] = {"kind": "id", "value": identity}
+
+        def close(selected: str) -> bool:
+            self.assertEqual(peer.resumed, [member.id])
+            self.assertEqual(staff.by_current_session(identity), staff.by_id(member.id))
+            self.client.rows[:] = [row for row in self.client.rows if row["pane_id"] != selected]
+            return True
+
+        def start(launch: restart.ProfileSwitchLaunch, selected: str, client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            assert isinstance(launch.start, restart.NewProfileDestination), launch.start
+            marker = f'profiles.profile_switch_{launch.start.marker}.model="gpt-test"'
+
+            def foreground(_pane: str, _family: str) -> herdr.ForegroundLaunch:
+                if not prompts:
+                    raise ValueError("Codex launch identity is unavailable; pane is starting")
+                return herdr.ForegroundLaunch(pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {}),
+                                              124, str(self.root), ["codex", "-c", marker])
+
+            peer.foreground[selected] = (identity, "codex", launch.home.path)
+            peer.started.append(member.id)
+            with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+                  patch.object(client, "foreground_launch", side_effect=foreground),
+                  patch.object(client, "prompt_terminal", side_effect=prompt),
+                  patch.object(client, "native_session", return_value=identity),
+                  patch.object(client, "wait_turn_end"),
+                  patch.object(pane_record, "verify_native_profile"),
+                  patch.object(restart, "verify_live_pane_profile")):
+                return real_start(launch, selected, client, started_at=started_at)
+
+        with (peer.connected((member,)),
+              patch.object(accounts, "check_profile_switch_account", return_value=account),
+              patch.object(restart, "start_profile_destination", side_effect=start),
+              patch.object(herdr, "check_target", return_value=False) as at_shell,
+              patch.object(self.client, "_close_pane", side_effect=close) as closed):
+            for shell, panes in ((False, [old, "w1:p9", pane]), (True, ["w1:p9", pane])):
+                with self.subTest(shell=shell):
+                    at_shell.return_value = shell
+                    record = staff.authority_snapshot()
+                    row = record.by_id(member.id)
+                    assert row is not None
+                    result = stop_resume.switch_profile(row, record, target, account.label, operation,
+                        "fixture revision", original, publish_profile=lambda: None, verify_profile=lambda: None,
+                        restore_profile=lambda: self.fail("Switch rolled back."))
+                    assert isinstance(result, stop_resume.ProfileSwitchConfirmed), result
+                    self.assertEqual([row["pane_id"] for row in self.client.rows], panes)
+        closed.assert_called_once_with(old)
+        self.assertEqual(prompts, [conf.read("direct").text("worker_first_turn_text")])
+        records = pane_record.read(self.client.session)
+        self.assertNotIn(old, records)
+        self.assertIn("w1:p9", records)
+        _ = peer.assert_revision(operation, (member,))
+
     def test_profile_switch_recovers_the_tab_opened_before_its_pane_was_saved(self) -> None:
         machine = remote.local_machine()
         member = fixture_member("test_producer", name="i1716-gomez-8-reservation-crash",
@@ -5850,7 +5940,14 @@ class StopResumeTests(unittest.TestCase):
     def test_profile_switch_rolls_back_to_the_configured_test_account(self) -> None:
         self.check_profile_source_recovery("start-refused", test_claude="claude9")
 
-    def check_profile_source_recovery(self, failure: str, *, test_claude: str = "claude3") -> None:
+    def test_a_failed_profile_switch_keeps_the_old_pane(self) -> None:
+        self.client.rows.append({"pane_id": "w1:p9", "label": "old", "workspace_id": "w1", "terminal_id": "old-terminal"})
+        with patch.object(self.client, "close_tab_confirmed") as closed:
+            self.check_profile_source_recovery("start-refused", old_pane="w1:p9")
+        closed.assert_not_called()
+        self.assertIn("w1:p9", pane_record.read(self.client.session))
+
+    def check_profile_source_recovery(self, failure: str, *, test_claude: str = "claude3", old_pane: str = "") -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
 
         self.set_test_accounts(claude=test_claude)
@@ -5861,6 +5958,11 @@ class StopResumeTests(unittest.TestCase):
         member = staff.set_home(member.id, home)
         member = staff.publish_owner(member, member.current_session, "claude", remote.local_machine(),
                                      started_at=datetime.now(timezone.utc))
+        if old_pane:
+            entry = pane_record.launch(old_pane, member.current_session, str(self.root),
+                                       {"CLAUDE_CONFIG_DIR": str(home.path)}, ["claude", "--model", "opus"])
+            entry["ended"] = True
+            pane_record.write(self.client.session, entry)
         original = models_registry.LaunchSettings("claude", "opus", "high", "")
         target = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
         operation = sha256(member.name.encode()).hexdigest()[:32]
