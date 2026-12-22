@@ -416,7 +416,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
-                    "producer-assignment", "owner-assignment", "scheduled-assignment",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
                     "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
@@ -489,7 +489,7 @@ class PageFeedback:
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
     action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
-                    "producer-assignment", "owner-assignment", "scheduled-assignment",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -506,7 +506,7 @@ class PageFeedback:
 
     @property
     def assignment_notice(self) -> bool:
-        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment")
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment")
 
     @property
     def studio_save_notice(self) -> bool:
@@ -3731,7 +3731,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
     if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
-                    "producer-assignment", "owner-assignment", "scheduled-assignment", "not works")
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

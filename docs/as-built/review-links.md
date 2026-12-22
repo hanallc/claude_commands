@@ -5374,7 +5374,7 @@ The handler uses the signed request ID when the form supplies one.
 For an action that needs 32 hexadecimal digits, the server adds leading zeros to the 24-digit hold ID.
 The server applies requests in due time order for each item, picture, owner queue, producer priority and setting.
 The server retries failed reads and List admission. It reports incomplete requests on stderr and keeps their files.
-A failed attempt delays later requests for the same item or shared value. The server tries again after 1 second and doubles the delay up to 60 seconds.
+A failed attempt delays later requests for the same item or shared value. The server tries again after `save.retry_seconds` in `config/review_links.conf` (5 seconds).
 The server stores new requests during shutdown. The next process applies them.
 
 A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/confirm`.
@@ -5382,6 +5382,11 @@ Confirmation removes the result from disk or memory and cancels any retry of the
 A result read then returns 404. A repeated confirmation returns 200 without another change.
 The sweep removes unconfirmed results, confirmation marks and Undo marks after `save.result_keep_days` in `config/review_links.conf` (30 days).
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
+When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
+The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
+The server keeps one note per item in `<root>/.review-link-unapplied/`.
+The next answer removes the note. The words stay in the item.
+
 The log states are `stored`, `applied`, `refused`, `kept by rule 3` and `undone`.
 A 4xx response records `refused`. The log excludes the words and the page token.
 If the server cannot write the Undo mark, Undo answers 503 and the send still leaves.

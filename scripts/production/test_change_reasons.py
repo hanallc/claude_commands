@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from scripts.production import change_reasons, staff, list_records
+from scripts.production import change_reasons, staff, list_records, workflow
 from scripts.review_links import list_page
 
 
@@ -41,7 +41,7 @@ class EmptyLineTest(unittest.TestCase):
 class EmptySectionTest(unittest.TestCase):
     def test_an_item_with_no_change_shows_the_section_with_its_one_line(self) -> None:
         section = list_page.render_item_changes(_item(list_records.ItemState.NEW), list_page.ItemChangesSection(), None,
-                                                frozenset(), staff.StaffSnapshot(()))
+                                                frozenset(), staff.StaffSnapshot(()), definition=workflow.FIXED)
         self.assertIn('<section class="list-changes"', section)
         self.assertIn("<h3>Changes</h3>", section)
         self.assertIn('<p class="change-empty">No changes yet: the work did not start</p>', section)

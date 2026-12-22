@@ -2263,7 +2263,7 @@ class ReviewSnapshotCache:
                 item = review_items.read_current(self.root, projected, members, sources=sources)
                 origin = review_items.submission_origin(item)
                 if not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != saved.request_id:
-                    raise review_items.ReviewRecordChanged('The saved Review item changed.')
+                    raise review_actions.ReviewActionChanged('The saved Review item changed.')
                 fresh = self.publish_item(current, item.key, item, members, stamps={**sources.before_read, **stamps},
                                           replaced_key=previous_key)
             finally:
@@ -3655,7 +3655,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         current_target = review_actions.read_linked_change_target(address, item)
         if revision != linked_change_revision(item, current_target):
-            raise review_items.ReviewRecordChanged('This change changed. Check it again before saving.')
+            raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
         if outcome not in linked_change_actions(item):
             raise question_record.AnswerRefused('Choose an action on this change.')
         if outcome == 'not works':
@@ -3664,7 +3664,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
             receivers = linked_change_receivers(item, current_members, current_target)
             receiver = change_browser.action_receiver(receivers, outcome, words)
             if fields['receiver'][0] != change_browser.receiver_field(receiver):
-                raise review_items.ReviewRecordChanged('The recipient changed. Open the change again.')
+                raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
         return item
 
     if outcome == 'feedback':
@@ -3687,7 +3687,7 @@ def studio_action_review(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
     try:
         return snapshot.studio_list_review(root, link, fields.get('list_item', [''])[0])
     except LookupError as error:
-        raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED) from error
+        raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED) from error
 
 
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
@@ -3735,19 +3735,19 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         if selected is not None:
             _ = studio_action_review(root, snapshot, fields)
         if review_items.pending_list_move(current) is not investigation.NoListMove.ABSENT:
-            raise review_items.ReviewRecordChanged(investigation.LIST_MOVE_PENDING)
+            raise OSError(investigation.LIST_MOVE_PENDING)
         studio_open = studio_question_open(current) and outcome in ('answer', 'question', 'later')
         if review_items.on_list(current) and not studio_open:
-            raise review_items.ReviewRecordChanged('Open the report on the List.')
+            raise review_actions.ReviewActionChanged('Open the report on the List.')
         if current.state == ReviewState.DONE:
-            raise review_items.ReviewRecordChanged('This item is already Done.')
+            raise review_actions.ReviewActionChanged('This item is already Done.')
         if checked_recipients is not None:
             routes = review_action_recipients(current, members)
             with_words = outcome+'-with-words'
             route = with_words if words.strip() and with_words in routes else outcome
             recipients = (staff.StaffId(assignee),) if outcome == 'approve' and assignee else routes.get(route)
             if recipients is None or list(recipients) != retry_recipients:
-                raise review_items.ReviewRecordChanged(REVIEW_DRAFT_CHOICE_CHANGED)
+                raise review_actions.ReviewActionChanged(REVIEW_DRAFT_CHOICE_CHANGED)
         assets: dict[str, str] = {}
         try:
             retain_asset(current, assets)
@@ -3760,7 +3760,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         revision = fields.get('revision', [''])[0]
         if revision != record_revision(current, assets, members, question_route=question_route, studio_target=studio_target) and not (
                 outcome == 'feedback' and _matches_feedback_retry(current, assets, revision, token, words, members)):
-            raise review_items.ReviewRecordChanged(
+            raise review_actions.ReviewActionChanged(
                 'This item changed. Check it again before saving.' if studio_open else REVIEW_REVISION_CHANGED)
         shown = fields.get('receiver')
         if shown is not None and (outcome != 'later' or studio_open):
@@ -3772,7 +3772,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                              else review_receivers(current, members, question_route=question_route))
                 receiver = change_browser.action_receiver(receivers, outcome, words)
             if shown[0] != change_browser.receiver_field(receiver):
-                raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+                raise review_actions.ReviewActionChanged('This item changed. Check it again before saving.')
         return studio_target
 
     def validate() -> ReviewItem:
@@ -3952,13 +3952,13 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
             saved = submit_snapshot(root, build_snapshot(root), fields, status)
             return ReviewActionResult(saved.delivery, saved.answer)
         if question_item is not None and repeats_response_followup(question_item, outcome, words, status):
-            raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
+            raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
         if (question_item is not None and question_item.type == ReviewType.RESPONSE
                 and not (outcome == 'read' and can_acknowledge_answer(question_item))):
             def validate_response() -> ReviewItem:
                 current = review_items.read_current(root, question_item, staff.snapshot())
                 if current != question_item:
-                    raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
+                    raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
                 return current
 
             saved = submit_response(question_item, outcome, words, status, validate_response)
@@ -3970,7 +3970,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
         if item is not None and can_acknowledge_answer(item):
             def verify_answer() -> None:
                 if review_items.read_current(root, item, staff.snapshot()) != item:
-                    raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
+                    raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
 
             saved = acknowledge_answer(root, item, verify_answer)
             return ReviewActionResult(saved.delivery, saved.answer)
@@ -3979,7 +3979,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
         if item is None:
             raise question_record.AnswerRefused('this item is not on the page')
         if review_items.pending_list_move(item) is not investigation.NoListMove.ABSENT:
-            raise review_items.ReviewRecordChanged(investigation.LIST_MOVE_PENDING)
+            raise OSError(investigation.LIST_MOVE_PENDING)
         if outcome == 'later':
             if isinstance(item.source, review_items.ChangeSource):
                 source = item.source
