@@ -33,7 +33,7 @@ from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
-from scripts.review_links import for_you_page, list_question_delivery
+from scripts.review_links import for_you_page, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
@@ -2018,6 +2018,17 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
             + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
 
 
+def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note_id: str = "", note: str = "") -> str:
+    """Sign the same approval in the wide row and the item card."""
+    token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
+    hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+                     for name, value in (("keeper", entry.keeper), ("id", entry.item.id), ("ask", ask.ask_id), ("token", token)))
+    description = f' aria-describedby="{note_id}"' if note_id else ''
+    help_text = f'<small id="{note_id}">{note}</small>' if note_id else ''
+    return (f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
+            + f'<button type="submit"{description}>{ASK_BUTTONS[ask.kind]}</button>' + help_text + '</form>')
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
     """Show one box with an Approved button for each open approval ask, and where each given Go went.
 
@@ -2030,20 +2041,15 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
         member = names.members.by_id(ask.target)
         assert member is not None
         box_id = html.escape(f"ask-{row_id}-{ask.ask_id}", quote=True)
-        token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
-        hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
-                         for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
-                                             ("ask", ask.ask_id), ("token", token)))
         boxes.append(
             f'<section class="list-ask" data-ask="{ask.ask_id}" aria-labelledby="{box_id}">'
             + f'<h3 id="{box_id}">{ASK_HEADINGS[ask.kind]}</h3>'
             + f'<dl><dt>What</dt><dd>{item_text_html(ask.what)}</dd>'
             + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
             + f'<dt>Why</dt><dd>{item_text_html(ask.why)}</dd></dl>'
-            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
-            + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
-            + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
-            + '</form></section>')
+            + approval_form(entry, ask, secret, note_id=box_id+"-note",
+                            note=ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name)))
+            + '</section>')
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
@@ -3934,11 +3940,19 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                     closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
-    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden)
+    extra = ""
+    if open_ask or (item.needs_me_sentence and list_records.ItemMark.NEEDS_ME in item.marks):
+        start, waits = needs_me_items.render(entry.keeper, item, names, today,
+            approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
+            text=item_text_html)
+        if waits:
+            attributes["wait-start"] = start
+            extra = f'<td colspan="{len(HEADERS)}" data-wait-cell>{waits}</td>'
+    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra)
 
 
 def list_row_markup(attributes: Mapping[str, str], panel: str, cells: tuple[str, ...], card_version: str,
-                    prose_version: str, *, hidden: bool) -> str:
+                    prose_version: str, *, hidden: bool, extra: str = "") -> str:
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
@@ -3950,7 +3964,7 @@ def list_row_markup(attributes: Mapping[str, str], panel: str, cells: tuple[str,
     hidden_attr = ' hidden' if hidden else ''
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
             + f' data-list-prose-version="{prose_version}"'
-            + f'{hidden_attr}><tr class="list-row">' + row
+            + f'{hidden_attr}><tr class="list-row">' + row + extra
             + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
 
 
@@ -6239,7 +6253,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + for_you_page.stops_section()
-               + '<h2 class="stops-group" data-waits-heading hidden>Waits for you · <span data-waits-count>0</span></h2>'
+               + '<h2 class="stops-group" data-waits-heading hidden>Waits for you · <span data-waits-count>0</span> · oldest first</h2>'
                + '<div class="list-table">' + studio_page.LIST_TABLE_START + LIST_COLUMNS + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
@@ -6804,7 +6818,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
-}''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + '''
+}''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + needs_me_items.STYLE + '''
 .go-failure{margin:8px 0 0;color:var(--error)}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
@@ -8394,6 +8408,10 @@ function installListDetail(item,view=tableView){
   }
   void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
+  if(form && item.hasAttribute('data-focus-answer')){
+   delete item.dataset.focusAnswer;
+   form.querySelector('textarea[name=words]')?.focus();
+  }
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
   view.showDraftCopy(drafts.get(item.dataset.key)?.words,form?.elements.words?.type==='textarea');
@@ -8953,6 +8971,18 @@ function presentListDetail(item,result,view=tableView){
  if(revision && typeof text==='string')
   view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
 }
+function orderWaitingItems(items){
+ const table=studioTable(content),focus=document.activeElement;
+ const waits=items.filter(item=>!item.hidden && item.dataset.waitStart &&
+  (item.anchor ?? item).parentNode===table).sort((a,b)=>Number(a.dataset.waitStart)-Number(b.dataset.waitStart));
+ let previous=table.tHead;
+ for(const item of waits){
+  const node=item.anchor ?? item;
+  if(previous.nextSibling!==node) previous.after(node);
+  previous=node;
+ }
+ if(focus?.isConnected && table.contains(focus) && document.activeElement!==focus) focus.focus({preventScroll:true});
+}
 const waitsHeading=()=>content.querySelector('[data-waits-heading]');
 const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  openItem:link=>{
@@ -9060,6 +9090,7 @@ const tableView=createRecordTable({content:()=>content,
   const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
   if(needsMe && stops.count()) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+stops.count());
   const waiting=active.show==='needs-me';
+  if(waiting) orderWaitingItems(items);
   stops.show(waiting);
   waitsHeading().hidden=!waiting;
   waitsHeading().querySelector('[data-waits-count]').textContent=String(count);
@@ -9112,13 +9143,17 @@ function listOwnsFocus(){
  return frame!==null && frame.ownerDocument.activeElement===frame;
 }
 let pendingQuestionFocus=null;
+function visibleRowControl(row){
+ const title=row.querySelector('[data-wait-title]');
+ return title?.getClientRects().length ? title : row.querySelector('.list-toggle');
+}
 function resumeQuestionFocus(){
  const pending=pendingQuestionFocus;
  if(!pending || pendingStudioRows.has(pending.key)) return;
  pendingQuestionFocus=null;
  if(document.activeElement!==pending.focus || !listOwnsFocus()) return;
  const row=rowIn(content,pending.key);
- if(row && !row.hidden) row.querySelector('.list-toggle')?.focus();
+ if(row && !row.hidden) visibleRowControl(row)?.focus();
  else focusAfterQuestion(pending.source && rowIn(content,pending.source));
 }
 function focusAfterQuestion(item){
@@ -9131,7 +9166,7 @@ function focusAfterQuestion(item){
    pendingQuestionFocus={key:row.dataset.key,source:item?.dataset.key,focus:document.activeElement};
    return;
   }
-  const toggle=row.querySelector('.list-toggle');
+  const toggle=visibleRowControl(row);
   if(toggle?.getClientRects().length){
    toggle.focus();
    if(document.activeElement===toggle) return;
@@ -10849,6 +10884,21 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'success',message:'Sent the saved words.'});
 }
 
+document.addEventListener('keydown',event=>{
+ const link=event.target.closest?.('[data-wait-cell] a');
+ if(link && event.key===' '){event.preventDefault();if(!event.repeat) link.click();}
+});
+document.addEventListener('click',event=>{
+ const button=event.target.closest?.('[data-wait-title],[data-wait-answer]');
+ if(!button || event.defaultPrevented) return;
+ const item=recordFromDetail(button),key=item.dataset.key;
+ if(button.hasAttribute('data-wait-title')){
+  item.querySelector('.list-toggle').click();
+  return;
+ }
+ void showListCard(key,'#'+item.dataset.number+' '+item.querySelector('[data-wait-title]').textContent,
+  {key,restore:()=>button.focus({preventScroll:true})},{answer:true});
+});
 function goNotice(data,message){
  const line=document.createElement('p');
  line.className='go-failure';
@@ -10862,7 +10912,8 @@ document.addEventListener('submit',async event=>{
  const view=listOverlay.contains(form) ? activeListCard()?.view : tableView;
  if(!view || (view===tableView && !content.contains(form))) return;
  event.preventDefault();
- const box=form.closest('[data-ask]');
+ const wide=form.closest('.wait-item');
+ const box=wide ?? form.closest('[data-ask]');
  const data=new URLSearchParams(new FormData(form)),path=form.action;
  data.set('page',location.href);
  const item=recordFromDetail(form),key=item.dataset.key;
@@ -10874,13 +10925,26 @@ document.addEventListener('submit',async event=>{
  const submission=view.startAction(item);
  let refreshListToken=false,result;
  try{
-  result=await sendGoAnswer(path,data,()=>box.replaceWith(placeholder),(reason,refused)=>{
+  result=await sendGoAnswer(path,data,()=>{
+   box.replaceWith(placeholder);
+   if(wide && !asks.querySelector('.wait-item')){
+    item.dataset.sendHeld='';
+    view.applyAction();
+   }
+  },(reason,refused)=>{
    placeholder.replaceWith(box);
    if(!box.isConnected) goNotice(data,'Not sent: '+reason);
    else{
     refreshListToken=refused && reason===listTokenRefusal;
-    view.showActionResult(item,submission,'Item '+item.dataset.number,
-     {kind:'failure',message:'Not sent: '+unsentListWords(reason,data.get('words'))});
+    const message='Not sent: '+unsentListWords(reason,data.get('words'));
+    if(wide){
+     delete item.dataset.sendHeld;
+     showActionFailure(wide.querySelector('[role=alert]'),message);
+     view.applyAction();
+     if(hadFocus) void view.settled().then(()=>{
+      if(listOwnsFocus() && document.activeElement===document.body) form.querySelector('button').focus();
+     });
+    }else view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'failure',message});
    }
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
@@ -10889,13 +10953,21 @@ document.addEventListener('submit',async event=>{
   placeholder.remove();
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
   view.preserveRecordRowTop(()=>{
-   if(!asks.childNodes.length) asks.remove();
+   if(wide){
+    delete item.dataset.sendHeld;
+    applyListReply(item,result);
+    item.dataset.openAsk=result.open_ask ?? String(Boolean(asks.querySelector('form')));
+    const remaining=[...asks.querySelectorAll('.wait-item')];
+    if(remaining.length) item.dataset.waitStart=String(Math.min(...remaining.map(row=>Number(row.dataset.waitStart))));
+    else delete item.dataset.waitStart;
+   }else if(!asks.childNodes.length) asks.remove();
    recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);
    view.applyAction();
    if(item.hidden && view.opened.has(key)){view.closeCard(key);view.applyAction();}
   });
   if(hadFocus && listOwnsFocus()){
    if(item.hidden) focusAfterQuestion(item);
+   else if(wide) visibleRowControl(item)?.focus();
    else (recordDetails(item)?.querySelector('[data-go-form] button') ?? item.querySelector('.list-toggle')).focus();
   }
  }finally{
@@ -11716,7 +11788,7 @@ async function readListRow(key,signal=listRequestSignal()){
  return rowIn(list,key);
 }
 
-async function showListCard(key,label,returnFocus,{readMissing=false}={}){
+async function showListCard(key,label,returnFocus,{readMissing=false,answer=false}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
  const removePreviousReview=()=>{
@@ -11777,6 +11849,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
   listOverlay.append(table);
   card.item=item;
   card.view=listOverlayView(item,source);
+  if(answer) item.dataset.focusAnswer="";
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
   showDescriptionAvailability(item);
@@ -11898,6 +11971,7 @@ function showListTitle(key,title,titleSort){
   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
    if(!item) continue;
    setTitleText(item.querySelector('[data-label="Item"] strong'),title);
+   for(const button of item.querySelectorAll('[data-wait-title]')) button.textContent=title;
    item.dataset.title=normalizeWords(title);
    if(listSearchQuery) markListItem(item);
    const sort=JSON.parse(item.dataset.sortValues);
