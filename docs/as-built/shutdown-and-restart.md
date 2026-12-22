@@ -831,11 +831,11 @@ The command reports the staff id, account and tab.
 
 `agents rename OLD NEW` renames the staff row and retains the staff id.
 It updates the session label and tab title.
-The staff document path still names the original folder.
+When the document folder has the old name, the command moves it to the new name and updates the staff document path.
 Rename and retire refuse while the producer has a pending admission.
 
-`agents retire NAME [--to PRODUCER]` requires a handoff file and no open questions.
-Without `handoff.md`, it asks the producer for the file and returns.
+`agents retire NAME [--to PRODUCER]` requires no open questions.
+If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
 The command stops the conversation and closes its tab before it reads the open List items.
 It moves those items with log source `agents retire` and tells each item's showrunner.
 The retirement receipt keeps the session id and notices.
@@ -850,7 +850,8 @@ The command checks only the recorded local folder directly under `producer_folde
 It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
 It prints the path before removal.
 If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
-A producer clone skips the handoff.
+Producer clones and test producers skip the handoff request.
+The command can retire a test producer in one run without `handoff.md`.
 When staff removes a test producer, it records the model keys for the producer's current and former names.
 `agents prune-test-state` removes those model overrides after the test producer is absent.
 After the registry save succeeds, prune clears the keys for the overrides it removed.

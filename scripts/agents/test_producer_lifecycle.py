@@ -1242,7 +1242,7 @@ class ProducerLifecycleTests(unittest.TestCase):
     def test_retirement_removes_only_private_test_producer_documents(self) -> None:
         _ = self.list_producer()
         root = self.root / "documents"
-        for case in ("private", "extra", "directory", "link", "outside", "nested", "shared", "worktree",
+        for case in ("private", "no-handoff", "extra", "directory", "link", "outside", "nested", "shared", "worktree",
                      "alias", "pending", "relative", "creation", "cast", "clone", "retry"):
             with self.subTest(case=case):
                 name = "i1716-" + case
@@ -1255,7 +1255,9 @@ class ProducerLifecycleTests(unittest.TestCase):
                     folder.mkdir(parents=True)
                 for file in ("README.md", ".gitignore", "handoff.md"):
                     _ = (folder / file).write_text(file)
-                if case == "extra":
+                if case == "no-handoff":
+                    (folder / "handoff.md").unlink()
+                elif case == "extra":
                     _ = (folder / "notes").write_text("keep")
                 elif case == "directory":
                     (folder / "notes").mkdir()
@@ -1299,11 +1301,14 @@ class ProducerLifecycleTests(unittest.TestCase):
                         self.assertIsNone(staff.snapshot().by_id(row.id))
                         self.assertTrue(receipt.is_file())
                         self.assertFalse((folder / ".gitignore").exists())
-                    code, output, errors = command("retire", name)
+                    with patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send:
+                        code, output, errors = command("retire", name)
+                    send.assert_not_called()
                 self.assertEqual(code, 0, errors)
+                self.assertIsNone(staff.snapshot().by_id(row.id))
                 self.assertFalse(receipt.exists())
                 self.assertFalse(list(receipt.parent.glob(".producer-retired-*")))
-                if case in ("private", "retry"):
+                if case in ("private", "no-handoff", "retry"):
                     self.assertFalse(folder.exists())
                 else:
                     self.assertEqual(set(folder.iterdir()), before)

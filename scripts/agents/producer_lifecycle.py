@@ -621,7 +621,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
 
 def requires_handoff(row: staff.StaffRow) -> bool:
     """Check if retirement needs a handoff document."""
-    return not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
+    return row.kind != "test_producer" and not row.awaits_legacy_removal and not isinstance(row.clone_of, staff.ProducerClone)
 
 
 def _record_and_remove_producer(row: staff.StaffRow) -> None:

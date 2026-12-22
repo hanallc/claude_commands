@@ -152,7 +152,8 @@ It reports the path of the document folder.
 
 Use `agents retire NAME [--to PRODUCER]` to retire a producer.
 Close the producer's open questions before you retire it.
-Provide `handoff.md` for a producer with no clone source.
+Provide `handoff.md` for a real producer with no clone source.
+The command retires a test producer in one run without a handoff request.
 If the command requests the file, repeat the command after the file exists.
 The command stops the conversation and closes its tab before it moves any open List items.
 Open List items move to the selected producer or to the List producer by default.
