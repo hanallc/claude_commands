@@ -3896,6 +3896,17 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:
         def yield_path(copy: style_ledger.Ledger) -> None:
+            with closing(sqlite3.connect(copy.database)) as db:
+                for state, kind, reason in (("queued", "proposal", "cannot yield from queued"),
+                                            ("assigned", "structure", "cannot yield a structure ticket")):
+                    with db:
+                        _ = db.execute("UPDATE tickets SET state=?,kind=? WHERE id='7001'", (state, kind))
+                    with self.assertRaisesRegex(style_ledger.LedgerError, reason):
+                        _ = copy.ticket_yield("7001", self.sources[2])
+                    with self.assertRaisesRegex(style_ledger.LedgerError, "requires an assigned proposal ticket"):
+                        _ = copy.ticket_yield_findings("7001", (named,))
+                with db:
+                    _ = db.execute("UPDATE tickets SET state='assigned',kind='proposal' WHERE id='7001'")
             with copy._finding_observation() if files else nullcontext():
                 if files:
                     self.assertNotIn(self.sources[3], copy.files_naming(copy.synced_commit(), "path", ("*.rs", "*.md")))

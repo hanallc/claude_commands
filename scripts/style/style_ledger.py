@@ -5361,7 +5361,7 @@ class Ledger:
             _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
-            paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
+            yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -5417,7 +5417,7 @@ class Ledger:
             _ = self._connection.execute("UPDATE tickets SET proposal=? WHERE id=?", (min(kept), ticket["id"]))
 
     def _finding_yield_closure(self, base: str, tip: str, named: tuple[str, ...],
-                               findings: tuple[HeldFinding, ...]) -> tuple[dict[str, tuple[str, ...]], tuple[YieldedFinding, ...]]:
+                               findings: tuple[HeldFinding, ...]) -> tuple[YieldedFinding, ...]:
         # Load the planner here because its footprint reader depends on the ledger.
         planner = import_module("scripts.style.style_plan")
         edit_paths = cast(Callable[[Ledger, str, str, tuple[HeldFinding, ...]], dict[str, tuple[str, ...]]],
@@ -5435,7 +5435,7 @@ class Ledger:
                     if identity not in reasons:
                         reasons[identity] = f"coupled through {path}"
                         pending.append(identity)
-        return paths, tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
+        return tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
 
     def bulk_refusals(self, ticket: str) -> tuple[BulkRefusal, ...]:
         rows = cast(list[tuple[str, str, str, str]], self._connection.execute(
