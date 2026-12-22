@@ -5203,7 +5203,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             checked.set()
             raise OSError("Producer offline")
 
-        with (patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", 0.01),
+        with (patch.object(the_list, "_list_producer_check_wait_seconds", return_value=0.01),
               patch.object(session_pane, "session_place", side_effect=slow_place) as place):
             for _ in range(2):
                 self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
@@ -5211,7 +5211,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             place.assert_called_once_with(DWIGHT.current_session)
             release.set()
             self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
-            with patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS):
+            with patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS):
                 self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
             place.assert_called_once_with(DWIGHT.current_session)
 

@@ -2218,6 +2218,14 @@ A read gets the kept page while these inputs stay the same.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
+A page load does not wait for a render that only brings news from the files.
+- It gets the kept page at once and wakes the worker, which renders the new version.
+- The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+- After a save, an answer or an Undo from a browser, a load waits for a page whose render started after that save ended.
+  An item that the user answered does not come back in an old page.
+- The first load after a server start has no kept page, so it waits for the render.
+- A link to one item gets the old page only if that page shows the item.
+A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
 The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
