@@ -214,7 +214,6 @@ class MemoryFeedFixture(unittest.TestCase):
     root: Path = Path()
     output: Path = Path()
     configuration: Path = Path()
-    viewer: mock.Mock = mock.Mock()
 
     @functools.cached_property
     def merge_archive(self) -> memory_feed.MergeArchive:
@@ -299,7 +298,7 @@ class MemoryFeedFixture(unittest.TestCase):
                                                side_effect=self.finished_schedule_refresh))
         _ = self.enterContext(mock.patch.object(background_read, "start", new=self.finished_read))
         # A page stays open in each test that does not read the real mark.
-        self.viewer = self.enterContext(mock.patch.object(memory_feed, "viewer_present", return_value=True))
+        _ = self.enterContext(mock.patch.object(memory_feed, "viewer_present", return_value=True))
 
     @staticmethod
     def finished_read[T](read: Callable[[], T], _name: str) -> Future[T]:

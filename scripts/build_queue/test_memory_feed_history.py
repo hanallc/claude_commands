@@ -368,7 +368,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 self.assertEqual(clock.call_count, 11)
 
     def test_with_no_open_page_the_feed_makes_no_reading_and_the_mac_alerts_continue(self) -> None:
-        self.viewer.side_effect = memory_files.viewer_present
+        _ = self.enterContext(mock.patch.object(memory_feed, "viewer_present", new=memory_files.viewer_present))
         _ = write_config_fixture(self.configuration, "mac_activity_refresh_seconds=30\n")
         clock = [0.0]
         checks: list[float] = []
@@ -397,7 +397,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertFalse((self.output / memory_files.DATA_NAME).exists())
 
     def test_the_first_view_after_a_pause_shows_fresh_numbers_within_five_seconds(self) -> None:
-        self.viewer.side_effect = memory_files.viewer_present
+        _ = self.enterContext(mock.patch.object(memory_feed, "viewer_present", new=memory_files.viewer_present))
         self.output.mkdir()
         data = self.output / memory_files.DATA_NAME
         _ = data.write_text(json.dumps({"ok": True, "read_at": 1.0}))
