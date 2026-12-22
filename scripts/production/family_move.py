@@ -810,6 +810,21 @@ def backup_files(family: Family) -> list[Path]:
     return files
 
 
+def with_new_items(plan: Plan, words: dict[str, ItemWrite]) -> tuple[Plan, Inventory]:
+    """Give each planned new item its number, its write and its expected text. This writes nothing."""
+    created: Inventory = {}
+    records: list[PlannedRecord] = []
+    for row in plan.records:
+        if row["item"] == efficiency_move.NEW:
+            identity, expected, create = efficiency_move.prepare_new(plan.keeper, row)
+            row = row.copy()
+            row["item"] = identity
+            created[identity] = {**expected.fields, "$body": expected.body}
+            words[identity] = ItemWrite(create, "new item", (list_records.item_store(plan.keeper).counter_path(),))
+        records.append(row)
+    return replace(plan, records=tuple(records), writes=tuple(sorted(words))), created
+
+
 def move(family: Family, approved_map: Path) -> bool:
     """Move the family in one List stop. A failed check gives back the old data and releases the List."""
     approved = _read_map(family, approved_map)
@@ -842,13 +857,8 @@ def move(family: Family, approved_map: Path) -> bool:
                     path = store.path(row["item"])
                     if sha256(path.read_bytes()).hexdigest() != row.get("item_digest"):
                         raise MoveFault(f"{row['key']}: {row['item']} changed during the stop.")
-        for row in plan.moved():
-            if row["item"] == efficiency_move.NEW:
-                identity, expected, create = efficiency_move.prepare_new(plan.keeper, row)
-                row["item"] = identity
-                before[identity] = {**expected.fields, "$body": expected.body}
-                words[identity] = ItemWrite(create, "new item")
-                plan = replace(plan, writes=tuple(sorted(words)))
+        plan, created = with_new_items(plan, words)
+        before.update(created)
         stop.start_change()
         _private_file(inventory_path(family), before)
         write_plan(plan)

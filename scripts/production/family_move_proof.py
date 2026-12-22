@@ -666,6 +666,7 @@ def main() -> int:
     baseline = snapshot(cache)
     print("FILES | step | kind | action | count | example | backup holds it | the restore brings it back")
     writes = family_move.missing_words(plan)
+    plan, _ = family_move.with_new_items(plan, writes)
     assert set(writes) == set(plan.writes)
     store = list_records.item_store(plan.keeper)
     targets = {"inventory-temp": family_move.inventory_path(family), "item-temp": store.path(next(iter(writes))),
