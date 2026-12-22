@@ -472,12 +472,14 @@ function recordFromDetail(element){
 
 
 PLACE_SCRIPT = 'const listQueryFields=' + json.dumps(LIST_QUERY_FIELDS) + r''';
-function recordPlaceParams({expandFilters}={}, {search,hash}=location){
+function recordPlaceParams({expandFilters,actionPlace}={}, {search,hash}=location){
  const params=new URLSearchParams(search);
+ const fragment=new URLSearchParams(hash.slice(1));
+ const action=actionPlace && [params,fragment].find(actionPlace);
+ if(action) return action;
  expandFilters?.(params);
  const preferred=new Set(listQueryFields.filter(key=>params.has(key)));
  // The server cannot see the fragment, so its values apply after load.
- const fragment=new URLSearchParams(hash.slice(1));
  expandFilters?.(fragment);
  for(const key of new Set(fragment.keys())) if(!preferred.has(key)) params.delete(key);
  for(const [key,value] of fragment) if(!preferred.has(key)) params.append(key,value);

@@ -17,8 +17,9 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 7 entry with the current record stamp needs no record read.
-For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+A version 8 entry with the current record stamp needs no record read.
+For versions 6 and 7 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The first scan reads each older record once. It rebuilds rows with asks or feedback to check marks, missed recipients and retries.
 Version 6 also requires a record header without `design` or `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
@@ -735,14 +736,40 @@ Only `done` and `refused` store `result` and `result_at`.
 
 - `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
   The owner, the item producer and the List producer can open a choice.
+  The List checks open choices on the item while it holds the write lock.
+  A repeat question ignores extra spaces and returns the open ask ID with exit code 0.
+  The command prints `L5 A1, already open` and leaves the item and log unchanged.
+  If the target, answers or next step differ, the line also shows the original answers.
+  An answer or withdrawal lets you ask the same question again.
   `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
   Give each label and the next action on one line.
   The first label names the primary button.
   `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
   The current owner can withdraw any choice on the item.
   The State column shows each open choice with its answers. The item log keeps the selected answer.
-  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
-  A different sentence keeps the Needs me mark after a choice.
+  Only a choice that nate can answer covers a matching Needs me sentence. The comparison ignores extra spaces.
+  If no open choice covers the sentence, use the same words in `--what`.
+  Only the item producer or List keeper can change the sentence with `update`.
+  Other callers can ask the named item producer to change it.
+  The List refuses a different question until the sentence changes.
+  If the owner changes the sentence after the choice opens, both questions appear.
+  An answer or withdrawal clears only the matching sentence. A different sentence keeps the Needs me mark.
+  The mark clears when no sentence or question remains. Set the mark again with a sentence if nate must act.
+  The List checks the order of the log entries.
+  A sentence that matches a choice stays hidden after an answer or withdrawal.
+  If the owner sets the sentence again, the same words start a new question.
+  Feedback in words leaves the choice open unless nate closes the item.
+  With **Close item** or **Works**, the message includes the typed words and says that nate closed the item.
+  It gives no withdrawal instruction.
+  The usual recipient, the item owner and each open choice target receive one message per staff member.
+  The List saves the recipients with the words. A later choice or withdrawal does not change the recipients.
+  Without a choice, Studio sends the words to the usual recipients only. It adds no withdrawal instruction.
+  Each failure stays on the row and open card through later updates.
+  **Retry words** and server startup retry only recipients who still need the words.
+  The Tell note uses the time of delivery confirmation when the record includes it.
+  The owner, item producer or List keeper can withdraw the choice if the words answer it.
+  Other recipients must ask the item producer to withdraw it.
+  For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.

@@ -39,12 +39,34 @@ PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
 MENU_VERSION = "__MENU_VERSION__"
-REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
+ACTION_FIELDS = ("item", "jump", "row", "key", "filter-key", "body")
+REVIEW_PLACE_SCRIPT = (review_legacy.SCRIPT
+    + f"const actionCardKey=new RegExp({json.dumps('^(?:' + for_you.CARD_KEY.pattern + ')$')});"
+    + f"const actionFields={json.dumps(ACTION_FIELDS)},needsMeQuery={json.dumps(FOR_YOU_QUERY)};"
+    + r"""function actionPlace(params){
+ return actionFields.some(name=>params.getAll(name).some(key=>actionCardKey.test(key)));
+}
+reviewPlaceOptions.actionPlace=actionPlace;
+function legacyReviewPlace(params, legacy=''){
+ if(actionPlace(params)){
+  for(const name of new Set(params.keys())) params.delete(name);
+  if(parent!==window){
+   history.replaceState(null,'',location.pathname);
+   window.frameElement?.openNeedsMe?.();
+  }else location.replace('/console/'+needsMeQuery);
+  return;
+ }
+ if(params.get('type')==='for-you'){
+  params.delete('type');
+  if(!params.has('item')) params.delete('item-kind');
+  history.replaceState(null,'',location.pathname+'#'+params);
+  if(parent!==window) parent.postMessage('console-place',location.origin);
+ }
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
  reviewPlace(params,legacy);
 }
-"""
+""")
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
                         "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
@@ -784,56 +806,27 @@ def icon_svg(name: str) -> str:
     return page_frame.icon_svg(name)
 
 
-class ForYouEntry(TypedDict):
-    """One short action entry with a console card link."""
-
-    key: str
-    kind: str
-    title: str
-    command: str
-    machine: str
-    requested_by: str
-    href: str
-
-
-class CompleteForYouPayload(TypedDict):
-    """The confirmed count and at most two open entries."""
+class StudioCount(TypedDict):
+    """Report the Studio count and any sources that failed."""
 
     available: Literal[True]
     count: int
-    entries: list[ForYouEntry]
+    stale: NotRequired[bool]
+    partial: NotRequired[bool]
+    kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
     unavailable: NotRequired[list[str]]
 
 
-class StaleForYouPayload(TypedDict):
-    """The stale count and at most two open entries."""
-
-    available: Literal[True]
-    count: int
-    stale: Literal[True]
-    kept_parts: tuple[for_you.ForYouCountPart, ...]
-    entries: list[ForYouEntry]
-    unavailable: NotRequired[list[str]]
-
-
-class PartialForYouPayload(StaleForYouPayload):
-    """The count that includes an incomplete source read."""
-
-    partial: Literal[True]
-
-
-class UnavailableForYouPayload(TypedDict):
-    """The console has no count to show."""
-
+class UnavailableStudioCount(TypedDict):
     available: Literal[False]
     unavailable: NotRequired[list[str]]
 
 
-type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
+type ForYouPayload = StudioCount | UnavailableStudioCount
 
 
 def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
-    """Read the cards and count for the console."""
+    """Read the count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
     snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
@@ -842,7 +835,6 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         if unavailable:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
-    # Use every open row for the count. The preview shows only the first two.
     actions = snapshot.open_rows
     questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
     studio = the_list.studio_count(count.value, questions, snapshot.members)
@@ -856,19 +848,14 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         previous = count.affected_parts if isinstance(count, for_you.PartialOpenCount) else (
             count.kept_parts if isinstance(count, for_you.StaleOpenCount) else ())
         count = for_you.PartialOpenCount(total, (*previous, *missing))
-    entries: list[ForYouEntry] = []
-    for row in actions[:2]:
-        entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
-                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
-    payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
+    payload: StudioCount
     if isinstance(count, for_you.PartialOpenCount):
         payload = {"available": True, "count": total, "stale": True, "partial": True,
-                   "kept_parts": count.affected_parts, "entries": entries}
+                   "kept_parts": count.affected_parts}
     elif isinstance(count, for_you.StaleOpenCount):
-        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts,
-                   "entries": entries}
+        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts}
     else:
-        payload = {"available": True, "count": total, "entries": entries}
+        payload = {"available": True, "count": total}
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -1005,7 +992,6 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
-    content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
     content = content.replace("/* Phone query */", PHONE_QUERY)
     return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
 
@@ -1227,6 +1213,12 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
+  // A direct request in the Review frame can follow the server redirect here.
+  if (window.frameElement?.dataset.consolePage === 'review' && location.search === needsMeQuery) {
+    window.frameElement.openNeedsMe?.();
+    location.replace(window.frameElement.dataset.reviewPath || '/console/review.html');
+    return;
+  }
   const shell = document.getElementById('console-shell');
   const toggle = document.getElementById('nav-toggle');
   const mobileToggle = document.getElementById('mobile-nav-toggle');
@@ -1308,6 +1300,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       // Accept the page path and the Studio card path for Studio.
       const path = new URL(base, location.href).pathname;
       if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
+        // Let Review handle an action link without loading the console in its frame.
+        if (entry === reviewEntry && actionPlace(target.searchParams)) return path + '#' + target.searchParams;
         return path + target.search + target.hash;
       }
       if (target.origin === location.origin && entry.dataset.page === 'studio' &&
@@ -1362,6 +1356,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
     frame.consoleLinkHandler = openFrameLink;
+    if (entry === reviewEntry && studioEntry) {
+      frame.dataset.reviewPath = entry.dataset.url;
+      frame.openNeedsMe = () => openConsolePlace(studioEntry, new URL(mobileNeedsMe.href));
+    }
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
     const restored = history.state?.reviewPlace;
@@ -1665,7 +1663,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const start = new URL(location.href);
   // The For you page left the console. Its old links open the Needs me list of the Studio (List 3193).
   if (start.searchParams.get('page') === 'for-you' && studioEntry) {
-    const needsMe = new URLSearchParams(__NEEDS_ME_QUERY__);
+    const needsMe = new URLSearchParams(needsMeQuery);
     for (const [name, value] of needsMe) start.searchParams.set(name, value);
     history.replaceState(history.state, '', start);
   }

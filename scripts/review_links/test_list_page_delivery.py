@@ -875,7 +875,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                           change_page.DeliveryConfirmed)
                 done = list_records.load(MORTY.id, identity)
                 notices = [entry.what for entry in done.log if isinstance(entry.what, list_records.PageFeedback)]
-                self.assertEqual(notices, [replace(feedback, state="sent", alerted_to="")])
+                self.assertEqual(notices, [replace(feedback, state="sent", alerted_to="", failed_recipients=(),
+                                                   confirmed_recipients=(DWIGHT.id, OWNER.id), delivered_at=NOW)])
                 self.assertCountEqual([target for target, _ in accepted], [DWIGHT.id, OWNER.id])
                 self.assertEqual(len({key for _, key in accepted}), 1)
                 _ = the_list.close(MORTY.id, identity, "Test finished.", source="nate")
@@ -1724,6 +1725,37 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  check(!copy() && words()?.value===expected,'The editable panel uses the draft after the reply.');
 """, add_item=False, reduced_motion=True, markup=markup)
 
+        _ = the_list.add_ask(MORTY.id, "L1", kind=list_records.AskKind.CHOICE, target=OWNER.id,
+            what="Which total?", why="Select a total.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("First", "Last"), "The team updates the totals."))
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        self.browser_action_sequence(r"""
+ const words=form.elements.words;
+ words.value='Keep the first total.';
+ words.dispatchEvent(new Event('input'));
+ const original=submit('tell');
+ check(words.getClientRects().length>0,'Keep the draft visible during Send.');
+ finishPost({words_receipt:true,delivery:'check'});
+ await flush();
+ check(words.value==='Keep the first total.','Keep the draft until delivery.');
+ finishWordsStatus({words_receipt:true,words_delivery:'unconfirmed',send_failure:'The sender has not confirmed delivery.'});
+ await flush();
+ check(!row.querySelector('[data-choice-failure]') && words.value==='Keep the first total.','A held message has no failure.');
+ const again=submit('tell');
+ check(again.id===original.id && requests.at(-1).get('action')==='retry-words','Send retries the saved words.');
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: sdlc',
+  words_retry_preview:{words:words.value,recipients:['sdlc']}});
+ await flush();
+ const lines=()=>[...document.querySelectorAll('[data-choice-failure],[data-choice-alert]')].filter(line=>line.getClientRects().length);
+ check(words.value==='Keep the first total.' && lines().length===1 && lines()[0].textContent.includes('sdlc'),
+  'Keep the words and name the missing recipient once.');
+ const retry=submit('tell');
+ check(retry.id===original.id && requests.at(-1).get('action')==='retry-words','Send reuses the failed request.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});
+ await flush();
+ check(!words.value && !lines().length,'Delivery clears the draft and the failure.');
+""", add_item=False, reduced_motion=True, markup=markup)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
         item = self.add("Own actions", number=1)
@@ -2360,6 +2392,23 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     closed, = list_records.load(MORTY.id, item.id).asks
                     self.assertEqual((closed.is_open, closed.go_id), (False, go_id))
 
+        with self.subTest("The Go target leaves staff after the save"):
+            item = self.add("The last Go")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                   what="Run it.", why="It needs approval.", config=False, requester=MORTY.id, source="morty")
+            token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+            body = urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                  page="/console/list.html", words="Keep the notes."))
+            go_id, _ = list_page.save_go(root, root, body, "192.0.2.2")
+            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, OTHER, DWIGHT))),
+                  patch.object(change_page, "send_to_staff") as send, patch.object(change_page, "alert_delivery_failures")):
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.FailedDelivery)
+                self.assertEqual([call.args[0] for call in send.call_args_list], [MORTY.id])
+            self.assertFalse(go_ledger.read(root, go_id)["sent"][OWNER.id])
+            with patch.object(change_page, "send_to_staff") as retry:
+                self.assertIsInstance(list_page.deliver_go(root, go_id), change_page.DeliveryConfirmed)
+                self.assertEqual([call.args[0] for call in retry.call_args_list], [OWNER.id])
+
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"
         item = self.add("The feedback row", number=106)
@@ -2435,7 +2484,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         request = fields["request"]
         pending = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request]
         self.assertEqual((pending.state, pending.recipient), ("pending", producer))
-        with patch.object(change_page, "send_to_staff") as send:
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((replace(MORTY, id=producer),))),
+              patch.object(change_page, "send_to_staff") as send):
             list_page.deliver(delivery)
             send.assert_called_once()
             self.assertEqual(send.call_args.args,
