@@ -23,6 +23,14 @@ def _memory(swap_gib: str = "2") -> str:
 
 
 class AgentScopeTests(unittest.TestCase):
+    def test_detached_run_uses_the_configured_agent_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _ = (Path(directory) / "codex_daemon.conf").write_text(f"agents_slice=app-test.slice\n{_memory()}")
+            with patch.dict(os.environ, {"CONF_DIR": directory, "PATH": directory,
+                                         process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"}, clear=True):
+                slices = [arg for arg in agent_scope.agent_scope_command() if arg.startswith("--slice=")]
+                self.assertEqual(slices, ["--slice=app-test.slice"])
+
     def test_probe_uses_each_live_slice_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
