@@ -6558,7 +6558,7 @@ addEventListener('DOMContentLoaded', async () => {
             picture("months")
             evaluate(r"""
 (async()=>{
- const {dialog,find,done,choose,check,repeat,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
  find('[data-custom-repeat] [value=count]').click();
  await done();
  check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
@@ -6577,7 +6577,8 @@ addEventListener('DOMContentLoaded', async () => {
  await done();
  const instruction='Check the long series.';
  submit(instruction);
- await until(()=>dialog.open && find('.new-item-error').textContent,'The server did not explain the refusal.');
+ // The dialog reads the user zone again before it enables Send.
+ await until(()=>dialog.open && find('.new-item-error').textContent && !send.disabled,'The server did not explain the refusal.');
  check(find('.new-item-error').textContent.includes('The repeat exceeds the series limit of 730 runs.') &&
        find('[name=words]').value===instruction && scheduleProof.date.textContent==='Dec 24, 2026' &&
        scheduleProof.time.value==='09:00' &&
