@@ -3303,7 +3303,9 @@ The browser removes each request after confirmed delivery or a final refusal.
 **Retry words** uses the saved recipient, text, and delivery key.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
-At startup, the sender retries each pending record and all typed words that still need confirmation.
+At startup, the sender retries pending records and unconfirmed words.
+After an alert, automatic retries require a Studio save notice or a record with `typed_words` set to true.
+An older alerted Not fixed record without this field requires an explicit retry.
 Existing notices use their usual delivery and alert rules.
 The writer refuses a saved ID with a different action or different words.
 After an unconfirmed directory sync, the writer checks the stored record under the same lock.
@@ -3321,7 +3323,9 @@ Failed alerts leave the request pending for repeated POSTs and startup recovery.
 For notices without typed words, the next item update outside Studio clears the alert line.
 The server startup hook retries pending List requests separately from change and question recovery.
 A repeated POST retries a pending request without adding another pending log entry.
-A confirmed recipient receives no retry. An alert does not stop retries of typed words.
+The server retries failed Studio words for Mark read, Unpause and Park every five seconds.
+It skips confirmed recipients. A repeated failure sends no second alert after the first alert reaches its recipient.
+The row names the recipient of the latest alert for typed words beside the failure line.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
 The State cell shows a notice only when delivery fails.
@@ -3495,9 +3499,9 @@ An accepted click does these steps in this order:
    The file lock `go-ledger/.lock` orders each ledger change across processes and threads.
    The server holds it from this record to the end of the List save in step 2.
 2. The List closes the ask with the go id and logs “**Go** — nate: <what> → <agent>” (or **Approved**).
-   When no ask that shows a box stays open, the item leaves Needs me.
-   The Go clears Needs me on an unparked item when no answerable ask or question stays open.
-   The same write logs the state change and saves a next-step notice for the item's producer, as Mark read does.
+   On an unparked item, a plain Go clears Needs me and its sentence when no answerable ask or question stays open.
+   A choice answer keeps the mark for a separate open sentence.
+   When Go clears the mark, the same write saves a next-step notice for the producer.
    When the Go makes the item read, it also logs “Marked read” after the state change, as Mark read does.
    A later unread walk stops there, so a later Go on the same item can make it read again.
    The notice has the request id `<go id>-next-step`, so its delivery key differs from the key of the Go message.

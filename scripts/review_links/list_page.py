@@ -1825,6 +1825,17 @@ def choice_failure_line(people: Iterable[staff.StaffId], names: staff_names.Staf
     return f'<small data-choice-failure role="alert" data-missing="{html.escape(json.dumps(recipients))}">Not sent to {missing}.</small>'
 
 
+def feedback_notice_html(feedback: tuple[str, str, str], names: staff_names.StaffNames, today: datetime) -> str:
+    sent, recipient_id, alerted_to = feedback
+    if not sent and not alerted_to:
+        return ""
+    alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
+    if sent:
+        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
+        alert = "not sent to " + recipient + "; " + alert + ", " + html.escape(list_time(datetime.fromisoformat(sent), today))
+    return '<small data-feedback-notice>' + alert + '</small>'
+
+
 def words_note(entry: ListRecord, names: staff_names.StaffNames, today: datetime) -> str:
     """List 680: name who has nate's delivered Tell words, and since when, until that person writes."""
     tell = the_list.delivered_tell(entry.item)
@@ -4199,12 +4210,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
     state += choice_failure_line(facts.get("choice_failures", ()), names, facts.get("choice_names", {}))
-    sent, recipient_id, alerted_to = facts["feedback"]
-    if sent:
-        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
-        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
-        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
-                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
+    state += feedback_notice_html(facts["feedback"], names, today)
     overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
     full_eta = html.escape(eta_text(eta, today)) if timed else "—"
@@ -4844,7 +4850,7 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
     recipients = tuple(recipient_name(recipient, members, names.get(recipient, staff.NAME_UNAVAILABLE))
                        for recipient in notice.remaining_recipients(keeper))
     preview = WordsRetryPreview(words=words, recipients=recipients)
-    if missed := notice.missed(keeper):
+    if missed := notice.failed_recipients:
         preview["failed"] = tuple(recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
                                   for person in missed)
     return preview
@@ -4929,7 +4935,7 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
     if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed:
         return change_page.DeliveryConfirmed()
     if notice is not None and (notice.state == "alerted" or notice.failed_recipients):
-        if missed := notice.missed(delivery.keeper):
+        if missed := notice.failed_recipients:
             return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
                                               item.id, missing_names(missed, staff.snapshot(), notice.recipient_names))
         return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
@@ -5330,7 +5336,8 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
 def _with_action_words(keeper: staff.StaffId, item: list_records.ListItem, request: str,
                        action: ListActionNotice, words: str) -> ListActionSubmission:
     if words and isinstance(notice := the_list.action_words_notice(item, request), list_records.PageFeedback) and notice.can_deliver():
-        delivery = (action if isinstance(action, ListFeedbackDelivery) and action.request == notice.request
+        primary = action.delivery if isinstance(action, ListUnparkSubmission) else action
+        delivery = (primary if isinstance(primary, ListFeedbackDelivery) and primary.request == notice.request
                     else ListFeedbackDelivery(keeper, item.id, notice.request))
         return ListActionWithWords(action, delivery)
     return action
@@ -5342,13 +5349,13 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
     notice = the_list.feedback_requests(item).get(request)
     if notice is None or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
-    if notice.typed_words:
-        return ListFeedbackDelivery(keeper, item.id, request)
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
-    if notice.studio_save_notice:
+    if notice.studio_save_notice or (notice.typed_words and notice.action == "park"):
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
-    return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
+    if notice.typed_words or notice.state == "pending":
+        return ListFeedbackDelivery(keeper, item.id, request)
+    return change_page.NoMessageDelivery()
 
 
 def alert_showrunners(item: list_records.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -5486,20 +5493,25 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                     confirmed.append(person)
             failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
             missing = tuple(person for person in recipients if person not in confirmed and
-                            (person in feedback.missed(delivery.keeper) or any(f.recipient == person for f in failed)))
+                            (person in feedback.failed_recipients or any(f.recipient == person for f in failed)))
             feedback = replace(feedback, confirmed_recipients=tuple(confirmed), failed_recipients=missing)
             if failed:
+                report_error = (isinstance(delivery, RepairFeedbackDelivery)
+                                or feedback.action == "action-words" and not feedback.choice_ids)
+                reason = failed[-1].error if report_error else missing_names(missing, members, feedback.recipient_names)
+                outcome = change_page.FailedDelivery(feedback.request, source, item.id, reason)
+                if feedback.state == "alerted":
+                    return feedback
                 targets = delivery_alert_targets(delivery.keeper, item, members, failed)
                 reached = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=message,
                     recipients=targets, attempt=feedback.request, title="List feedback needs attention",
                     allow_failed_recipient=True)
-                reason = (failed[-1].error if feedback.action == "action-words" and not feedback.choice_ids
-                          else missing_names(missing, members, feedback.recipient_names))
-                outcome = change_page.FailedDelivery(feedback.request, source, item.id, reason)
                 return replace(feedback, state="alerted" if reached else "pending",
                                alerted_to=missing_names(targets, members) if reached else "")
             if missing:
-                return replace(feedback, state="alerted")
+                outcome = change_page.FailedDelivery(feedback.request, source, item.id,
+                                                     missing_names(missing, members, feedback.recipient_names))
+                return feedback
             if failures:
                 if feedback.carries_action_words:
                     return replace(feedback, state="sent", action_words_unconfirmed=True, alerted_to="")
@@ -6254,10 +6266,16 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                     pictures[link.text] = None
     feedback = ("", "", "")
     notices = tuple(the_list.feedback_requests(item).values())
-    if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in notices if notice.can_deliver())[-1]
-        if notice.state == "alerted" and not notice.studio_save_notice and not notice.typed_words:
-            feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
+    for notice in reversed(notices):
+        if notice.typed_words and notice.state == "alerted" and notice.alerted_to:
+            # The failure line already names the missing recipients.
+            feedback = ("", "", notice.alerted_to)
+            break
+    else:
+        if isinstance(sent := the_list.feedback_notice_time(item), datetime):
+            notice = tuple(notice for notice in notices if notice.can_deliver())[-1]
+            if notice.state == "alerted" and not notice.studio_save_notice:
+                feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
                         if isinstance(question_kind, list_records.QuestionItemKind) else ())
@@ -6285,7 +6303,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "answer_deliveries": tuple(ask.go_id for ask in item.asks if ask.go_id),
         "choice_names": {person: name for notice in notices for person, name in notice.recipient_names
                          if person in notice.failed_recipients},
-        "choice_failures": tuple(dict.fromkeys(person for notice in notices for person in notice.missed(keeper))),
+        "choice_failures": tuple(dict.fromkeys(person for notice in notices for person in notice.failed_recipients)),
         "review_version": html.unescape(review_version(item)),
         "question_review_key": the_list.original_question_link(item),
         "prose_numbers": numbers,
@@ -6394,12 +6412,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     elif display["review_keys"]:
         state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
     state += choice_failure_line(display.get("choice_failures", ()), names, display.get("choice_names", {}))
-    sent, recipient_id, alerted_to = display["feedback"]
-    if sent:
-        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
-        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
-        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
-                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
+    state += feedback_notice_html(display["feedback"], names, today)
     eta = (f'<span class="list-eta" id="list-eta-{html.escape(row_id)}" tabindex="0" title="—">'
            '<span class="list-eta-text">—</span><span class="list-eta-full" aria-hidden="true">—</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta,

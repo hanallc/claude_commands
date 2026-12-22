@@ -1821,6 +1821,26 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 script = steps.replace("ACTION", json.dumps(action))
                 self.browser_action_sequence(script, reduced_motion=True, add_item=False, open_number=item.number)
 
+    def test_typed_words_name_the_alert_recipient_once_on_open_and_closed_rows(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Delivery notice")
+        submission = list_page.submit(root, urlencode(self.fields(item, "tell", words="Check totals.")))
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")),
+              patch.object(list_page, "delivery_alert_targets", return_value=(DWIGHT.id,)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            list_page.deliver(submission)
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                if closed:
+                    _ = the_list.close(MORTY.id, item.id, "Done.", source=MORTY.name)
+                    page = list_page.render_closed_rows(root)
+                else:
+                    page = self.render_card_fixture(root)
+                cell = without_role_colors(page.decode().split('<td data-label="State">', 1)[1].split('</td>', 1)[0])
+                self.assertEqual(cell.count(f"{DWIGHT.name} told"), 1, cell)
+                self.assertEqual(cell.lower().count("not sent to "), 1, cell)
+                self.assertIn(f"Not sent to {MORTY.name}.", cell)
+
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
