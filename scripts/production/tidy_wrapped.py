@@ -21,6 +21,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.lib import atomic_file  # noqa: E402
 from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
@@ -456,6 +457,7 @@ def wrapped_owner(doc: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
     return owner
 
 
+@admitted
 def main(argv: list[str]) -> int:
     if not argv:
         print("usage: tidy_wrapped.py <production doc>...", file=sys.stderr)
