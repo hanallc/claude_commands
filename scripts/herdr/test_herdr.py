@@ -1451,6 +1451,7 @@ class CodexAnomalyNameTests(StaffTestCase):
             self.assertEqual(len(output.getvalue().splitlines()), 5)
             self.assertTrue(all("Codex thread unknown" in line for line in output.getvalue().splitlines()))
             reports["pane"] = live
+            (proc / "43/stat").unlink()
             foreground_test_support.write_argv(proc, 43, ["codex"])
             self.assertEqual(herdr.running_codex_threads(thread_host=herdr.codex_managed_daemon), {live})
             reports.clear()
