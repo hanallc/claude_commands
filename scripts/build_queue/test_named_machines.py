@@ -114,7 +114,7 @@ class CallerRoleTests(unittest.TestCase):
         chain.claude(PRODUCER_SESSION)
         write_process(chain.proc, SHELL_PID, parent=CLAUDE_PID, name="zsh")
         write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
-        self.assertEqual(chain.role(TOOL_PID), named_machines.ProducerCaller("bob"))
+        self.assertEqual(chain.role(TOOL_PID), named_machines.ProducerCaller("bob", str(ROWS[PRODUCER_SESSION].id)))
 
     def test_a_unit_session_is_named_by_kind_and_name(self) -> None:
         chain = self.chain()
@@ -143,7 +143,7 @@ class CallerRoleTests(unittest.TestCase):
         bob = str(ROWS[PRODUCER_SESSION].id)
         verify = str(ROWS[UNIT_SESSION].id)
         cases: dict[str, tuple[str, int, str, named_machines.CallerRole]] = {
-            "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob")),
+            "a producer run": (bob, SUPERVISOR_PID, "700", named_machines.ProducerCaller("bob", bob)),
             "a unit run": (verify, SUPERVISOR_PID, "700", named_machines.NotProducer(
                 "the unit verify", verify, session_id=str(ROWS[UNIT_SESSION].current_session), staff_id=verify)),
             "no staff row": (str(uuid.UUID(int=9)), SUPERVISOR_PID, "700",

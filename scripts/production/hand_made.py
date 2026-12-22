@@ -45,7 +45,7 @@ from typing import BinaryIO, Literal, cast
 from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
 from scripts.build_queue import (admission_client, admission_protocol as wire, admission_records, execution_identity, placement,
-                                 queue_place, run_ask_texts)
+                                 queue_place, run_ask_argument)
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
 from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
@@ -1018,7 +1018,7 @@ def parse_request(argv: Sequence[str]) -> Request:
     parser = argparse.ArgumentParser(prog="hand_made.py", description=DESCRIPTION)
     _ = parser.add_argument("--why", required=True, help="why the command runs; it goes into the record")
     _ = parser.add_argument("--repo", default="", help="the checkout that runs the command (default: this folder)")
-    run_ask_texts.add_ask_argument(parser)
+    run_ask_argument.add_ask_argument(parser)
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER, help="-- and the command")
     args = parser.parse_args(argv, namespace=Arguments())
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv

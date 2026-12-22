@@ -58,7 +58,7 @@ from scripts.lib.copy_record import (
 )
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
-from scripts.build_queue import run_ask_texts
+from scripts.build_queue import run_ask_argument, run_ask_texts
 from scripts.build_queue.admission_jobs import FirstStepRefused, ItemRecord
 from scripts.production import item_refs
 from scripts.lib.build_steps import (
@@ -5979,7 +5979,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
     _ = run.add_argument(MERGE_TEST_FLAG, action="store_true", help="mark a test gate as a merge test run (List 1670)")
-    run_ask_texts.add_ask_argument(run)
+    run_ask_argument.add_ask_argument(run)
     _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
                          help="replace a waiting run of your unit and keep the earliest place (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",

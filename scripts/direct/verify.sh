@@ -11,7 +11,7 @@
 # A lone + separates check, test, lint, and doc steps unless it is a flag value.
 # Each step has its own package and flags. Verify checks all arguments first.
 # On Linux, both lists share one run identity. The first failure ends the list.
-# No flag names a machine. --one-machine asks the producer of the unit to allow one.
+# No flag names a machine. --one-machine asks the unit's producer for one.
 #
 # Commands:
 #   check [<package>]      check every workspace target, test code included
@@ -37,8 +37,7 @@
 #   --attached           build: stay in the foreground; never detach
 #   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
-#   --one-machine <reason>  ask the producer to allow one machine for the run;
-#                        the run waits for the answer
+#   --one-machine <reason>  wait until the producer allows one machine
 #   --env <name>         Mac pin: forward a variable; repeat for more
 #   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
 #   --session-dir <dir>  use a worker session; put this before the command

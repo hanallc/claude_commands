@@ -40,7 +40,7 @@ import uuid
 
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
-from scripts.build_queue import admission_client, admission_wire as wire, run_ask_texts
+from scripts.build_queue import admission_client, admission_wire as wire, run_ask_argument
 from scripts.lib import build_folders, conf, process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import claim_state, eligibility, mac_test
@@ -782,7 +782,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--caller-fd", type=int, help=argparse.SUPPRESS)
     _ = parser.add_argument("--owned-close", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--no-wait", action="store_true", help="exit with status 78 when the Mac is busy or blocked")
-    run_ask_texts.add_ask_argument(parser)
+    run_ask_argument.add_ask_argument(parser)
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv, namespace=Arguments(worktree=Path.cwd()))
     if not args.argv or args.argv == ["--"]:

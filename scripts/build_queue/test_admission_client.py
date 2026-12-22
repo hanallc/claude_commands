@@ -95,14 +95,13 @@ def setUpModule() -> None:
     forbid_real_sender()
 
 
-def pin_caller_to_mac(fixture: AdmissionFixture) -> None:
+def pin_caller_to_mac(fixture: AdmissionFixture, owner: wire.Owner) -> None:
     """A producer pins the caller's run to the Mac; no caller word names a machine (L2602 part a)."""
     from scripts.build_queue import named_machines
 
     fixture.caller_role = lambda pid: named_machines.NotProducer("a unit", member_id="pinned-unit")
-    request = fixture.request()
-    fixture.server.run_asks[records.run_owner(request.owner.pid, request.owner.start_time)] = wire.RunAsk(
-        1, wire.RunIdentity(request.owner.pid, request.owner.start_time), "pinned-unit", "pinned unit", "producer-id",
+    fixture.server.run_asks[records.run_owner(owner.pid, owner.start_time)] = wire.RunAsk(
+        1, wire.RunIdentity(owner.pid, owner.start_time), "pinned-unit", "pinned unit", "producer-id",
         "fixture producer", "the step needs the Mac", "cargo check", fixture.clock.now(), wire.RunAskAllowed("mac"), True)
 
 
@@ -1254,7 +1253,7 @@ print("placement image", flush=True)
 
                 fixture.server.host_probe = provider
                 if not selection:
-                    pin_caller_to_mac(fixture)
+                    pin_caller_to_mac(fixture, request.owner)
                 arguments = ["place-step", "--once", "--wait-events", *selection,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -1311,7 +1310,7 @@ print("placement image", flush=True)
             command = ["cargo", "nextest", "run"] if from_runner else ["cargo", "check"]
             request = fixture.request(step=command[1])
             saved = fixture.root / "assignment.json"
-            pin_caller_to_mac(fixture)
+            pin_caller_to_mac(fixture, request.owner)
             arguments = ["place-step", "--once", "--wait-events", "--pinned-refusals",
                 "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
                 "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(saved),
@@ -1539,7 +1538,7 @@ print("placement image", flush=True)
                 request = fixture.request(step="check")
                 fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                     key, fixture.clock.now(), "the test has not published provider evidence")
-                pin_caller_to_mac(fixture)
+                pin_caller_to_mac(fixture, request.owner)
                 arguments = ["place-step", "--once", "--wait-events", "--kind", kind,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -1621,7 +1620,7 @@ print("placement image", flush=True)
         def run(place_step: Callable[[list[str]], tuple[int, str, str]]) -> None:
             assignment = fixture.root / "assignment.json"
             _ = assignment.write_text(json.dumps({"episode": "no-what", "pid": os.getpid()}))
-            pin_caller_to_mac(fixture)
+            pin_caller_to_mac(fixture, wire.Owner(os.getpid(), records.process_start_time(os.getpid()) or ""))
             code, _output, errors = place_step(["place-step", "--once", "--wait-events",
                 "--kind", "run", "--pid", str(os.getpid()), "--episode", "no-what", "--since", str(time.time()),
                 "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(assignment),
