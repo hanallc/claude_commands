@@ -682,12 +682,11 @@ class ListPageFixture(unittest.TestCase):
   const settled=()=>filed || dialog.open && !error.hidden && !send.disabled;
   send.click();
   if(dialog.open) throw new Error('Send did not close the window.');
-  await until(document.body,settled,'First send');
   if(__RETRY__){
-   if(!dialog.open) throw new Error('The lost reply did not reopen the window.');
-   send.click();
-   await until(document.body,settled,'Retry');
+   await until(document.body,()=>filed || dialog.open && send.disabled,'The lost reply');
+   if(filed || !dialog.open || !error.hidden) throw new Error('The lost reply did not reopen the window without an error.');
   }
+  await until(document.body,settled,'Send');
   if(!filed || dialog.open) throw new Error(error.textContent || 'The List did not confirm the item.');
   const receipt = document.querySelector('[data-report-receipt]')?.textContent;
   if(__KIND__==='bug' && receipt !== 'List item 1. Owner morty. Producer morty.')
@@ -2372,6 +2371,7 @@ window.fixtureRefreshList=async()=>{
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
+        _ = self.enterContext(patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
         # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
@@ -3324,11 +3324,15 @@ function until(condition,message,handled){
   let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
-  if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
+  const {dataset}=frame.contentDocument.querySelector('[data-list]');
+  const requestTimeout=dataset.requestTimeoutSeconds;
+  if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
    const url=new URL(path,win.location.href),data=options.body;
    if(data?.get?.('action')==='top'){
     topRequests.push(data.get('request'));
+    // Only the first priority POST uses the short timeout. Its timer runs now.
+    dataset.requestTimeoutSeconds=requestTimeout;
     firstTop ??= new URLSearchParams(data);
     reportProgress();
     if(beforePost && topRequests.length===1){

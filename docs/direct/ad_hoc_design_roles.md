@@ -54,13 +54,15 @@ The same request ID identifies one fresh job for that caller.
 The job stays pending while launch evidence is uncertain.
 The job checks the content of each input on retry.
 Only one open job can hold each writable path.
-When a turn ends without the completion marker, the job sends one reminder.
+After an incomplete turn, the job sends at most one reminder per launch. The client must be idle and ready.
 The job records an interruption if the transcript stays idle and the job has no final reply.
 An account move restarts the saved brief on the new account.
 Set `document_job_idle_limit_minutes` in `config/production.conf` to change the idle limit.
-The receipt folder keeps the outcome, transcript, and numeric usage receipt.
+The receipt folder keeps the outcome and any available transcript.
+The usage collector saves the usage receipt separately in `document-usage` under its state directory.
 The account home keeps the native transcript.
-Use a new request ID to authorize another job from the saved documents.
+Use a new request ID to authorize another job.
+`assign.sh` reads the current files, not the saved copies of the previous job.
 
 An unregistered caller can use `/astra_review <document path>` for a standalone consultation.
 A standalone consultation waits for the review and prints it.

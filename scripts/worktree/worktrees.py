@@ -1274,8 +1274,8 @@ def _remove_branch_config(repo: Path, branch: str) -> None:
         raise Refused(1, failure_detail(config))
 
 
-def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
-    """Scan current records and handle the selected worktrees.
+def end_landed(repo: Path, merge_branch: str) -> list[Ended | Kept]:
+    """Scan current records and handle each worktree.
 
     A present worktree needs this run's merge branch. An absent one with a merge branch ends on any run of
     its repository, because its merge branch can stop running checkpoints; cleanup still proves its tips are
@@ -1317,9 +1317,8 @@ def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) ->
             if os.path.lexists(tree_path) or tree_path in registered:
                 if record.merge_branch != merge_branch:
                     continue
-                if present is not False:
-                    results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
-            elif present is not True:
+                results.append(check_landed_record(record, snapshot, registered) or review_present_record(record, heads))
+            else:
                 # A gone tree has no user, so a branch with no work of its own ends too.
                 results.append(finish_absent_record(PendingWorktreeEnd(record, path, revision), absent_heads,
                                                     keep_without_own_work=False))
@@ -1844,13 +1843,16 @@ class UnitFolderRename:
                     checkouts.add(item.name)
         return checkouts
 
+    def _checkout_transcripts(self, checkout: str) -> worktree_links.TranscriptMoves:
+        return worktree_links.transcript_moves(self.source / checkout, self.destination / checkout,
+                                               existing=worktree_links.ExistingProjectFolder.KEEP_BOTH)
+
     def _transcript_names(self) -> tuple[build_folders.PublicationName, ...]:
         sources = tuple(self.source.iterdir()) if self.source.is_dir() else ()
         return tuple(name for checkout in sorted(self._checkout_names(sources))
-                     for name in worktree_links.transcript_moves(
-                         self.source / checkout, self.destination / checkout).publication_names())
+                     for name in self._checkout_transcripts(checkout).publication_names())
 
-    def finish(self) -> None:
+    def finish(self, *, director_pids: frozenset[int] = worktree_links.NO_LIVE_DIRECTOR) -> None:
         """Move the remaining source folders and repair the new output paths."""
         if self.source.is_symlink() or self.destination.is_symlink():
             raise ValueError(f"{self.source}: expected real unit folders")
@@ -1859,12 +1861,13 @@ class UnitFolderRename:
             sources = tuple(sorted(self.source.iterdir())) if self.source.is_dir() else ()
             observed = {item: item.lstat() for item in sources}
             checkouts = self._checkout_names(sources)
-            transcripts = [worktree_links.transcript_moves(self.source / name, self.destination / name)
-                           for name in sorted(checkouts)]
+            transcripts = [self._checkout_transcripts(name) for name in sorted(checkouts)]
             transcript_names = tuple(name for change in transcripts for name in change.publication_names())
             _ = locks.enter_context(build_folders.hold_publication_names(transcript_names, extend=True))
-            for change in transcripts:
-                change.require_idle()
+            if any(change.folders for change in transcripts):
+                starts = worktree_links.live_session_starts()
+                for change in transcripts:
+                    change.keep_director_folders(starts, director_pids)
             leases: dict[str, tuple[build_folders.HeldFolderRemovalLease, dict[str, build_folders.SidecarIdentity]]] = {}
             for name in sorted(checkouts):
                 old = self.source / name
@@ -1890,7 +1893,7 @@ class UnitFolderRename:
                         raise FileExistsError(f"{target}: the unit rename destination is occupied")
                     if (item / ".git").is_file() and not item.is_symlink():
                         move = WorktreeMove(item, target, self.repo, self.new_unit, item.name, MoveOutput.LIVE_UNIT)
-                        journal = _open_move(move)
+                        journal = _open_move(move, existing=worktree_links.ExistingProjectFolder.KEEP_BOTH)
                         _ = git(item, "worktree", "move", *_linked_move_options(journal.git_entry),
                                 str(item), str(target))
                     else:
@@ -2487,8 +2490,9 @@ def _worktree_copy_required(source: Path, destination: Path) -> bool:
 
 
 def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), require_branch: bool = False,
-               names: ExitStack | None = None) -> MoveJournal:
-    journal = _plan_move(move, clone_members=clone_members, require_branch=require_branch)
+               names: ExitStack | None = None,
+               existing: worktree_links.ExistingProjectFolder = worktree_links.ExistingProjectFolder.REFUSE) -> MoveJournal:
+    journal = _plan_move(move, clone_members=clone_members, require_branch=require_branch, existing=existing)
     hold = build_folders.hold_publication_names(move_journal_names(journal), extend=True)
     with ExitStack() as local:
         _ = (local if names is None else names).enter_context(hold)
@@ -2496,12 +2500,13 @@ def _open_move(move: WorktreeMove, *, clone_members: tuple[Path, ...] = (), requ
     return journal
 
 
-def _plan_move(move: WorktreeMove, *, clone_members: tuple[Path, ...], require_branch: bool = False) -> MoveJournal:
+def _plan_move(move: WorktreeMove, *, clone_members: tuple[Path, ...], require_branch: bool = False,
+               existing: worktree_links.ExistingProjectFolder = worktree_links.ExistingProjectFolder.REFUSE) -> MoveJournal:
     if move.new == move.old or move.new.is_relative_to(move.old) or move.old.is_relative_to(move.new):
         raise ValueError(f"{move.old}: invalid move destination {move.new}")
     if os.path.lexists(move.new):
         raise FileExistsError(f"{move.new}: worktree destination already exists")
-    _ = worktree_links.transcript_moves(move.old, move.new)
+    _ = worktree_links.transcript_moves(move.old, move.new, existing=existing)
     before = FolderIdentity.read(move.old)
     entry = git_files.at(move.old)
     _ = _git_move_options(entry)

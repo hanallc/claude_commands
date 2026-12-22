@@ -1956,7 +1956,7 @@ class ListPageTests(ListPageFixture):
  const count=name=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+name+'"]').dataset.filterCount;
  const total=document.querySelector('[data-list-count]');
  check(count('question')==='1' && count('answered')==='1','Question holds the question and Answered holds the answer.');
- check(total.textContent.endsWith(' · 2 need you'),'The total adds the Question and Answered counts.');
+ check(total.textContent.endsWith(' · 1 need you'),'Only the open question needs an answer.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

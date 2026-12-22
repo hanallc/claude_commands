@@ -175,14 +175,19 @@ The file has exactly three fields: `session_id`, `family`, and `started_at`.
 `started_at` uses ISO 8601 with a UTC offset.
 The atomic file helper writes a temporary file beside the marker, then replaces the marker.
 A new marker replaces the previous marker for that session.
-An exclusive flock on `.lock` covers cleanup, publication, and rollback.
-The hook never waits for the lock: when another run holds it, the hook exits 0 and writes no marker.
-Each invocation removes marker files older than `retention_hours` in `config/compaction_marker.conf`.
-The default retention is 24 hours.
-An input or publication error produces no stdout, publishes no new marker, and exits 0.
-A cleanup error skips that entry and permits the marker write.
+The hook writes its marker first without a lock.
+If the atomic write cannot confirm durability, the hook removes the marker if its content still matches the write.
+The hook then reads `retention_hours` from `config/compaction_marker.conf`, even if it refused the input.
+An exclusive flock on `.lock` covers only the removal of old markers.
+The hook never waits for the lock.
+A busy lock or an invalid retention setting skips only the removal.
+The hook removes markers older than the retention period, which defaults to 24 hours.
+If removal fails for one marker, the hook continues with the next marker.
+The hook writes no marker for invalid input.
+It exits 0 without output on each error.
 The cargo-handler compares this marker with the last transcript `compact_boundary`.
-`compaction_marker.py` shares the marker folder, session id pattern, and `clear(session_id)` function.
+`compaction_marker.py` shares the marker folder, session ID pattern, `clear(session_id)` and `claude_compaction_started_after(session_id, launch)`.
+During an account move, `scripts/agents/stop_resume.py` calls `claude_compaction_started_after(session_id, launch)` to check whether Claude started compaction after launch.
 The clear function deletes only that session's marker and takes no lock.
 Claude clears the marker at Stop, UserPromptSubmit, and PostCompact.
 Stop uses the existing dispatcher process.

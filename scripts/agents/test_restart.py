@@ -302,6 +302,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                     start.assert_not_called()
 
 
+READ_PANE_RESULT = pane_reader.HerdrReader.result
 READ_CONFIG = conf.read
 ENUMERATE_RUNNING_SESSIONS = session_records.enumerate_running_sessions
 
@@ -385,6 +386,11 @@ class IdleRestartTests(RestartTestCase):
             with self.subTest(kind=kind):
                 self.check_restart(kind, busy=True)
 
+    def test_restart_one_refuses_a_replacement_or_unsent_text(self) -> None:
+        for change in ("replacement", "draft"):
+            with self.subTest(change=change):
+                self.check_restart("codex", change=change)
+
     def test_both_agents_stop_at_the_shared_deadline(self) -> None:
         for kind in ("claude", "codex"):
             with self.subTest(kind=kind):
@@ -419,7 +425,7 @@ class IdleRestartTests(RestartTestCase):
                 read.assert_not_called()
 
     def check_restart(self, kind: Literal["claude", "codex"], *, busy: bool = False, expired: bool = False,
-                      worker_row: bool = False, daemon_reads: int = 0) -> None:
+                      worker_row: bool = False, daemon_reads: int = 0, change: str = "") -> None:
         native = staff.native_id(fixture_runtime_id("idle-native"))
         home = Path.home() / (".claude2" if kind == "claude" else ".codex1")
         row = staff.StaffRow(staff.native_id(fixture_runtime_id("idle-member")), "session", "idle", staff.STAFF_ROOT, current_session=native,
@@ -449,9 +455,18 @@ class IdleRestartTests(RestartTestCase):
         stopped = False
         why = "The agents reached the memory limit."
 
+        other_reads: list[bool] = []
+
+        def read_info(*_args: str) -> str:
+            other_reads.append(stopped)
+            return json.dumps({"result": {"process_info": {"shell_pid": 42}}})
+
         def read_session(identity: str, *_args: object, **_kwargs: object) -> herdr.LiveConversation | herdr.StoppedConversation:
             nonlocal daemon_reads
             self.assertEqual(identity, native)
+            if kind == "codex" and not daemon:
+                with herdr.observation_snapshot(), patch.object(pane_reader.HerdrReader, "run", side_effect=read_info):
+                    _ = READ_PANE_RESULT(pane_reader.HerdrReader("fixture"), "pane", "process-info", "--pane", "other")
             if stopped and daemon_reads:
                 daemon_reads -= 1
                 return herdr.LiveConversation("codex", ())
@@ -506,8 +521,10 @@ class IdleRestartTests(RestartTestCase):
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
               patch.object(herdr.Herdr, "foreground_launch", return_value=foreground),
               patch.object(herdr.Herdr, "check_command_target"),
-              patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
-              patch.object(pane_reader, "native_process", return_value=process),
+              patch.object(herdr.Herdr, "composer", side_effect=[
+                  herdr.ComposerInput(""), herdr.ComposerInput("draft" if change == "draft" else "")]),
+              patch.object(pane_reader, "native_process", return_value=(
+                  replace(process, started="new") if change == "replacement" else process)),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_same_process", side_effect=same_process),
               patch.object(stop_resume, "_record_launches"),
@@ -530,9 +547,21 @@ class IdleRestartTests(RestartTestCase):
                 code = shutdown.main(["restart-one", str(row.id), "--why", why])
         notice = "Codex keeps the conversation for about 60 s after its session ends.\n" if daemon else ""
         self.assertEqual(errors.getvalue(), notice)
-        self.assertEqual(shutdown_record.read(), [str(unrelated.id)])
+        if change == "replacement":
+            self.assertEqual(shutdown_record.read(), [str(unrelated.id), str(row.id)])
+        else:
+            self.assertEqual(shutdown_record.read(), [str(unrelated.id)])
         open_tab.assert_not_called()
-        if busy or expired:
+        if change:
+            send_signal.assert_not_called()
+            start.assert_not_called()
+            if change == "draft":
+                self.assertEqual(code, 2, output.getvalue())
+                self.assertIn("unsent text", output.getvalue())
+            else:
+                self.assertEqual(code, 1, output.getvalue())
+                self.assertIn("source process changed", output.getvalue())
+        elif busy or expired:
             remember.assert_not_called()
             send_signal.assert_not_called()
             start.assert_not_called()
@@ -547,6 +576,9 @@ class IdleRestartTests(RestartTestCase):
             self.assertEqual(output.getvalue(), f"restarted: {row.name} resumed in {pane.pane}. {why}\n")
             if daemon:
                 self.assertAlmostEqual(clock, 61.0)
+            elif kind == "codex":
+                self.assertEqual(other_reads.count(False), 1, other_reads)
+                self.assertIn(True, other_reads)
 
 
 class ClaudeLaunchTrustTests(RestartTestCase):
@@ -685,7 +717,7 @@ class CodexSnapshotTests(RestartTestCase):
         proc = self.root / "codex-proc"
         environment = {**os.environ, "HERDR_PROC": str(proc)}
         fake_unit_host.process(environment, 998091, 998080, ["codex"], {"HERDR_PANE_ID": "w1:p1"})
-        (proc / "998091/stat").unlink()
+        _ = (proc / "998091/stat").write_text("unreadable")
         panes: list[dict[str, object]] = [
             {"pane_id": "w1:p1", "tab_id": "w1:t1", "agent": "codex", "label": "TEST-worker"}]
 

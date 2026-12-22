@@ -1106,22 +1106,18 @@ done
                 self.assertEqual(result.returncode, int(promotion_fails), result.stdout + result.stderr)
                 self.assertIn("push: ok", result.stdout)
                 self.assertEqual(self.git("rev-parse", "refs/remotes/origin/other-production"), retained)
-                self.assertIn("worktrees: kept", result.stdout)
-                review = f"{trees['landed-work']}: the checkout landed and requires manual review"
-                self.assertIn(review, result.stdout)
-                promotion = "promote: failed" if promotion_fails else "promote: ok"
-                self.assertLess(result.stdout.index("push: ok"), result.stdout.index(review))
-                self.assertLess(result.stdout.index(review), result.stdout.index(promotion))
-                if case == "removed during promotion":
-                    absent_review = f"{absent}: the checkout landed and requires manual review"
-                    self.assertIn(absent_review, result.stdout)
-                    self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
-                    self.assertFalse(absent.exists())
-                self.assertIn(str(trees["dirty-work"]), result.stdout)
+                self.assertFalse(absent.exists())
                 self.assertNotIn(f"worktrees: ended — {absent}", result.stdout)
                 if promotion_fails:
+                    self.assertIn("promote: failed", result.stdout)
                     self.assertIn("is on promotion-blocked, expected main", result.stdout)
+                    self.assertNotIn("worktrees: ", result.stdout)
                 else:
+                    promotion = "promote: ok"
+                    review = f"{trees['landed-work']}: the checkout landed and requires manual review"
+                    self.assertIn(review, result.stdout)
+                    self.assertLess(result.stdout.index(promotion), result.stdout.index(review))
+                    self.assertIn(str(trees["dirty-work"]), result.stdout)
                     output = build / "origin/absent/work"
                     kept = f"worktrees: kept — {absent}: {output} stays: run worktrees.py finish {shlex.quote(str(absent))}"
                     self.assertIn(kept, result.stdout.splitlines())

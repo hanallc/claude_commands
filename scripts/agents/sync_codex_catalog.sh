@@ -339,7 +339,8 @@ while IFS=$'\t' read -r task pair correction; do
     fi
 
     if [[ -z "$correction" ]]; then
-        correction="/default_models $task <agent>[:<effort>], or switch the family: /default_models ${task%%.*} <family>"
+        role="$(_agents_display_task "$task")"
+        correction="/default_models $role <agent>[:<effort>], or switch the family: /default_models $role <family>"
     fi
     echo "WARNING: $task is assigned to '$assigned_agent', which is gone from the codex catalog — re-point it: $correction" >&2
     if ! old_row="$(previous_catalog_row "$assigned_agent")"; then
