@@ -1462,12 +1462,14 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const work = {sends: 0, typed: new Set()};
     pageWork.set(doc, work);
     const send = view.fetch;
-    view.fetch = async (...request) => {
-      const method = String(request[1]?.method ?? request[0]?.method ?? 'GET').toUpperCase();
-      if (method === 'GET' || method === 'HEAD') return send.apply(view, request);
+    const countedSend = async request => {
       work.sends++;
       try { return await send.apply(view, request); }
       finally { work.sends--; }
+    };
+    view.fetch = (...request) => {
+      const method = String(request[1]?.method ?? request[0]?.method ?? 'GET').toUpperCase();
+      return method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request);
     };
     doc.addEventListener('input', event => work.typed.add(event.target), true);
     doc.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') watchFrame(event.target); }, true);
