@@ -3786,6 +3786,18 @@ def _select_group_steps(production: ProductionDocument, paths: tuple[str, ...],
     return _SelectedSteps(tree, by_command)
 
 
+def _land_calls(steps: Iterable[checkpoint_gate.CheckpointTestStep]
+                ) -> Iterator[tuple[Path, tuple[checkpoint_gate.CheckpointTestStep, ...]]]:
+    """Join only consecutive packages that share a Verify folder."""
+    for folder, members in groupby(steps, lambda step: checkpoint_gate.package_test_folder(step.folder)
+                                   if step.label.startswith("package ") else None):
+        if folder is None:
+            for step in members:
+                yield step.folder, (step,)
+        else:
+            yield folder, tuple(members)
+
+
 def _run_group_steps(production: ProductionDocument, selected: _SelectedSteps, tip: str, log: Path,
                      item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None,
                      ) -> merge_bisect.GateResult:
@@ -3793,25 +3805,48 @@ def _run_group_steps(production: ProductionDocument, selected: _SelectedSteps, t
     results: dict[merge_bisect.CommandId, merge_bisect.CommandResult] = {}
     retried: set[tuple[merge_bisect.CommandId, str]] = set()
     confirmed: set[tuple[merge_bisect.CommandId, str]] = set()
-    for command, step in selected.steps.items():
+    commands = {(tuple(step.command), step.folder): command for command, step in selected.steps.items()}
+
+    def outcome() -> merge_bisect.GateResult:
+        order = tuple(command for command in selected.steps if command in results)
+        return merge_bisect.GateResult(tip, tree, order, results, frozenset(retried), confirmed=frozenset(confirmed))
+
+    def owner(step: checkpoint_gate.CheckpointTestStep) -> ItemRecord | merge_bisect.NoVerdict | None:
         try:
-            item = item_for_step(step) if item_for_step is not None else None
-            with copies.export_item(item) if item is not None else nullcontext():
-                # A land group tests a merge: mark its gates as merge test runs (List 1670).
-                with checkpoint_gate.merge_test_run(), checkpoint_gate.fail_fast_run():
-                    (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
-                                                            retry_failed_steps=False, merge_head=tip, run_to_end=True)
+            return item_for_step(step) if item_for_step is not None else None
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
-            results[command] = merge_bisect.NoVerdict(str(error))
-        else:
-            results[command] = run.result
-            retried.update((command, name) for name in run.retried)
-            confirmed.update((command, name) for name in run.confirmed)
-            if isinstance(run.result, merge_bisect.Failed):
-                # Fail fast (List 2714): the first red command ends the run. It holds only the commands that ran.
-                break
-    return merge_bisect.GateResult(tip, tree, tuple(results), results, frozenset(retried),
-                                   confirmed=frozenset(confirmed))
+            return merge_bisect.NoVerdict(str(error))
+
+    for folder, steps in _land_calls(selected.steps.values()):
+        for item, members in groupby(steps, key=owner):
+            group = tuple(members)
+            if isinstance(item, merge_bisect.NoVerdict):
+                for step in group:
+                    results[commands[tuple(step.command), step.folder]] = item
+                continue
+            failed = False
+            try:
+                with (copies.export_item(item) if item is not None else nullcontext(),
+                      checkpoint_gate.merge_test_run(), checkpoint_gate.fail_fast_run()):
+                    if len(group) == 1:
+                        runs = checkpoint_gate.run_test_steps(production, group, frozenset(), frozenset(), log,
+                                                              retry_failed_steps=False, merge_head=tip, run_to_end=True)
+                    else:
+                        runs = checkpoint_gate.land_package_runs(group, folder, log, tip, production.checkout)
+                    for run in runs:
+                        step = group[0] if len(group) == 1 else run.step
+                        command = commands[tuple(step.command), step.folder]
+                        results[command] = run.result
+                        retried.update((command, name) for name in run.retried)
+                        confirmed.update((command, name) for name in run.confirmed)
+                        failed = failed or isinstance(run.result, merge_bisect.Failed)
+            except (checkpoint_gate.Stop, OSError, ValueError, subprocess.CalledProcessError) as error:
+                for step in group:
+                    _ = results.setdefault(commands[tuple(step.command), step.folder], merge_bisect.NoVerdict(str(error)))
+            if failed:
+                # Keep every named failure from the first red call (List 2714).
+                return outcome()
+    return outcome()
 
 
 class _MergedRun(NamedTuple):
@@ -5153,7 +5188,8 @@ def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merg
                                            commands, merged.tip, merged.base, log, authorize)
             if isinstance(selected, merge_bisect.GateResult):
                 return selected
-            first = next(iter(selected.steps.values()), None)
+            first = next((group[0] if len(group) == 1 else checkpoint_gate.test_group_call(group, folder)
+                          for folder, group in _land_calls(selected.steps.values())), None)
             held = None
             if first is not None and isinstance(verify_command(first.command), VerifyCommand):
                 try:

@@ -151,12 +151,22 @@ All main-path tests remain.
 `push_git` pushes without another merge.
 
 The checkpoint gate runs one Verify command from each Cargo workspace with changed packages.
-Packages in the same workspace share a step list, such as `verify.sh test alpha + test beta`, and one place in the build queue.
+The command `verify.sh test alpha,beta` uses one queue step and one nextest call for both packages.
+A land group keeps packages with different known List items separate.
 A package outside a workspace gets its own command from its package folder.
 A package that reads `.cargo/config.toml` or `.cargo/config` below the workspace root runs separately from its package folder.
-Verify reports the exit status for each package it runs in a list.
-A red ends the list at the failed package. The gate uses that package for red attribution and retries.
-When the gate permits retries, it runs any packages that the list did not reach.
+Verify runs nextest with `--no-fail-fast`. The gate reads the package name from each failed binary ID.
+Only exit status zero proves that all packages in a call passed.
+The gate tests packages separately for exit status 77, negative statuses, and statuses of 125 or more.
+The gate ignores unfinished rows, including `SLOW`.
+After a failure, the gate records each package with a final failure row, including a signal.
+It ignores rows for other packages and tests that passed on retry.
+It runs the remaining packages together again. If no failure row identifies a package, it tests each package separately.
+A batch notice names all packages with failure rows in the first failed call.
+The checkpoint uses only `FAIL` rows to select tests for retry. It retries those tests if all their names are known flakes.
+Otherwise, it retries the whole failed package.
+A land group joins only consecutive packages in the authorized order that share a folder.
+It finishes the failed group before it stops. For separate calls, it stops at the first failure.
 Example checks and configured merge tests each keep their own step.
 
 `tested_main_push(production, tested_tip, retest, before_merge_tip, *, follow_main=True)` protects the final publication:
