@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 from weakref import WeakSet, WeakValueDictionary, finalize
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_destination
+from scripts.production import list_destination, list_settings
 from scripts.review_links import console_paths
 from scripts.console_text import check as console_text
 
@@ -4594,14 +4594,19 @@ def console_url() -> str:
 
 
 def page_url() -> str:
-    """Return the fixed Changes page path under the review root."""
+    """Open Studio after the changes move."""
     _ = console_folder(review_link.review_root().resolve())
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return page_frame.STUDIO_PAGE_PATH
     return f"/{CONSOLE_FOLDER}/{PAGE_NAME}"
 
 
 def questions_url() -> str:
-    """Return the Questions page: the same browser, limited to questions."""
-    return page_url() + "?type=questions"
+    """Use the question route even when changes have a different route."""
+    _ = console_folder(review_link.review_root().resolve())
+    if list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return page_frame.STUDIO_PAGE_PATH + "#type=question"
+    return f"/{CONSOLE_FOLDER}/{PAGE_NAME}?type=questions"
 
 
 def rebuilds_url() -> str:

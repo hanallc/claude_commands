@@ -2155,7 +2155,7 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
 
 
 def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
-    key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
+    key = (update_registration.question_form_key(record)
            if "review_submission" in record.item else update_registration.staff_question_source_key(record))
     opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
     exchange = list_exchange.FiledExchange.from_exchange(opening)

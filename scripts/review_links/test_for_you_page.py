@@ -600,7 +600,7 @@ const card=cards.querySelector('[data-stop-refusal]'), fetchPage=window.fetch.bi
 let release;
 const answer=new Promise(resolve=>release=resolve);
 window.fetch=async(url,options)=>{
- if(typeof url==='string' && url.includes('view=studio-inline')){
+ if(typeof url==='string' && url.startsWith('/console/studio/card?')){
   await answer;
   return new Response('',{status:404});
  }
