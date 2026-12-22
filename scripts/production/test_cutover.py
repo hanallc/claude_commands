@@ -157,7 +157,7 @@ class CutoverTests(unittest.TestCase):
               patch.object(cutover, "_mac", side_effect=RuntimeError("No connection")),
               self.assertRaises(RuntimeError) as failed):
             cutover.LivePrograms().restart()
-        self.assertIn("natedev restart failed. Service missing", str(failed.exception))
+        self.assertIn("Local restart failed. Service missing", str(failed.exception))
         self.assertIn("Mac restart failed. No connection", str(failed.exception))
 
     def test_list_page_notice(self) -> None:

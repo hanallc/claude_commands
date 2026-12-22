@@ -12,14 +12,14 @@ import subprocess
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from enum import Enum
 from http.client import HTTPConnection
 from pathlib import Path
 from typing import Protocol, cast
 
-from scripts.lib import conf, ssh_command
+from scripts.lib import conf, machines, ssh_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.list_copy import manifest
 from scripts.list_stop.admission import StopState
@@ -117,8 +117,7 @@ def local_facts(machine: str) -> MachineFacts:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
-    return MachineFacts(machine, checkout, str(data["revision"] or data["reason"]), str(data["started"]),
-                        _open_files() if machine == "natedev" else ())
+    return MachineFacts(machine, checkout, str(data["revision"] or data["reason"]), str(data["started"]))
 
 
 def _mac(command: str) -> str:
@@ -136,7 +135,7 @@ class LivePrograms:
         try:
             _ = _command("systemctl", "--user", "restart", "review-links")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"natedev restart failed. {error}")
+            failures.append(f"Local restart failed. {error}")
         try:
             _ = _mac("launchctl kickstart -k gui/$(id -u)/org.nixos.review-links")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -145,7 +144,7 @@ class LivePrograms:
             raise RuntimeError(" ".join(failures))
 
     def facts(self) -> Sequence[MachineFacts]:
-        local = local_facts("natedev")
+        local = replace(local_facts(machines.this_machine()), open_files=_open_files())
         code = ("import json, dataclasses; from scripts.production.cutover import local_facts; "
                 "print(json.dumps(dataclasses.asdict(local_facts('Mac'))))")
         remote = _mac("cd ~/.claude && scripts/lib/py -c " + shlex.quote(code))
