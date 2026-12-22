@@ -1338,6 +1338,8 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
                          "pageRows": settings.page_data.rows, "pageSections": settings.page_data.sections,
                          "sectionRows": settings.page_data.section_rows,
                          "pageUrlLength": settings.page_url_chars, "buildEvidence": BUILD_EVIDENCE_LIMITS,
+                         "resendMaxWaitSeconds": conf.read_or_repository(
+                             "review_links", missing_keys_from_repository=True).whole("new_item.max_resend_wait_seconds"),
                          "requestTimeoutSeconds": conf.read_or_repository("review_links").whole(
                              "page_request_timeout_seconds")})
     body = f'''
@@ -1702,6 +1704,9 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const reportDraftPrefix = source => 'console.report.pending-send.' + source + '.';
  const isReportKind = kind => kind === 'bug' || kind === 'enhancement' || kind === 'feature';
  let nextDraft = 0;
+ // The frames of one tab share the stored drafts. Each live Send has its ID here, so no other frame sends it again.
+ let liveSends = new Set();
+ try { liveSends = window.top.newItemLiveSends ||= new window.top.Set(); } catch (_) {}
 
  function storedListDraft() {
   try {
@@ -1993,11 +1998,10 @@ function bindDraft(dialog, fresh = false) {
  const kindInputs = [...form.querySelectorAll('input[name="kind"]')];
  const sendNotice = dialog.querySelector('[data-send-disabled]');
  const confirmation = dialog.querySelector('[data-saved-confirmation]'), done = dialog.querySelector('[data-done]');
- const closeButton = dialog.querySelector('[data-close]');
+ const closeButton = dialog.querySelector('[data-close]'), cancelButton = dialog.querySelector('[data-cancel]');
  const sendControls = dialog.querySelector('[data-send-controls]'), savedControls = done.parentElement;
  const producerHint = dialog.querySelector('[data-producer-hint]');
- const fields = [...form.querySelectorAll('fieldset'), changeAssignee, words, includePage, closeButton,
-                 dialog.querySelector('[data-cancel]')];
+ const fields = [...form.querySelectorAll('fieldset'), changeAssignee, words, includePage, closeButton, cancelButton];
  let launcher, opening, token, recipients, images = [], sending = false;
  let draftId, keepDraft = false, ownerPage = '', launcherPage = '', rowRecipientPage = '';
  const isListPage = (page = ownerPage) => page === 'studio' || page === 'list';
@@ -2010,6 +2014,8 @@ function bindDraft(dialog, fresh = false) {
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
  let draftDatabase, submittedStorageKey, imageKey;
+ // A Send without a clear answer goes again by itself until the server confirms it or the user cancels it.
+ const resend = {active: false, waits: 0, timer: 0, canceled: false};
  let pageCapture = {status: 'unavailable'};
 
  let source = '', evidence = {kind: 'none'}, tipPreview = null;
@@ -2268,11 +2274,14 @@ function bindDraft(dialog, fresh = false) {
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
    const failure = new Error(data?.error || data?.reason || fallback);
-   failure.definiteRefusal = response.status >= 400 && response.status < 500 && data?.code !== 'draft_pending';
+   // The server keeps a held result for a limited time and then answers 404. The save is not known then.
+   failure.definiteRefusal = response.status >= 400 && response.status < 500 && response.status !== 404 &&
+     data?.code !== 'draft_pending';
    failure.staleToken = response.status === 403 && data?.code === 'stale_token';
    failure.screenshotExpired = response.status === 409 && data?.code === 'screenshot_expired';
    if (response.status === 409 && data?.code === 'already_filed' &&
        typeof data.id === 'string' && /^[QPIL][1-9][0-9]*$/.test(data.id)) {
+    failure.filed = data;
     failure.filedLabel = filingLabel(data, submittedDraft?.payload.words ?? words.value);
     failure.listFilingSkipped = listFilingSkipped(data);
    }
@@ -2366,11 +2375,11 @@ function bindDraft(dialog, fresh = false) {
   return message;
  }
 
- async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId} = {}) {
+ async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId, allowUndo} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
-  const response = await (hold ? heldFetch(route, {...options, holdRequestId, filedReceipt: listFilingReceipt,
+  const response = await (hold ? heldFetch(route, {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
                                            requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
                                : fetch(route, options));
   return responseData(response, 'Could not send this item.');
@@ -2841,7 +2850,7 @@ function bindDraft(dialog, fresh = false) {
   clearEdit();
  }
 
- async function restoreSubmittedDraft(signal) {
+ async function restoreSubmittedDraft(signal, unansweredOnly = false) {
   if (submittedDraft) return submittedDraft;
   const keys = draftId ? [submittedPrefix + draftId, submittedKey] :
    [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
@@ -2854,7 +2863,8 @@ function bindDraft(dialog, fresh = false) {
    const id = saved?.payload?.request_id || '';
    const prefix = saved?.payload?.kind === 'scheduled' ? 's1-' : 'r6-';
    if (!browserDraftId.test(id) || !id.startsWith(prefix)) throw new Error('Could not restore the submitted New item.');
-   if (drafts.some(other => other !== draft && other.id === id)) continue;
+   if (liveSends.has(id) || drafts.some(other => other !== draft && other.id === id)) continue;
+   if (unansweredOnly && saved.mode === 'screenshot-expired') continue;
    if (saved.payload.kind === 'scheduled') {
     delete saved.payload.evidence;
     delete saved.payload.images;
@@ -3011,9 +3021,7 @@ function bindDraft(dialog, fresh = false) {
   if (images.length !== (original.images?.length || 0)) {
    replaceImages(decodePastedFiles(original.images || []));
   }
-  if (!keepDraft || error.hidden || draft.mode === 'screenshot-expired') {
-   setError(draft.mode === 'retry' ? 'Retry to confirm the save.' : '');
-  }
+  if (!keepDraft || draft.mode === 'screenshot-expired') setError('');
   showRecipients();
   showRoute();
   showBugPage();
@@ -3112,7 +3120,16 @@ function bindDraft(dialog, fresh = false) {
   else showSentDetails();
  }
 
- function close({sent = false, acknowledged = false} = {}) {
+ function close({sent = false, acknowledged = false, cancel = false} = {}) {
+  if (resend.active && dialog.open) {
+   // Close only hides the window. Cancel ends the resends and removes the draft.
+   if (!cancel || !resend.timer) {
+    resend.canceled = cancel;
+    return hideDialog();
+   }
+   endResend();
+   setSending(false);
+  }
   if (sending || (!sent && !dialog.open)) return;
   const result = savedItem;
   if (result?.attachment_warning) {
@@ -3144,10 +3161,12 @@ function bindDraft(dialog, fresh = false) {
    source = '';
   }
   launcher = null;
-  if (fresh && !keepDraft) {
-   dialog.remove();
-   drafts.splice(drafts.indexOf(draft), 1);
-  }
+  if (fresh && !keepDraft) removeDialog();
+ }
+
+ function removeDialog() {
+  dialog.remove();
+  drafts.splice(drafts.indexOf(draft), 1);
  }
 
  function hideDialog() {
@@ -3159,9 +3178,55 @@ function bindDraft(dialog, fresh = false) {
 
  function setSending(value) {
   sending = value;
-  for (const control of [...fields, ...previews.querySelectorAll('button')]) control.disabled = value;
+  for (const control of [...fields, ...previews.querySelectorAll('button')]) {
+   control.disabled = value && !(resend.active && (control === closeButton || control === cancelButton));
+  }
   form.setAttribute('aria-busy', String(value));
   updateSend();
+ }
+
+ function scheduleResend() {
+  resend.active = true;
+  resend.timer = setTimeout(resendNow, Math.min(limits.resendMaxWaitSeconds, 2 ** resend.waits++) * 1000);
+  setSending(true);
+ }
+
+ function resendNow() {
+  if (!resend.timer) return;
+  clearTimeout(resend.timer);
+  resend.timer = 0;
+  void submitDraft();
+ }
+
+ function endResend() {
+  clearTimeout(resend.timer);
+  Object.assign(resend, {active: false, waits: 0, timer: 0, canceled: false});
+ }
+
+ // Send a draft again after its page closed before the server answered.
+ async function resumeSubmittedDraft() {
+  if (sending || dialog.open || source || draftId) return false;
+  launcherPage = pageLauncher().page;
+  opening = new AbortController();
+  resend.active = true;
+  setSending(true);
+  let restored;
+  try {
+   restored = await restoreSubmittedDraft(opening.signal, true);
+   if (restored) showSubmittedDraft(restored);
+  } catch (_) {
+   restored = submittedDraft = submittedStorageKey = draftId = undefined;
+   awaitingEarlierSend = false;
+  }
+  if (!restored) {
+   endResend();
+   setSending(false);
+   if (fresh) removeDialog();
+   return false;
+  }
+  source = 'page:' + ownerPage;
+  void submitDraft();
+  return true;
  }
 
  async function open(trigger, page, key, {kind = 'bug', recipientPage = '',
@@ -3292,6 +3357,10 @@ function bindDraft(dialog, fresh = false) {
    if (signal.aborted) return;
    startCapture();
    showSentDetails();
+   if (restored?.mode === 'retry' && token) {
+    resend.active = true;
+    void submitDraft();
+   }
   } catch (failure) {
    if (!signal.aborted) showActionFailure(recipientStatus, failure.message);
   } finally {
@@ -3301,7 +3370,7 @@ function bindDraft(dialog, fresh = false) {
 
  form.addEventListener('input', editDraft);
  bindConsoleDialog(dialog, close);
- dialog.querySelector('[data-cancel]').addEventListener('click', () => close());
+ cancelButton.addEventListener('click', () => close({cancel: true}));
  done.addEventListener('click', () => close({acknowledged: true}));
  async function submissionPayload() {
   const pending = pendingPayload();
@@ -3337,16 +3406,30 @@ function bindDraft(dialog, fresh = false) {
   return item;
  }
 
- form.addEventListener('submit', async event => {
+ // Get the token that a new server start needs.
+ async function renewOptions() {
+  const deadline = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
+  setOptions(await loadOptions(AbortSignal.any([opening.signal, deadline])));
+ }
+
+ form.addEventListener('submit', event => {
   event.preventDefault();
-  if (send.disabled) return;
+  if (!send.disabled) void submitDraft();
+ });
+
+ async function submitDraft() {
+  const resending = resend.active;
   const onList = isListPage();
   const hadEarlierSend = awaitingEarlierSend;
-  let saved, savedLabel, usedPreview = false, posted = false;
+  let saved, savedLabel, usedPreview = false, posted = false, unanswered = false;
   setError('');
   setSending(true);
-  hideDialog();
+  if (!resending) hideDialog();
   try {
+   if (resending && !token) {
+    await renewOptions();
+    if (!token) throw Object.assign(new Error(sendNotice.textContent), {sendDisabled: true});
+   }
    const item = await submissionPayload();
    if (submittedDraft?.payload !== item) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
@@ -3359,6 +3442,7 @@ function bindDraft(dialog, fresh = false) {
     await storeSubmittedDraft(draft);
    }
    awaitingEarlierSend = true;
+   liveSends.add(item.request_id);
    storeListDraft();
    usedPreview = Boolean(item.capture_key && !item.defer_capture);
    const sendItem = () => {
@@ -3369,15 +3453,14 @@ function bindDraft(dialog, fresh = false) {
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
     return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
-                holdRequestId: submittedDraft?.holdRequestId});
+                holdRequestId: submittedDraft?.holdRequestId, allowUndo: !submittedDraft?.undoEnded});
    };
    let result;
    try {
     result = await sendItem();
    } catch (failure) {
-    if ((onList && item.kind !== 'scheduled') || !failure?.staleToken) throw failure;
-    const fresh = await loadOptions(opening.signal);
-    setOptions(fresh);
+    if (!failure?.staleToken) throw failure;
+    await renewOptions();
     if (!pendingPayload() && selectedRecipient !== item.recipient_id) throw failure;
     if (submittedDraft) await storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
@@ -3389,9 +3472,17 @@ function bindDraft(dialog, fresh = false) {
    savedLabel = filingLabel(result, item.words);
    saved = result;
   } catch (failure) {
-   if (!dialog.open) showDialog();
-   if (failure instanceof SendUndone) {
-    if (!hadEarlierSend) {
+   if (resending && failure?.filed) {
+    saved = failure.filed;
+    savedLabel = failure.filedLabel;
+    return;
+   }
+   const undone = failure instanceof SendUndone;
+   unanswered = Boolean(submittedDraft) && (posted || resending) && !undone && !failure?.definiteRefusal &&
+     !failure?.sendDisabled;
+   if (!dialog.open && !resend.canceled && !(resending && unanswered)) showDialog();
+   if (undone) {
+    if (!hadEarlierSend || resending && !submittedDraft.undoEnded) {
      clearSubmittedDraft();
      awaitingEarlierSend = false;
      if (images.length) saveImages();
@@ -3402,9 +3493,14 @@ function bindDraft(dialog, fresh = false) {
     setError(failure.message);
     return;
    }
-   if (posted && !failure?.definiteRefusal && submittedDraft && !isRecovering()) {
-    showSubmittedDraft(submittedDraft);
-    try { await storeSubmittedDraft(submittedDraft); } catch (_) {}
+   if (unanswered) {
+    if (!isRecovering()) showSubmittedDraft(submittedDraft);
+    // A lost reply keeps the request ID, so the server returns the first result. An answer ends that request.
+    const lost = failure instanceof TypeError || failure instanceof DOMException;
+    const next = lost ? submittedDraft : {...submittedDraft, holdRequestId: heldFetch.newId(), undoEnded: true};
+    try { await storeSubmittedDraft(next); } catch (_) { submittedDraft = next; }
+    setError('');
+    return;
    }
    const chooseCapture = failure?.screenshotExpired && isRecovering();
    if (chooseCapture) {
@@ -3453,13 +3549,25 @@ function bindDraft(dialog, fresh = false) {
     }
    }
   } finally {
-   setSending(false);
+   if (unanswered && !resend.canceled) scheduleResend();
+   else {
+    const canceled = resend.canceled;
+    if (draftId) liveSends.delete(draftId);
+    endResend();
+    setSending(false);
+    if (saved) finishSend(saved, savedLabel, usedPreview, onList);
+    else if (canceled) close({sent: true});
+    else send.focus();
+   }
   }
-  if (saved?.attachment_warning) {
+ }
+
+ function finishSend(saved, savedLabel, usedPreview, onList) {
+  if (saved.attachment_warning) {
    if (!dialog.open) showDialog();
    showConfirmation(saved, savedLabel, {missingListRow: onList && listFilingSkipped(saved)});
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-  } else if (saved) {
+  } else {
    releasePageCapture(usedPreview);
    finishDraft();
    showSentDetails();
@@ -3475,18 +3583,16 @@ function bindDraft(dialog, fresh = false) {
     if (!onList) target.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     target.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
    }
-  } else {
-   send.focus();
-   return;
   }
- });
+ }
 
  const draft = {
-  dialog, open,
-  get id() { return draftId; },
+  dialog, open, resendNow, resumeSubmittedDraft,
+  get id() { return draftId ?? submittedDraft?.payload.request_id; },
   get source() { return source; },
   get sending() { return sending; },
   pagehide() {
+   if (draftId) liveSends.delete(draftId);
    if (!sending) discardCapture();
    if (!sending && dialog.open && (words.value || images.length)) saveEdit();
   },
@@ -3512,11 +3618,25 @@ function bindDraft(dialog, fresh = false) {
   return draft;
  }
  window.addEventListener('pagehide', () => drafts.forEach(draft => draft.pagehide()));
+ function pageLauncher() {
+  const trigger = document.querySelector('[data-page-owner] [data-owner-new]');
+  return {trigger, page: trigger?.closest('[data-page-owner]').dataset.pageOwner ?? ''};
+ }
+ async function resumeSubmittedDrafts() {
+  if (!Object.keys(sessionStorage).some(key => key === submittedKey || key.startsWith(submittedPrefix))) return;
+  for (;;) {
+   const draft = drafts.find(draft => !draft.sending && !draft.source && !draft.id) || newDraft();
+   if (!await draft.resumeSubmittedDraft()) return;
+  }
+ }
+ const resendDrafts = () => drafts.forEach(draft => draft.resendNow());
+ window.addEventListener('online', resendDrafts);
+ document.addEventListener('visibilitychange', () => { if (!document.hidden) resendDrafts(); });
  window.addEventListener('pageshow', event => {
   if (event.persisted) return drafts.forEach(draft => draft.pageshow());
+  void resumeSubmittedDrafts();
   if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
-  const trigger = document.querySelector('[data-page-owner] [data-owner-new]');
-  const page = trigger?.closest('[data-page-owner]').dataset.pageOwner;
+  const {trigger, page} = pageLauncher();
   if (page && storedEdit('page:' + page)?.open) openDraft(trigger, page, 'page:' + page);
  });
  function openDraft(trigger, page, key, options) {
