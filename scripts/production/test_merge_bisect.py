@@ -722,6 +722,22 @@ class MergeBisectTests(unittest.TestCase):
         self.assertEqual(plan.stop, bisect.Hold.UNSETTLED)
         self.assertFalse(any(decision.row == "A" for decision in plan.decided))
 
+    def test_main_pass_proves_the_same_command_after_a_scope_change(self) -> None:
+        main = _Gate((_CommandResult(_SECOND), _CommandResult(_TEST, ("X",))))
+        fixture = _GateTable(("A", "B"), table={
+            (_MAIN, ("A", "B")): (_red("X"),),
+            (_MAIN, ()): (main,),
+            (_MAIN, ("A",)): (_red("Y", command=_SECOND),),
+        })
+        plan = fixture.start()
+        for _ in range(2):
+            plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
+        self.assertEqual(plan.stop, bisect.Hold.MAIN_RED)
+        plan = fixture.finish(bisect.continue_after_input_refusal(plan, "B", frozenset({"q/src/lib.rs"})))
+        self.assertEqual(fixture.tries[_MAIN, ("A",)], 2)
+        self.assertEqual(plan.stop, bisect.Hold.DONE)
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.SENT_BACK)
+
     def test_short_red_keeps_only_executed_evidence_and_requires_authorization(self) -> None:
         fixture = _GateTable(("A",), bad={"A": "X"})
         plan = fixture.start()

@@ -690,7 +690,7 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
     def test_tail_sends_the_summary_once_and_keeps_only_whole_final_rows(self) -> None:
         failed = "        FAIL [   0.010s] (1/1) alpha known"
         summary = "     Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped"
-        log = io.BytesIO(f"{failed}\n────────────\n{summary}\n{failed}\nerror: test run failed\n".encode())
+        log = io.BytesIO(f"{failed}\n  stderr ───\n    panic\n────────────\n{summary}\n{failed}\nerror: test run failed\n".encode())
         for limit in (1024, len(summary) + 8):
             with self.subTest(limit=limit):
                 wire = io.BytesIO()
@@ -698,6 +698,40 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
                 lines = wire.getvalue().decode().splitlines()
                 self.assertEqual(lines.count(summary), 1)
                 self.assertEqual(lines[lines.index(summary) + 1:], [failed] if limit == 1024 else [])
+
+    def test_captured_summary_keeps_the_next_panic(self) -> None:
+        first = " FAIL [   0.010s] (1/2) alpha first"
+        second = " FAIL [   0.020s] (2/2) alpha second"
+        captured = "    Summary [   0.010s] 1 test run: 1 passed, 0 skipped"
+        summary = " Summary [   0.030s] 2 tests run: 0 passed, 2 failed, 0 skipped"
+        log = io.BytesIO("\n".join([first, "  stdout ───", captured, second, "  stderr ───", "    second panic",
+                                   "────────────", summary, first, second, "error: test run failed"]).encode())
+        wire = io.BytesIO()
+        nextest_log.replay_failures(log, nextest_log.NextestOutputLimits(32, 1024), wire)
+        self.assertIn("    second panic", wire.getvalue().decode().splitlines())
+
+    def test_tail_boundaries_keep_one_readable_summary_and_failure(self) -> None:
+        failed = " FAIL [   0.010s] (1/1) alpha known"
+        summary = " Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped"
+        final = f"{failed}\nerror: test run failed\n"
+        block = f"{summary}\n{final}"
+        for tail in (final, block):
+            with self.subTest(tail=tail):
+                wire = io.BytesIO()
+                log = io.BytesIO(f"{failed}\n────────────\n{block}".encode())
+                nextest_log.replay_failures(log, nextest_log.NextestOutputLimits(len(tail), 1024), wire)
+                lines = wire.getvalue().decode().splitlines()
+                self.assertEqual(lines.count(summary), 1)
+                self.assertEqual(lines.count(failed), 1)
+                self.assertEqual(lines[lines.index(summary) + 1], failed)
+                self.assertIn("error: test run failed", lines)
+
+    def test_tail_keeps_the_error_after_a_zero_test_summary(self) -> None:
+        error = "error: no tests to run (hint: use --no-tests to customize)"
+        log = io.BytesIO(f" Summary [   0.010s] 0 tests run: 0 passed, 0 skipped\n{error}\n".encode())
+        wire = io.BytesIO()
+        nextest_log.replay_failures(log, nextest_log.NextestOutputLimits(65536, 64), wire)
+        self.assertIn(error, wire.getvalue().decode().splitlines())
 
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"

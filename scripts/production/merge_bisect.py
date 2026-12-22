@@ -700,8 +700,11 @@ def _row_decision(plan: Plan, history: _History, row: str, run: Run,
             other != row and other not in merged for other in run.rows):
         return None
     main = history.complete.get((plan.main_commit, (), plan.scope))
+    main_trees = {obs.gate.tree for obs in plan.gates
+                  if obs.run.base_commit == plan.main_commit and not obs.run.rows}
     evidence = frozenset((command, name) for command, name in _stable(history, gate.gate)
-                         if main is not None and (main.gate.green or history.passed(main.gate.tree, command)))
+                         if (main is not None and main.gate.green)
+                         or any(history.passed(tree, command) for tree in main_trees))
     if not evidence:
         return None
     return RowResult(row, Outcome.SENT_BACK, frozenset(name for _, name in evidence), evidence=evidence)

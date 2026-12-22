@@ -687,7 +687,10 @@ def _confirmed_failures(output: str) -> dict[str, str]:
             return {}
     rows = takewhile(lambda line: not line.startswith("error: test run failed"), lines[index + 1:])
     failures = _nextest_failures("\n".join(rows), frozenset())
-    return failures if len(_filter_names(failures)) == summary_counts(summary[2])["failed"] else {}
+    if len(_filter_names(failures)) != summary_counts(summary[2])["failed"]:
+        return {}
+    # A test can print its own summary before the real run stops.
+    return failures if _nextest_failures(text, verify_retry_names(text)).keys() <= failures.keys() else {}
 
 
 # The gate starts its headings at column 0 and indents module output.

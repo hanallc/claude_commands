@@ -899,6 +899,8 @@ class CheckpointPackageTests(unittest.TestCase):
             ("unfinished restart", 137, first + restart + " SIGSEGV [   0.020s] (1/2) alpha crash\n", False),
             ("partial", 100, known + partial + known + end, False),
             ("captured", 100, leak + "  stdout ───\n    " + known + one + leak + end, False),
+            ("captured summary", 137, known.replace("known", "broken") + "  stdout ───\n    "
+             + one.replace("2 tests run: 1 passed", "1 test run: 0 passed") + known.replace("1/2", "1/1"), False),
             ("Mac tail", 100, wire.getvalue().decode(), True),
         ):
             with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[

@@ -125,7 +125,7 @@ def replay_failures(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO
                 final_rows = False
             else:
                 summary += row
-        elif match := parse.TEST_LINE.match(line):
+        if match := parse.TEST_LINE.match(line):
             copying = False
             word = match[2]
             failed = word != "SLOW" and word not in parse.NOT_RESULT and parse.result_status(word) != "passed"
@@ -142,30 +142,27 @@ def replay_failures(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO
             copying = True
             sent = True
             header = ""
-    if not sent:
-        replay_tail(log, limits, output, omit_summary=bool(summary))
+    if not sent and replay_tail(log, limits, output):
+        return
     if summary:
         _ = output.write(summary + b"\n")
 
 
-def replay_tail(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO, *, omit_summary: bool = False) -> None:
+def replay_tail(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO) -> bool:
+    """Send the complete tail. Report whether it includes a readable summary."""
     size = log.seek(0, os.SEEK_END)
     start = max(0, size - limits.tail_bytes)
-    _ = log.seek(start)
-    if start:
-        _ = output.write(b"mac_test: tail fragment: ")
+    _ = log.seek(max(0, start - 1))
+    boundary = not start or log.read(1) == b"\n"
     tail = log.read(size - start)
-    if omit_summary:
-        # The bounded summary follows the tail. Exclude its original copy.
-        offset = 0
-        for raw in tail.splitlines(keepends=True):
-            if parse.SUMMARY.match(parse.clean_line(raw.decode(errors="replace").rstrip("\n"))):
-                tail = tail[:offset]
-                break
-            offset += len(raw)
+    lines = parse.clean_lines(tail.decode(errors="replace"))
+    if start and not (boundary and parse.SUMMARY.match(lines[0])):
+        _ = output.write(b"mac_test: tail fragment: ")
+        lines = lines[1:]
     _ = output.write(tail)
     if tail and not tail.endswith(b"\n"):
         _ = output.write(b"\n")
+    return any(parse.SUMMARY.match(line) for line in lines)
 
 
 def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimits, output: BinaryIO) -> None:
@@ -176,7 +173,7 @@ def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimi
         try:
             replay_failures(log, limits, output)
         except conf.Unusable:
-            replay_tail(log, limits, output)
+            _ = replay_tail(log, limits, output)
             raise
     else:
         shutil.copyfileobj(log, output)
