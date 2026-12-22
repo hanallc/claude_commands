@@ -377,6 +377,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with (mock.patch.object(copy, "git_common_directory", side_effect=[self.repo / "other", self.repo]),
                   self.assertRaisesRegex(style_ledger.LedgerError, "claim needs a worktree in this repository")):
                 copy.record_berth_claim("1", first, self.repo)
+            for invalid in (first.replace("-7000-", "-4000-"), first.replace("-8000-", "-c000-"), first[:-1]):
+                with self.assertRaisesRegex(ValueError, "invalid Berth claim ID"):
+                    copy.record_berth_claim("1", invalid, self.repo)
             copy.record_berth_claim("1", first, self.repo)
             copy.record_berth_claim("1", first, self.repo)
             self._check_writer_rollback(copy, "INSERT ON ticket_berth_claims",
@@ -441,6 +444,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with closing(sqlite3.connect(copy.database)) as db, db:
                 _ = db.execute("CREATE TABLE ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT, worktree TEXT)")
                 _ = db.execute("INSERT INTO ticket_berth_releases VALUES (?, '1', ?)", (claim, str(self.repo.resolve())))
+            with (mock.patch("scripts.direct.phase_reservation.phase_claim_holders",
+                             return_value={claim: self.repo.resolve() / "different"}),
+                  mock.patch.object(copy, "_release_berth_claim") as refused):
+                self.assertEqual(copy.retry_merged_berth_releases(), (
+                    f"ticket 1: holder releases stay pending: the holder release and phase or ticket record disagree about the holder of {claim}",
+                ))
+                refused.assert_not_called()
+            with (mock.patch("scripts.direct.phase_reservation.holder_path", return_value=self.repo.resolve() / "moved"),
+                  mock.patch.object(copy, "_release_berth_claim") as changed):
+                self.assertEqual(copy.retry_merged_berth_releases(), (
+                    f"ticket 1: berth holder release stays pending: {self.repo.resolve()}: the saved holder path changed",
+                ))
+                changed.assert_not_called()
             with (mock.patch("scripts.direct.phase_reservation.phase_claim_holders", return_value={}),
                   mock.patch.object(copy, "_release_berth_claim", side_effect=[
                       style_ledger.HeldReservationRelease("busy", True),
