@@ -1163,11 +1163,26 @@ window.fetch=(url,options)=>{
    if(button.disabled) failures.push('Words must enable Answer.');
   }
   form.requestSubmit(button);
+  const newer='These words came later.';
+  if(expected==='newer'){
+   field.value=newer;
+   field.dispatchEvent(new Event('input',{bubbles:true}));
+  }
   await until(()=>!form.dataset.sending,'The save did not finish.');
   const copy=()=>content.querySelector('[data-unsaved-review-key="'+CSS.escape(key)+'"] textarea');
   if(expected==='retained') await until(copy,'The acknowledgement did not show the draft after the fade.');
   if(expected==='cleared' && (field.value || copy()))
    failures.push('The confirmed words clear from the field and the notice.');
+  if(result.applied===false){
+   await until(()=>field.isConnected && field.getClientRects().length,'The card must stay open.');
+   if(expected==='newer' && (field.value!==newer || reviewDraftWords(key)!==newer))
+    failures.push('The newer draft must stay.');
+   if(expected==='cleared'){
+    field.value=newer;
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+    if(button.disabled) failures.push('The card must accept another answer.');
+   }
+  }
   if(expected==='retained' && copy()?.value!==words)
    failures.push('The acknowledgement leaves the words in the notice.');
   if(expected==='unconfirmed' && (!field.isConnected || field.value!==words ||
@@ -1180,7 +1195,9 @@ window.fetch=(url,options)=>{
             (investigation_key, 'read', 'The repair passed.', {'words_saved': True}, 'cleared'),
             (question, 'answer', 'marked read', {'words_saved': True}, 'cleared'),
             (change, 'read', 'Keep this draft.', {'words_saved': False, 'state': 'Open'}, 'retained'),
-            (question, 'answer', 'Keep this row.', {'applied': False, 'words_saved': True}, 'unconfirmed'),
+            (question, 'answer', 'Keep this row.', {'applied': False, 'words_saved': True}, 'cleared'),
+            (question, 'answer', 'First answer.', {'applied': False, 'words_saved': True}, 'newer'),
+            (question, 'answer', 'Still unsent.', {'applied': False, 'words_saved': False}, 'unconfirmed'),
             (question, 'answer', 'Keep this answer.', {'answer': 'Keep this answer.'}, 'unconfirmed'),
             (question, 'answer', 'Keep this reply.', {'answer': 'Keep this reply.', 'words_saved': 'true'}, 'unconfirmed'),
         ):

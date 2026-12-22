@@ -886,7 +886,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
     def test_scheduled_item_recovers_the_missing_messages(self) -> None:
         body, _, _, receipt = self.scheduled_notice_fixture()
         request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
-        filed = new_item.submit_scheduled(request, live_words_limit=new_item_dialog.read_new_item_limits().words_chars)
+        filed = new_item.submit_scheduled(request)
         path = review_page.NEW_ITEM_PATH
         with patch.object(unrouted_alert, "message_outcome", return_value=question_outcome()) as notices:
             result = repeat(self, self.server, path, body.decode(), receipt.read_bytes, messages=1,

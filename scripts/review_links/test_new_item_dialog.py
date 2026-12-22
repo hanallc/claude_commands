@@ -4240,7 +4240,7 @@ window.fetch = (path, options) => {
         for extra, words in cases:
             with self.subTest(extra=extra):
                 request = new_item_dialog.read_request({**fields, **extra})
-                self.assertEqual(new_item_dialog.request_words(request, 100), words)
+                self.assertEqual(new_item_dialog.request_words(request), words)
         with self.assertRaisesRegex(record_store.SubmissionError, "Invalid mockup choice"):
             _ = new_item_dialog.read_request({**fields, "kind": "bug", "mockup_first": "no"})
 

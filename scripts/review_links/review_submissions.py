@@ -2496,7 +2496,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id or filing.refusal is not None:
             return ListDraftReplay()
         evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
-        words = new_item_dialog.request_words(request, limits.words_chars)
+        words = new_item_dialog.request_words(request)
         screenshot = filing.screenshot
         committed = _committed_list_preview(folder)
         requested = send.preview
@@ -2513,7 +2513,7 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         saved_digest = item.destination.payload_hash
         if item.destination.request_id.startswith(send.request_id + "-"):
             command_send = isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
-            candidates = ((words, new_item_dialog.request_words(request, limits.words_chars, nate_requested=False))
+            candidates = ((words, new_item_dialog.request_words(request, nate_requested=False))
                           if command_send and request.mockup_first else (words,))
 
             def matches_saved(payload: NewItemRequest) -> bool:
@@ -2761,11 +2761,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
+    words = new_item_dialog.request_words(request, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
-        legacy_words = words if nate_requested else new_item_dialog.request_words(request, limits.words_chars)
+        legacy_words = words if nate_requested else new_item_dialog.request_words(request)
         previous = _recover_pre_upgrade_native_draft(_request_folder(request_id), address, legacy_words, uploads, members,
                                                     request=request, capture_target=capture_target)
         if previous is not None:

@@ -198,7 +198,6 @@ def write_server_config(configuration: Path) -> dict[str, str]:
     _ = write_config_fixture(configuration / "change_review.conf")
     _ = write_config_fixture(configuration / "review_links.conf",
         "code_check_seconds=5\ntailscale_check_seconds=60\nsnapshot_sweep_seconds=3600\n"
-        + "# whole: 1..40000\nnew_item.max_words_chars=40000\n"
         + "# whole: 1..4\nnew_item.max_images=4\n"
         + "# whole: 1..5242880\nnew_item.max_image_bytes=5242880\n"
         + "# whole: 1..12582912\nnew_item.max_total_image_bytes=12582912\n"
@@ -742,11 +741,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
     def check_new_item_command(
         self, *, fail_retry: bool = False, change_mapping: bool = False, kind: new_item.ItemType = new_item.ItemType.BUG,
         review_type: review_items.ReviewType = review_items.ReviewType.BUG,
-        words_for_limit: Callable[[int], str] = lambda _limit: "The frame time graph has a gap.", prefix: str = "",
+        words: str = "The frame time graph has a gap.", prefix: str = "",
         legacy_notice: bool = False,
     ) -> list_records.ListItem:
         case = self.review_fixture()
-        words = words_for_limit(conf.read("review_links").whole("new_item.max_words_chars"))
         filed_words = prefix + words
         owner = case.ready_submission_recipient()
         unit = case.fixture.unit
@@ -819,6 +817,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(self.server, "delivery_status", case.status),
               patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch("platform.system", return_value="Linux"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(new_item, "exchange", post),
               patch.object(case.status, "locked", track_delivery_lock),
               patch.object(record_store.NumberedRecords, "locked", track_list_lock),
@@ -830,7 +829,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 code = new_item.main(arguments)
             self.finish_new_item_posts()
             if fail_retry:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("The automatic retry could not connect.", errors.getvalue())
                 self.assertEqual(len(the_list.records(morty.id)), 1)
@@ -838,7 +837,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 if change_mapping:
                     _ = conf.path("producer_map").write_text("", encoding="utf-8")
             else:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("Pick a producer.", errors.getvalue())
                 self.assertEqual(investigation.records(owner.id), [])

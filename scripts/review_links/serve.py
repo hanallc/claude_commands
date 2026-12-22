@@ -3565,7 +3565,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if size > limits.body_bytes:
                     raise record_store.SubmissionError("Invalid New item request size.")
                 scheduled = new_item_dialog.read_scheduled_request(fields)
-                self.scheduled_item_post(server, scheduled, live_words_limit=limits.words_chars)
+                self.scheduled_item_post(server, scheduled)
                 return
         except new_item_dialog.ScheduledDraftRequired as error:
             self.json_response(409, {"code": "wrong_draft_kind", "error": str(error)})
@@ -3879,12 +3879,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     server.process_committed_capture(new_item_dialog.read_submission_key(saved.key), details.capture_intent,
                                                      attached=review_submissions.PAGE_SCREENSHOT in details.images)
 
-    def scheduled_item_post(self, server: ReviewLinksServer, request: new_item_dialog.ScheduledSubmission, *,
-                            live_words_limit: int) -> None:
+    def scheduled_item_post(self, server: ReviewLinksServer, request: new_item_dialog.ScheduledSubmission) -> None:
         """File or recover a Scheduled item under the shared draft lock."""
         try:
             with server.list_store_access(), server.staff_read_scope():
-                saved = new_item.submit_scheduled(request, live_words_limit=live_words_limit)
+                saved = new_item.submit_scheduled(request)
         except review_submissions.DraftAlreadyFiled as error:
             self.new_item_saved({"id": error.id}, error.id, True)
             return

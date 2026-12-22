@@ -58,7 +58,6 @@ class LivePageCaptureLimits:
 
 @dataclass(frozen=True)
 class NewItemLimits:
-    words_chars: int
     images: int
     image_bytes: int
     total_image_bytes: int
@@ -115,7 +114,7 @@ def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], in
     body_read_bytes = _body_budget(upper_bound(total_image_key), upper_bound("new_item.max_page_data_bytes"),
                                    upper_bound(bug_state_key))
     return NewItemLimits(
-        read("new_item.max_words_chars"), read("new_item.max_images"), read("new_item.max_image_bytes"),
+        read("new_item.max_images"), read("new_item.max_image_bytes"),
         total_image_bytes, page_data, read("new_item.max_page_url_chars"), read("page_capture.max_active"),
         LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes"),
                               read("new_item.max_capture_width"), read("new_item.max_capture_height")),
@@ -1187,11 +1186,9 @@ def read_request_id(value: object) -> str:
     return identity
 
 
-def read_words(value: object, label: str, maximum: int | None = None, *,
+def read_words(value: object, label: str, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement or Feature prefix."""
-    # Older callers pass the former character limit. Only the request byte limit applies.
-    del maximum
     if not isinstance(value, str) or not value.strip():
         raise SubmissionError(f"{label} must be text.")
     try:
@@ -1215,9 +1212,9 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
+def request_words(request: NewItemRequest, *, nate_requested: bool = True) -> str:
     """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
-    words = read_words(request.words, "Your words", maximum, kind=request.kind)
+    words = read_words(request.words, "Your words", kind=request.kind)
     if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
         return words
     if not request.mockup_first:

@@ -4667,7 +4667,7 @@ async function reviewFetch(url,options){
  return response;
 }
 async function saveReviewAction(data,{
- form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,confirmedSave,saved,failed,
+ form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,confirmedSave,kept,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
 }){
  const key=data.get('row'),draft=confirmItemWords ? undefined : reviewDrafts.get(key),edit=draft?.edit;
@@ -4711,7 +4711,16 @@ async function saveReviewAction(data,{
    if(response.status===400) refused?.(result?.refusal);
    throw new Error(result?.reason || 'HTTP '+response.status);
   }
-  if(result?.applied===false){hold.restore();unconfirmed('');return;}
+  if(result?.applied===false){
+   hold.restore();
+   if(result.words_saved===true){
+    confirmed=true;
+    if(confirmItemWords) confirmItemWords();
+    else confirmReviewDraft(key,edit,confirmedReviewWords(data,result),form);
+   }
+   kept?.();
+   return;
+  }
   const sendFailure=reviewReplyDeliveryFailure(result);
   if(sendFailure){
    hold.restore();
@@ -5002,7 +5011,7 @@ function bindCard(row,zone,settings){
    receiver:sendActionReceiver(form,data,button),button,
    sending:stored=>{if(stored) hideForSend();},
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
-   saved:result=>finishSave(result.applied!==false && result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
+   saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:report,
    unconfirmed:report,
    deliveryFailed:report,
@@ -5672,15 +5681,13 @@ function bindForm(row){
      ? recordDetails(view.openItem).querySelector('[data-review-form]') : form;
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
+   kept:()=>{
+    bodies.delete(key);
+    pending.departing=false;
+    pendingSaves.delete(key);
+    view.preserveRecordRowTop(()=>showResult({kind:'success',message:''}));
+   },
    saved:async result=>{
-    if(result.applied===false){
-     hold.restore();
-     bodies.delete(key);
-     pending.departing=false;
-     pendingSaves.delete(key);
-     view.preserveRecordRowTop(()=>showResult({kind:'success',message:''}));
-     return;
-    }
     const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
