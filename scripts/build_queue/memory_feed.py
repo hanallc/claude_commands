@@ -101,6 +101,7 @@ from scripts.production import hold_words, land_queue, land_runs, merge_bisect, 
 from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
@@ -2691,7 +2692,6 @@ class ReportSections:
 
 # The page reads report.json only when this version in memory.json changes.
 REPORT_NAME = "report.json"
-VIEWER_POLL_SECONDS = 0.25
 REPORT_VERSION_LENGTH = 16
 REPORT_REFRESH_REQUEST = ".report-refresh"
 
@@ -6433,11 +6433,12 @@ def check_mac_builds(notified: set[tuple[int, float]]) -> None:
 
 def wait_for_viewer(configuration: FeedConfiguration) -> None:
     """Wait one feed interval, or until a browser reads the page."""
-    waited = 0.0
-    while waited < configuration.interval_seconds and not viewer_present(
-            configuration.output_folder, configuration.interval_seconds):
-        time.sleep(VIEWER_POLL_SECONDS)
-        waited += VIEWER_POLL_SECONDS
+    folder = configuration.output_folder
+    with local_release_waiter(folder, folder) as changes:
+        # Watch before the check, so a read between the two still ends the wait.
+        changes.arm()
+        if not viewer_present(folder):
+            changes.wait(configuration.interval_seconds)
 
 
 def main(argv: Sequence[str]) -> int:
@@ -6510,7 +6511,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
             except Exception as error:
                 print(f"Mac builds: {error}", file=sys.stderr)
             mac_check = None
-        if not args.once and not viewer_present(configuration.output_folder, configuration.interval_seconds):
+        if not args.once and not viewer_present(configuration.output_folder):
             paused = True
             wait_for_viewer(configuration)
             continue

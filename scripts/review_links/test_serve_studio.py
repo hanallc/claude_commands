@@ -1465,7 +1465,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         for path in (folder / "notes.txt", self.root / memory_files.DATA_NAME):
             _ = path.write_text("{}")
         viewed = folder / memory_files.VIEWED_NAME
-        with patch.object(memory_files, "FIRST_READING_SECONDS", 0.0):
+        # No feed runs, so the first read waits for the whole age limit.
+        with patch.object(memory_files, "page_age_limit", return_value=0.1):
             for method, path, marked in (("HEAD", "/builds/memory.json", False), ("GET", "/builds/notes.txt", False),
                                          ("GET", "/memory.json", False), ("GET", "/builds/memory.json", True)):
                 with self.subTest(method=method, path=path):
@@ -1474,7 +1475,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     connection.request(method, path)
                     self.assertEqual(connection.getresponse().status, 200)
                     self.assertIs(viewed.exists(), marked)
-        self.assertTrue(memory_files.viewer_present(folder, 3))
+        with patch.object(memory_files, "page_age_limit", return_value=TEST_HANG_GUARD_SECS):
+            self.assertTrue(memory_files.viewer_present(folder))
         self.assertFalse((self.root / memory_files.VIEWED_NAME).exists())
 
     def test_review_request_passes_the_selected_show_view(self) -> None:

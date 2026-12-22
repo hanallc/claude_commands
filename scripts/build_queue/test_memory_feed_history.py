@@ -381,13 +381,16 @@ class MemoryFeedTests(MemoryFeedFixture):
         def check(_reading: queue_view.MacBuildReading) -> None:
             checks.append(clock[0])
 
+        def wait(configuration: memory_feed.FeedConfiguration) -> None:
+            advance(configuration.interval_seconds)
+
         with (mock.patch.object(queue_snapshot, "read_view_snapshot") as queue,
+              mock.patch.object(memory_feed, "wait_for_viewer", new=wait),
               mock.patch.object(charts, "page_data") as report,
               mock.patch.object(aws_costs, "read_saved_costs") as costs,
               mock.patch.object(memory_feed, "notify_unplaced_mac_runs") as unplaced,
               mock.patch.object(memory_feed, "notify_mac_script_sources", side_effect=check),
               mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
-              mock.patch.object(time, "sleep", side_effect=advance),
               self.assertRaises(FeedStopped)):
             _ = memory_feed.main([])
         self.assertEqual(checks, [0.0, 30.0, 60.0])
@@ -434,7 +437,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                 stop.set()
                 feed.join(test_hang_guard.TEST_HANG_GUARD_SECS)
         self.assertFalse(feed.is_alive())
-        self.assertLess(waited, memory_files.FIRST_READING_SECONDS)
+        self.assertLess(waited, 5)
         self.assertIs(page["ok"], True)
         self.assertGreaterEqual(data.stat().st_mtime, opened - 0.1)
 
