@@ -235,6 +235,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             add()
             ticket = copy.ticket_get("1")
             self.assertEqual(copy.proposal_tickets(), (ticket,))
+            self.assertEqual(copy.unjudged_ticket_cells("1", self.initial_tip, lambda path: True), ())
             self.assertEqual(copy.proposal_cells("1"), tuple(style_ledger.ProposalCell(rule, name) for name in self.sources[:2]))
             self.assertEqual(copy.ticket_proposals("1"), tuple(sorted((issue, other))))
             self.assertEqual(copy.ticket_origin("1"), style_ledger.ApprovedProposal(

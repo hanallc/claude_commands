@@ -5137,17 +5137,19 @@ class Ledger:
         only a row of this ticket after them judges it (_rows_after_removals).
         """
         ticket = self._ticket(id)
+        if self._ticket_writer is not None:
+            cells = cast(list[tuple[str, str, int, int, object]], _decision(self._ticket_writer, "checkpoint", {"missing": id}))
+            paths = dict.fromkeys(path for _, path, _, removed, _ in cells if removed)
+            gaps = self._history(self._ticket_writer, {"gaps": {
+                "tip": tip, "cells": cells, "present": [path for path in paths if exists(path)]}})
+            return tuple(UnjudgedTicketCell(rule, path) for rule, path in cast(list[tuple[str, str]], gaps))
         if ticket["kind"] == "proposal":
             return ()
         unjudged: list[UnjudgedTicketCell] = []
-        if self._ticket_writer is not None:
-            candidates = cast(list[tuple[str, str, int | None, int | None]], _decision(self._ticket_writer, "checkpoint", {"missing": id}))
-        else:
-            candidates = [(rule, path, None, None) for rule, path in sorted(self._ticket_cells(ticket))]
         commit = ""
-        for rule, path, owned, removed in candidates:
-            rows = self._judgments(rule, path) if removed != 0 else ()
-            judged = bool(owned) if owned is not None else any(row.ticket == id for row in rows)
+        for rule, path in sorted(self._ticket_cells(ticket)):
+            rows = self._judgments(rule, path)
+            judged = any(row.ticket == id for row in rows)
             if any(row.verdict == "removed" for row in rows) and exists(path):
                 if not commit:
                     commit = _git(self.repo, "rev-parse", "--verify", f"{tip}^{{commit}}")
@@ -7764,7 +7766,9 @@ class Ledger:
 
     def _check_checkpoint_cells(self, ticket: str, commit: str) -> None:
         missing = self.unjudged_ticket_cells(ticket, commit, lambda path: not isinstance(_file_blob(self._tip(commit), path), MissingFile))
-        if missing:
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "checkpoint", {"require": [ticket, [(cell.rule, cell.path) for cell in missing]]})
+        elif missing:
             raise LedgerError(f"{ticket}: unjudged cells: " + ", ".join(f"{cell.rule} {cell.path}" for cell in missing))
 
     @_ticket_operation("prepare publication")
