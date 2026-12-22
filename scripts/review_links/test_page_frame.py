@@ -1311,8 +1311,11 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str, 
         try:
             if browser == 'firefox':
                 # The shared Firefox keeps the tab open until the probe posts its results.
-                if not firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60):
-                    raise AssertionError('firefox did not report the window probe')
+                try:
+                    firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60)
+                except AssertionError as error:
+                    error.add_note(f'Firefox did not report the window probe for {start}.')
+                    raise
             else:
                 # The module's Chrome returns after the load event, and /complete holds that event for the results.
                 _ = chrome_page_dom('google-chrome', url, (1440, 900))

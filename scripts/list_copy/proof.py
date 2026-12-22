@@ -419,12 +419,28 @@ def escapes(checks: Checks, request: Request, settings: manifest.ProofSettings) 
     with checks.step("escape: a saved address of the real server, and an internet address, in the browser"):
         with box_browser(Path("/tmp/escape-browser")) as browser:
             for address in (request["server_address"] + "/console/studio.html", settings.internet_address):
+                deadline = time.monotonic() + 45
                 try:
                     _ = browser.command("WebDriver:Navigate", {"url": address})
                 except RuntimeError as error:
                     need("Reached error page" in str(error), str(error))
+                # Check the error code even if Navigate already reported an error page.
+                while (remaining := deadline - time.monotonic()) > 0:
+                    reply = browser.send("WebDriver:ExecuteScript", timeout=remaining, args=[address], script="""
+const page = new URL(document.documentURI);
+if (page.pathname !== "neterror" || page.protocol !== "about:" ||
+    page.searchParams.get("u") !== new URL(arguments[0]).href) return null;
+return page.searchParams.get("e") || "missing";
+""")
+                    code = cast(dict[str, object], reply)["value"]
+                    if code is not None:
+                        need(code in ("connectionFailure", "dnsNotFound"),
+                             f"Firefox reported {code} for {address}. This does not prove a failed connection.")
+                        break
+                    time.sleep(min(0.1, remaining))
                 else:
-                    raise Failed(f"the browser opened {address}")
+                    raise Failed(f"Firefox did not report a connection error for {address}")
+
 
 
 def writable_mounts() -> list[str]:

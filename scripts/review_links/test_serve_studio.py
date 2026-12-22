@@ -1192,7 +1192,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         try:
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
-                            self.fail(f"The console probe stopped at this step. {step}")
+                            self.fail(browser.probe_failure(f"The console probe stopped at this step. {step}"))
                         if isinstance(result, FirefoxExited):
                             with browser.log.open("rb") as stream:
                                 _ = stream.seek(log_start)

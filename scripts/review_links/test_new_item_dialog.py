@@ -2370,10 +2370,12 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            if not firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", finished,
-                                          window_size=(1440, 900), timeout=75):
-                missing = [width for width, fixture in fixtures.items() if not fixture.completed]
-                raise AssertionError(f"Firefox did not report results for dialog fixtures {missing}.")
+            firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", finished,
+                                   window_size=(1440, 900), timeout=75)
+        except AssertionError as error:
+            missing = [width for width, fixture in fixtures.items() if not fixture.completed]
+            error.add_note(f"Firefox did not report results for dialog widths {missing}.")
+            raise
         finally:
             server.shutdown()
             thread.join(1)
