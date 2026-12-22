@@ -1203,6 +1203,113 @@ addEventListener('load',async()=>{
         self.assertEqual((seen["changes"], seen["questions"]), (["a/C1"], ["question/q1"]))
 
 
+class ConsoleMenuTests(unittest.TestCase):
+    def test_the_version_changes_only_with_the_menu(self) -> None:
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                     console.AvailablePage("/console/studio.html"))
+        changes = console.ConsolePage("changes", "Changes", "inbox", "Changes", console.UnavailablePage())
+        version = console.menu_version((studio, changes), console.UnavailablePage())
+        self.assertIn(f'data-menu-version="{version}"',
+                      console.render((studio, changes), console.UnavailablePage()).decode())
+        with patch.object(console, "_unavailable_owner_controls", return_value="<p>A new owner name</p>"):
+            page = console.render((studio, changes), console.UnavailablePage()).decode()
+        self.assertIn("A new owner name", page)
+        self.assertIn(f'data-menu-version="{version}"', page)
+        renamed = replace(changes, label="Change list")
+        self.assertNotEqual(console.menu_version((studio, renamed), console.UnavailablePage()), version)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_a_new_menu_loads_after_words_and_sends_end_and_keeps_the_place(self) -> None:
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+const loads=Number(sessionStorage.getItem('loads') || 0)+1;
+sessionStorage.setItem('loads',loads);
+let answers=0,menu='';
+window.fetch=async(url,options)=>{
+ if(String(url)!=='/console/news') return nativeFetch(url,options);
+ answers++;
+ return Response.json({new:[],menu});
+};
+</script>"""
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const pause=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds));
+ const until=async(test,label)=>{
+  const end=performance.now()+8000;
+  while(!test()){if(performance.now()>end) throw new Error(label);await pause(20);}
+ };
+ const page=name=>document.querySelector('iframe[data-console-page="'+name+'"]');
+ const news=async()=>{const before=answers;dispatchEvent(new Event('focus'));await until(()=>answers>before,'No news answer.');};
+ const report=()=>nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+ const type=(field,value)=>{field.value=value;field.dispatchEvent(new InputEvent('input',{bubbles:true}));};
+ try{
+  if(loads>1){
+   const stage=sessionStorage.getItem('stage');
+   if(stage!=='free') failures.push('The menu loaded again during: '+stage);
+   if(location.href!==sessionStorage.getItem('address')) failures.push('The address changed to '+location.href);
+   if(page('studio').contentWindow.location.hash!=='#item=L35') failures.push('The Studio lost its place.');
+   menu='new menu';
+   await news();
+   await pause(1300);
+   await report();
+   return;
+  }
+  menu=document.getElementById('console-shell').dataset.menuVersion;
+  sessionStorage.setItem('stage','the same menu');
+  await news();
+  await pause(1300);
+  document.querySelector('[data-page="review"]').click();
+  await until(()=>page('review')?.contentDocument?.querySelector('textarea'),'Review did not open.');
+  const hidden=page('review').contentDocument.querySelector('textarea');
+  document.querySelector('[data-page="studio"]').click();
+  const studio=page('studio').contentWindow,box=studio.document.querySelector('textarea');
+  await until(()=>studio.document.querySelector('iframe').contentDocument?.querySelector('textarea'),'The card did not open.');
+  const card=studio.document.querySelector('iframe').contentDocument.querySelector('textarea');
+  let answer;
+  const holds=[
+   ['words in the open page',()=>type(box,'My words'),()=>type(box,'')],
+   ['words in a hidden page',()=>type(hidden,'My words'),()=>type(hidden,'')],
+   ['words in a card in the page',()=>type(card,'My words'),()=>type(card,'')],
+   ['an active save',()=>{void studio.save(new Promise(resolve=>{answer=resolve;}));},()=>answer()],
+   ['a send without a result',()=>{studio.document.sendActive=()=>true;},()=>{delete studio.document.sendActive;}],
+   ['an open dialog',()=>studio.document.querySelector('dialog').showModal(),()=>studio.document.querySelector('dialog').close()],
+  ];
+  menu='new menu';
+  let release=()=>{};
+  for(const [label,hold,end] of holds){
+   hold();
+   sessionStorage.setItem('stage',label);
+   release();
+   await news();
+   await pause(1300);
+   release=end;
+  }
+  sessionStorage.setItem('address',location.href);
+  sessionStorage.setItem('stage','free');
+  release();
+  await pause(8000);
+  failures.push('The new menu did not load.');
+ }catch(error){failures.push(String(error));}
+ await report();
+},{once:true});
+</script>"""
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                     console.AvailablePage("/console/studio.html"))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        shell = console.render((studio, review), console.UnavailablePage())
+        shell = shell.replace(b"<head>", b"<head>" + setup, 1).replace(b"</body>", probe + b"</body>", 1)
+        studio_page = (b"<script>let saved;window.fetch=()=>saved;"
+                       + b"function save(answer){saved=answer;return fetch('/console/studio.html',{method:'POST'});}"
+                       + page_frame.REFRESH_SCRIPT.encode()
+                       + b'</script><textarea></textarea><dialog>Item</dialog><iframe src="/card"></iframe>')
+        query = urlencode({"page": "studio", "at.studio": "/console/studio.html#item=L35"})
+        self.assertEqual(window_probe_results({
+            "/console/": shell, "/console/studio.html": studio_page, "/console/review.html": b"<textarea></textarea>",
+            "/card": b"<textarea></textarea>"}, "/console/?" + query, "firefox"), [[]])
+
+
 class ForYouNotifierTests(unittest.TestCase):
     'Use fixture snapshots for the notifier and browser controls.'
 

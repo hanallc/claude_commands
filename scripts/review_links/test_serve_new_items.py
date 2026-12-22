@@ -1075,6 +1075,31 @@ addEventListener('DOMContentLoaded', async () => {
                             send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_a_page_can_save_after_the_server_restarts(self) -> None:
+        token = self.server.new_item_token
+        path = self.server.store_folder / serve.PAGE_TOKEN_FILE
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.request("/" + serve.PAGE_TOKEN_FILE).status, 404)
+        journal = StringIO()
+        with redirect_stderr(journal):
+            self.assertEqual(serve.page_token(self.server.store_folder), token)
+            self.assertEqual(journal.getvalue(), "")
+            for damage in ("open to others", "cut"):
+                with self.subTest(damage=damage):
+                    if damage == "cut":
+                        _ = path.write_text(token[:20], encoding="ascii")
+                    else:
+                        path.chmod(0o644)
+                    changed = serve.page_token(self.server.store_folder)
+                    self.assertNotEqual(changed, token)
+                    self.assertEqual(path.read_text(encoding="ascii"), changed)
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    token = changed
+            path.unlink()
+            path.mkdir()
+            self.assertNotEqual(serve.page_token(self.server.store_folder), token)
+        self.assertNotIn(token, journal.getvalue())
+
     def test_shared_dialog_opens_from_all_served_console_pages(self) -> None:
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
