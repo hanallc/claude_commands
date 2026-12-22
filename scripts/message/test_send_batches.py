@@ -2111,8 +2111,10 @@ class SendTests(SendFixture):
             review_hold.mark_kept(identity)
             return True
 
-        with (mock.patch.object(send, "now", return_value=datetime.fromtimestamp(expiry, timezone.utc)),
+        with (mock.patch.object(send, "now", return_value=datetime.fromtimestamp(expiry, timezone.utc)) as clock,
               mock.patch.object(review_hold, "request_kept_delivery", side_effect=wake)):
+            for _ in send.read_queue(target):
+                send.deliver_kept(director.id)
             with mock.patch.object(send, "_send", self.busy_director):
                 for body in bodies:
                     send.deliver_kept(worker.id)
@@ -2128,6 +2130,7 @@ class SendTests(SendFixture):
                     send.release_kept(worker.id, retries, ready=True)
                     send.release_kept(director.id, retries, ready=True)
                 self.assertEqual(attempt.call_count, 2)
+            clock.return_value = datetime.fromtimestamp(max(retries.values()) + 1, timezone.utc)
             # The earlier handoffs also need a turn to settle their receipts.
             for _ in send.read_queue(target):
                 send.deliver_kept(director.id)
