@@ -591,6 +591,16 @@ Run `scripts/production/family_move_proof.py questions` only inside a sealed Lis
 The proof interrupts the move after one item, restores the backup and compares the data.
 It then runs the full move and checks that each simulated fault causes the expected check to fail.
 
+### Add a record family
+
+1. Add one `FamilyMove` row to `FAMILY_MOVES` in `family_move.py`.
+2. Give `records` a key, path and open state for each record. Make `digest` cover only that record.
+3. Use one history type for `read`, `compare`, `join`, `save` and `describe`.
+4. Return a `Comparison` with missing history or `HistoryComplete.MATCH`. Omit the link for a family without registration.
+5. Supply `change_source` and `change_history` for the proof.
+6. Test the plan, combined history, recovery and fault checks in `test_family_move.py`.
+7. Run `scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py FAMILY`.
+
 ## Closed imports
 
 Studio shows the saved verdict and the available fields from each live review on an imported Closed item.

@@ -14,15 +14,15 @@ import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
 from unittest.mock import patch
 
 from scripts.list_copy.box import SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, list_records, list_settings, staff, the_list, update_registration
+from scripts.production import family_move, list_records, list_settings, staff
 from scripts.production.list_settings import Family, Route
+from scripts.review_links import change_page, moved_saves, page_frame, review_link, review_page
 
 CODE = Path(__file__).resolve().parents[2]
 MOVED_FIELDS = ("filed_exchanges", "conversation", "question_registration")
@@ -60,12 +60,22 @@ def unchanged_items(keeper: str, before: dict[str, tuple[dict[str, str], str]]) 
 
 def die(family: Family) -> None:
     """Start the move and end this process after its first item."""
-    def save_and_die(keeper: staff.StaffId, identity: str, moved: the_list.MovedQuestion) -> None:
-        save(keeper, identity, moved)
-        os.kill(os.getpid(), signal.SIGKILL)
+    steps = family_move.FAMILY_MOVES[family]
+    pending = steps.pending
 
-    save = the_list.save_moved_history
-    with patch.object(the_list, "save_moved_history", save_and_die):
+    def interrupt(plan: family_move.Plan) -> dict[str, family_move.ItemWrite]:
+        writes = pending(plan)
+        first = next(iter(writes))
+        original = writes[first]
+
+        def save_and_die() -> None:
+            original.save()
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        writes[first] = replace(original, save=save_and_die)
+        return writes
+
+    with patch.object(steps, "pending", interrupt):
         _ = family_move.move(family)
 
 
@@ -92,31 +102,71 @@ def faults(family: Family, proof: Proof) -> None:
     path = store.path(item.id)
     routes = list_records.folder(plan.keeper) / list_settings.ROUTES_FILE
     saved_plan = family_move.plan_path(family)
-    registered = next(row for row in plan.moved() if list_records.load(plan.keeper, row["item"]).question_registration)
-    link = update_registration.question_link(update_registration.read_question_record(Path(registered["path"])))
-
-    def change_history() -> None:
-        fields, body = store.read(item.id)
-        store.write(item.id, {**fields, "filed_exchanges": "[]"}, body)
+    steps = family_move.FAMILY_MOVES[family]
+    members = staff.snapshot()
+    for row in plan.moved():
+        current = list_records.load(plan.keeper, row["item"])
+        link = steps.inspect(plan, row, current, members).link
+        if isinstance(link, Path):
+            proof.timed("the check finds a missing question number link",
+                        lambda path=link: fails(family, "number link check", path, path.unlink))
+            break
+    else:
+        print(f"SKIP missing number link: no registered record in {family}")
 
     def change_destination() -> None:
-        wrong = cast(family_move.PlannedRecord, cast(object, {**moved, "item": "L1"}))
+        wrong = moved.copy()
+        wrong["item"] = "L2" if moved["item"] == "L1" else "L1"
         family_move.write_plan(replace(plan, records=(wrong, *(row for row in plan.records if row != moved))))
 
     for label, name, file, change in (
             ("a missing old file", "source count", source, source.unlink),
-            ("a changed old file", "source count", source, lambda: _append(source)),
+            ("a changed old file", "source count", source, lambda: steps.change_source(moved)),
             ("a missing item", "destination count", path, path.unlink),
-            ("a changed history", "history check", path, change_history),
-            ("a missing question number link", "number link check", link, link.unlink),
+            ("a changed history", "history check", path, lambda: steps.change_history(plan.keeper, item.id)),
             ("a wrong route setting", "route check", routes,
              lambda: list_settings.write_routes(routes.parent, {family: Route.SOURCE})),
             ("an old link to a wrong item", "route check", saved_plan, change_destination)):
         proof.timed(f"the check finds {label}", lambda n=name, f=file, c=change: fails(family, n, f, c))
 
 
-def _append(path: Path) -> None:
-    _ = path.write_bytes(path.read_bytes() + b"\n")
+def old_forms(proof: Proof) -> None:
+    """Use the old keys from the move. Stop both deliveries at the staff boundary."""
+    plan = family_move.read_plan(Family.QUESTIONS)
+    linked = plan.moved()[0]
+    stored = next(row for row in plan.records if row["item"] == family_move.STORED and not row["open"])
+    root = review_link.review_root()
+    status = change_page.DeliveryStatus(root)
+    cache = review_page.ReviewSnapshotCache(root, start_worker=False)
+    sent: list[staff.StaffId] = []
+
+    def accept(recipient: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryConfirmed:
+        assert sender and message and key
+        sent.append(recipient)
+        return change_page.DeliveryConfirmed()
+
+    def submit(row: family_move.PlannedRecord, request: str) -> str:
+        return moved_saves.save(cache, status, row["key"], request, "Answer", "Keep the wide layout.")
+
+    try:
+        with patch.object(change_page, "send_to_staff", new=accept):
+            url = submit(linked, "proof-linked")
+            item = list_records.load(plan.keeper, linked["item"])
+            owner = item.producer if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
+            notices = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)
+                       and entry.what.request == "proof-linked"]
+            proof.check("the old form saves on its item", len(notices) == 1 and notices[0].state == "sent"
+                        and "Keep the wide layout." in notices[0].words and sent == [owner]
+                        and page_frame.list_item_fragment(plan.keeper, item.number) in url, 0)
+            new_url = submit(stored, "proof-stored")
+            proof.check("a closed question without an item makes a New item",
+                        new_url != url and new_url.startswith(page_frame.STUDIO_PAGE_PATH + "#item=")
+                        and sent == [owner, plan.keeper], 0)
+            proof.check("a second send saves and sends nothing twice",
+                        submit(linked, "proof-linked") == url and submit(stored, "proof-stored") == new_url
+                        and list_records.load(plan.keeper, item.id) == item and sent == [owner, plan.keeper], 0)
+    finally:
+        cache.close()
 
 
 def main() -> int:
@@ -143,6 +193,8 @@ def main() -> int:
     proof.timed("release", lambda: list_stop.main(["release"]) == 0)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
+    if family is Family.QUESTIONS:
+        old_forms(proof)
     return 0 if proof.passed else 1
 
 

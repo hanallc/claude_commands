@@ -1,11 +1,17 @@
-"""Test the question plan and the history that the List keeps."""
+"""Test the move plan and the history that the List keeps."""
 from __future__ import annotations
 
 import os
 from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 
-from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, the_list, update_registration
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_stop import admission, list_stop
+from scripts.list_stop.proof import Proof
+from scripts.production import family_move, family_move_proof, list_exchange, list_records, list_settings
+from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
@@ -36,7 +42,7 @@ class FamilyMoveTests(ListPageFixture):
         family_move.write_plan(plan)
         pending = family_move.missing_words(family_move.read_plan(family))
         self.assertEqual(list(pending), [item.id])
-        the_list.save_moved_history(plan.keeper, item.id, pending[item.id])
+        pending[item.id].save()
         after = list_records.load(plan.keeper, item.id)
         exchange, = after.filed_exchanges
         self.assertEqual((exchange.source_key, exchange.question), (key, "Which layout?"))
@@ -59,3 +65,61 @@ class FamilyMoveTests(ListPageFixture):
             self.assertTrue(line.passed, line)
         stored.path.unlink()
         self.assertEqual([line.name for line in family_move.check(family) if not line.passed], ["source count"])
+
+    def test_shared_file_move_restores_then_keeps_both_rows_on_one_item(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
+        admission.prepare()
+        source = self.root / ".local/state/nightly-review/ledger.md"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        _ = source.write_text("- Alpha\n- Beta\n")
+        keys = (f"efficiency/{source}/0", f"efficiency/{source}/1")
+        item = self.add("Keep both notes")
+        before = the_list.link(MORTY.id, item.id, keys, source="nate")
+
+        def line(key: str, path: Path) -> str:
+            return path.read_text().splitlines()[int(key.rsplit("/", 1)[1])]
+
+        def read(context: family_move.MoveContext) -> tuple[str, ...]:
+            row = context.planned
+            return (line(row["key"], Path(row["path"])),)
+
+        def compare(context: family_move.MoveContext, notes: tuple[str, ...]) -> family_move.Comparison[tuple[str, ...]]:
+            if notes[0] in context.item.latest_status.splitlines():
+                return family_move.Comparison(family_move.HistoryComplete.MATCH)
+            return family_move.Comparison(notes)
+
+        def save(keeper: staff.StaffId, identity: str, notes: tuple[str, ...]) -> None:
+            _ = the_list.update(keeper, identity, {"latest_status": "\n".join(notes)}, source="nate")
+
+        def change_source(row: family_move.PlannedRecord) -> None:
+            old = line(row["key"], source)
+            _ = source.write_text(source.read_text().replace(old, "- Gamma"))
+
+        family = Family.EFFICIENCY
+        steps = family_move.FamilyMove(
+            records=lambda: ((key, source, False) for key in keys),
+            digest=lambda key, path: sha256(line(key, path).encode()).hexdigest(),
+            read=read, compare=compare, join=lambda first, second: first + second, save=save,
+            describe=lambda notes: f"{len(notes)} notes", change_source=change_source,
+            change_history=lambda keeper, identity: save(keeper, identity, ("Changed",)))
+        self.enterContext(patch.dict(family_move.FAMILY_MOVES, {family: steps}))
+        with patch.object(os, "kill", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            family_move_proof.die(family)
+        self.assertEqual(list_records.load(MORTY.id, item.id), before)
+        self.assertFalse(list_settings.is_moved(family))
+        self.assertTrue(family_move.move(family))
+        self.assertEqual(list_stop.main(["release"]), 0)
+        self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, "- Alpha\n- Beta")
+        proof = Proof()
+        family_move_proof.faults(family, proof)
+        self.assertTrue(proof.passed)
+        change_source(family_move.read_plan(family).records[1])
+        checks = {line.name: line for line in family_move.check(family)}
+        self.assertEqual(str(checks["number link check"]), "number link check: 0, expected 0: PASS")
+        for name in ("source count", "history check"):
+            self.assertEqual(checks[name].found, 1)
+            fault, = checks[name].faults
+            self.assertTrue(fault.startswith(keys[1]), fault)

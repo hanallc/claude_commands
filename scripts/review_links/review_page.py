@@ -37,6 +37,7 @@ from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
+from scripts.review_links.console_paths import console_place_url
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
@@ -2654,6 +2655,17 @@ def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 
+ACTION_LABELS = {'answer': 'Answer', 'validate': 'Ask showrunner to check',
+              'question': 'Ask question', 'feedback': 'Send feedback', 'read': 'Mark read',
+              'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
+
+
+def submitted_button(fields: dict[str, list[str]]) -> str:
+    """Use the action label for older forms that did not send the button text."""
+    action = fields["outcome"][0]
+    return fields.get("button", [""])[0] or ACTION_LABELS.get(action, action.capitalize())
+
+
 def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, revision: str, *,
          owner: str = '', validator: str = '', assignment: str = '',
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
@@ -2697,9 +2709,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                 + '<span role="status" data-send-status hidden></span></form>')
     closes: list[str] = []
     returns: list[str] = []
-    labels = {'answer': 'Answer', 'validate': 'Ask showrunner to check',
-              'question': 'Ask question', 'feedback': 'Send feedback', 'read': 'Mark read',
-              'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
+    labels = ACTION_LABELS.copy()
     acknowledge = (page_frame.send_button('Mark read', page_frame.SendWithoutName.SAVE_ONLY,
                                           'name="outcome" value="read"')
                    if linked is None and can_acknowledge_answer(item) else '')
@@ -3553,7 +3563,7 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
 def review_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {'row', 'token', 'outcome', 'feedback'}
-    optional = {'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
+    optional = {'button', 'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
                 'failure_attempt', 'feedback_retry', 'list_copy', 'list_item'}
     if (not required <= fields.keys() <= required | optional
             or any(len(values) != 1 for values in fields.values())):
@@ -4386,6 +4396,7 @@ let presentReviewSaveOutcome=()=>{};
 const blankReviewWords=/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 function reviewActionData(form,outcome,until,button){
  const data=new URLSearchParams(new FormData(form));data.set('outcome',outcome);
+ if(button) data.set('button',reviewActionLabel(button));
  if(outcome==='answer' && button?.hasAttribute('data-refusal-answer')){
   data.set('feedback',button.dataset.refusalAnswer);
  }else if(outcome==='answer' && blankReviewWords.test(data.get('feedback') ?? '')){
@@ -4649,6 +4660,18 @@ async function reviewFetch(url,options){
  void flushReviewSaveReports();
  return response;
 }
+function showMovedItem(result){
+ if(!result?.studio_url) return;
+ const address=new URL(result.studio_url,location.href);
+ const key=new URLSearchParams(address.hash.slice(1)).get('item');
+ const {host,toast,text}=createSendToast();
+ const link=host.createElement('a');
+ link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
+ link.textContent='List item '+key.split('/').pop().slice(1);
+ text.append(link);
+ toast.dataset.reportReceipt='';
+ fadeSendToast(toast,SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+}
 async function saveReviewAction(data,{
  form,hold,receiver,button,url=location.pathname,saveOnly=false,undoText,sending,confirmItemWords,confirmedSave,saved,failed,
  unconfirmed=failed,deliveryFailed=failed,refused,undone=failed,displayFailed,recover,finished
@@ -4714,6 +4737,7 @@ async function saveReviewAction(data,{
   confirmed=true;
   confirmItemWords?.();
   confirmedSave?.(result);
+  showMovedItem(result);
    if(retrying){
     if(draft) delete draft.feedbackRetry;
     form.querySelector('[data-review-feedback-retry]')?.remove();
@@ -4984,7 +5008,10 @@ function bindCard(row,zone,settings){
    receiver:sendActionReceiver(form,data,button),button,
    sending:hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
-   saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
+   saved:result=>{
+    if(result.studio_url && !frame){saved=true;hold.restore();return;}
+    finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
+   },
    failed:reason=>report('Not saved: '+reason),
    unconfirmed:report,
    deliveryFailed:report,

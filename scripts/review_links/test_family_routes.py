@@ -8,9 +8,11 @@ from typing import cast
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, list_records, list_settings, staff, update_registration
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import family_routes, page_frame, review_items, review_page, send_hold, studio_page
+from scripts.review_links import change_page, family_routes, page_frame, review_items, review_page, send_hold, studio_page
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, retained_body
 
 
@@ -61,16 +63,40 @@ class FamilyRouteTests(ReviewLinksServerFixture):
         list_settings.write_routes(folder, {Family.QUESTIONS: Route.MOVED})
         self.assertTrue(family_routes.is_moved(key))
 
-        with patch.object(self.server.review_cache, "save", side_effect=ValueError("The save started.")) as save:
-            for headers in ({}, {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: "a" * 24}):
-                with self.subTest(headers=headers):
-                    status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
-                    self.assertEqual(status, 410, body)
-                    self.assertEqual(cast(dict[str, str], json.loads(body))["studio_url"], snapshot.saved_item_url(key))
-            self.assertFalse(self.server.send_holds.has_hold("a" * 24))
+        with (patch.object(self.server.review_cache, "save", side_effect=ValueError("The save started.")) as save,
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            headers = {review_page.SAVE_ATTEMPT_HEADER: "b" * 32}
+            status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200, body)
+            reply = cast(dict[str, str], json.loads(body))
+            self.assertEqual(reply["studio_url"], snapshot.saved_item_url(key))
+            self.assertEqual(reply["outcome"], "saved")
+            self.assertEqual(self.post(review_page.PAGE_PATH, form, headers=headers), (status, body))
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+            held = "a" * 24
+            headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held,
+                       review_page.SAVE_ATTEMPT_HEADER: "c" * 32}
+            status, body = self.post(review_page.PAGE_PATH, form.replace("wide", "compact"),
+                                     origin=f"http://127.0.0.1:{self.port}", headers=headers)
+            self.assertEqual(status, 202, body)
+            self.assertTrue(self.server.send_holds.has_hold(held))
+            self.assertTrue(self.server.send_holds.send_now(held))
+            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{held}")
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["studio_url"], reply["studio_url"])
+            _ = self.post(review_page.PAGE_PATH, form, headers={send_hold.REPLAY_HEADER: "1",
+                                                               review_page.SAVE_ATTEMPT_HEADER: "b" * 32})
             save.assert_not_called()
-            _ = self.post(review_page.PAGE_PATH, form, headers={send_hold.REPLAY_HEADER: "1"})
-            save.assert_called_once()
+            self.assertEqual(sent.call_count, 2)
+            current = list_records.load(row.keeper, row.item.id)
+            for label in ("wide", "compact"):
+                words = f"Use the {label} layout."
+                notice, = [entry.what for entry in current.log if isinstance(entry.what, list_records.PageFeedback)
+                           and words in entry.what.words]
+                self.assertIn(review_page.card_url(key), notice.words)
+                self.assertIn("Answer", notice.words)
+                self.assertEqual(notice.state, "sent")
+                self.assertEqual(sum(words in call.args[2] for call in sent.call_args_list), 1)
 
     def test_an_old_question_file_is_closed_and_read_only_after_the_move(self) -> None:
         _, key, row = self.filed_studio_team_question()

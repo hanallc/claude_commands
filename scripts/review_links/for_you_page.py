@@ -672,6 +672,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
     const reply=await response.json().catch(()=>null);
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
+   if(closing) showMovedItem(await response.json());
    cleared.add(id);
    void refresh();
   }catch(error){
