@@ -4275,7 +4275,8 @@ def _note_line(note: Mapping[str, object]) -> str:
     value = style_reader.json_text
     match value(note["kind"]):
         case "rank_wait":
-            return f"waiting: {value(note['path'])} has open {value(note['higher_family'])} work"
+            family = " " + value(note["family"]) if "family" in note else ""
+            return f"waiting{family}: {value(note['path'])} has open {value(note['higher_family'])} work"
         case "unsynced_change":
             return (f"waiting for sync: {value(note['ticket'])}: {value(note['path'])} changed in "
                     + f"{value(note['commit'])[:7]}, not in the synced tip {value(note['synced_tip'])[:7]}")

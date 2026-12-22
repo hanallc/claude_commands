@@ -218,6 +218,9 @@ class OutcomeTests(unittest.TestCase):
 class NoteTests(unittest.TestCase):
     def test_notes_print_in_the_python_selection_form(self) -> None:
         note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        rank = {"kind": "rank_wait", "path": "a.rs", "higher_family": "types"}
+        self.assertEqual(note_line(rank), "waiting: a.rs has open types work")
+        self.assertEqual(note_line({**rank, "family": "values"}), "waiting values: a.rs has open types work")
         self.assertEqual(note_line({"kind": "assignment_wait", "ticket": "4", "reason": "overlap: a.rs held by ticket 3"}),
                          "waiting 4: overlap: a.rs held by ticket 3")
         self.assertEqual(note_line({"kind": "unsynced_change", "ticket": "4", "path": "a.rs", "commit": "1234567890",
