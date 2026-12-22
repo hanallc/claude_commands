@@ -5286,6 +5286,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         for attempt in ('terminate-reply', 'describe-reply', 'not-found'):
             with self.subTest(attempt=attempt):
                 instance = 'i-' + attempt
+                launched_at = int(self.now)
                 self.record_running_gate(attempt, 'm7a.8xlarge', region)
                 self.advance(10)
                 started_at = int(self.now)
@@ -5315,7 +5316,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertIsInstance(booking.state, ledger.GateTerminated)
                 expected_end = {'terminate-reply': recovered_at + 1, 'describe-reply': recovered_at + 5,
                                 'not-found': last_seen_at}[attempt]
-                self.assertEqual(run_cost.counted_gate_running_interval(booking), (started_at, expected_end))
+                self.assertEqual(booking.termination_observed_at, expected_end)
+                self.assertEqual(run_cost.counted_gate_running_interval(booking), (launched_at, expected_end))
 
     def test_restart_keeps_the_first_spot_stop_observation(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')

@@ -78,7 +78,36 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
         settings = aws_config.read_settings(self.settings)
         self.assertEqual(ledger.CostLedger(self.state).read_complete_day_amounts(settings, int(end.timestamp())), ())
 
-    def test_running_interval_uses_termination_observation_across_midnight(self) -> None:
+    def test_short_gate_counts_from_launch_to_stop_request(self) -> None:
+        gate = ledger.GateReservation('short', 0, 180, Decimal(1), Decimal(0),
+            ledger.GateTerminated(140, 'i-short'), running_started_at=35, termination_observed_at=150)
+        self.assertEqual(run_cost.counted_gate_running_interval(gate), (0, 140))
+
+    def test_archive_counts_launch_before_first_running_record_across_midnight(self) -> None:
+        split = int(self.midnight.timestamp())
+        book = ledger.CostLedger(self.state)
+        with book.transaction() as evidence:
+            evidence.gate_reservations = [
+                ledger.GateReservation('short', split - 20, split + 160, Decimal(1), Decimal(0),
+                    ledger.GateTerminated(split + 120, 'i-short'), instance_type=self.size, region=self.region,
+                    running_started_at=split + 15, termination_observed_at=split + 130),
+                ledger.GateReservation('recovered', split - 90, split + 180, Decimal(1), Decimal(0),
+                    ledger.GateTerminated(split + 60, 'i-recovered'), instance_type='c7a.4xlarge', region=self.region,
+                    running_started_at=split - 80, termination_observed_at=split - 10),
+            ]
+        book.record_inventory(ledger.ResourceInventory(split - 86400, (), 'fixture', builder_removed=True))
+        directory = self.root / 'compact'
+        book.stage_gate_start(directory, self.settings, split + 3600)
+        compact = ledger.CostLedger(directory)
+        for day, seconds, recovered in ((self.day, 20, 80), (self.midnight, 120, 0)):
+            with self.subTest(day=day):
+                hours = run_cost.box_hours(compact, day, day + timedelta(days=1), self.region, 'm7a.4xlarge')
+                expected = {(self.size, self.region, day.date().isoformat()): Decimal(seconds) / 3600}
+                if recovered:
+                    expected['c7a.4xlarge', self.region, day.date().isoformat()] = Decimal(recovered) / 3600
+                self.assertEqual(hours, expected)
+
+    def test_stop_request_before_midnight_excludes_later_termination_time(self) -> None:
         split = int(self.midnight.timestamp())
         book = ledger.CostLedger(self.state)
         with book.transaction() as evidence:
@@ -91,19 +120,20 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
             ]
         hours = run_cost.box_hours(book, self.day, self.midnight + timedelta(days=1), self.region, 'm7a.4xlarge')
         self.assertEqual(hours, {
-            (self.size, self.region, self.day.date().isoformat()): Decimal('0.25'),
-            (self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25'),
+            (self.size, self.region, self.day.date().isoformat()): Decimal(3540) / 3600,
         })
         book.record_inventory(ledger.ResourceInventory(split - 86400, (), 'fixture', builder_removed=True))
         directory = self.root / 'compact'
         book.stage_gate_start(directory, self.settings, split + 3600)
         compact = ledger.CostLedger(directory)
-        expected = {(self.size, self.region, self.midnight.date().isoformat()): Decimal('0.25')}
+        expected: dict[run_cost.DayKey, Decimal] = {}
         end = self.midnight + timedelta(days=1)
         self.assertEqual(run_cost.box_hours(compact, self.midnight, end, self.region, 'm7a.4xlarge'), expected)
-        # The report still supports a compact ledger created before the hours index.
+        # Older archives can still have the observation index.
         with closing(sqlite3.connect(directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
-            db.execute('DROP INDEX booking_box_hours_end').close()
+            db.execute("""CREATE INDEX booking_box_hours_end ON bookings
+                       (epoch, coalesce(json_extract(reservation, '$.termination_observed_at'), usage_end))
+                       WHERE outcome = 'terminated'""").close()
         self.assertEqual(run_cost.box_hours(compact, self.midnight, end, self.region, 'm7a.4xlarge'), expected)
 
     def test_first_hour_exemption_requires_an_aws_spot_stop(self) -> None:
@@ -123,7 +153,7 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
                     'gate', start - 60, end, Decimal(1), Decimal(0), ledger.GateTerminated(end, 'i-fixture'),
                     running_started_at=start).with_runtime_observation(
                         ledger.GateRuntimeObservation(end, 'terminated', reason))
-                self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end) if billable else None)
+                self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start - 60, end) if billable else None)
 
     def test_saved_spot_stop_without_an_interruption_time_uses_the_termination_time(self) -> None:
         start = int(self.day.timestamp())
@@ -153,7 +183,7 @@ class SettledSpotHoursTests(ledger_test_support.CostFixture):
 
         self.assertEqual(reservation.spot_interruption_observed_at, interrupted)
         self.assertEqual(reservation.termination_reason_code, 'Client.UserInitiatedShutdown')
-        self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start, end))
+        self.assertEqual(run_cost.counted_gate_running_interval(reservation), (start - 60, end))
 
 
 class GateRunPricingTests(ledger_test_support.CostFixture):
