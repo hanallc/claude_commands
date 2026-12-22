@@ -3277,13 +3277,20 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_blocked_merge(self) -> None:
         original = "fn label() {\n    map(|g| g + 1)\n}\n"
-        ledger, issue, _ = self.binding_ticket(original, ((2, "g", "checkout_info"),))
+        ledger, issue, base = self.binding_ticket(original, ((2, "g", "checkout_info"),))
+        types = self.rule("carry-types", "tier: C\nfamily: types\ninput_scope: file\n")
+        ledger.record(types, self.sources[0], base, self.blob(types), "clean", ticket="outside", worker="judge")
+        self.write(self.sources[0], original.replace("g", "checkout_info"))
+        renamed = self.commit("Rename the closure parameter")
         self.write(self.sources[0], original.replace("label()", "label(checkout_info: usize)"))
         checkpoint = self.commit("Add the conflicting parameter")
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            for commit, count in ((renamed, 1), (checkpoint, 0)):
+                carry = copy.binding_carry_forward(copy.ticket_get("1"), commit)
+                self.assertEqual(len(carry.verdicts), count)
             failures = copy.ticket_merge("1")
             assert isinstance(failures, tuple)
             self.assertEqual(len(failures), 1)

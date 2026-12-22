@@ -6960,7 +6960,7 @@ class Ledger:
         def attempt() -> TicketMergeResult:
             snapshot = target == "assigned" and self._ticket_snapshot_available()
             planning = target == "checkpointed" and self._ticket_snapshot_available()
-            revision = self.revision() if snapshot or planning else None
+            revision = self.revision() if snapshot or planning or (target == "merged" and self._ticket_writer is not None) else None
             ticket = self._ticket(id)
             predecessors.clear()
             if arrived(ticket):
@@ -7028,7 +7028,7 @@ class Ledger:
                 # A removal recorded since the read moves the boundary that decides which verdicts carry.
                 if (current != ticket or changed
                         or (building and self.filed_build_findings(id) != findings)
-                        or (building and self.binding_carry_forward(ticket, checkpoint) != carry)
+                        or (building and self._ticket_writer is None and self.binding_carry_forward(ticket, checkpoint) != carry)
                         or (isinstance(restamps, CheckpointRestamps)
                             and (self.latest_ticket_judgments(id) != restamps.latest
                                  or self._removals(restamps.latest) != restamps.removals))):
@@ -7125,7 +7125,11 @@ class Ledger:
                 return MergedWithPendingHolderRelease(tuple(not_built), holder_release_pending)
             return tuple(not_built)
 
-        result = retry_on_change(attempt)
+        if self._ticket_writer is not None and target in ("checkpointed", "merged") and not self._connection.in_transaction:
+            with _rule_request.session(_requirements(self._ticket_writer)):
+                result = retry_on_change(attempt)
+        else:
+            result = retry_on_change(attempt)
         if target == "dropped" and self._ticket_writer is not None:
             if _decision(self._ticket_writer, "pipeline-cleanup", id, required_state == "queued"):
                 self._drop_ticket_phases(self._ticket(id))
@@ -7142,7 +7146,7 @@ class Ledger:
             "id": ticket["id"], "checkpoint": ticket["checkpoint"], "revision": self.revision(),
             "recorded_at": _now(), "restamps": [asdict(row) for row in verdicts], "checks": results,
             "moves": [{"identity": item.finding.finding_id, "path": item.finding.path, "old_line": item.finding.line,
-                       "from_commit": self._coordinate_commit(item.finding), "line": item.line, "text": item.text}
+                       "from_commit": cast(FindingAnchor, self._finding_anchors[item.finding]).commit, "line": item.line, "text": item.text}
                       for item in carry.findings],
         })
         return failures
@@ -7460,8 +7464,48 @@ class Ledger:
             commit = _git(self.repo, "rev-parse", "--verify", f"{commit}^{{commit}}")
         _ = self._ticket_transition(id, "checkpointed", commit, reservation=reservation)
 
+    def _binding_carry(self, writer: style_reader.TicketWriter, ticket: TicketRecord, checkpoint: str) -> BindingCarryForward:
+        if not _decision(writer, "checkpoint", {"binding_start": [ticket["base"], ticket["finding_ids"]]}):
+            return BindingCarryForward()
+        inputs = [(item.path, item.kind, item.before, item.after, item.line, item.text)
+                  for item in self.named_held(ticket["finding_ids"])]
+        request = {"commit": checkpoint, "family": "types", "judgments": []}
+        selection = self._ticket_coverage(checkpoint={**request, "bindings": {"paths": {
+            "base": ticket["base"], "files": ticket["files"], "edits": inputs}}})
+        paths = cast(list[str], selection["paths"])
+        if not paths:
+            return BindingCarryForward()
+        groups = self._rust_binding_renames(ticket, paths, checkpoint)
+        edits: list[dict[str, object]] = []
+        for path in paths:
+            before, after = self._file_at(ticket["base"], path), self._file_at(checkpoint, path)
+            if not isinstance(before, bytes) or not isinstance(after, bytes):
+                continue
+            original, edited = before.decode(errors="replace"), after.decode(errors="replace")
+            pairs = groups[path]
+            alignment = binding_rename_check(path, original, edited, pairs)
+            edits.append({"path": path, "before": original, "after": edited, "lines": edited.splitlines(),
+                          "pairs": [(pair.line, pair.text, pair.old, pair.new) for pair in pairs],
+                          "explained": alignment.explained, "line_map": alignment.line_map})
+        judgments, sites = json_list(_decision(writer, "checkpoint", {"bindings": paths}))
+        policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        result = self._ticket_coverage(checkpoint={**request, "bindings": {"carry": {
+            "base": ticket["base"], "paths": edits, "policy": str(policy), "judgments": judgments, "findings": sites}}})
+        carried = cast(list[tuple[int, str, str]], result["carried"])
+        rows = cast(list[tuple[str, int, str, str]], result["moves"])
+        findings = self._requested_findings(tuple(row[0] for row in rows)) if rows else ()
+        moves: list[CarriedTypesFinding] = []
+        for finding, (_, line, value, commit) in zip(findings, rows, strict=True):
+            self._finding_anchors[finding] = FindingAnchor(commit, finding.path, finding.line)
+            moves.append(CarriedTypesFinding(finding, line, value))
+        return BindingCarryForward(tuple(CarriedVerdict(key, CellInputScope(scope), digest)
+                                         for key, scope, digest in carried), tuple(moves))
+
     def binding_carry_forward(self, ticket: TicketRecord, checkpoint: str) -> BindingCarryForward:
         """Carry types inputs only when the ticket's whole path change is a proven binding rename."""
+        if self._ticket_writer is not None:
+            with _rule_request.session(_requirements(self._ticket_writer)):
+                return self._binding_carry(self._ticket_writer, ticket, checkpoint)
         if not ticket["base"]:
             return BindingCarryForward()
         renames: dict[str, list[BindingRename]] = {}
@@ -7479,18 +7523,12 @@ class Ledger:
                            if isinstance(f.state, Unfiled | Filed) and base_rule(f.rule) in definitions)
         verdicts: list[CarriedVerdict] = []
         moves: list[CarriedTypesFinding] = []
-        by_path: dict[str, list[tuple[int, str, str, str, str, Verdict, str, str, str, str]]] = {}
-        if self._ticket_writer is not None:
-            selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
-            for selected_row in selected:
-                by_path.setdefault(selected_row[0], []).append(selected_row[1:])
-        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_snapshot_available() else None
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
             if path not in renames:
                 continue
-            pairs = groups[path] if groups is not None else self._binding_renames(ticket, path, checkpoint)
+            pairs = self._binding_renames(ticket, path, checkpoint)
             if not pairs:
                 continue
             key = (ticket["id"], path, checkpoint)
@@ -7504,10 +7542,7 @@ class Ledger:
             proof = self._binding_proofs[key]
             if not proof.explained or not any(isinstance(check, AppliedInCode) for check in proof.checks.values()):
                 continue
-            if self._ticket_writer is not None:
-                rows = by_path.get(path, [])
-            else:
-                rows = cast(list[tuple[int, str, str, str, str, Verdict, str, str, str, str]], self._connection.execute(
+            rows = cast(list[tuple[int, str, str, str, str, Verdict, str, str, str, str]], self._connection.execute(
                     'SELECT j.id,j.rule,j.rule_blob,j.input_fingerprint,j."commit",j.verdict,j.input_scope,j.declared_scope,j.read_files,j.ticket FROM active_judgments j WHERE j.path=? AND j.id=(SELECT newest.id FROM active_judgments newest '
                     + 'WHERE newest.rule=j.rule AND newest.path=j.path ORDER BY newest.recorded_at DESC,newest.id DESC LIMIT 1) '
                     + 'ORDER BY j.id',
