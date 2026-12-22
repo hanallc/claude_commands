@@ -25,7 +25,7 @@ import tomllib
 import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -3488,6 +3488,24 @@ def _requirements(writer: style_reader.TicketWriter) -> tuple[Path, dict[str, ob
                     "minimum": list(map(int, minimum.split("."))), "build": build}
 
 
+def _reader_start_failure(command: tuple[str, ...], error: OSError | style_reader.ReaderError) -> GitReadFailed:
+    return GitReadFailed(command, -1, str(error))
+
+
+@contextmanager
+def _ticket_session(writer: style_reader.TicketWriter) -> Generator[None]:
+    """Report a start failure separately from errors that the reader returns."""
+    command = ("cargo-style", "ticket-work")
+    with ExitStack() as stack:
+        try:
+            checked = _requirements(writer)
+            command = (str(checked[0]), "ticket-work")
+            _ = stack.enter_context(_rule_request.session(checked))
+        except (OSError, style_reader.ReaderError) as error:
+            raise _reader_start_failure(command, error) from error
+        yield
+
+
 def _decision(writer: style_reader.TicketWriter, action: str, *inputs: object) -> object:
     row = cast(tuple[str], writer.connection.execute(
         "SELECT style_ticket_write(?,?)", ("decide-" + action, json.dumps(inputs))).fetchone())
@@ -5269,16 +5287,23 @@ class Ledger:
             request: dict[str, object] = {"operation": operation, **inputs}
             if (operation in ("recheck_merged", "quiet_follow") or (operation == "rename_proofs" and "applied_only" in inputs)
                     or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
-                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
+                writer = self._ticket_writer
+                with _ticket_session(writer) if writer is not None and not _rule_request.in_setup() else nullcontext():
+                    reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
             else:
-                if self._ticket_writer is not None and operation in ("build_proof", "fold_members"):
-                    binary, requirements = _requirements(self._ticket_writer)
-                    request = {"operation": "checked_read", "requirements": requirements, "request": request}
-                else:
-                    binary = style_reader.reader_binary(use="ticket")
-                result = subprocess.run([binary, "ticket", action, "--repo", self.repo,
-                                         "--ledger", self.database], input=json.dumps(request),
-                                        text=True, capture_output=True, check=False)
+                command = ("cargo-style", "ticket", action)
+                try:
+                    if self._ticket_writer is not None and operation in ("build_proof", "fold_members"):
+                        binary, requirements = _requirements(self._ticket_writer)
+                        request = {"operation": "checked_read", "requirements": requirements, "request": request}
+                    else:
+                        binary = style_reader.reader_binary(use="ticket")
+                    command = (str(binary), "ticket", action)
+                    result = subprocess.run([*command, "--repo", self.repo,
+                                             "--ledger", self.database], input=json.dumps(request),
+                                            text=True, capture_output=True, check=False)
+                except (OSError, style_reader.ReaderError) as error:
+                    raise _reader_start_failure(command, error) from error
                 if result.returncode:
                     # Remove this check when the minimum reader version supports checked reads.
                     if "checked_read" in result.stderr:
@@ -5390,7 +5415,7 @@ class Ledger:
 
         def attempt() -> tuple[YieldedFinding, ...]:
             if self._ticket_writer is not None:
-                with _rule_request.session(_requirements(self._ticket_writer)):
+                with _ticket_session(self._ticket_writer):
                     plan = self._path_read(yield_findings={"ledger": str(self.database), "id": id, "named": identities})
                     if plan["status"] == "matching":
                         return ()
@@ -6226,7 +6251,7 @@ class Ledger:
                     raise GitReadFailed(command, result.returncode, result.stderr.strip())
                 return cast(object, json.loads(result.stdout))
         except (OSError, style_reader.ReaderError) as error:
-            raise GitReadFailed(command, -1, str(error)) from error
+            raise _reader_start_failure(command, error) from error
         if "refusal" in reply:
             raise GitReadFailed(command, 2, text(reply["refusal"]))
         return reply["result"]
@@ -6396,9 +6421,11 @@ class Ledger:
     def _path_read(self, **selection: object) -> dict[str, object]:
         try:
             if self._ticket_writer is not None and not _rule_request.in_setup():
-                with _rule_request.session(_requirements(self._ticket_writer)):
+                with _ticket_session(self._ticket_writer):
                     return _rule_request.read("ticket_paths", repo=str(self.repo), selection=selection)
             return _rule_request.read("ticket_paths", repo=str(self.repo), selection=selection)
+        except GitReadFailed:
+            raise
         except (OSError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
 
@@ -7148,7 +7175,7 @@ class Ledger:
             return tuple(not_built)
 
         if self._ticket_writer is not None and target in ("checkpointed", "merged") and not self._connection.in_transaction:
-            with _rule_request.session(_requirements(self._ticket_writer)):
+            with _ticket_session(self._ticket_writer):
                 result = retry_on_change(attempt)
         else:
             result = retry_on_change(attempt)
