@@ -427,6 +427,10 @@ class BuildCopiesTests(unittest.TestCase):
                 self.assertEqual(str(path) in entries, replaced)
                 for entry in (build_folders.lease_path(path), path.with_suffix(".lock")):
                     self.assertEqual(os.path.lexists(entry), replaced, entry)
+                if replaced:
+                    _ = build_copies.remove_numbered_copy(path)
+                    self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
+                    self.assertFalse(os.path.lexists(build_folders.lease_path(path)))
 
     def test_remove_numbered_copy_leaves_unrelated_git_registration(self) -> None:
         with self.take_queue_copy() as copy:
