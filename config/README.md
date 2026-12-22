@@ -462,7 +462,7 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | --- | --- |
 | `holds_file` | File that records scratch holds. |
 | `default_life_seconds` | Lifetime of a scratch folder without an explicit task. |
-| `repo_depth` | Maximum folder depth for the repository scan. |
+| `repo_depth` | Limits `repos()` scans, including searches for Cargo output and recovery state. Removal checks read every folder level. |
 | `suffix_length` | Number of random characters in a scratch folder name. |
 | `repo_skip` | Folder names excluded from repository scans and folder audit scans. |
 | `record_lock_attempts` | Maximum attempts to lock a changing copy folder. |
