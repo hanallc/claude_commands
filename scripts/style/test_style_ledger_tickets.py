@@ -4217,7 +4217,10 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 self.assertIn(missing, error.command)
                 self.assertTrue(error.stderr)
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise)
+        # Git includes both dates in the temporary commit ID that appears in the error.
+        stamp = "2026-01-01T00:00:00+00:00"
+        with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp):
+            self.compare_ticket_writers(seed, ("tip-done",), exercise)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
