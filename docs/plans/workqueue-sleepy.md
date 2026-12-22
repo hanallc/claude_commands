@@ -157,6 +157,7 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
    - `WorkAction`: `NOTHING`, `CONTINUE`, `TAKE`, `TAKE_STYLE_TICKETS`, `TAKE_DESIGN`, `CONTINUE_DESIGN`.
    - Give the whole List in `items`, because the count of a Plan needs its member items. `order` is the queue order of the owner.
    - The function is pure. It reads no file and no clock, and it sets no mark.
+   - Step 23B of sneezy gives `owner_work.read(owner)` and `owner_work.take(…)` in `scripts/production/owner_work.py` (workqueue, 2026-12-22). Use them, not `the_list.work_read`. `the_list.py queue --owner` stays the one read command.
 2. At a start, a resume and a compaction, the session text of a moved owner shows its work read. Rows and actions are those of the work read tables of plan version 7, section 2.
 3. A role reads the List again when it gets the "ready" message or the "given to you" message.
 4. The unit director takes its item with the take of step 23. The start sets Working and its first step. The review pass sets Reviewing, the test gate sets Testing, the checkpoint sets Merging, and the live proof sets Proving. Each tool calls `the_list.record_step` of step 21B with one event id and one start time, also for a retry. No agent types a step.
@@ -192,42 +193,30 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 
 ### Phase 6 — Found work is a question (step 26B)  · status: done
 
-**Depends on:** Phase 4. Outside this plan: step 19 on main.
+#### As-built
 
-#### Work Order
+A moved owner asks nate about found work with `the_list.py found-work`. An owner that did not move keeps its "-next" file and its add-on list.
 
-**Goal:** the director of a moved owner asks found work as a question on its item, and writes no "-next" file and no add-on list. The Blocked rule of a wait is in one function.
-
-**Spec:**
-1. Use the `the_list.py found-work` command of step 19. Read its arguments on main. Do not add a second command.
-2. Add the "Found work" section that Phase 4 left out, with the arguments of the command on main.
-3. The director continues its work after the question. It makes no item and adds no result before the answer.
-4. A proposal to remove planned work is a usual question on the item of its target. Only the owner or the producer can ask there. For another item, the director asks on its own item and names the target.
-5. The work source of the owner decides, not the format of the document. An owner with a map file writes neither old source, also when its document is still a phased plan. An owner with no map file keeps its "-next" file and its add-on list until its move.
-6. An answer of a showrunner to an old add-on can arrive after the move. The director finds the entry in the mapping of the move. Record the answer in the mapping file, with the question ID when the entry has a question. Record it also in the log of the item, when the director owns that item and it is not Delivered or Closed. The answer of nate decides the question. A late answer makes no item and starts no work.
-7. The full rule is in one place, the section "Found work" of `docs/direct_plan_format.md`. Each other document names the condition and points to that section. The director finds its work source with `plan_tool.py format`: `sequenced` means that the owner moved. No command records the answer of a showrunner on a question. `the_list.py update --latest-status` writes the log entry of item 6.
-8. The rule "words for work with no item set the Blocked mark and go into the next step" is in `wait_after` of `the_list.py` and in `_make_item` of `unit_queue_list.py`. Put it in one function of `the_list.py` that both call. Keep the present result. The answer of nate to picture 58b70436ccc2 then changes one function.
-9. In the new model, `the_list.add` of a Task with `state` Queued and no open dependency starts the Task, because `_task_start` drops the requested state. Keep an explicit Queued. An add to a unit queue always gives a Queued item at the end of the queue (workqueue, 2026-12-22). The owner takes it in queue order, and nothing starts it by itself. A Task with an After link still starts at once when its item is done. A Task made outside a unit queue keeps its three starts.
-10. Work that is Delivered or Closed holds nothing: a wait on it gives no After link and no words. Without this, a later write on the done item starts a queued Task out of its turn.
-11. A queue entry is work of its owner, and only nate can request a Proposal. An entry whose title gives the type Proposal gets the type Enhancement. Without this, the new model refuses the item and its pending row stops each later queue command.
+- The section "Found work" of `docs/direct_plan_format.md` has the full rule: the question, the four answers, the removal question and the late showrunner answer. Each other document names the condition and points to it. `plan_tool.py format` gives the condition: `sequenced` means that the owner moved, also when its plan has phases.
+- The director continues its work after the question. It makes no item and adds no result before the answer. The same `--request` gives the same question.
+- Only the owner or the producer can ask on an item. For another item, the director asks on its own item and names the target.
+- A late showrunner answer goes into the mapping file, and into the log of the item when the director owns it and it is open. It makes no item and starts no work.
+- `the_list.wait_for_words` holds the rule "words for work with no item go into the next step and set the Blocked mark". `wait_after` and `ListQueue._make_item` call it.
+- An add to a unit queue always gives a Queued item at the end of the queue (`add(…, from_unit_queue=True)`). The owner takes a Task in queue order. A Task with an open After link starts at once when its item is done. A Task made outside a unit queue keeps its three starts.
+- `ListQueue.after_work` leaves out Delivered and Closed items. If all the items are done, the entry gets no link, no mark and no words.
+- A queue entry with a Proposal title gets the type Enhancement, because only nate can request a Proposal.
 
 **Files:**
 - `docs/direct_plan_format.md` — the section "Found work"
-- `docs/direct/compose_work_order.md`, `docs/direct/run_phase_review.md` — found work of a moved owner
-- `commands/unit/add_ons.md`, `commands/unit/direct.md`, `commands/plan/phase_review.md`, `docs/direct/authorization.md`, `docs/production_format.md` — the same
-- `scripts/production/the_list.py`, `scripts/production/unit_queue_list.py` — the Blocked rule, and the Queued Task
+- `docs/direct/compose_work_order.md`, `docs/direct/run_phase_review.md`, `docs/direct/authorization.md`, `docs/production_format.md` — the condition
+- `commands/unit/add_ons.md`, `commands/unit/direct.md`, `commands/plan/phase_review.md` — the condition
+- `scripts/production/the_list.py`, `scripts/production/unit_queue_list.py` — the wait and the queue entry
 - `scripts/production/test_the_list.py`, `scripts/production/test_unit_queue_list.py`, `scripts/production/test_list_workflows.py` — their tests
-- `docs/as-built/the-list.md` — the Queued Task
+- `docs/as-built/the-list.md` — the queue entry and the Task
 
-**Workers:** 2 writers — one rule in six documents, and one small change of the List.
-- `impl` — the six documents under `docs/direct*` and `commands/`
-- `impl2` — the five Python files and `docs/as-built/the-list.md`
+**Binds later work:** Phase 11 removes the "before the move" text from the eight documents. The answer of nate to picture 58b70436ccc2 changes only `wait_for_words`.
 
-**State:** none
-
-**Constraints from prior phases:** Phase 4 gives the section "Sequenced plan". A new sequenced plan starts only after the owner move, but an existing phased plan keeps its format after the move.
-
-**Acceptance gate:** the affected gate of the Delegation Context passes. On a sealed copy, the scripted role asks one found-work question, runs the same command again, and the item has one question and keeps its state. A moved owner with a phased plan writes no "-next" file and no add-on list. An owner that did not move writes them as before. A late answer makes no item and starts no work. With the new model, a queue entry with a Task title stays Queued and has its place.
+**Gotchas:** A satisfied After link on a queued Task starts the Task at the next write of the done item. The end of a linked item clears a Blocked mark that words set. A repeat of the same words does not set the mark again.
 
 ### Phase 7 — The showrunner follows the queue order (step 26B)  · status: todo
 
@@ -242,7 +231,7 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 2. The showrunner runs independent ready items in parallel.
 3. The showrunner adds no found work by itself. It asks the found-work question.
 4. An owner that did not move keeps the present rule until Phase 11.
-5. The "Designs and add-ons" rule of `produce.md` lets the showrunner settle an add-on. For a moved owner this stops: nate answers the found-work question. A late answer to an old add-on goes to the director, who records it by item 6 of Phase 6.
+5. The "Designs and add-ons" rule of `produce.md` lets the showrunner settle an add-on. For a moved owner this stops: nate answers the found-work question. A late answer to an old add-on goes to the director, who records it by the section "Found work" of `docs/direct_plan_format.md`.
 
 **Files:**
 - `commands/showrunner/produce.md` — the order of the work
