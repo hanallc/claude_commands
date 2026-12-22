@@ -898,7 +898,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver():
+        if not content.can_deliver() or (content.action == "follower-start" and content.state == "sent"):
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -2386,7 +2386,8 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
+    elif (isinstance(content, list_records.PageFeedback) and content.can_deliver()
+          and not (content.action == "follower-start" and content.state == "sent")):
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words

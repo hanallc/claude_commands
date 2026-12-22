@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 from collections.abc import Callable, Collection, Mapping, Sequence
 from types import MappingProxyType
-from typing import Literal, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast
 from enum import Enum
 
 from scripts.production import census, live_units
@@ -51,10 +51,15 @@ from scripts.direct import plan_history, recorder_state
 
 from scripts.production import checkpoint_store, display_cells, land_queue, land_runs, stranded_checkpoints
 from scripts.production.stall_watch_config import stall_watch_state_dir
-from scripts.production import unit_queue, waits_on
+from scripts.production import unit_queue, unit_queue_map, waits_on
+
 from scripts.lib import unit_runs
 from scripts.whoami import quota_state
 from scripts.worktree.worktree_records import resolve_saved_path
+
+
+if TYPE_CHECKING:
+    from scripts.production.work_read import WorkRow
 
 
 def single_spaced(text: str) -> str:
@@ -847,8 +852,44 @@ class UnreadableWorkQueue(NamedTuple):
     """The unit's work queue could not be read."""
 
 
-def read_work_queue(staff_id: staff.StaffId) -> UnitWorkQueue | UnreadableWorkQueue:
-    """Read the unit's work queue and report a read failure."""
+class UnitListWork(NamedTuple):
+    rows: tuple[WorkRow, ...]
+    open_items: frozenset[str] = frozenset()
+
+
+type UnitWork = UnitWorkQueue | UnitListWork | UnreadableWorkQueue
+
+
+def _list_queues(owners: set[staff.StaffId]) -> dict[staff.StaffId, UnitWork]:
+    if not owners:
+        return {}
+    try:
+        from scripts.production import owner_work
+        queues: dict[staff.StaffId, UnitWork] = {}
+        for owner, rows in owner_work.read_many(owners).items():
+            if isinstance(rows, owner_work.UnreadableOrder):
+                print(f"unit_phases: {owner}: {single_spaced(str(rows.error))}", file=sys.stderr)
+                queues[owner] = UnreadableWorkQueue()
+            else:
+                queues[owner] = UnitListWork(rows)
+        return queues
+    except Exception as error:
+        print(f"unit_phases: List work: {error}", file=sys.stderr)
+        return {owner: UnreadableWorkQueue() for owner in owners}
+
+
+class QueueRead(Enum):
+    SINGLE_UNIT = "single unit"
+
+
+def read_work_queue(staff_id: staff.StaffId, *,
+                    list_queues: Mapping[staff.StaffId, UnitWork] | QueueRead = QueueRead.SINGLE_UNIT) -> UnitWork:
+    """Use the table's List rows when the caller supplies them."""
+    if isinstance(list_queues, QueueRead):
+        if unit_queue_map.moved(staff_id):
+            return _list_queues({staff_id})[staff_id]
+    elif staff_id in list_queues:
+        return list_queues[staff_id]
     try:
         return UnitWorkQueue(tuple(unit_queue.read_items(staff_id)))
     except (OSError, ValueError) as error:
@@ -1016,6 +1057,7 @@ class NextWork(NamedTuple):
     wait_targets: frozenset[str]
     later: tuple[WorkItem, ...] = ()
     plan_complete: bool = False
+    from_list: bool = False
 
 
 class UnitBoardState(NamedTuple):
@@ -1266,12 +1308,48 @@ def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *
     return tuple(tasks)
 
 
-def next_work(queue: UnitWorkQueue | UnreadableWorkQueue, record: object, *, open_ids: tuple[str, ...],
+def _list_next(queue: UnitListWork, unit_waits: Sequence[phase_waits.UnitWait],
+               now: float, zone: ZoneInfo) -> NextWork:
+    from scripts.production import owner_work
+    from scripts.production.list_records import ItemState
+    from scripts.production.work_read import WorkAction, WorkCase
+
+    waits = {wait.target: wait for wait in unit_waits}
+    targets: set[str] = set()
+    items: list[WorkItem] = []
+    first: ReadyNext | BlockedNext | NoNextWork = NoNextWork()
+    for row in queue.rows:
+        target = str(row.item.number)
+        design = row.action in (WorkAction.TAKE_DESIGN, WorkAction.CONTINUE_DESIGN)
+        if row.item.id in queue.open_items or (row.state not in (ItemState.WORKING, ItemState.QUEUED) and not design):
+            continue
+        work = f"{row.item.id} {row.item.title}"
+        state = "Ready" if row.case is WorkCase.READY else owner_work.reason_text(row)
+        if not state:
+            state = owner_work.action_text(row).replace("-", " ").capitalize() if design else row.state.value
+        if target in waits:
+            wait = waits[target]
+            targets.add(target)
+            state = unit_wait_state(wait, now=now, zone=zone)
+            if isinstance(first, NoNextWork):
+                first = BlockedNext(unit_wait_reason(wait, target), wait)
+        elif row.action is not WorkAction.NOTHING:
+            if not isinstance(first, ReadyNext):
+                first = ReadyNext(work)
+        elif isinstance(first, NoNextWork):
+            first = BlockedNext(state)
+        items.append(WorkItem(work, state))
+    return NextWork(tuple(items), NoPlanNext(), "Nothing queued", first, frozenset(targets), from_list=True)
+
+
+def next_work(queue: UnitWork, record: object, *, open_ids: tuple[str, ...],
               read_plan: Callable[[Path], list[plan_history.PlanPhase]],
               wait_state: Callable[[str], DependencyState], dependency_land: Callable[[str], land_queue.LandView],
               now: float, zone: ZoneInfo, unit_waits: Sequence[phase_waits.UnitWait] = (), unit: str = "",
               events: Sequence[dict[str, object]] = (), facts: UnitTaskFacts) -> NextWork:
     """Name every pending task from the cached plan, run, and queue."""
+    if isinstance(queue, UnitListWork):
+        return _list_next(queue, unit_waits, now, zone)
     fields = record_fields(record)
     rows = facts.plan_rows
     phase_ids = tuple(dict.fromkeys((*open_ids, *(row.get("phase", "") for row in rows))))
@@ -1416,7 +1494,7 @@ def unit_block(state: UnitBoardState, *, columns: int | None) -> str:
         current.append(pending.pop(0))
     if state.nothing_to_do:
         text = "The plan is complete and the queue is empty" if next_item.plan_complete else "No plan or queued work"
-        current = [WorkItem("Nothing to do", text)]
+        current = [WorkItem("Nothing to do", next_item.empty if next_item.from_list else text)]
     if not current and not state.workers_unavailable:
         current.append(WorkItem("Not recorded", "Director shell work cannot be verified"
                                 if state.director_work_unknown else state.fallback))
@@ -1510,7 +1588,9 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     run_histories: dict[Path, plan_history.CompleteRunHistory | plan_history.IncompleteRunHistory] = {}
     plans: dict[Path, list[plan_history.PlanPhase]] = {}
     plan_failures: dict[Path, OSError | UnicodeError] = {}
-    queues: dict[staff.StaffId, UnitWorkQueue | UnreadableWorkQueue] = {}
+    moved = {unit.member.id for unit in units if isinstance(unit.member, staff.StaffRow)
+             and unit_queue_map.moved(unit.member.id)}
+    list_queues = _list_queues(moved)
     wait_states: dict[tuple[Path | CheckpointRepositoryUnavailable, str], tuple[DependencyState, land_queue.LandView]] = {}
     dependency_members = {row.name: row for row in staff.active(snapshot, "unit")}
     unit_repositories: dict[staff.StaffId, Path | CheckpointRepositoryUnavailable] = {}
@@ -1543,11 +1623,6 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                 plans[path] = []
                 plan_failures[path] = error
         return plans[path]
-
-    def read_queue(identity: staff.StaffId) -> UnitWorkQueue | UnreadableWorkQueue:
-        if identity not in queues:
-            queues[identity] = read_work_queue(identity)
-        return queues[identity]
 
     def member_repository(member: staff.StaffRow) -> Path | CheckpointRepositoryUnavailable:
         if member.id not in unit_repositories:
@@ -1672,11 +1747,13 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         run_events: list[dict[str, object]] = []
         active_run = False
         phases: tuple[phase_table.OpenPhase, ...] = ()
-        queue: UnitWorkQueue | UnreadableWorkQueue = UnreadableWorkQueue()
+        queue: UnitWork = UnreadableWorkQueue()
         workers: tuple[census.CensusWorker, ...] = ()
         hold = ""
         if isinstance(member, staff.StaffRow):
-            queue = read_queue(member.id)
+            queue = read_work_queue(member.id, list_queues=list_queues)
+            if member.id in moved:
+                record = progress_record = BoardPlanRecord()
             hold = hold_text(member, now=now, zone=zone)
             run = newest.get(member.id)
             if run is not None:
@@ -1694,7 +1771,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                         unavailable.append(f"run phases for {unit.unit}")
                         session_staff.report_anomaly(str(error))
                 planless = not plan_phase_rows(record_fields(record))
-                if planless:
+                if planless and member.id not in moved:
                     open_ids = {value for phase in open_phases if isinstance(value := phase.get("id"), str)}
                     record = fallback_plan(member, run, open_ids, record, read_plan=read_plan)
                 plan_path = record_fields(record).get("plan", "")
@@ -1706,6 +1783,9 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                     else:
                         record = {**record_fields(record), "unavailable": str(error)}
                 if open_phases:
+                    if isinstance(queue, UnitListWork):
+                        queue = UnitListWork(queue.rows, frozenset(
+                            item for phase in open_phases if isinstance(item := phase.get("item"), str)))
                     plan_path = record_fields(record).get("plan", "")
                     built = phase_table.build_run(
                         Path(plan_path), run_events, open_instance_ids=recorder_state.open_instance_ids(open_phases),
@@ -1759,8 +1839,9 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
                            repository_available=repository_available, destination_lands=destination_lands,
                            checkpoint_merged=lambda phase, commit: checkpoint_merged(unit.unit, phase, commit, source),
                            stored=stored_checkpoints.get(member.id, ()) if isinstance(member, staff.StaffRow) else ())
-        open_ids = tuple(dict.fromkeys([*(phase.phase for phase in phases),
-                                       *(attempt.phase for attempt in facts.attempts)]))
+        open_ids = tuple(phase.phase for phase in phases)
+        if not isinstance(queue, UnitListWork):
+            open_ids = tuple(dict.fromkeys((*open_ids, *(attempt.phase for attempt in facts.attempts))))
         next_item = next_work(queue, record, open_ids=open_ids, read_plan=read_plan,
                               wait_state=lambda after: dependency(after, source)[0],
                               dependency_land=lambda after: dependency(after, source)[1], now=now, zone=zone,
@@ -1813,6 +1894,8 @@ def production_records(doc: Path) -> dict[str, object]:
     records: dict[str, object] = {}
     plans: dict[Path, phase_table.PhaseRecord | dict[str, object]] = {}
     for member in unit_lookup.doc_units(doc, snapshot):
+        if unit_queue_map.moved(member.id):
+            continue
         try:
             tree = resolver.unit_worktree(member)
             config = resolver.unit_config(member)

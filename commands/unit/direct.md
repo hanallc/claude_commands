@@ -24,10 +24,15 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `verbose`: brief and gate each phase; bounded `auto` controls temporarily remove
   the per-phase stops without removing the briefings.
 - Free text amends or narrows the selected work.
-- In a sequenced plan, each phase represents one List item. Use the item number as the phase ID.
+- A plan with `### Item` headings is sequenced. Each phase represents one List item. Use the item number as the phase ID.
   The List holds its state and selects the next item. See “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
 - `single` and `verbose` are mutually exclusive.
 
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format` to identify the owner's work source.
+If it prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip every instruction to use `NEXT_ITEMS_PATH` or `NEXT_ITEMS_PENDING`, including handoffs and commits.
+Apply the same rule to late showrunner answers.
 
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
@@ -223,10 +228,10 @@ Apply it throughout the run when your staff row has a parent showrunner. It chan
 - it runs independent phases in parallel, mapped at plan start and at each
   <PhaseEnd/> (item 3);
 - it adds a landing rule to the repair rounds in <FixDispatch/>;
-- it sends design choices, Pending decisions about how something is built and
-  add-ons to the showrunner, whose answer settles them (item 2). Only an
-  action that cannot be undone, or a choice only the user knows the answer
-  to, still reaches the user.
+- it sends design choices and Pending decisions about implementation to the showrunner (item 2).
+  Before the move, the showrunner also decides add-ons.
+  After the move, use “Found work” for add-ons.
+  Other questions reach the user only for irreversible actions or choices only the user can make.
 </ProductionUnit>
 
 <TurnEndGate>
@@ -719,14 +724,14 @@ In loop and verbose, apply it at <PhaseEnd/>'s point. In `single`, use
 <ConsiderNextItems>
 Read `~/.claude/commands/unit/add_ons.md` in full and apply it at
 <PhaseEnd/>'s point in loop or verbose; in `single`, use <ExecutionSteps/>
-step 9. Phased plans only; the unit director performs the assessment and never
-launches another agent for it. It writes `apply`
-corrections, accumulates every add-on in `${NEXT_ITEMS_PENDING}`, and asks
-nothing. Never work from memory of an earlier read — `Class` obedience and the
-single-line reporting rule are what drift.
+step 9. The unit director performs the assessment without another agent.
+- After the move, ask about each candidate under “Found work” for either plan format.
+- Before the move, assess phased plans only. Write `apply` corrections and collect each add-on in `${NEXT_ITEMS_PENDING}`.
+  Ask nothing during this assessment. Follow the `Class` and single-line reporting rules on each read.
 </ConsiderNextItems>
 
 <ReviewPendingAddOns>
+Skip this step after the owner moves.
 Defined in `~/.claude/commands/unit/add_ons.md`; read it in full before
 each run. It walks accumulated add-ons through `/adhoc_review` with
 `current / next / drop`, only at an interactive point and only when
@@ -822,9 +827,45 @@ answer from the completed report and preserve the gate.
 </VerbosePostPhaseGate>
 
 <NextPhase>
-At <PhaseEnd/>'s next boundary, choose the next phase or close the plan.
-If no todo phase remains, run <FinalGate/>, <RunAsBuilt/>, the final <PeriodicCI/>
-point and <CICleanup/>, then <RunSummary/>.
+Use the headings of the current plan to select its steps.
+`plan_tool.py format` identifies the owner's work source only.
+
+A plan with `### Phase` headings keeps all phased plan steps, even if the owner moves to the List.
+At the next <PhaseEnd/> boundary, choose the next todo phase.
+When no todo phase remains, complete the plan in this order.
+
+1. Run <FinalGate/>.
+2. Run <RunAsBuilt/>.
+3. Run the final <PeriodicCI/> point.
+4. Run <CICleanup/>.
+5. Run <RunSummary/>.
+
+After the summary, a moved owner uses steps 1 to 4 below.
+A plan with `### Item` headings is sequenced. Its end does not trigger <FinalGate/> or end the run.
+For a sequenced plan or a moved owner without a current plan, use these steps.
+The session start shows the queue rows. Never start work from a saved copy.
+
+1. Read `the_list.py queue --owner <staff id>` before each start.
+   Read it again after any of these messages.
+   - “Item <n> can start: <title>”
+   - “Start L<n>: <title>”
+   - “You are the producer of item <n>: <title>”
+   - “New Task List item <n>. You are the assignee.”
+2. Continue the first row with `continue` that has work for you.
+   Skip rows with the step `merging` or `proving`.
+3. Otherwise, run `the_list.py take L<n>` for the first row with `take`.
+   Start the item only if the command prints `L<n> Working`.
+   After `not taken`, read the queue again.
+   If the same row still shows `take`, report the row and the printed text to the showrunner.
+   Do not repeat that take. For a different result, use the new rows from step 2.
+   If no row offers `take`, use the first design action.
+   - For `take-design`, run `the_list.py design-take --id L<n> --run <design run>`.
+   - For `continue-design`, continue the design of that item.
+4. If no row has an action for you, report that no work is ready.
+   End the turn with a wait per <WaitRecord/>.
+
+The tools record Writing, Reviewing, Testing, Merging and Proving. Never type a step.
+See “Unit work queue” in `docs/as-built/showrunner-automation.md`.
 
 For `next N`, decrement after completion and clear at zero. For `through X`,
 clear after X. In verbose mode outside an active window, use <PhaseEnd/>'s
