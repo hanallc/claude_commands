@@ -4,10 +4,10 @@ description: Check a hand command with a model, then run it through the queue.
 
 Use this command for a long build or test command that you run by hand, and for a trial of a new feature. Do not start such a command directly.
 
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why '<why>' [--repo <checkout>] -- <command...>`.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why '<why>' [--repo <checkout>] [--one-machine '<reason>'] -- <command...>`.
 
 - `--why` is required. It goes into the record.
-- No word names a machine. The run can go to `natedev`, `mac` or `mac-linux` (the Mac Linux guest). The queue picks the machine. A unit that needs one machine asks its producer, and the producer runs `allow-machine`.
+- No word names a machine. The run can go to `natedev`, `mac` or `mac-linux` (the Mac Linux guest). The queue picks the machine. A command that needs one machine starts with `--one-machine '<reason>'`. The run waits until the producer of the unit answers.
 - `--repo` is the checkout that runs the command. It must be the top folder of a git work tree. The default is the current folder.
 
 The command does four steps:

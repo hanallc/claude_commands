@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stderr
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import gzip
 import hashlib
@@ -351,6 +351,26 @@ class HandMadeTests(AttemptCase):
         row = self.assert_no_run(status, "the check said no")
         self.assertIn("check no: The script removes a folder", errors)
         self.assertEqual((row["verdict"], row["reason"]), ("no", NO["reason"]))
+
+    def test_the_attempt_asks_for_one_machine_after_the_check_and_a_refusal_ends_it(self) -> None:
+        # List 2602: the producer answers before the run takes its place in the line.
+        asked: list[tuple[str, str]] = []
+        answers: list[admission_client.OneMachine | admission_client.NoMachineAllowed] = [
+            admission_client.OneMachine("natedev", "bob", "the reason"), admission_client.NoMachineAllowed("bob refused", 2)]
+
+        def ask(words: str, command: str) -> admission_client.OneMachine | admission_client.NoMachineAllowed:
+            self.assertEqual(len(self.calls), len(asked) + 1, "the model check comes first")
+            asked.append((words, command))
+            return answers.pop(0)
+
+        request = hand_made.Request("trial", ("natedev",), self.repo, (sys.executable, "check.py"), one_machine="the reason")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(hand_made.attempt(request, replace(self.services(), ask=ask)), 0)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertNotEqual(hand_made.attempt(request, replace(self.services(), ask=ask)), 0)
+        self.assertIn("bob refused", errors.getvalue())
+        self.assertEqual(asked, [("the reason", f"hand_made.py -- {sys.executable} check.py")] * 2)
 
     def test_each_check_without_an_answer_is_a_refusal_with_no_run(self) -> None:
         def timeout(argv: list[str]) -> subprocess.CompletedProcess[str]:

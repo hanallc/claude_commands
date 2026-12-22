@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Check a hand command with a model, run it in a queue place, and record the attempt.
 
-  hand_made.py --why '<why>' [--repo <checkout>] -- <argv...>
+  hand_made.py --why '<why>' [--repo <checkout>] [--one-machine '<reason>'] -- <argv...>
 
-No caller word names a machine (L2602 part a). The queue picks the machine; a producer permission pins it.
+No caller word names a machine (L2602 part a). The queue picks the machine. With --one-machine, the producer of
+the unit allows one machine after the model check, and the run keeps the place of its ask.
 
 Four steps: the model check, the place in the line of each machine, the run, and one
 row in the build log. A no, a check without an answer, or a checked file that changed
@@ -32,6 +33,7 @@ import json
 import os
 from pathlib import Path, PurePath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -42,7 +44,8 @@ from typing import BinaryIO, Literal, cast
 
 from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, execution_identity, placement, queue_place
+from scripts.build_queue import (admission_client, admission_protocol as wire, admission_records, execution_identity, placement,
+                                 queue_place, run_ask_texts)
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
 from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
@@ -639,6 +642,8 @@ class Request:
     argv: tuple[str, ...]
     # Why the other machines cannot take the run, when only natedev is left.
     local_reason: str = ""
+    # Why the run needs one machine; an empty text asks nobody (List 2602).
+    one_machine: str = ""
 
 
 @dataclass
@@ -834,6 +839,7 @@ class Services:
     routes: Callable[[int], Mapping[str, Machine]] = machine_routes
     output: Callable[[], BinaryIO] = default_output
     line: Callable[[Request], AbstractContextManager[Line]] = placement_line
+    ask: Callable[[str, str], admission_client.OneMachine | admission_client.NoMachineAllowed] = admission_client.one_machine
 
 
 def new_fields(request: Request) -> record.HandMadeFields:
@@ -921,6 +927,10 @@ def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str,
     if result.outcome.answer == "no":
         raise Refused("the check said no; change the command or the script and start a new attempt")
     requested = time.time()
+    if request.one_machine:
+        allowed = services.ask(request.one_machine, "hand_made.py -- " + shlex.join(request.argv))
+        if isinstance(allowed, admission_client.NoMachineAllowed):
+            raise Refused(allowed.line)
     try:
         with services.line(request) as line:
             while True:
@@ -990,6 +1000,7 @@ def attempt(request: Request, services: Services) -> int:
 class Arguments(argparse.Namespace):
     why: str = ""
     repo: str = ""
+    one_machine: str = ""
     argv: list[str] = []
 
 
@@ -1007,6 +1018,7 @@ def parse_request(argv: Sequence[str]) -> Request:
     parser = argparse.ArgumentParser(prog="hand_made.py", description=DESCRIPTION)
     _ = parser.add_argument("--why", required=True, help="why the command runs; it goes into the record")
     _ = parser.add_argument("--repo", default="", help="the checkout that runs the command (default: this folder)")
+    run_ask_texts.add_ask_argument(parser)
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER, help="-- and the command")
     args = parser.parse_args(argv, namespace=Arguments())
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
@@ -1017,7 +1029,7 @@ def parse_request(argv: Sequence[str]) -> Request:
     repo = Path(args.repo or os.getcwd()).resolve()
     if work_tree_top(repo) != repo:
         parser.error(f"--repo must be the top folder of a git work tree: {repo}")
-    return Request(args.why.strip(), MACHINES, repo, tuple(command))
+    return Request(args.why.strip(), MACHINES, repo, tuple(command), one_machine=args.one_machine)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

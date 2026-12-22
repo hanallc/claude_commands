@@ -45,26 +45,26 @@ The runner returns the placement after the command ends or a signal stops it.
 `mac_run.sh` uses one placement for its builds and launch.
 The user's own Mac terminal needs no placement. The detector reports unplaced runs to builds.
 
-1. Build Hana for a shot in the fixed Mac checkout. Ask your producer for a Mac permission first (`allow-machine`); else the queue can place the run on another machine:
+1. Build Hana for a shot in the fixed Mac checkout. The run asks your producer for the Mac; without `--one-machine`, the queue can place it on another machine:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --repo ~/rust/hana -- cargo build -p hana
+   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --repo ~/rust/hana --one-machine 'The shot needs a Mac build' -- cargo build -p hana
    ```
 
 2. Install cargo-liner:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py --what 'Install cargo-liner' --kind install --package cargo-liner -- /bin/zsh -c 'cargo install cargo-liner --locked'
+   ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py --one-machine 'The Mac needs the new version' --what 'Install cargo-liner' --kind install --package cargo-liner -- /bin/zsh -c 'cargo install cargo-liner --locked'
    ```
 
 3. Run a probe in an existing scratch folder:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py --what 'Check the Mac compiler' --kind probe --package rustc --cwd /Users/natemccoy/.cache/claude/scratch/mac-probe -- /bin/zsh -c 'rustc --version'
+   ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py --one-machine 'The probe reads the Mac compiler' --what 'Check the Mac compiler' --kind probe --package rustc --cwd /Users/natemccoy/.cache/claude/scratch/mac-probe -- /bin/zsh -c 'rustc --version'
    ```
 
 Use the checkout service to create the scratch folder before the probe.
 Do not run these commands through plain SSH.
-A hand Mac command needs a producer, or a producer's permission for the Mac (`allow-machine`, List 2602).
-A run of any other staff member waits for the producer's answer. A caller with no staff row gets a refusal.
+A hand Mac command needs a producer, or `--one-machine '<reason>'` and a producer that allows the Mac (List 2602).
+The run waits for the producer's answer. A caller with no staff row gets a refusal.
 Read the named placement and reason when the cargo gate refuses a command.

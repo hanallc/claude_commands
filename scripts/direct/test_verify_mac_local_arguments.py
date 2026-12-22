@@ -28,7 +28,7 @@ class VerifyMacLocalArgumentsTests(VerifyMacOffloadFixture):
         for arguments, (command, permission) in zip(cases, conversions, strict=True):
             with self.subTest(arguments=arguments):
                 self.assertEqual(command, ("test", "sample", "--filter", "alpha", "--no-cache"))
-                self.assertEqual(permission, {PIN_ENVIRONMENT: f"natedev\t{FIXTURE_PRODUCER}\t{reason}"})
+                self.assertEqual(permission[PIN_ENVIRONMENT], f"natedev\t{FIXTURE_PRODUCER}\t{reason}")
 
         self.clear_observations()
         command, permission = conversions[0]

@@ -524,6 +524,12 @@ class MacRunTests(unittest.TestCase):
         self.assertIn("mac_run_port='65536': outside range 1..65535", result.stderr)
         self.assert_no_build_started()
 
+    def test_one_machine_needs_a_reason(self) -> None:
+        result = subprocess.run(["zsh", str(SCRIPT), "--one-machine", " ", str(self.repository), SHA], cwd=self.root,
+                                env=self.environment, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((result.returncode, result.stderr), (2, "mac_run: --one-machine needs the reason in words\n"))
+        self.assert_no_build_started()
+
     def test_blocked_mac_exits_nine_without_starting_build(self) -> None:
         blocked = self.started_state_command(
             "block", "--holder", "demo", "--for", "video capture"

@@ -451,25 +451,37 @@ class ServiceReloadRequest(CallerCode):
 
 
 @dataclass(frozen=True)
-class MachinePermissionRequest(CallerCode):
-    """A producer pins the next run of one staff member to one machine until a time (List 2602)."""
+class RunAskRequest(CallerCode):
+    """A run asks the producer of its unit for one machine; the same run repeats the ask until the answer (List 2602)."""
     request_id: str
-    member: str
-    machine: str
-    until: float
+    run: RunIdentity
     words: str
-
-
+    command: str
 
 
 @dataclass(frozen=True)
-class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+class RunAskNotAnswered:
+    """The run waits: the producer has not answered."""
 
-    `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
-    """
+
+@dataclass(frozen=True)
+class RunAskAllowed:
+    """The producer allowed the run one machine; each step of the run goes there until the run ends."""
+    machine: str
+
+
+@dataclass(frozen=True)
+class RunAskRefused:
+    """The producer refused; the run ends with these words."""
+    words: str
+
+
+@dataclass(frozen=True)
+class RunAskAnswerRequest(CallerCode):
+    """A producer answers one run ask."""
     request_id: str
-    run: RunIdentity | NoRun = field(default=NO_RUN, kw_only=True)
+    number: int
+    answer: RunAskAllowed | RunAskRefused
 
 
 def parse_run_identity(value: str) -> RunIdentity | NoRun:
@@ -483,26 +495,23 @@ def parse_run_identity(value: str) -> RunIdentity | NoRun:
 
 
 @dataclass(frozen=True)
-class MachinePermission:
-    """A producer pins one run of a staff member to one machine (List 2602).
+class RunAsk:
+    """One run's ask for one machine (List 2602). It ends when the run ends.
 
-    The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
-    A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
-    `pinned` names the run that the permission pinned before its assignment: it keeps the permission past `until`.
-    `member_id` is the holder (the unit of a worker). `named_id` is the staff member that the producer named.
-    A permission that names a worker covers only that worker; one that names its holder covers the holder's workers (L3152).
-    An empty `named_id` is a permission saved before L3152, and it covers the holder's workers.
+    `member_id` is the unit of the run, and `producer_id` is the only producer that can answer.
+    `told` is true after the ask reached that producer.
     """
+    number: int
+    run: RunIdentity
     member_id: str
     member: str
+    producer_id: str
     producer: str
-    machine: str
     words: str
-    until: float
-    run: RunIdentity | NoRun = NO_RUN
-    older: tuple[str, ...] = ()
-    pinned: RunIdentity | NoRun = NO_RUN
-    named_id: str = ""
+    command: str
+    asked_at: float
+    answer: RunAskNotAnswered | RunAskAllowed | RunAskRefused = field(default_factory=RunAskNotAnswered)
+    told: bool = False
 
 
 @dataclass(frozen=True)
@@ -668,22 +677,6 @@ NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can author
 @dataclass(frozen=True)
 class Ok:
     """The reply confirms that the request succeeded."""
-
-
-@dataclass(frozen=True)
-class MachinePermissionGranted:
-    """The reply names the member, the machine and the time at which the permission ends if no run uses it."""
-    member: str
-    machine: str
-    until: float
-
-
-@dataclass(frozen=True)
-class MachinePin:
-    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
-    machine: str
-    producer: str = ""
-    words: str = ""
 
 
 @dataclass(frozen=True)
@@ -933,12 +926,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
+           | RunAskRequest | RunAskAnswerRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | RunAsk | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -951,8 +944,7 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
-    "machine_permission": MachinePermissionRequest,
-    "machine_pin": MachinePinRequest,
+    "run_ask": RunAskRequest, "run_ask_answer": RunAskAnswerRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
@@ -965,8 +957,7 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
-    "machine_permission_granted": MachinePermissionGranted,
-    "machine_pin": MachinePin,
+    "run_ask": RunAsk,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,
     "local_placement_granted": LocalPlacementGranted, "placement_status": PlacementStatusReply,

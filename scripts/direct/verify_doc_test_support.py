@@ -85,11 +85,10 @@ else:
 
 
 def install_verify_answers(home: Path, answers: str = "") -> None:
-    """Answer the unpinned query in the private shim. Send explicit pins to the queue."""
+    """Put the answers of a case in its private shim."""
     shim = home / ".claude/scripts/lib/py"
     first, rest = shim.read_text().split("\n", 1)
-    unpinned = 'if [[ ${1:-} == */build_queue/machine_pin_client.py && -z ${FIXTURE_MACHINE_PIN:-} ]]; then exit 0; fi\n'
-    _ = shim.write_text(first + "\n" + unpinned + answers + rest)
+    _ = shim.write_text(first + "\n" + answers + rest)
 
 
 def use_private_lint_verify(fixture: lint_support.VerifyLintScopeFixture) -> None:

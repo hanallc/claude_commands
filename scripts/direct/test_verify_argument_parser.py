@@ -14,6 +14,7 @@ from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
+from scripts.build_queue import run_ask_texts
 from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, PARSER_FUNCTIONS, PIN_ENVIRONMENT, machine_pin
 
 # parse_routing_arguments reads the producer's pin through these functions (List 2602).
@@ -215,7 +216,9 @@ printf '%s\\n' "$MAC_ONLY" "$MAC_REASON" "$LOCAL_ONLY" "$NO_CACHE" "$PINNED_TARG
             "--tree", "--test", "--name", "--run-ignored", "--features", "--filter", "--bin", "--example",
             "--box-type", "--region",
         }
-        self.assertEqual(verify_value_options(), routing_options.keys() | command_options | refused_options)
+        # verify.sh takes --one-machine out of the words before it reads the routing words (List 2602).
+        run_options = {run_ask_texts.ASK_ARGUMENT}
+        self.assertEqual(verify_value_options(), routing_options.keys() | command_options | refused_options | run_options)
         script = parser + r'''
 set -eu
 CMD=test
@@ -231,7 +234,7 @@ printf '%s\n' "${ARGS[@]}"
             _ = subprocess.run(["git", "init", "-q", directory], env=environment,
                                check=True, timeout=TEST_HANG_GUARD_SECS)
             _ = (Path(directory) / ".gitignore").write_text("target/\n")
-            for flag in sorted(verify_value_options() - refused_options):
+            for flag in sorted(verify_value_options() - refused_options - run_options):
                 with self.subTest(flag=flag):
                     value, machine = routing_options.get(flag, ("value", ""))
                     words = (flag, value)
@@ -244,6 +247,30 @@ printf '%s\n' "${ARGS[@]}"
                     self.assertEqual(result.returncode, 0, result.stderr)
                     retained = words if flag in command_options else ()
                     self.assertEqual(result.stdout.splitlines(), ["sample", *retained, "sample", *words])
+
+    def test_one_machine_needs_a_reason_and_a_gpu_run_needs_a_gpu_machine(self) -> None:
+        # List 2602: the reason is an argument of the run; the producer's machine is checked after the answer.
+        verify = Path(__file__).with_name("verify.sh")
+        with tempfile.TemporaryDirectory() as directory:
+            for words in (("test", "--one-machine"), ("test", "--one-machine", " "), ("test", "--one-machine", "--no-cache")):
+                with self.subTest(words=words):
+                    refused = subprocess.run(["bash", str(verify), *words], env=verify_test_environment(), cwd=directory,
+                                             capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+                    self.assertEqual((refused.returncode, refused.stderr),
+                                     (2, "verify.sh: --one-machine needs the reason in words.\n"))
+            script = shell_functions(verify, *PARSER_FUNCTIONS) + FIXTURE_PIN_READER + '''
+CMD=test GPU_TEST_MODE=only GPU_TEST_TARGETS="mac hana-gpu"
+VERIFY_CALL_ENVIRONMENT=()
+parse_routing_arguments sample
+'''
+            for machine, status in (("hana-gpu", 0), ("mac", 0), ("mac-linux", 2)):
+                with self.subTest(machine=machine):
+                    _, pinned = machine_pin(("--target", machine))
+                    result = subprocess.run(["bash", "-c", script], env={**verify_test_environment(), **pinned}, cwd=directory,
+                                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status:
+                        self.assertIn("mac-linux is outside gpu_test_targets", result.stderr)
 
     def test_gpu_test_selection_joins_the_nextest_expression(self) -> None:
         gpu = "(group(=gpu) | group(/^gpu-/))"

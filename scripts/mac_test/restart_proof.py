@@ -1,7 +1,7 @@
 """Prove build recovery after the operator restarts the Mac.
 
-No command names a machine (L2602 part a). Before the proof, the producer runs allow-machine for mac-linux,
-so the queue places the guest test there.
+No command names a machine (L2602 part a). The guest test asks with --one-machine, and the proof waits until the
+producer of the unit allows mac-linux.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import sys
 import time
 from typing import Literal, Protocol, override
 
-from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
+from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, run_ask_texts
 from scripts.build_queue.placement import Pending, Settled
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.build_targets import mac_linux
@@ -475,8 +475,10 @@ def main(argv: Sequence[str]) -> int:
         TestCommand("mac", args.mac_repo.expanduser(),
                     (str(SCRIPTS / "direct/verify.sh"), "test", args.mac_package, "--no-cache")),
         TestCommand("mac-linux", args.guest_repo.expanduser(),
-                    (str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/gate.py"), "--tests-only",
-                     "--module", args.guest_module)),
+                    (str(SCRIPTS / "lib/py"), str(SCRIPTS / "copies/copies.py"), "run",
+                     "--repo", str(args.guest_repo.expanduser()), "--commit", "HEAD",
+                     run_ask_texts.ASK_ARGUMENT, "the restart proof needs a guest test on mac-linux", "--",
+                     "./scripts/lib/py", "scripts/production/gate.py", "--tests-only", "--module", args.guest_module)),
     )
     return run_proof(host, tests, ProofLimits(args.start_seconds, args.restart_seconds,
                                             args.recovery_seconds, args.poll_seconds))

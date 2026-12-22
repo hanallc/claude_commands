@@ -76,43 +76,43 @@ When the configuration excludes every machine but the local one, the route shows
 Each placement request sends its command kind. A request with no command kind is refused for every caller with one line.
 A gate request sends the `gate.py --box-type` and `--region` pin (List 931) in `aws_only`, and a named module under its parent's reservation sends that reservation in `reservation`. The queue reads no argv for either.
 `linux-only` names any Linux machine: natedev, mac-linux and the AWS scaler. The queue keeps only those candidates. It needs no proof.
-`macos` needs proof: a Mac job of the code (the nightly run or the folder sweep), an earlier lint step of the run that failed on the Mac, or a lint step under a natedev hold. A Mac permission is also proof. A request without proof gets one refusal line.
-The admission service reads the peer process from the socket and walks its parent chain to the first Claude session. The staff row of that session holds the permission.
+`macos` needs proof: a Mac job of the code (the nightly run or the folder sweep), an earlier lint step of the run that failed on the Mac, or a lint step under a natedev hold. An allowed Mac is also proof. A request without proof gets one refusal line.
+The admission service reads the peer process from the socket and walks its parent chain to the first Claude session. The staff row of that session gives the unit of the run.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
 The record must be in the `detached_runs` folder of that staff row's open run. A record path in another folder proves nothing.
 A failed read refuses only that request; the service keeps serving.
-A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
-The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
-The first run that the permission pins keeps the pin past `--until` while it waits, for example for a busy Mac. Its assignment then takes the permission.
-A run or step that is in line at the grant does not take the permission. Only a run that starts after the grant takes it (L2602 part b).
-When the queue cannot read a step's configuration and refuses it, the refusal also names a permission of the caller that does not cover the run, and the reason.
-A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
-`<member>` is a staff name, staff id or session id.
-`--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
-The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker's permission is held by its unit.
-A permission that names a worker covers only that worker. A permission that names a unit or showrunner also covers its workers (L3152).
-A holder keeps one permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
-A second permission for the same holder and machine is refused while a live run holds the first.
-A second permission keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
-A run holds one permission. A new run takes the waiting permissions in grant order.
-The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.
-Later steps of the same run keep the permission until the run ends.
-A step outside a run (for example `mac_queue_run.py --kind install`) binds the permission to its one runner process (pid and start time). A busy-Mac retry of that process keeps the pin. A new process of the same session finds no permission, and the permission ends when the runner ends.
-A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
-An unused permission ends at its `--until` time.
-A natedev permission whose words name a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block` (user, 2026-10-18).
-A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
-The service log names the producer each time a run takes a permission.
-A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
+A run that needs one machine starts with `--one-machine "<reason>"` (List 2602). The argument names no machine.
+`verify.sh`, `copies.py run`, `hand_made.py`, `mac_queue_run.py` and `mac_run.sh` take it. A verify run in a copy gives it to `verify.sh`.
+The run asks before its first step, and it waits for the answer. While it waits, it has no queue row, no place and no memory.
+The first ask of the run keeps the reason, the command and the time in the service state. The run repeats the ask at each `reconnect_seconds` interval, so a reload loses nothing.
+The queue sends one message to the producer of the unit. A failed message goes again at the next repeat. The message has the unit, the command, the reason and the two answer commands:
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/admission_client.py answer-run <number> --allow <machine>
+~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/admission_client.py answer-run <number> --refuse "<words>"
+```
+
+Only that producer can answer, and only once. The first answer stays.
+A run with an allowed machine sends each step there until the run ends. The run takes the place of the time of its ask.
+A tree write stays on natedev. A step whose fact needs another machine goes where the fact sends it.
+A refused run ends before its first step with one line: the producer's name and words.
+The ask and its answer end with the run. There is no time limit.
+An answer applies to one run. Another run of the same unit asks for itself.
+The run is `BUILDLOG_RUN`, or the one runner process of a step outside a run (for example `mac_queue_run.py --kind install`).
+The service checks that the run is the caller or a parent of the caller. A run of a producer, or a caller with no staff row, cannot ask.
+A natedev answer to a reason that names a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block` (user, 2026-10-18).
+The service log names each ask and each answer.
+The shown names and lines are in `scripts/build_queue/run_ask_texts.py`.
+A direct Codex call cannot ask. A detached Codex run uses the staff row in its run record.
 The record must be in the detached runs folder of that row's open run. A worker's record can also be in the open run folder of the unit it reports to (List 2762).
-`verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
-A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
-A pin to another machine pins the movable steps to that machine.
+No variable names the machine. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
+An allowed Mac makes a Mac-only run. An allowed natedev makes a local run with the reason `producer <name>: <reason>`.
+Another allowed machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
 The configured default needs no proof.
 The queue builds the candidates and the selection of each step from the request fields and its own configuration (List 2760).
 The client's candidates, its selection and its settings files name no machine and are not read. A caller's `CONF_DIR` changes nothing.
-No request field names a machine. A producer permission or a proved Mac copy makes the pin.
+No request field names a machine. A producer's answer or a proved Mac copy makes the pin.
 The `facts` field gives the route: `macos` without a tree write makes a Mac-only selection and no pin, and `linux-only` keeps the Linux candidates.
 A step whose candidates are only Hana GPU targets (`--gpu-targets`) keeps the configured `gpu_test_targets`.
 A step with a repository path that is not an absolute folder is refused with one line: the queue cannot read its configuration. The command kind is required.
@@ -121,15 +121,15 @@ A Mac copy (`copy_watch.py`) runs on the Mac target the same `cargo nextest run`
 The queue pins that copy to the Mac and drops its local candidates. Any other copy of a caller that is not a producer is refused: "The queue cannot prove this copy".
 A direct `offload.py` run sends the `macos` fact. `offload.py` has no `--target`; an assigned run reads its machine from the assignment.
 The rule and its configuration reading run at the first send of an episode. A repeat send of the same bytes passes as the first send did.
-It keeps the route and candidates that the rule gave the first send, and it takes no permission again. The service saves the digest of the first send, so a reload keeps the check.
+It keeps the route and candidates that the rule gave the first send. The service saves the digest of the first send, so a reload keeps the check.
 A later configuration change cannot refuse a waiting step. A send with changed bytes is a new ask.
 `mac_queue_run.py` sends each Mac command with `--needs macos`. The queue proves macOS for a Mac command kind (`shot`, `install`, `probe`, `run`) only for a Mac job of the code:
 a caller whose full cgroup path is the system unit `/system.slice/build-folder-sweep.service`, or the user unit
 `claude-nightly.service` under `app.slice` of the queue user's manager. A unit of the same name in another tree is not a Mac job.
 Root sets the system cgroup. The user can start a unit in its own tree, so the nightly proof holds against the flags,
 arguments and fields of our tools, not against a process that forges its unit on purpose (bob, 2026-12-10 17:00).
-The Mac smoke (`mac_run.sh`) has no service, so each Mac smoke needs a producer's permission for the Mac (bob, 2026-12-10).
-The command kind alone is the caller's claim and proves nothing. A hand Mac command needs a producer or a producer's permission for the Mac.
+The Mac smoke (`mac_run.sh`) has no service, so each Mac smoke asks a producer for the Mac (bob, 2026-12-10).
+The command kind alone is the caller's claim and proves nothing. A hand Mac command needs a producer, or `--one-machine` and a producer that allows the Mac.
 A lint step that names `macos` is proved when an earlier lint step of its run failed on the Mac, or when a natedev hold applies to its caller.
 The queue decides a lint step from its command words (`cargo clippy` or `cargo mend` with no `--fix`), not from its kind.
 It records an earlier step as a lint step by the same command words.

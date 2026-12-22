@@ -7,7 +7,7 @@ from collections.abc import Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from enum import Enum, auto
 from importlib import import_module
 import errno
@@ -59,7 +59,7 @@ except FileNotFoundError:
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
-from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
+from scripts.build_queue import run_ask_texts
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
@@ -236,7 +236,7 @@ type DeadlineStop = AcquisitionDeadline | CheckerFailure
 type CheckDeadline = Callable[[], DeadlineStop | None]
 type AdmissionRequest = wire.AdmitRequest | wire.LaunchRequest | wire.ServiceEstimateRequest
 type AdmissionReply = wire.Admitted | wire.LaunchAdmitted | wire.Refused
-type CallReply = AdmissionReply | wire.Ok | wire.MachinePermissionGranted | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
+type CallReply = AdmissionReply | wire.Ok | wire.RunAsk | wire.BuildHistoryReply | LeftQueue | wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.FirstAuthorization | status_wire.PlacementStatusReply
 
 
 @dataclass
@@ -488,7 +488,7 @@ def _waits_for_live_service(request: wire.Request) -> bool:
         isinstance(request, status_wire.PlacementStatusRequest) and not request.include_permission)
 
 
-def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.MachinePinRequest | wire.PlacementRequest
+def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | wire.PlacementRequest
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest | wire.EndStepPlanRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
@@ -1301,11 +1301,10 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                             read_start = CLOCK.monotonic()
                             continue
                         raise CheckerFailure("invalid build history generation answer")
-                    if isinstance(request, wire.MachinePermissionRequest):
-                        # The service saves the permission, then answers with its end (builds 17:50, the producer's allow-machines).
-                        if isinstance(reply, wire.MachinePermissionGranted):
+                    if isinstance(request, (wire.RunAskRequest, wire.RunAskAnswerRequest)):
+                        if isinstance(reply, wire.RunAsk):
                             return reply
-                        raise CheckerFailure("invalid machine permission answer")
+                        raise CheckerFailure("invalid answer to the ask for one machine")
                     if isinstance(reply, wire.Ok):
                         return reply
                     raise CheckerFailure("invalid admission answer")
@@ -1895,44 +1894,78 @@ def _print_reload(words: str | wire.WordsNotGiven) -> int:
     return 0
 
 
-def allow_machine(member: str, machine: str, until: float, words: str) -> wire.MachinePermissionGranted | wire.Refused:
-    """Ask the service to pin the next run of one staff member to one machine; only a producer can (List 2602)."""
-    return cast(wire.MachinePermissionGranted | wire.Refused,
-                _call(wire.MachinePermissionRequest(uuid.uuid4().hex, member, machine, until, words),
-                      lambda waiting: None, report_refusal=False))
+@dataclass(frozen=True)
+class OneMachine:
+    """The machine that the producer allowed this run."""
+
+    machine: str
+    producer: str
+    words: str
 
 
-def permission_end(clock_time: str, now: datetime) -> datetime | None:
-    """HH:MM today or YYYY-MM-DD HH:MM in the user's zone, or None when the text is not such a time."""
-    day, _, time_of_day = clock_time.strip().rpartition(" ")
+@dataclass(frozen=True)
+class NoMachineAllowed:
+    """The run ends before its first step with this line and this status."""
+
+    line: str
+    status: int
+
+
+def one_machine(words: str, command: str, *, own_run: bool = False) -> OneMachine | NoMachineAllowed:
+    """Ask the producer of the unit for one machine and wait for the answer (List 2602).
+
+    The run repeats the same ask, so a reload of the service or a second process of the run loses nothing.
+    `own_run` asks for this process, which owns its queue request, and not for the run around it.
+    """
+    from scripts.build_queue import admission_records as records
+
+    run = wire.NO_RUN if own_run else parse_run_identity(os.environ.get("BUILDLOG_RUN", ""))
+    if isinstance(run, wire.NoRun):
+        start = records.process_start_time(os.getpid())
+        if start is None:
+            return NoMachineAllowed("queue: this run has no process start, so it cannot ask for one machine", 2)
+        run = wire.RunIdentity(os.getpid(), start)
     try:
-        hour, minute = (int(part) for part in time_of_day.split(":"))
-        end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if day:
-            end = datetime.combine(date.fromisoformat(day.strip()), end.timetz())
-    except ValueError:
-        return None
-    return end
+        config = records.read_memory_config(report=False)
+    except conf.Unusable as error:
+        return NoMachineAllowed(f"queue: {error}", 2)
+    timing = wire.CleanupTiming(config.silence_seconds, config.reconnect_seconds)
+    request = wire.RunAskRequest(uuid.uuid4().hex, run, " ".join(words.split()), command)
+    waiting = False
+    while True:
+        ask = _call(request, lambda _waiting: None, report_refusal=False, configuration=timing)
+        if isinstance(ask, wire.Refused):
+            return NoMachineAllowed(f"queue: {ask.reason}", 2)
+        if not isinstance(ask, wire.RunAsk):
+            return NoMachineAllowed("queue: the caller left before the producer answered", 75)
+        if isinstance(ask.answer, wire.RunAskAllowed):
+            return OneMachine(ask.answer.machine, ask.producer, ask.words)
+        if isinstance(ask.answer, wire.RunAskRefused):
+            return NoMachineAllowed(run_ask_texts.refused_line(ask, ask.answer.words), 2)
+        if not waiting:
+            print(run_ask_texts.waiting_line(ask), file=sys.stderr, flush=True)
+            waiting = True
+        CLOCK.sleep(config.reconnect_seconds)
 
 
-def _print_machine_permission(member: str, machine: str, until: str, words: str) -> int:
-    """Give the permission, then say whose next run goes to which machine and when an unused permission ends."""
-    from scripts.lib import user_zone
+def _print_one_machine(words: str, command: str) -> int:
+    """Print the allowed machine, the producer and the reason, separated by tabs, for verify.sh."""
+    answer = one_machine(words, command)
+    if isinstance(answer, NoMachineAllowed):
+        print(answer.line, file=sys.stderr)
+        return answer.status
+    print(f"{answer.machine}\t{answer.producer}\t{answer.words}")
+    return 0
 
-    end = permission_end(until, datetime.now(user_zone.user_zone()))
-    if end is None:
-        print(f"Refused: --until needs HH:MM or YYYY-MM-DD HH:MM in the user's zone, not {until}.", file=sys.stderr)
+
+def _print_run_answer(number: int, answer: wire.RunAskAllowed | wire.RunAskRefused) -> int:
+    """Send the producer's answer to one run, then say what the run does."""
+    reply = _call(wire.RunAskAnswerRequest(uuid.uuid4().hex, number, answer), lambda waiting: None, report_refusal=False)
+    if not isinstance(reply, wire.RunAsk):
+        print(f"Refused: {reply.reason if isinstance(reply, wire.Refused) else 'the queue gave no answer'}.", file=sys.stderr)
         return 2
-    if end <= datetime.now(user_zone.user_zone()):
-        print(f"Refused: --until {until} is in the past; give a later time, or a date and a time.", file=sys.stderr)
-        return 2
-    answer = allow_machine(member, machine, end.timestamp(), words)
-    if isinstance(answer, wire.Refused):
-        print(f"Refused: {answer.reason}.", file=sys.stderr)
-        return 2
-    ends = datetime.fromtimestamp(answer.until, UTC).astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M %Z")
-    print(f"Allowed: the next run of {answer.member} goes to {answer.machine}. "
-          + f"The permission ends at {ends} if no run uses it.")
+    print(f"Allowed: this run of {reply.member} goes to {answer.machine}." if isinstance(answer, wire.RunAskAllowed)
+          else f"Refused: this run of {reply.member} ends.")
     return 0
 
 
@@ -2630,9 +2663,10 @@ class ClientArguments(argparse.Namespace):
     value: int = 0
     words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
     unit: str = ""
-    member: str = ""
-    machine: str = ""
-    until: str = ""
+    asked_command: str = ""
+    number: int = 0
+    allow: str | None = None
+    refuse: str | None = None
     pid: int = 0
     since: float = 0.0
     sidecar: str = ""
@@ -3006,14 +3040,15 @@ def main(argv: list[str] | None = None) -> int:
     reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
     for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
-    allow_parser = subcommands.add_parser(
-        "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
-    _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine: a staff id, a current session id or one exact name")
-    _ = allow_parser.add_argument("machine", help="the machine name")
-    _ = allow_parser.add_argument("--until", required=True, help="HH:MM today or YYYY-MM-DD HH:MM in the user's zone; an unused permission ends then")
-    _ = allow_parser.add_argument("words", help="the reason in words")
-    _ = subcommands.add_parser(
-        "machine-pin", help="print the machine a producer pinned this caller's next run to, then the producer and reason")
+    ask_parser = subcommands.add_parser("ask-machine", help=argparse.SUPPRESS)
+    _ = ask_parser.add_argument("words")
+    _ = ask_parser.add_argument("asked_command")
+    answer_parser = subcommands.add_parser(
+        run_ask_texts.ANSWER_COMMAND, help="a producer answers a run that asks for one machine (List 2602)")
+    _ = answer_parser.add_argument("number", type=int, help="the number in the message")
+    answers = answer_parser.add_mutually_exclusive_group(required=True)
+    _ = answers.add_argument(run_ask_texts.ALLOW_ARGUMENT, dest="allow", metavar="MACHINE", help="each step of the run goes to this machine")
+    _ = answers.add_argument(run_ask_texts.REFUSE_ARGUMENT, dest="refuse", metavar="WORDS", help="the run ends with these words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
         reason = nested_reservation_reason()
@@ -3068,14 +3103,11 @@ def main(argv: list[str] | None = None) -> int:
             return _place_step(args, output)
         if args.command == "reload":
             return _print_reload(args.words)
-        if args.command == "machine-pin":
-            pin = machine_pin()
-            if pin.machine:
-                print(f"{pin.machine}\t{pin.producer}\t{pin.words}")
-            return 0
-        if args.command == "allow-machine":
-            return _print_machine_permission(args.member, args.machine, args.until,
-                                             "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
+        if args.command == "ask-machine":
+            return _print_one_machine("" if isinstance(args.words, wire.WordsNotGiven) else args.words, args.asked_command)
+        if args.command == run_ask_texts.ANSWER_COMMAND:
+            return _print_run_answer(args.number, wire.RunAskAllowed(args.allow.strip()) if args.allow is not None
+                                     else wire.RunAskRefused((args.refuse or "").strip()))
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()

@@ -100,8 +100,10 @@ def pin_caller_to_mac(fixture: AdmissionFixture) -> None:
     from scripts.build_queue import named_machines
 
     fixture.caller_role = lambda pid: named_machines.NotProducer("a unit", member_id="pinned-unit")
-    fixture.server.machine_permissions["pinned-unit"] = wire.MachinePermission(
-        "pinned-unit", "pinned unit", "fixture producer", "mac", "the step needs the Mac", fixture.clock.now() + 3600)
+    request = fixture.request()
+    fixture.server.run_asks[records.run_owner(request.owner.pid, request.owner.start_time)] = wire.RunAsk(
+        1, wire.RunIdentity(request.owner.pid, request.owner.start_time), "pinned-unit", "pinned unit", "producer-id",
+        "fixture producer", "the step needs the Mac", "cargo check", fixture.clock.now(), wire.RunAskAllowed("mac"), True)
 
 
 def placement_process_environment(root: Path) -> dict[str, str]:

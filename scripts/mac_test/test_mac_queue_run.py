@@ -34,6 +34,7 @@ from scripts.lib.process_group import send_process_group, signal_descendant
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.build_hold import override_guard
+from scripts.build_queue import admission_client
 from scripts.build_hold.test_override_guard import installed_script
 from scripts.lint import tmp_sweep
 from scripts.lint import sweep
@@ -977,6 +978,22 @@ if sys.argv[1] == "prepare":
             self.assertEqual(stopped.exception.code, override_guard.REFUSED_STATUS)
             self.assertIn(f"MAC_TEST_STATE_DIR is set to '{override}'", error.getvalue())
             run.assert_not_called()
+
+    def test_a_refused_ask_for_one_machine_starts_nothing(self) -> None:
+        # List 2602: the run asks before it reads the Mac or takes a place in line.
+        for answer, status in ((admission_client.NoMachineAllowed("bob refused", 2), 2),
+                               (admission_client.OneMachine("mac", "bob", "the reason"), 0)):
+            with (self.subTest(answer=answer), tempfile.TemporaryDirectory() as temporary,
+                  mock.patch.object(admission_client, "one_machine", return_value=answer) as ask):
+                root = Path(temporary)
+                command = self.command(root, "run")
+                with (mock.patch.dict(os.environ, queue_fixture(root), clear=True),
+                      redirect_stdout(io.StringIO()) as output, redirect_stderr(output)):
+                    result = mac_queue_run.main(["--one-machine", "the reason", *command[3:]])
+                self.assertEqual(result, status, output.getvalue())
+                ask.assert_called_once()
+                self.assertEqual((root / "remote").is_file(), status == 0)
+                self.assertEqual((root / "events").is_file(), status == 0)
 
     def test_run_starts_without_a_mac_block(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

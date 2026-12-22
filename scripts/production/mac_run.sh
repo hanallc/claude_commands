@@ -1,10 +1,17 @@
 #!/usr/bin/env zsh
 # Build and run a commit in the Mac build folder.
-# Usage: mac_run.sh <repo dir> <sha> [seconds]
+# Usage: mac_run.sh [--one-machine <reason>] <repo dir> <sha> [seconds]
+# --one-machine asks the producer of the unit to allow the Mac; the run waits for the answer.
 # Exit: 0 passed, 3 Mac unreachable, 4 setup or cleanup failed, 5 wrong tree,
 # 6 build failed, 7 Hana exited early, 8 an example failed, 9 Mac unavailable.
 set -o pipefail
 lib=${0:A:h}/../lib
+one_machine=()
+if [[ $1 == --one-machine ]]; then
+  [[ -n ${2//[[:space:]]/} ]] || { print -u2 'mac_run: --one-machine needs the reason in words'; exit 2 }
+  one_machine=(--one-machine "$2")
+  shift 2
+fi
 if [[ $1 == cleanup-copy ]]; then
   checkout=$2
   launch=$3
@@ -134,7 +141,7 @@ short_ssh() {
 if [[ -z $callback_mode ]]; then
   short_ssh "$probe_timeout" true 2>/dev/null || { print "mac unreachable"; exit 3 }
   exec "$lib/py" "$lib/../mac_test/mac_queue_run.py" --what "mac run $sha" --kind run --package hana \
-    --worktree "$repo" --cwd '' --lifecycle-script "${0:A}" -- "$repo" "$sha" "$hold"
+    --worktree "$repo" "${one_machine[@]}" --cwd '' --lifecycle-script "${0:A}" -- "$repo" "$sha" "$hold"
 fi
 host=$MAC_QUEUE_HOST
 episode=${argv_file:h:t}

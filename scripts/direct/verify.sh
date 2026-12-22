@@ -11,7 +11,7 @@
 # A lone + separates check, test, lint, and doc steps unless it is a flag value.
 # Each step has its own package and flags. Verify checks all arguments first.
 # On Linux, both lists share one run identity. The first failure ends the list.
-# No flag names a machine. Only a producer's permission pins a run to a machine.
+# No flag names a machine. --one-machine asks the producer of the unit to allow one.
 #
 # Commands:
 #   check [<package>]      check every workspace target, test code included
@@ -37,6 +37,8 @@
 #   --attached           build: stay in the foreground; never detach
 #   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
+#   --one-machine <reason>  ask the producer to allow one machine for the run;
+#                        the run waits for the answer
 #   --env <name>         Mac pin: forward a variable; repeat for more
 #   --fetch <folder>     Mac pin: retrieve one ignored folder from the Mac
 #   --session-dir <dir>  use a worker session; put this before the command
@@ -310,21 +312,22 @@ command_help() {
     }" "${BASH_SOURCE[0]}"
 }
 
-# List 2602: a producer's permission pins this run; the queue answers once for each verify call.
+# List 2602: with --one-machine the run waits here until the producer of its unit answers.
+# Each step of the run repeats the same ask, and the queue gives it the same answer.
 # MACHINE_PIN: machine, producer and reason, separated by tabs, or nothing. Only the queue sets it.
-MACHINE_PIN="" MACHINE_PIN_READ=0
-read_machine_pin() {
-    if (( MACHINE_PIN_READ )); then return 0; fi
-    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/machine_pin_client.py" 2>/dev/null || true)
-    MACHINE_PIN_READ=1
+MACHINE_PIN=""
+ask_one_machine() {
+    [[ -n "${VERIFY_ONE_MACHINE:-}" ]] || return 0
+    MACHINE_PIN=$("$VERIFY_START_DIR/../lib/py" "$VERIFY_START_DIR/../build_queue/admission_client.py" \
+        ask-machine -- "$VERIFY_ONE_MACHINE" "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}")
 }
 
-# Set the run's machine from the producer's permission.
+# Set the run's machine from the producer's answer.
 apply_machine_pin() {
-    read_machine_pin
     [[ -n "$MACHINE_PIN" ]] || return 0
     local machine producer words
     IFS=$'\t' read -r machine producer words <<< "$MACHINE_PIN"
+    if [[ "${GPU_TEST_MODE:-}" == only ]]; then check_gpu_test_pin "$machine"; fi
     case "$machine" in
         mac) MAC_ONLY=1 MAC_REASON="producer $producer: $words" ;;
         natedev) LOCAL_ONLY=1 LOCAL_REASON="producer $producer: $words" ;;
@@ -378,7 +381,7 @@ parse_routing_arguments() {
         case "$1" in
             --gpu-tests) ;;
             --target|--mac|--local)
-                # List 2602 (nate, Dec 9): no caller names a machine; a producer's permission pins the run.
+                # List 2602 (nate, Dec 9): no caller names a machine; the producer's answer to --one-machine pins the run.
                 printf 'verify.sh: %s refused: You may not ask for a machine; only a producer can authorize a named machine.\n' "$1" >&2
                 exit 2
                 ;;
@@ -417,8 +420,11 @@ parse_routing_arguments() {
         shift 2
     done
     apply_machine_pin
-    if [[ "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
-        echo 'verify.sh: --env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine).' >&2
+    # Before the answer to --one-machine, the machine is not known.
+    local ask_open=0
+    if [[ -n "${VERIFY_ONE_MACHINE:-}" && -z "$MACHINE_PIN" ]]; then ask_open=1; fi
+    if [[ "$ask_open" == 0 && "$MAC_ONLY" == 0 && ( ${#MAC_ENV_NAMES[@]} -gt 0 || "$MAC_FETCH_GIVEN" == 1 ) ]]; then
+        echo 'verify.sh: --env and --fetch need a run that a producer allowed the Mac (--one-machine "<reason>").' >&2
         exit 2
     fi
     for name in ${MAC_ENV_NAMES[@]+"${MAC_ENV_NAMES[@]}"}; do
@@ -451,8 +457,8 @@ parse_routing_arguments() {
             exit 2
         fi
     fi
-    if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
-        echo 'verify.sh: --outside-daily-limit needs a run that a producer pinned to hana-gpu (admission_client.py allow-machine).' >&2
+    if [[ "$ask_open" == 0 && ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        echo 'verify.sh: --outside-daily-limit needs a run that a producer allowed hana-gpu (--one-machine "<reason>").' >&2
         exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then NO_CACHE=1; fi
@@ -464,7 +470,7 @@ parse_routing_arguments() {
 # The pattern includes the old box flags for saved commands on the Builds page.
 verify_option_takes_value() {
     case "$1" in
-        --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit)
+        --tree|--test|--name|--run-ignored|--features|--filter|--gpu-tests|--bin|--example|--target|--env|--fetch|--mac|--local|--box-type|--region|--outside-daily-limit|--one-machine)
             return 0 ;;
         *) return 1 ;;
     esac
@@ -615,12 +621,8 @@ read_gpu_test_options() {
         esac
         if (( $# >= 2 )) && verify_option_takes_value "$1"; then shift 2; else shift; fi
     done
-    # List 2602: the producer's pin names the machine; parse_routing_arguments reuses this answer.
-    if [[ -n "$GPU_TEST_MODE" ]]; then
-        read_machine_pin
-        GPU_TEST_PIN=${MACHINE_PIN%%$'\t'*}
-    fi
-    if [[ "$verb" == final && "$saved" == 0 && -z "$GPU_TEST_PIN" ]]; then GPU_TEST_PIN=natedev; fi
+    # With --one-machine, the producer's answer names the machine (apply_machine_pin).
+    if [[ "$verb" == final && "$saved" == 0 && -z "${VERIFY_ONE_MACHINE:-}" ]]; then GPU_TEST_PIN=natedev; fi
 }
 
 read_gpu_test_config() {
@@ -658,10 +660,15 @@ print(" ".join(targets))
     GPU_TEST_SELECTION="($selection)"
     if [[ "$mode" == none ]]; then
         GPU_TEST_SELECTION="not $GPU_TEST_SELECTION"
-    elif [[ -n "$pin" && " $GPU_TEST_TARGETS " != *" $pin "* ]]; then
-        printf 'verify.sh: --gpu-tests only requires a GPU target. %q is outside gpu_test_targets.\n' "$pin" >&2
-        exit 2
+    elif [[ -n "$pin" ]]; then
+        check_gpu_test_pin "$pin"
     fi
+}
+
+check_gpu_test_pin() {
+    [[ " $GPU_TEST_TARGETS " != *" $1 "* ]] || return 0
+    printf 'verify.sh: --gpu-tests only requires a GPU target. %q is outside gpu_test_targets.\n' "$1" >&2
+    exit 2
 }
 
 verify_item_args=()
@@ -672,6 +679,13 @@ while (( $# )); do
             exit 2
         fi
         export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --one-machine ]]; then
+        if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
+            echo 'verify.sh: --one-machine needs the reason in words.' >&2
+            exit 2
+        fi
+        export VERIFY_ONE_MACHINE="$2"
         shift 2
     elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
         verify_item_args+=("${@:1:2}")
@@ -1884,8 +1898,10 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     DETACH_STATUS=0
     detach_item_args=()
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
+    detach_ask_args=()
+    if [[ -n "${VERIFY_ONE_MACHINE:-}" ]]; then detach_ask_args+=(--one-machine "$VERIFY_ONE_MACHINE"); fi
     verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
-        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
+        bash "$VERIFY_SELF" "${detach_ask_args[@]}" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
@@ -1901,6 +1917,8 @@ resolve_verify_item() {
 # shellcheck source=/dev/null
 source "$VERIFY_START_DIR/../lib/buildlog_run.sh"
 buildlog_initialize_run verify_helper "$STEP_RECORD_SCRIPT"
+# The run asks after it has its identity and before its first step (List 2602).
+ask_one_machine || exit $?
 
 shift
 if (( ${#VERIFY_VERBS[@]} || ${#VERIFY_STEP_LENGTHS[@]} )); then

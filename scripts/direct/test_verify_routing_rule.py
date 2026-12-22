@@ -51,7 +51,7 @@ class RoutingRuleTests(unittest.TestCase):
         cases = (
             (("--outside-daily-limit",), 2, "--outside-daily-limit needs a value."),
             (("--outside-daily-limit", "nate allows it", "--target", "mac"), 2,
-             "--outside-daily-limit needs a run that a producer pinned to hana-gpu"),
+             "--outside-daily-limit needs a run that a producer allowed hana-gpu"),
             (("pkg", "--target", "hana-gpu", "--outside-daily-limit", "nate allows it"), 0,
              "--outside-daily-limit|nate allows it|pkg|"),
         )
@@ -105,7 +105,7 @@ printf '%s\n' "${ARGS[@]}"
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
     for machine in linux mac natedev; do
-        FIXTURE_MACHINE_PIN="$machine"$'\t''bob'$'\t''proof'
+        MACHINE_PIN="$machine"$'\t''bob'$'\t''proof'
         parse_routing_arguments sample
         printf '%s %s %s %s %s\n' "$CMD" "$machine" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
     done

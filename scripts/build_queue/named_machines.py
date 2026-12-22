@@ -1,6 +1,6 @@
-"""Prove the staff row of a queue caller and the producer permissions it holds (List 845, List 2602).
+"""Prove the staff row of a queue caller (List 845, List 2602).
 
-No caller word names a machine (L2602 part a). A producer's permission pins the next run of a staff row.
+No caller word names a machine (L2602 part a). A producer's answer to the ask of a run pins that run.
 The kernel names the peer process of each request. The service walks the parent
 chain from that process to the Claude session that started it, and the staff
 record gives the session's kind. A caller cannot change its parent chain, so a
@@ -44,23 +44,24 @@ FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
 
 @dataclass(frozen=True)
 class ProducerCaller:
-    """A producer session started the request."""
+    """A producer session started the request; staff_id is its staff row."""
 
     name: str
+    staff_id: str = ""
 
 
 @dataclass(frozen=True)
 class NotProducer:
     """No producer session is proved for the request.
 
-    member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
+    member_id names the unit of the caller's staff row when the chain proves one (List 2602).
     mac_job is true when the caller is in the full cgroup of a service with a Mac job: the nightly run or the folder sweep.
     The full path is compared, so a unit of the same name in another tree is not a Mac job (producer 17:00).
     Root sets the system cgroup of the folder sweep. The user can start a unit in its own tree, so the nightly proof
     holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
-    The Mac smoke has no such service, so it needs a producer's permission (producer, 16:20).
+    The Mac smoke has no such service, so its run asks a producer for the Mac (producer, 16:20).
     session_id is the current session of that staff row, read from the staff record and not from the request.
-    member_id is the permission holder of the row (a worker's unit); staff_id is the row itself (L3152).
+    member_id is a worker's unit; staff_id is the row itself (L3152).
     """
 
     reason: str
@@ -70,8 +71,8 @@ class NotProducer:
     staff_id: str = ""
 
 
-def permission_holder(row: staff.StaffRow) -> str:
-    """The staff id that holds a machine permission for this row: a unit or showrunner itself, a worker its unit (List 2602)."""
+def member_unit(row: staff.StaffRow) -> str:
+    """The staff id of the unit of this row: a unit or showrunner itself, a worker its unit (List 2602)."""
     if row.kind in ("unit", "showrunner") or not isinstance(row.parent, staff.ReportsTo):
         return str(row.id)
     return str(row.parent.id)
@@ -176,29 +177,28 @@ def local_machine() -> str:
     return target_config.local_target().name
 
 
-def pinned_request(request: wire.PlacementRequest, permission: wire.MachinePermission
-                   ) -> wire.PlacementRequest | wire.Refused:
-    """The request of a permitted run that asks for nothing: only the permitted machine is a candidate (List 2602)."""
+def pinned_request(request: wire.PlacementRequest, producer: str, machine: str) -> wire.PlacementRequest | wire.Refused:
+    """The request of a run that a producer allowed one machine: only that machine is a candidate (List 2602)."""
     constraints = request.constraints
     candidates = tuple(candidate for candidate in constraints.candidates
-                       if candidate.destination.target == permission.machine)
+                       if candidate.destination.target == machine)
     if not candidates:
-        return wire.Refused(f"producer {permission.producer} pinned this run to {permission.machine}, "
+        return wire.Refused(f"producer {producer} pinned this run to {machine}, "
                             + "and this step cannot run there")
-    return replace(request, route=permission_route(permission), constraints=replace(
-        constraints, candidates=candidates, selection=placement.PinnedHost(permission.machine)))
+    return replace(request, route=allowed_route(producer, machine), constraints=replace(
+        constraints, candidates=candidates, selection=placement.PinnedHost(machine)))
 
 
-def permission_route(permission: wire.MachinePermission) -> target_config.StepRoute:
+def allowed_route(producer: str, machine: str) -> target_config.StepRoute:
     """The route of a step that a producer pinned: the local machine runs it on the local route; another is a pin."""
     try:
         local = local_machine()
     except target_config.ConfigError:
-        # A configuration with no local target has no local route, so the permitted machine is a pin.
+        # A configuration with no local target has no local route, so the allowed machine is a pin.
         local = ""
-    if permission.machine == local:
-        return target_config.LocalRequired(f"producer {permission.producer} pinned this run to {permission.machine}")
-    return target_config.PinnedTarget(permission.machine)
+    if machine == local:
+        return target_config.LocalRequired(f"producer {producer} pinned this run to {machine}")
+    return target_config.PinnedTarget(machine)
 
 
 def fact_refusal(fact: target_config.StepFact, why: str) -> str:
@@ -263,9 +263,9 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session),
+        return NotProducer(f"the {row.kind} {row.name}", member_unit(row), session_id=str(row.current_session),
                            staff_id=str(row.id))
-    return ProducerCaller(row.name)
+    return ProducerCaller(row.name, str(row.id))
 
 
 def _environment_value(proc: Path, pid: int, name: str) -> str:

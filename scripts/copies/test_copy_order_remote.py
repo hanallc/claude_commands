@@ -305,8 +305,8 @@ class CopyOrderTests(CopyOrderFixture):
                 assert isinstance(request.local, wire.LocalAdmissionContext)
                 self.assertEqual(request.local.argv, request.constraints.command)
                 self.assertFalse((tools.root / "build").exists())
-                # verify.sh also asks the queue for the producer's pin (List 2602).
-                self.assertTrue(all(isinstance(request, (wire.BuildHistoryRequest, wire.MachinePinRequest))
+                # verify.sh also asks for one machine when the case names one (List 2602).
+                self.assertTrue(all(isinstance(request, (wire.BuildHistoryRequest, wire.RunAskRequest))
                                     for request in self.requests), self.requests)
                 print(f"verify {arguments[0]} startup to its first placement request: {elapsed:.3f} s")
         self.assertTrue(tools.cargo_events())

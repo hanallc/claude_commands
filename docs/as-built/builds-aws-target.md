@@ -2295,11 +2295,11 @@ The Hana route reads the kind and cap from `needs.hana-gpu.*` and `cap.hana-gpu.
 If the live file lacks either key, the route uses the tested checkout's value.
 Each route chooses the cheapest live Spot offer within the cap of its lane.
 
-A producer pins the run to hana-gpu with `admission_client.py allow-machine <member> hana-gpu --until <HH:MM> "<reason>"`.
-Then the member runs `verify.sh` from the Hana checkout.
+The member runs `verify.sh` with `--one-machine "<reason>"` from the Hana checkout.
+The producer allows hana-gpu with the command in the message.
 
 ```sh
-~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants
+~/.claude/scripts/direct/verify.sh --one-machine "<reason>" test hana_mimesis_tools --test shader_variants
 ```
 
 The target accepts the repository in `hana_gpu_repository`.

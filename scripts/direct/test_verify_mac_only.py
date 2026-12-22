@@ -42,7 +42,7 @@ class VerifyMacOnlyTests(VerifyMacOnlyFixture):
             arguments, pin = machine_pin(case)
             commands.append(
                 f"( CMD={shlex.quote(arguments[0])}; VERIFY_CALL_ENVIRONMENT=(); "
-                + f"{PIN_ENVIRONMENT}={shlex.quote(pin[PIN_ENVIRONMENT])}; "
+                + f"MACHINE_PIN={shlex.quote(pin[PIN_ENVIRONMENT])}; "
                 + f"parse_routing_arguments {shlex.join(arguments[1:])} ) "
                 + f">{shlex.quote(str(output / f'{index}.out'))} "
                 + f"2>{shlex.quote(str(output / f'{index}.err'))}; "

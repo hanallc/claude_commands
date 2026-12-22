@@ -58,6 +58,7 @@ from scripts.lib.copy_record import (
 )
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
+from scripts.build_queue import run_ask_texts
 from scripts.build_queue.admission_jobs import FirstStepRefused, ItemRecord
 from scripts.production import item_refs
 from scripts.lib.build_steps import (
@@ -4865,6 +4866,15 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
         raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
+    if args.one_machine:
+        if isinstance(verification, VerifyCommand):
+            raise CopyError(f"{run_ask_texts.ASK_ARGUMENT} takes a gate or program run; a verify run gives it to verify.sh")
+        from scripts.build_queue import admission_client
+
+        allowed = admission_client.one_machine(args.one_machine, "copies.py run -- " + shlex.join(command), own_run=True)
+        if isinstance(allowed, admission_client.NoMachineAllowed):
+            print(allowed.line, file=sys.stderr)
+            return allowed.status
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -5866,6 +5876,7 @@ class CopyArguments(argparse.Namespace):
     publish: list[str] = []
     targets: str = ""
     merge_test: bool = False
+    one_machine: str = ""
     replaces: list[str] = []
     lease_fd: list[int] = []
     command: list[str] = []
@@ -5968,6 +5979,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
     _ = run.add_argument(MERGE_TEST_FLAG, action="store_true", help="mark a test gate as a merge test run (List 1670)")
+    run_ask_texts.add_ask_argument(run)
     _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
                          help="replace a waiting run of your unit and keep the earliest place (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",

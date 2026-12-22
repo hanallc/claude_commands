@@ -1,8 +1,9 @@
-"""Tests give verify.sh a producer's machine permission in place of the removed flags (List 2602).
+"""Tests give verify.sh a producer's answer in place of the removed machine flags (List 2602).
 
 verify.sh refuses --mac, --local and --target. A test that needs a pinned run writes the old flag in its
-words; this module moves it into FIXTURE_MACHINE_PIN in the test's environment. verify.sh asks the queue;
-the fixture queue answers with this value (admission_test_support). verify.sh itself reads no pin variable.
+words; this module moves it into FIXTURE_MACHINE_PIN in the test's environment and gives the run its ask,
+as --one-machine does. verify.sh asks the queue; the fixture queue answers with this value
+(admission_test_support). verify.sh itself does not read FIXTURE_MACHINE_PIN.
 A shell test that copies the parser functions adds FIXTURE_PIN_READER in place of the queue question.
 """
 from __future__ import annotations
@@ -10,14 +11,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 PIN_ENVIRONMENT = "FIXTURE_MACHINE_PIN"
+# verify.sh sets it from --one-machine; a detached or pinned verify.sh of the same run reads it.
+ASK_ENVIRONMENT = "VERIFY_ONE_MACHINE"
 FIXTURE_PRODUCER = "fixture producer"
 _MACHINES = {"--mac": "mac", "--local": "natedev"}
 # The verify.sh functions that a shell test copies to read routing words and the run's pin.
-PARSER_FUNCTIONS = ("verify_option_takes_value", "apply_machine_pin", "parse_routing_arguments")
+PARSER_FUNCTIONS = ("verify_option_takes_value", "check_gpu_test_pin", "apply_machine_pin",
+                    "parse_routing_arguments")
 # A shell test's answer in place of the queue question: the pin that the test set.
-FIXTURE_PIN_READER = f'\nread_machine_pin() {{ MACHINE_PIN=${{{PIN_ENVIRONMENT}-}}; }}\n'
-# The refusal of --env or --fetch in a run that no producer pinned to the Mac.
-ENV_NEEDS_MAC_PIN = "--env and --fetch need a run that a producer pinned to the Mac (admission_client.py allow-machine)."
+FIXTURE_PIN_READER = f'\nMACHINE_PIN=${{{PIN_ENVIRONMENT}-}}\n'
+# The refusal of --env or --fetch in a run that no producer allowed the Mac.
+ENV_NEEDS_MAC_PIN = "--env and --fetch need a run that a producer allowed the Mac (--one-machine \"<reason>\")."
 
 
 def machine_pin(words: Sequence[str]) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -35,10 +39,10 @@ def machine_pin(words: Sequence[str]) -> tuple[tuple[str, ...], dict[str, str]]:
             continue
         kept.append(word)
         index += 1
-    return tuple(kept), {PIN_ENVIRONMENT: pin}
+    return tuple(kept), {PIN_ENVIRONMENT: pin, ASK_ENVIRONMENT: "fixture reason" if pin else ""}
 
 
 def pinned_command(words: Sequence[str]) -> tuple[str, ...]:
     """A command that runs the words with the pin of their old machine flag set by env."""
     kept, pin = machine_pin(words)
-    return ("env", f"{PIN_ENVIRONMENT}={pin[PIN_ENVIRONMENT]}", *kept)
+    return ("env", *(f"{name}={value}" for name, value in pin.items()), *kept)

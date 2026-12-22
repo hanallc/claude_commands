@@ -20,7 +20,7 @@ from scripts.buildlog.store import host_name
 from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.build_queue import admission_records as records, first_step, placement
+from scripts.build_queue import admission_client, admission_records as records, first_step, placement
 from scripts.build_queue.admission_wire import RunIdentity
 from scripts.build_targets import gate_targets as gate_target_rules
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
@@ -1093,6 +1093,32 @@ class RunCopyTests(unittest.TestCase):
             else:
                 self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
         self.assertEqual(replaced, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
+
+    def test_a_run_asks_for_one_machine_before_its_copy_and_a_verify_run_is_refused(self) -> None:
+        # List 2602: the producer's refusal ends the run before the copy; verify.sh asks for itself.
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        gate = ["python3", "scripts/production/gate.py", "--affected"]
+        run_gate = mock.Mock(return_value=subprocess.CompletedProcess(gate, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+        admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+        cases = ((gate, admission_client.OneMachine("mac-linux", "bob", "the reason"), MAC_LINUX_PRELAUNCH_REFUSED_STATUS, 1, ""),
+                 (gate, admission_client.NoMachineAllowed("bob refused", 2), 2, 1, "bob refused\n"),
+                 (["verify.sh", "check"], admission_client.OneMachine("mac", "bob", "the reason"), 2, 0,
+                  "--one-machine takes a gate or program run"))
+        for command, answer, status, asks, line in cases:
+            with self.subTest(command=command[0], answer=answer), redirect_stderr(io.StringIO()) as errors, \
+                 mock.patch.object(copies, "caller_owner", return_value="fixture"), \
+                 mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())), \
+                 mock.patch.object(admission_client, "one_machine", return_value=answer) as ask, \
+                 mock.patch.object(copies, "_command_copy", return_value=nullcontext(
+                     copies.AdmittedCommandCopy(tree, admitted))) as prepare:
+                result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", "--item", "L2467",
+                                      "--one-machine", "the reason", "--", *command])
+                self.assertEqual(result, status, errors.getvalue())
+                self.assertEqual(ask.call_count, asks)
+                if asks:
+                    ask.assert_called_once_with("the reason", "copies.py run -- " + shlex.join(command), own_run=True)
+                self.assertEqual(prepare.call_count, 1 if status == MAC_LINUX_PRELAUNCH_REFUSED_STATUS else 0)
+                self.assertIn(line, errors.getvalue())
 
 
 @final

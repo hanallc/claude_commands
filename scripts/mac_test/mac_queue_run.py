@@ -40,7 +40,7 @@ import uuid
 
 from scripts.build_hold import override_guard
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession, owning_session
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_client, admission_wire as wire, run_ask_texts
 from scripts.lib import build_folders, conf, process_group
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import claim_state, eligibility, mac_test
@@ -246,6 +246,7 @@ class Arguments(argparse.Namespace):
     lifecycle_script: str = ""
     caller_fd: int = -1
     no_wait: bool = False
+    one_machine: str = ""
     owned_close: bool = False
     argv: list[str] = []
 
@@ -429,6 +430,11 @@ def run(args: Arguments) -> int:
     placement_owner = block_owner if args.kind == "run" else shell_session()
     announced = False
     reported = ""
+    if args.one_machine:
+        allowed = admission_client.one_machine(args.one_machine, f"mac_queue_run.py {args.what}")
+        if isinstance(allowed, admission_client.NoMachineAllowed):
+            print(allowed.line, file=sys.stderr)
+            return MAC_RUN_REFUSED_STATUS if args.lifecycle_script else allowed.status
     try:
         while True:
             block = blocking_run(args, block_owner)
@@ -776,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--caller-fd", type=int, help=argparse.SUPPRESS)
     _ = parser.add_argument("--owned-close", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--no-wait", action="store_true", help="exit with status 78 when the Mac is busy or blocked")
+    run_ask_texts.add_ask_argument(parser)
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv, namespace=Arguments(worktree=Path.cwd()))
     if not args.argv or args.argv == ["--"]:
