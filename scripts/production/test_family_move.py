@@ -100,6 +100,26 @@ class FamilyMoveTests(ListPageFixture):
         stored.path.unlink()
         self.assertEqual([line.name for line in family_move.check(family) if not line.passed], ["source count"])
 
+    def test_changed_item_gives_the_fault_and_starts_no_stop(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        folder = record_store.default_question_folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        fields = update_registration.OutstandingItem(since="2026-11-09T10:05+07:00", text="Layout",
+                                                      question="Which layout?", asked_by=DWIGHT.id)
+        record = update_registration.QuestionRecord(folder / "question-layout.md", MORTY.id, DWIGHT.id, fields, "closed")
+        update_registration.write_question_record(record)
+        item = self.add("Choose a layout")
+        _ = the_list.link(MORTY.id, item.id, (update_registration.staff_question_source_key(record),), source="nate")
+        family = Family.QUESTIONS
+        family_move.write_plan(family_move.make_plan(family))
+        family_move.missing_words(family_move.read_plan(family))[item.id].save()
+        saved = list_records.item_store(MORTY.id).path(item.id).read_bytes()
+        with (patch.object(list_stop, "list_stop") as stop,
+              self.assertRaisesRegex(family_move.MoveFault, f"The approved map differs:\n{item.id}: removed from the writes")):
+            _ = family_move.move(family, family_move.plan_path(family))
+        stop.assert_not_called()
+        self.assertEqual(list_records.item_store(MORTY.id).path(item.id).read_bytes(), saved)
+
     def test_two_questions_keep_their_receipts_when_the_same_item_changes(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
         folder = record_store.default_question_folder(MORTY.id)
