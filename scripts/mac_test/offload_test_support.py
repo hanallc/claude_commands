@@ -222,7 +222,8 @@ import sys
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker
 
-_, _, _, machine, repository, unit, record_name = shlex.split(sys.argv[1])
+*settings, _, _, _, machine, repository, unit, record_name = shlex.split(sys.argv[1])
+os.environ.update(setting.split("=", 1) for setting in settings)
 record = Path(record_name)
 fixture = Path(os.environ["MAC_TEST_STUB_DIR"])
 write_text_atomic = mac_queue_worker.write_text_atomic

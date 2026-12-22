@@ -1134,7 +1134,8 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     message = question_message(outcome, production.name, item["text"], relay.unit, words, question.key)
     answer = words if outcome == "answer" else ""
     document = production.doc if isinstance(production, Production) else question.record.path.parent
-    saved: change_page.StoredUserAnswer = {"saved": False, "source": str(question.record.path), "production": str(document),
+    saved: change_page.StoredUserAnswer = {"saved": False, "saved_at": time.time(),
+        "source": str(question.record.path), "production": str(document),
         "owner": question.owner, "question": item["text"], "answer": answer, "message": message, "kind": outcome}
     page = change_page.UserQuestionPage(question.record.path, document, (question.record.path.stem,), "", saved)
     queue_save = isinstance(save, QuestionQueueSave)
@@ -1381,6 +1382,7 @@ async function save(row,form,outcome){
    throw new Error(reply.reason || 'The answer could not be saved. Try again.');
   }
   saved=true;
+  showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
    rows=rows.filter(card=>card!==row);rows.push(row);

@@ -4,17 +4,66 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from threading import Barrier
+from typing import cast
+from contextvars import ContextVar
+import time
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts, test_moves, unit_watchdog
-from scripts.agents import restart, stop_results, stop_resume
+from scripts.agents import restart, stop_results, stop_resume, worker_lifecycle
+from scripts.direct import progress_history
 from scripts.herdr import herdr, worker_panes
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production import staff
+from scripts.production.staff_test_support import fixture_worker
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
+    def test_selection_orders_busy_tasks_before_other_tasks_and_uncertain_workers(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        unknown, idle, busy = rows = tuple(fixture.worker(name, family="codex") for name in ("unknown", "idle", "busy"))
+        record = staff.snapshot()
+        states = [worker_panes.UncertainWorker(unknown, "missing evidence"), worker_panes.ClosedWorker(idle),
+                  worker_panes.OpenWorker(busy, "w1:p3", "terminal", herdr.AgentStatus.WORKING)]
+        task = progress_history.ActiveDispatch("task", ("assign.sh",))
+        with (patch.object(worker_panes, "observe_parents", return_value={fixture.owner.id: states}),
+              patch.object(worker_panes.PassRuns, "dispatches", side_effect=[
+                  (progress_history.NoActiveDispatch(),), (task,), (task,)])):
+            self.assertEqual(pane_moves.select_workers(rows, record).selected, (busy, idle, unknown))
+
+    def test_parallel_moves_include_a_closed_worker_that_gets_a_task(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        first = fixture.worker("first", family="codex")
+        second = fixture.worker("second", family="codex")
+        late = fixture_worker("late", fixture.owner.id, backend=staff.CodexBackend(fixture.root / ".codex1"))
+        together = Barrier(2, timeout=10)
+        marker = ContextVar("move_marker", default=False)
+        _ = marker.set(True)
+        deadline = time.monotonic() + 60
+
+        def move(row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
+                 why: str, run: Path) -> accounts.SessionMoveOutcome:
+            del record, target, why, run
+            if row.id in (first.id, second.id):
+                self.assertTrue(marker.get())
+                self.assertEqual(worker_lifecycle.effective_deadline(), deadline)
+                _ = together.wait()
+            if row.id == first.id:
+                fixture.dispatch(late)
+                raise RuntimeError("first worker failed")
+            return accounts.SessionMoveRefused(row.id, "fixture", 0)
+
+        with (worker_lifecycle.operation_deadline(deadline=deadline),
+              patch.object(pane_moves, "move_worker", side_effect=move) as visit):
+            result = fixture.move("codex2")
+        self.assertCountEqual([cast(staff.StaffRow, call.args[0]).id for call in visit.call_args_list], [first.id, second.id, late.id])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("first worker failed", result.stderr)
+        self.assertIn(accounts.SessionMoveRefused(second.id, "fixture", 0), result.outcomes)
+
     def test_failed_test_destination_recovers_on_the_current_test_account(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-legacy-pane")

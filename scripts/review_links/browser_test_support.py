@@ -28,6 +28,7 @@ from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_records, workflow
 from scripts.review_links import console, page_frame
 
 
@@ -912,6 +913,14 @@ STATUS_PAGES = (
 )
 
 
+def write_workflow_fixture(folder: Path) -> None:
+    """Write the fixed words. The tests expect them, and the saved word can have any value."""
+    _ = write_config_fixture(folder / "workflow.conf", "".join(
+        f"{section}.{member.name.lower()}.shown={workflow.FIXED.word(member)}\n"
+        for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
+                                 ("types", list_records.ItemType)) for member in members))
+
+
 @contextmanager
 def status_configuration() -> Generator[None]:
     with tempfile.TemporaryDirectory(prefix="page-status-config-") as temporary:
@@ -930,6 +939,7 @@ def status_configuration() -> Generator[None]:
             "# range: 5..300\npage_refresh_seconds=15\n"
             + "# range: 0.5..60\nframe_retry_seconds=2\n"
             + "# whole: 1..300\npage_request_timeout_seconds=15\n")
+        write_workflow_fixture(root)
         with patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "America/New_York"}):
             yield
 
