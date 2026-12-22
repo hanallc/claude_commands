@@ -1595,9 +1595,9 @@ class ListPageTests(ListPageFixture):
         href = studio_page.PAGE_PATH + page_frame.list_item_fragment(alias, question.number, only_item=True)
         refusal = for_you.ForYouRow(f"question/{MORTY.id}/{question.id}.md", "action", question.title, "", "", "",
                                     DWIGHT.name, "The permission check refused the change.", "", NOW.isoformat(),
-                                    "open", "automatic", "", question_href=href)
+                                    "open", "automatic", question_href=href)
         rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
-                                    NOW.isoformat(), "open", "manual", "")
+                                    NOW.isoformat(), "open", "manual")
         for kind, words in ((list_records.AskKind.GO, "Publish the change."),
                             (list_records.AskKind.APPROVAL, "Approve the report.")):
             item = self.add(words)

@@ -49,6 +49,7 @@ from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
 from scripts.disks import capacity, disks_page, measure, report_health, sessions
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -2165,6 +2166,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == review_page.PAGE_PATH:
             fields = parse_qs(route.query)
+            if fields.get('type', [''])[0] == 'for-you':
+                for name in ('item', 'jump', 'row', 'key', 'filter-key'):
+                    if name in fields:
+                        fields[name] = [value for value in fields[name] if not for_you.is_action_card(value)]
+                        if not fields[name]:
+                            del fields[name]
+            if any(for_you.is_action_card(fields[name][0]) for name in ('item', 'body', 'jump', 'row') if name in fields):
+                self.redirect('/console/' + FOR_YOU_QUERY)
+                return None
             if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
                 self.write_studio_card(fields['body'][0], item=fields.get('item', [''])[0], legacy=True)
                 return None
@@ -2234,7 +2244,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     elif 'index' in fields:
                         key += '?index'
                         media = "application/json; charset=utf-8"
-                        response = snapshot.full_index if fields.get('for-you') == ['1'] else snapshot.legacy_index
+                        response = snapshot.full_index
                         content, prepared = response.body, response.gzip_body
                     elif 'version' in fields:
                         key += '?version'

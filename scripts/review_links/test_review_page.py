@@ -481,7 +481,7 @@ class ReviewPageTests(ReviewPageFixture):
         snapshot = review_page.build_snapshot(self.root)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
-        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
+        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.notices))
 
     def test_refusal_link_waits_for_the_studio_receipt(self) -> None:
         members = staff.snapshot()
