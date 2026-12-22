@@ -50,6 +50,9 @@ class HanaEvidenceRequest(Protocol):
 GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 GPU_COMMAND_REQUIRED = 'This target requires a Hana verify command'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
+GPU_PIN_REQUIRED = "This target requires a producer's hana-gpu permission"
+# A Hana step with no hana-gpu pin can take an AWS place for this kind only (List 132).
+ROUTED_GPU_KIND = 'check'
 GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy',
                    'test': 'nextest'}
 # The verify.sh doc command starts with this prefix; the guest sets the same RUSTDOCFLAGS.
@@ -75,6 +78,11 @@ def gpu_local_lint(kind: str, command: tuple[str, ...]) -> GpuLocalLint | None:
         if '--fix' in options:
             return GpuLocalLint(command[7:])
     return None
+
+
+def routed_gpu_refusal(kind: str) -> str:
+    """Give the reason that a step with no hana-gpu pin stays off the box, or '' for a check (List 132)."""
+    return '' if kind == ROUTED_GPU_KIND else GPU_PIN_REQUIRED
 
 
 @dataclass(frozen=True)
@@ -444,13 +452,17 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
         policy = cargo_policy(repo, key.command_kind if isinstance(key.command_kind, str) else '', key.command,
                               merge_test=merge_test)
     else:
+        kind = key.command_kind if isinstance(key.command_kind, str) else ''
         policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',
-                          key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)
+                          key.package, kind, key.command, configuration=configuration)
         if not key.command:
             policy = placement.FixedExclusion(GPU_COMMAND_REQUIRED)
-        if (not isinstance(request.constraints.selection, placement.PinnedHost)
-                or request.constraints.selection.target != destination.target):
-            policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
+        selection = request.constraints.selection
+        if not isinstance(selection, placement.PinnedHost):
+            if reason := routed_gpu_refusal(kind):
+                policy = placement.FixedExclusion(reason)
+        elif selection.target != destination.target:
+            policy = placement.FixedExclusion(GPU_PIN_REQUIRED)
     generation = gpu_command_generation(key.command)
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
