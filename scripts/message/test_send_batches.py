@@ -1196,6 +1196,85 @@ class SendTests(SendFixture):
         self.assertEqual(result.outcome, "sent")
         self.assertEqual(self.relayed[0].to, f"uds:{self.root / 'new-session.sock'}")
         self.assertEqual(set(self.claims("fixed-id")), {"staff:fixed"})
+        self.relayed.clear()
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            result = send.send(local_options(["--to", "session:fixed", "--from", "test", "--text", "Second report.",
+                                              "--key", "session-id"]))
+        self.assertEqual(result.outcome, "sent")
+        self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / 'new-session.sock'}"])
+        self.assertEqual(set(self.claims("session-id")), {"staff:fixed"})
+
+    def test_staff_address_keeps_the_waiting_group_with_its_owner(self) -> None:
+        for action in ("send", "release", "live"):
+            with self.subTest(action=action), mock.patch.object(review_hold, "start_kept_delivery"):
+                self.relayed.clear()
+                identity = staff.StaffId("fixed-" + action)
+                current = "current-" + action
+                self.session(current, current)
+                self.staff_rows[current] = replace(self.staff_rows[current], id=identity)
+                if action == "live":
+                    self.session(identity, "Separate conversation")
+                    del self.staff_rows[identity]
+                key = review_hold.BatchRecipientKey(identity)
+                reports = write_legacy_hold(key.state_path, send.now().timestamp())
+                if action == "release":
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(send.main(["release-legacy-review", identity]), 0)
+                else:
+                    options = local_options(["--to", "session:" + identity, "--from", "test", "--text", "Direct report."])
+                    self.assertEqual(send.send(options).outcome, "sent")
+                    direct = self.relayed.pop()
+                    destination = identity if action == "live" else current
+                    self.assertEqual(direct.to, f"uds:{self.root / (destination + '.sock')}")
+                    self.assertIn("Direct report.", direct.text)
+                    if action == "live":
+                        self.assertEqual(self.relayed, [])
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(send.main(["release-legacy-review", current]), 0)
+                group, = self.relayed
+                self.assertEqual(group.to, f"uds:{self.root / (current + '.sock')}")
+                for report in reports:
+                    self.assertEqual(group.text.count(report), 1)
+                self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_session_address_after_clear_joins_the_waiting_producer_group(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("First report.").outcome, "kept")
+        producer = self.staff_rows["recipient"]
+        (self.root / "sessions/recipient.json").unlink()
+        self.session("after-clear", producer.name)
+        del self.staff_rows["after-clear"]
+        self.staff_rows[producer.id] = replace(producer, current_session=staff.StaffId("after-clear"))
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(self.send_producer("Second report.").outcome, "kept")
+        self.assertEqual(self.relayed, [])
+        self.assertFalse(send.read_queue(send.queue_path("session:recipient")))
+        self.release_producer_batch(at + timedelta(minutes=2))
+        group, = self.relayed
+        self.assertEqual(group.to, f"uds:{self.root / 'after-clear.sock'}")
+        for report in ("First report.", "Second report."):
+            self.assertEqual(group.text.count(report), 1)
+
+    def test_missing_review_session_keeps_the_group_and_notifies_the_owner_once(self) -> None:
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        key = review_hold.BatchRecipientKey("absent")
+        at = send.now()
+        reports = write_legacy_hold(key.state_path, at.timestamp())
+        address = staff.StaffId("session:absent")
+        with mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stdout(io.StringIO()):
+            _ = send.main(["release-legacy-review", key.value])
+            entry, = send.read_queue(send.queue_path(address))
+            self.assertTrue(entry.get("kept_after_busy"))
+            start.assert_any_call(address)
+            self.assertTrue(review_hold.kept_marker(address).exists())
+            with mock.patch.object(send, "now", return_value=at + timedelta(days=1)):
+                _ = send.deliver_kept(address)
+                _ = send.deliver_kept(address)
+            notice, = send.read_queue(send.queue_path("staff:owner"))
+            for report in reports:
+                self.assertIn(report, notice["text"])
+            self.assertEqual(len(send.read_queue(send.queue_path(address))), 1)
 
     def test_fixed_staff_recipient_requires_the_current_kind_before_transport(self) -> None:
         self.session("runner-session", "runner label")
