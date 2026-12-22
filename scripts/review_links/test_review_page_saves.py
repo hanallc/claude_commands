@@ -480,6 +480,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         source = browser_markup(self.root)
         for kind, outcome, state in (
             ('question', 'answer', 'Done'),
+            ('question', 'answer', 'saved'),
             ('change', 'works', 'Done'),
             ('change', 'not works', 'Done'),
             ('change', 'feedback', 'Validating'),
@@ -502,8 +503,12 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const staysOpen=['feedback','question'].includes(action.outcome);
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0,applied:action.state!=='saved'})});
  motion?.finish();
+ if(action.state==='saved'){
+  await frameUntil(()=>!form.dataset.sending);
+  check(rows().some(item=>item.dataset.key===row.dataset.key),'A changed question still needs an answer.');
+ }
  await frameUntil(()=>action.state!=='Done' || !rows().some(item=>item.dataset.key===row.dataset.key));
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');

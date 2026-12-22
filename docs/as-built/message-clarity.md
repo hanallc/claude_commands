@@ -119,8 +119,10 @@ The worker delivers older messages without a deadline and sends no late notice f
 The worker skips saved delivery notices unless the recipient of an open group has no staff record.
 In that case, the worker sends one notice to the current holder of `MESSAGE_OWNER_NOTICES`.
 The worker records a separate receipt for each saved notice after acceptance.
-For a usual late notice, the worker records one attempt before it sends the notice.
-A refusal or hold ends that attempt. The worker continues to retry the original message.
+For a usual late notice, the worker records the attempt after the send ends.
+A refusal or hold ends that attempt.
+If a busy lock or an error stops the send, the worker tries the notice again on the next retry.
+The worker continues to retry the original message.
 If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
 
 For an ordinary open message with an ID, the worker checks the complete staff list.
@@ -138,9 +140,11 @@ When a staff member changes Claude sessions, Staff saves a release request after
 The request names the staff ID and the previous session.
 Staff skips a previous Codex owner.
 For a legacy owner without a receipt, Staff requests recovery even if the session kept a Codex home.
-If the caller holds the previous transcript, the authority returns the previous host and session with the updated row.
-The caller then saves the request in its local inbox.
-For a direct change on the authority, its release worker forwards the request to the previous host through Staff.
+Staff checks local transcripts when it cannot identify the previous host.
+If Staff cannot save a request, it sends a notice to the pending reader.
+For a remote transcript, the authority saves a forwarding request before it replies.
+Only the authority starts recovery. The caller does not repeat it after a successful reply.
+The release worker forwards the request to the previous host through Staff.
 The authority keeps the request until that host confirms the local request.
 
 The release worker reads the previous transcript immediately.
@@ -152,7 +156,9 @@ The worker then reads the transcript again to recover late messages.
 The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
 A user record, a queued command attachment, a remove or a popAll in either session confirms the matching message.
 A bare dequeue gives no evidence of receipt.
-The worker reports the file and line of a damaged record and continues.
+The worker recovers intact messages before it reports damage.
+It sends the pending reader the file and line of each damaged enqueue that can contain a previous peer message.
+If the notice fails, the worker keeps the request and retries the notice.
 It keeps each remaining message in the staff mailbox and sends it to the current session.
 The mailbox follows later session changes.
 The Claude relay keeps the sender, text, Sent time and original Delivery ID or batch receipt.
@@ -161,12 +167,24 @@ The pending reader shows the original Sent line and the ID beside the queue time
 
 A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
 The worker prints a temporary error only when it starts or changes.
+At the attempt limit, the worker sends the pending reader one notice for each error text.
+The notice names the recipient and the previous session. The worker continues to retry.
+If the worker cannot read, validate or save the count, it requests a notice immediately.
+Before each scan, the worker records that it started the attempt.
+If the worker stops before it records the result, the next worker reports the uncertainty.
+The release inbox stores the notice text and receipt separately from the scan request.
+The worker processes notices before scans. Each notice has its own time limit within the worker lifetime.
+The worker removes the notice only after it saves the message and the delivery request for the pending reader.
+A refusal can still stop delivery after this transfer.
+The worker checks its deadline during directory searches and between transcript records.
+After a timeout, it saves the byte position and peer records for each transcript.
+The next worker resumes the scan. A compressed transcript requires decoding from the start.
 An incomplete account search requires a retry even when another account has a transcript.
 A missing folder does not make the search incomplete.
 After all processes exit, a complete search without a transcript counts as a failed attempt.
 A Codex rollout ends the search without a failure report.
 At the limit, the worker reports a missing transcript, an invalid request or a removed mailbox.
-A stop after the staff commit or a lost remote reply can prevent the request.
+A stop between the staff commit and the request can prevent recovery.
 Missing receipt evidence can cause a second delivery.
 
 One release worker serves the timers and kept messages on each machine.
@@ -431,7 +449,11 @@ After a failure, the rows stay in the queue for the next attempt or `send.py pen
 The process sets the mark again for the next unlock.
 Send sets `kept_notice_at` in each new kept row to the send time plus `session_batch_minutes`.
 A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
-The worker delivers older rows without `kept_notice_at` but sends no late notices for them.
+The worker restores a deadline for older session rows that report no live session.
+It sends one late notice to each author if delivery takes too long.
+After the worker confirms absence, it saves the reason and stops retries.
+The session can collect the saved messages when it returns.
+The worker delivers other older rows without `kept_notice_at` without a late notice.
 The worker checks the notice deadline even if the conversation lock stays busy.
 At each saved deadline, the worker attempts one notice to the sender if the row is still late.
 The same rule for late group messages prevents repeated attempts.
@@ -521,7 +543,9 @@ The companion `.identity` file records the native sender address, publication ti
 Claude keeps the launcher PID and owns `cc-socks/<pid>.sock`.
 The sender removes the identity file when the relay exits and retains the name.
 
-A native session or registered socket selects one conversation from the routing registry.
+An exact current session ID, a live session ID on this machine or a registered socket selects one conversation.
+Otherwise, `session:<id>` selects a member on either machine by staff ID.
+A unique prefix of a staff ID or current session ID must have at least eight characters.
 A staff name or `staff:<id>` selects a staff member.
 For an ambiguous name, `send.py` exits with code 2. It sends and saves no message.
 For each matching staff row, it shows the path and `--to staff:<id>`.

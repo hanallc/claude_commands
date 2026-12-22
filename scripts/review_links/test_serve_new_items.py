@@ -55,7 +55,7 @@ from scripts.review_links import (
     console_tune, for_you_page, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
-    serve, settings_page, studio_page,
+    serve, settings_page, studio_page, workflow_page,
 )
 from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
 from scripts.lib.process_group import run_process_group
@@ -1104,6 +1104,7 @@ addEventListener('DOMContentLoaded', async () => {
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
+        _ = write_config_fixture(conf.path("workflow"))
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
@@ -1136,6 +1137,7 @@ addEventListener('DOMContentLoaded', async () => {
             "review": review_page.PAGE_PATH,
             "settings": settings_page.PAGE_PATH,
             "studio": studio_page.PAGE_PATH,
+            "workflow": workflow_page.PAGE_PATH,
         }
         probe = b"""<script>
 (async ()=>{
@@ -1348,6 +1350,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
+        _ = write_config_fixture(conf.path("workflow"))
         shared = set(page_frame.OWNER_PAGES)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("test_producer", name=f"{prefix}-before")
@@ -2850,6 +2853,20 @@ addEventListener('DOMContentLoaded', async () => {
         stored, = (self.root / send_hold.HOLD_FOLDER).glob("*.json")
         pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
         self.assertEqual(base64.b64decode(pending["body"]), b"words")
+
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, _, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
+        picture = new_item_dialog.PastedImage("image/png", PNG)
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
+                                               headers={send_hold.HOLD_HEADER: "1"})
+        self.assertEqual((code, marker), (202, "held"), result)
+        key = result["hold"]
+        stored = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), large)
 
     def test_a_held_review_answer_leaves_after_the_undo_time_with_its_normal_answer(self) -> None:
         case = self.review_fixture(changes=1)

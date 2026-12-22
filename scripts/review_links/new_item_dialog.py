@@ -99,9 +99,9 @@ def read_new_item_limits() -> NewItemLimits:
     return _new_item_limits(limit, settings.whole_upper_bound)
 
 
-def read_saved_item_limits() -> NewItemLimits:
+def read_saved_item_limits(settings: conf.ConfigRead | None = None) -> NewItemLimits:
     """Read the effective upper bounds for checks against a saved item."""
-    upper_bound = conf.read("review_links").whole_upper_bound
+    upper_bound = (settings or conf.read("review_links")).whole_upper_bound
     return _new_item_limits(upper_bound, upper_bound)
 
 

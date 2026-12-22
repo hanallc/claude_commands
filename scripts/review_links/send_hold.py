@@ -152,6 +152,14 @@ class HeldResponse:
     location: str = ""
     kept: bool = False
 
+    def needs_retry(self) -> bool:
+        if self.status != 202:
+            return self.status >= 500
+        try:
+            return cast(object, json.loads(self.body)) == {"outcome": "pending"}
+        except ValueError:
+            return False
+
 
 @dataclass
 class DirectSave:
@@ -435,7 +443,7 @@ class Holds:
             yield action
         finally:
             try:
-                if isinstance(action.result, HeldResponse) and action.result.status < 500:
+                if isinstance(action.result, HeldResponse) and not action.result.needs_retry():
                     self._record_replay(key, action.result)
                 else:
                     with self._lock:
@@ -869,7 +877,7 @@ class Holds:
                 else:
                     self._failed[hold_id] = replay_response(hold_id, outcome)
             return False
-        if self._check is not None and outcome.status >= 500:
+        if self._check is not None and outcome.needs_retry():
             with self._lock:
                 self._retrying.add(hold_id)
             return True

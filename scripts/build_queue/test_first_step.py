@@ -125,6 +125,40 @@ class FirstStepTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 2)
                     self.assertEqual(result.returncode, 0)
 
+    def test_an_affected_gate_selects_its_tests_before_the_place_request(self) -> None:
+        affected_gate = (*GATE_COMMAND[:2], "--affected")
+        for name, command, status, selects in (("affected", affected_gate, 0, True), ("failed selection", affected_gate, 3, True),
+                                               ("all modules", (*affected_gate, "--full"), 0, False),
+                                               ("tests only", GATE_COMMAND, 0, False)):
+            with self.subTest(name), PlacementFixture() as fixture:
+                source = gate_source(fixture, "claude_commands")
+                cloud = register_scaler(fixture)
+                program = source / "scripts/production/early_selection.py"
+                program.parent.mkdir(parents=True)
+                _ = program.write_text("fixture\n")
+                shim = source / "scripts/lib/py"
+                shim.parent.mkdir()
+                _ = shim.write_text(f'#!/bin/sh\nprintf "%s " "$PWD" "$@" > "$4.early-selection"\nexit {status}\n')
+                shim.chmod(0o700)
+                assignment_file = fixture.root / "assignment.json"
+                saved = first_step.early_selection_file(assignment_file)
+                seen: list[str] = []
+
+                def grant(request: wire.PlacementRequest) -> wire.Assignment:
+                    seen.append(saved.read_text() if saved.exists() else "")
+                    return wire.Assignment(placement.PlacementAssignment(request.episode, "1", cloud.destination,
+                        request.constraints.source_key, request.owner, request.constraints.session, request.since))
+
+                with (mock.patch.object(records, "process_start_time", return_value="123"),
+                      mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(fixture.root)),
+                      mock.patch.object(first_step, "_placement_grant", side_effect=grant),
+                      mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
+                      forbid_admission_calls(),
+                      first_step.admitted_run(command, source) as admitted):
+                    self.assertIsInstance(admitted.grant, first_step.OwnedGatePlacement)
+                self.assertEqual(seen, [f"{source} -m scripts.production.early_selection {source} {assignment_file} "
+                                        if selects else ""])
+
     def test_copies_run_hana_gate_keeps_unassigned_route(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "hana")

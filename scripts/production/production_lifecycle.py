@@ -684,6 +684,8 @@ def open_production(production: Production, lines: list[str]) -> None:
     for row in rows:
         name = row.name
         match resolver.unit_config(row):
+            case unit_config.UnitConfig(plan=unit_config.PlanFile(path=path)) if path.is_absolute():
+                report("plan", "ok", f"{name}: skipped the outside plan {path}")
             case unit_config.UnitConfig(plan=unit_config.PlanFile(path=relative)):
                 plan = production.checkout / relative
                 if plan.exists():

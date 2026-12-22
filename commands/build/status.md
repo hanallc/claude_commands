@@ -18,5 +18,5 @@ The first line is `MAC IDLE` when no natedev build or test runs on the Mac for t
 - `state unreadable`: inspect the named path. For a natedev record, use `/build:hold release`.
   It removes your holder file and sets a damaged release record aside.
   Check a damaged Mac claim's holder and running job before repairing its file.
-  Use `/build:mac block` or `/build:mac unblock` for a Mac block.
+  Use `/build:mac block <why> hours N` or `/build:mac unblock` for a Mac block.
   Release a readable claim with `mac_test.py release --pid <pid> --claim-id <claim_id> --episode <episode> --attempt <attempt>`.
