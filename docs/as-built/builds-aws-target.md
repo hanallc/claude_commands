@@ -966,8 +966,8 @@ It also looks up attempts by ID when a launch in that window can change a bookin
 The AWS publisher reads bookings for the accounting month and for bill periods that overlap it.
 It keeps bookings for the current UTC day when the accounting month starts later.
 The next-size estimate reads open bookings and quota refusals. The image card reads saved account inventory.
-The `booking_box_hours_end` index selects closed boxes by observed end time or, for older bookings, their recorded end time.
-The hours reader scans an older compact ledger until a booking or account write adds the index.
+The hours check uses the `booking_usage_end` index to select closed gates whose launch and close times overlap the UTC window.
+It then limits each interval to the observed termination time when that time is earlier.
 The publisher reads a version 1 or 2 ledger as one JSON document because it holds the bookings in that file.
 `CostLedger.migrate_gate_start_copy` reads a legacy ledger and its pricing inputs from a source folder.
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
@@ -1577,8 +1577,15 @@ The user asked for this check on 2026-11-14 through builds.
 It compares the billed Spot hours with the recorded box hours for each type, region and UTC day.
 1. Billed hours: the `UsageQuantity` of `<CODE>-SpotUsage:<type>` in the bill read for that day.
    A day with a bill read and no usage row for the type bills 0 hours.
-2. Box hours: each gate in the cost ledger, from its reservation to its confirmed end, split at UTC midnight.
-   Open and absent gates do not count. A gate without a region ran in the home region.
+2. Box hours count each closed gate from launch (`reservation.at`) to closure (`reservation.state.at`).
+   If the observed termination time (`reservation.termination_observed_at`) comes first, the interval ends there.
+   The check splits the interval at UTC midnight. It excludes open and absent gates.
+   If the ledger records termination, the gate needs a running record or a guest boot to count.
+   The first hour is free if AWS interrupts the Spot box during that hour and the termination record names that interruption.
+   The hour starts at the first running record or, without that record, at guest boot.
+   The check uses the first interruption time or, without that time, the observed termination time.
+   An interruption at or after 3,600 seconds gives no exemption.
+   A gate without a region ran in the home region.
    The builder box also counts, as the `aws_target.conf` `instance_type` in the home region.
    Its time runs from each `running` observation in the cost ledger to the next other state.
    A `running` observation with no later state counts to the window end.
