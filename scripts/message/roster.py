@@ -188,7 +188,13 @@ class CannotReceiveMessages:
     reason: str
 
 
-MessageReach = Messageable | CannotReceiveMessages
+@dataclass(frozen=True)
+class WaitingForCodexClient:
+    address: str
+
+
+Addressable = Messageable | WaitingForCodexClient
+MessageReach = Addressable | CannotReceiveMessages
 
 
 class WorkerClosure(Enum):
@@ -416,6 +422,10 @@ class UnreadableSessionRecordProblem(str):
     """The diagnostic for a session record that the registry could not read."""
 
 
+class CodexClientWarning(str):
+    """The client scan lacks proof for one or more Codex threads."""
+
+
 class PeerNotReachedProblem(str):
     """The diagnostic for a peer machine that did not answer the roster read."""
 
@@ -443,7 +453,7 @@ def unit_labels(entries: Iterable[RosterEntry]) -> dict[str, UnitLabels]:
     return labels
 
 
-TaggedSnapshotState = (MessageReach | ShowrunnerRelationship | DirectorRelationship | NotAWorker
+TaggedSnapshotState = (Messageable | CannotReceiveMessages | ShowrunnerRelationship | DirectorRelationship | NotAWorker
                        | CodexThread | NoCodexThread | ClaudeSession | NoClaudeSession | AccountAttribution
                        | RegistryName | NoRegistryName)
 SnapshotState = TaggedSnapshotState | WorkerAssignment
@@ -493,9 +503,10 @@ def _assignment_snapshot(assignment: Assignment) -> dict[str, object]:
 
 
 def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
+    reach = Messageable(entry.reach.address) if isinstance(entry.reach, WaitingForCodexClient) else entry.reach
     snapshot = SnapshotEntry(
         machine=entry.machine, kind=entry.kind, role=entry.role, name=entry.name,
-        status=entry.status, cwd=entry.cwd, reach=_tagged_state(entry.reach),
+        status=entry.status, cwd=entry.cwd, reach=_tagged_state(reach),
         showrunner=_tagged_state(entry.showrunner), director=_tagged_state(entry.director),
         assignment=_assignment_snapshot(entry.assignment), thread=_tagged_state(entry.thread),
         session=_tagged_state(entry.session), account=_tagged_state(entry.account),
@@ -588,7 +599,7 @@ def _decode_entry(value: object) -> RosterEntry:
                 raise ValueError("invalid snapshot daemon fields")
             daemon = codex_daemon.CodexDaemon(Path(_snapshot_string(owner, "home")),
                                              Path(_snapshot_string(owner, "socket")))
-    if not (isinstance(reach, Messageable | CannotReceiveMessages)
+    if not (isinstance(reach, MessageReach)
             and isinstance(showrunner, ShowrunnerRelationship)
             and isinstance(director, DirectorRelationship)
             and isinstance(assignment, Assignment)
@@ -626,12 +637,14 @@ class RosterSnapshot:
     def encode(self) -> str:
         # Older peers accept extra snapshot keys but reject extra entry keys.
         closed_workers = [index for index, entry in enumerate(self.result.entries) if is_closed_worker(entry)]
+        waiting = [index for index, entry in enumerate(self.result.entries) if isinstance(entry.reach, WaitingForCodexClient)]
         unreadable_records = [index for index, problem in enumerate(self.result.problems)
                               if isinstance(problem, UnreadableSessionRecordProblem)]
         return json.dumps({"tag": "RosterSnapshot", "entries": [
             _snapshot_entry(entry) for entry in self.result.entries
         ], "problems": self.result.problems,
             **({"closed_workers": closed_workers} if closed_workers else {}),
+            **({"waiting_for_codex_client": waiting} if waiting else {}),
             **({"unreadable_session_record_problems": unreadable_records} if unreadable_records else {}),
             **({"warnings": self.result.warnings} if self.result.warnings else {})})
 
@@ -667,14 +680,20 @@ class RosterSnapshot:
             decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
-        closed_workers = values.get("closed_workers", [])
-        if not isinstance(closed_workers, list):
-            raise ValueError("snapshot closed workers must be a list")
-        closed_indices: set[int] = set()
-        for index in cast(list[object], closed_workers):
-            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
-                raise ValueError("snapshot closed worker index is invalid")
-            closed_indices.add(index)
+
+        def entry_indices(key: str, label: str) -> set[int]:
+            indices = values.get(key, [])
+            if not isinstance(indices, list):
+                raise ValueError(f"snapshot {label}s must be a list")
+            checked: set[int] = set()
+            for index in cast(list[object], indices):
+                if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
+                    raise ValueError(f"snapshot {label} index is invalid")
+                checked.add(index)
+            return checked
+
+        closed_indices = entry_indices("closed_workers", "closed worker")
+        waiting = entry_indices("waiting_for_codex_client", "waiting Codex thread")
         rows: list[RosterEntry] = []
         for index, entry in enumerate(raw_entries):
             try:
@@ -683,6 +702,10 @@ class RosterSnapshot:
                     if row.role not in ("worker", "test_worker") or not isinstance(row.reach, CannotReceiveMessages):
                         raise ValueError("snapshot closure requires an unreachable worker")
                     row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+                if index in waiting:
+                    if row.kind != "codex" or not isinstance(row.reach, Messageable):
+                        raise ValueError("snapshot waiting state requires a messageable Codex entry")
+                    row = replace(row, reach=WaitingForCodexClient(row.reach.address))
             except ValueError as error:
                 if not keep_readable_entries:
                     raise
@@ -733,7 +756,7 @@ def is_top_level(entry: RosterEntry) -> bool:
 
 
 def _address(entry: RosterEntry) -> str:
-    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Messageable) else ""
+    return (entry.staff_address or entry.reach.address) if isinstance(entry.reach, Addressable) else ""
 
 
 def native_session_address(entry: RosterEntry) -> str:
@@ -1527,12 +1550,28 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                                     codex=readers.codex, worker_threads=worker_threads, membership=membership, participants=participants)
     # Send uses the foreground pane when the daemon also lists its thread.
     pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
+
+    clients = cache(codex_daemon.scan_clients)
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
         owner, daemon = result.owner, result.sessions
         if isinstance(daemon, codex_daemon.DaemonUnreadable):
             _problem(problems, f"Codex daemon {agent_accounts.codex_home_display(owner.home)}", daemon.reason)
             continue
+        visible = [session for session in daemon
+                   if session.thread_id not in worker_threads and session.thread_id not in pane_threads
+                   and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)]
+        if not visible:
+            continue
+        account_clients = clients().account(owner.home)
+
+        def reach(thread: str) -> Messageable | WaitingForCodexClient:
+            address = f"codex:{thread}"
+            arrival = account_clients.attachment(thread)
+            if isinstance(arrival, codex_daemon.UnknownClient):
+                warnings.append(CodexClientWarning(arrival.warning))
+            return WaitingForCodexClient(address) if arrival is codex_daemon.ClientPresence.ABSENT else Messageable(address)
+
         codex_sessions.extend(
             RosterEntry(
                 machine=machine,
@@ -1540,7 +1579,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 role="freestanding",
                 name=member.name if (member := membership.by_current_session(session.thread_id)) is not None else "",
                 status=session.status,
-                reach=Messageable(f"codex:{session.thread_id}"),
+                reach=reach(session.thread_id),
                 cwd=session.cwd,
                 showrunner=NoShowrunner(),
                 director=NoDirector(),
@@ -1549,9 +1588,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 account=readers.codex(owner.home),
                 daemon=owner,
             )
-            for session in daemon
-            if session.thread_id not in worker_threads and session.thread_id not in pane_threads
-            and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)
+            for session in visible
         )
     problems.extend(interactive.problems)
     excluded = diagnostics.excluded_sessions

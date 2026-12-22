@@ -2129,6 +2129,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
         _ = self.enterContext(mock.patch.object(codex_daemon, "queue", side_effect=self.daemon))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
         _ = self.enterContext(mock.patch.object(send, "user", side_effect=AssertionError("never reach a real user channel")))
 
     def read_local(self, _environment: object, scope: roster.RosterScope, *, membership: staff.StaffSnapshot,
@@ -3504,6 +3505,20 @@ class PaneWorkerMessageTests(unittest.TestCase):
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
         self.assertEqual(notice["key"], "missing-recipient:owner:" + send.kept_attempt_key(entry))
         self.assertIn("Read this.", notice["text"])
+
+    def test_director_and_delay_notices_keep_the_alternate_reader(self) -> None:
+        director, alternate = self.row, self.fixture.parent
+        address = send.staff_queue_key(director.id)
+        for key in ("missing-recipient:director:original", "group-delay:late"):
+            with (self.subTest(key=key), mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(staff, "require_duty_holder", side_effect=[director, alternate]),
+                  mock.patch.object(send, "send_kept", return_value=send.Result("failed", "Offline."))):
+                message = send.Message(address, "send.py", "Delivery", key, key, once_per_key=True)
+                send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+                for _ in range(send.delivery_copy_limit()):
+                    _ = send.deliver_kept(director.id)
+                rows = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
+                self.assertTrue(any(key in row["text"] for row in rows))
 
     def test_implicit_agent_keeps_its_staff_notice_address(self) -> None:
         address = "session:gone"

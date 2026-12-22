@@ -29,6 +29,7 @@ from threading import Event
 from typing import Protocol, final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
+from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
@@ -44,6 +45,7 @@ from scripts.notify import push_reference
 from scripts.message import postmaster
 from scripts.message.test_review_hold import FakeProducerTimers, write_legacy_hold
 from scripts.message import codex_daemon
+from scripts.message.codex_daemon import client_attached
 from scripts.message.codex_test_support import daemon_session_row
 from scripts.message import roster
 from scripts.message import sessions
@@ -4621,6 +4623,56 @@ class SendTests(SendFixture):
         self.assertNotIn(temporary, send.read_key_states())
         self.assertEqual([(item["key"], item["event"], item.get("entry_id")) for item in self.batch_events()],
                          [(batch, "release", None), (batch, "relay", "original-entry")])
+
+    def test_codex_producer_warns_each_sender(self) -> None:
+        at = self.producer_batch()
+        entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
+        (self.root / "sessions/recipient.json").unlink()
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "client_attached", client_attached),
+              mock.patch.object(pane_reader, "codex_process_scan", side_effect=TimeoutError("The scan timed out.")),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            for sender in ("first", "second"):
+                self.staff_member(fixture_runtime_id(sender), sender)
+                result = send.send(local_options(["--to", "codex:recipient", "--from", sender,
+                                                  "--text", "Report from " + sender]))
+                self.assertEqual(result.outcome, "kept")
+            callback, = FakeProducerTimers(self.root).active_callbacks()
+            self.run_producer_callback(at + timedelta(seconds=60), callback)
+            queue.assert_called_once()
+            for sender in ("first", "second"):
+                rows = send.read_queue(send.queue_path("staff:" + fixture_runtime_id(sender)))
+                self.assertEqual(len(rows), 1)
+                self.assertIn("Report from " + sender, rows[0]["text"])
+                self.assertIn("Arrival is not sure for codex:recipient", rows[0]["text"])
+
+    def test_late_codex_receipt_warns_the_original_sender_once(self) -> None:
+        receipts = iter((codex_daemon.BatchReceipt.UNKNOWN, codex_daemon.BatchReceipt.RECEIVED))
+        author = fixture_runtime_id("author")
+        self.staff_member(author, "author")
+        with (mock.patch.object(send, "default_sender", return_value="author"),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.UnknownClient("scan timeout"))):
+            at, key, submitted = self.codex_batch_receipts(lambda: next(receipts), confirm_second=False)
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+                path = send.queue_path("staff:" + author)
+                self.assertFalse(send.read_queue(path))
+                record = send.record_once
+
+                def interrupt(receipt: str) -> None:
+                    record(receipt)
+                    raise InterruptedError("after confirmation")
+
+                with mock.patch.object(send, "record_once", side_effect=interrupt), self.assertRaises(InterruptedError):
+                    _ = send.release_producer_batch(key)
+                self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+                _ = send.release_producer_batch(key)
+                self.assertEqual(len(submitted), 1)
+                rows = send.read_queue(path)
+                self.assertEqual(len(rows), 1)
+                self.assertIn("scan timeout", rows[0]["text"])
 
     def test_codex_daemon_records_batch_arrival(self) -> None:
         key = "producer-batch:" + "a" * 32
