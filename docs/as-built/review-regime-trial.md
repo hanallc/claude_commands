@@ -7,9 +7,16 @@ The review records connect each merged phase to its findings, review time, merge
 
 ## How it works
 
-`progress_history.py review-trial --session-dir <run> [--phase-id <id>]` reports one phase instance.
+`progress_history.py review-trial --session-dir <run> [--phase-id <id>] [--started <ISO time with zone>]` reports one phase instance.
 A named phase selects its open instance or its latest completed instance.
 Without `--phase-id`, the command selects the current phase, including a completed phase.
+
+Use the `Started` time from the checkpoint notice for `--started`.
+The command counts findings that opened at or after this time.
+It also counts old entries without `opened_at`.
+It counts only passes and activities that started at or after this time.
+Without `--started`, the command counts the whole phase instance.
+Two items that run at the same time in one phase share one count.
 
 The phase instance's findings ledger supplies both finding counts and the dispatched rounds.
 The current instance uses `findings_state.json`; a parked or closed instance uses `findings_state-<instance>.json`.
@@ -18,13 +25,19 @@ It counts each ledger entry once for each applicable lens, including routed and 
 An entry counts even when its `finding_opened` event is missing.
 Review records and closure replies do not change the counts.
 
+If the ledger has no entry in the window, the command checks completed reviews of the same instance that started in the window.
+If any have numbered points, one warning on stderr gives the number of those reviews and the total number of points.
+The warning shows how to record each finding with `findings.py open --phase <id> ...`.
+A clean review can contain numbered points.
+The command still prints the trial line on stdout and exits with status 0.
+
 | Field | Source |
 | --- | --- |
 | UX findings | Ledger entries whose lens names `ux`. |
 | Code findings | Ledger entries with no lens or any lens other than `ux`. |
 | Review-worker minutes | Finished review passes, `UX review` activities and `Subagent review` activities. |
 | UX check minutes | Finished `UX review` activities. |
-| UX repair minutes | Finished fix passes joined to ledger rounds that cover a UX finding. |
+| UX repair minutes | Finished fix passes joined to ledger rounds that cover a counted UX finding. |
 
 The recorder rounds each time to the nearest whole minute.
 A ledger finding with several lenses contributes to each applicable count.

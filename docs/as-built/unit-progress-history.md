@@ -361,7 +361,7 @@ progress_history.py finish-phase --session-dir <dir> --status completed|stopped|
 progress_history.py checkpoint --session-dir <dir> --phase-id <id> --commit <full hash> --closed  # Record a missed checkpoint for a finished phase.
 progress_history.py drop-phase --session-dir <dir> --phase-id <id> --reason <text>
 progress_history.py finish-run ...
-progress_history.py review-trial --session-dir <dir> [--phase-id <id>]
+progress_history.py review-trial --session-dir <dir> [--phase-id <id>] [--started <ISO time with zone>]
 progress_history.py timeline --session-dir <dir> [--phase <id>]
 progress_history.py phase-count --plan-doc <path> [--phase-percent <N>]
 progress_history.py aggregate [--percent <N>]
