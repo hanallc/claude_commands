@@ -5602,6 +5602,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
         server = cast(ReviewLinksServer, self.server)
         client = self.client_address[0]
+        label = "Go"
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:
@@ -5623,6 +5624,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, result)
                 return
             carries_words = bool(new_item_dialog.optional_feedback(fields.get("words", [""])[0]))
+            label = "answer" if "answer" in fields else "Go"
             with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client,
                                                    review_records=server.list_review_records())
@@ -5630,18 +5632,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(400, str(error), error)
             return
         except list_page.GoSavedUnsent as error:
-            self.browser_failure(503, "The Go is saved. It is sent at the next server start.", error)
+            self.browser_failure(503, f"The {label} is saved. It is sent at the next server start.", error)
             return
         except OSError as error:
-            self.browser_failure(503, "The Go could not be saved. Try again.", error)
+            self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
             return
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
+        if not go_id:
+            reply["saved_answer"] = fields["answer"][0]
+            self.json_response(200, reply)
+            return
         if not carries_words and self.headers.get("X-Review-Delivery-Result") == "go":
             try:
                 reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))
             except (OSError, ValueError) as error:
                 print(f"review-links List Go delivery: {error}", file=sys.stderr)
-                reply["send_failure"] = "The server saved the Go but could not confirm delivery."
+                reply["send_failure"] = f"The server saved the {label} but could not confirm delivery."
             self.json_response(200, reply)
             return
         with server.item_delivery(carries_words) as check:

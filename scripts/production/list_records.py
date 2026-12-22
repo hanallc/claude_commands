@@ -525,6 +525,7 @@ class PageFeedback:
 class AskKind(StrEnum):
     GO = "go"
     APPROVAL = "approval"
+    CHOICE = "choice"
 
 
 ASK_ID = re.compile(r"A[1-9][0-9]*")
@@ -542,6 +543,7 @@ class GoState(StrEnum):
 
 
 class NoGoDetails(Enum):
+    CHOICE = "choice ask"
     APPROVAL = "approval ask"
     LEGACY = "Go ask without team details"
 
@@ -551,6 +553,30 @@ class GoRequestDetails:
     team: staff.StaffId
     stops: str
     command: str = ""
+
+
+@dataclass(frozen=True)
+class ChoiceDetails:
+    answers: tuple[str, ...]
+    then: str
+
+    def __post_init__(self) -> None:
+        if not 2 <= len(self.answers) <= 4 or len({" ".join(a.split()) for a in self.answers}) != len(self.answers):
+            raise ListError("a choice needs 2 to 4 different answers")
+        for answer in self.answers:
+            validate_one_line(answer, "--answer")
+        validate_one_line(self.then, "--then")
+
+
+type AskDetails = GoRequestDetails | NoGoDetails | ChoiceDetails
+
+
+@dataclass(frozen=True)
+class ChoiceAnswered:
+    closed: datetime
+    go_id: str
+    answer: str
+    state: ClassVar[GoState] = GoState.GIVEN
 
 
 @dataclass(frozen=True)
@@ -608,12 +634,12 @@ class AskWithdrawnState:
     state: ClassVar[GoState] = GoState.WITHDRAWN
 
 
-type AskStatus = AskOpen | AskGiven | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
+type AskStatus = AskOpen | AskGiven | ChoiceAnswered | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
 
 
 @dataclass(frozen=True)
 class Ask:
-    """Name one action that waits for nate's Go or Approved on the List page."""
+    """Record a question, a Go request or an approval request on the List page."""
 
     ask_id: str
     kind: AskKind
@@ -622,7 +648,7 @@ class Ask:
     target: staff.StaffId
     config: bool
     opened: datetime
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.LEGACY
     status: AskStatus = AskOpen()
 
     def __post_init__(self) -> None:
@@ -635,6 +661,8 @@ class Ask:
 
     @property
     def team(self) -> staff.StaffId | NoGoDetails:
+        if isinstance(self.details, ChoiceDetails):
+            return NoGoDetails.CHOICE
         return self.details.team if isinstance(self.details, GoRequestDetails) else self.details
 
     @property
@@ -651,7 +679,7 @@ class Ask:
 
     @property
     def go_id(self) -> str:
-        return self.status.go_id if isinstance(self.status, (AskGiven, GoRunning, GoResult)) else ""
+        return self.status.go_id if isinstance(self.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)) else ""
 
     @property
     def result(self) -> str:
@@ -1845,9 +1873,20 @@ def _validate_ask(ask: Ask) -> None:
     _ = staff_id(ask.target, "ask target")
     for moment in (ask.opened, ask.closed):
         validate_time(moment)
-    if isinstance(ask.status, (AskGiven, GoRunning, GoResult)):
+    if isinstance(ask.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)):
         if not ask.go_id or any(char.isspace() for char in ask.go_id):
             raise ListError("a grant needs a go id without spaces")
+    if ask.kind is AskKind.CHOICE:
+        if not isinstance(ask.details, ChoiceDetails):
+            raise ListError("a choice needs answers and a Then line")
+        if isinstance(ask.status, ChoiceAnswered):
+            if ask.status.answer not in ask.details.answers:
+                raise ListError("the answer must match a choice")
+        elif not isinstance(ask.status, (AskOpen, AskWithdrawnState)):
+            raise ListError("invalid choice status")
+        return
+    if isinstance(ask.status, ChoiceAnswered):
+        raise ListError("only a choice can have an answer")
     if ask.kind is AskKind.APPROVAL:
         if ask.details is not NoGoDetails.APPROVAL or not isinstance(ask.status, (AskOpen, AskGiven, AskWithdrawnState)):
             raise ListError("an approval cannot have Go request fields")
@@ -1890,9 +1929,11 @@ def _read_ask(value: object) -> Ask:
     if not isinstance(fields["config"], bool) or text["kind"] not in AskKind:
         raise ListError("invalid List ask")
     kind = AskKind(text["kind"])
+    if explicit_state and kind is AskKind.CHOICE:
+        raise ListError("a choice cannot have a Go state")
     if explicit_state and kind is not AskKind.GO:
         raise ListError("an approval cannot have Go request fields")
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
     if explicit_state and {"team", "stops", "command"} & fields.keys():
         expected.update(("team", "stops"))
         if "command" in fields:
@@ -1902,6 +1943,15 @@ def _read_ask(value: object) -> Ask:
                                    field_text(fields.get("command", ""), "command"))
     state = (GoState(field_text(fields["state"], "state")) if explicit_state else
              GoState.WITHDRAWN if withdrawn else GoState.GIVEN if text["closed"] else GoState.OPEN)
+    if kind is AskKind.CHOICE:
+        expected.update(("answers", "then"))
+        answers = fields.get("answers")
+        if not isinstance(answers, list):
+            raise ListError("a choice needs a list of answers")
+        details = ChoiceDetails(tuple(field_text(a, "answer") for a in cast(list[object], answers)),
+                                field_text(fields.get("then"), "then"))
+        if state is GoState.GIVEN:
+            expected.add("answer")
     if state in (GoState.DONE, GoState.REFUSED):
         expected.update(("result", "result_at"))
     if (fields.keys() != expected or (withdrawn and state is not GoState.WITHDRAWN)
@@ -1921,6 +1971,8 @@ def _read_ask_status(state: GoState, text: dict[str, str], fields: dict[str, obj
     closed = required_time(text["closed"])
     match state:
         case GoState.GIVEN:
+            if "answer" in fields:
+                return ChoiceAnswered(closed, text["go_id"], field_text(fields["answer"], "answer"))
             return AskGiven(closed, text["go_id"])
         case GoState.RUNNING:
             return GoRunning(closed, text["go_id"])
@@ -2547,6 +2599,7 @@ _ACTION_KEYS = {
     "Marked read": {"first_unseen", "through"}, "Reopened": set[str](),
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
+    "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
     "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
@@ -2653,9 +2706,9 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                     raise ListError("an ask withdrawal needs a withdrawn ask")
                 validate_one_line(reason, "withdrawal reason")
                 content = AskWithdrawn(ask, reason)
-            case {"action": "Go given", "ask": value} if len(fields) == 2:
+            case {"action": "Go given" | "Choice answered", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Choice answered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("a Go needs a closed ask with a go id")
                 content = GoGiven(ask)
             case {"action": "Go state changed", "ask": value} if len(fields) == 2:
@@ -2663,10 +2716,10 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
-            case {"action": "Go not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
+            case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Answer not delivered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("an undelivered Go needs a closed ask with a go id")
                 content = GoNotDelivered(ask, staff.StaffId(recipient))
             case {"feedback": feedback} if len(fields) == 1:

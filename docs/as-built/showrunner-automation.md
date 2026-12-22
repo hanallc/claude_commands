@@ -738,6 +738,7 @@ Without `--proof`, the item stays Working, and the status starts with `Live, not
   A wait mark permits a Working item without an owner. An explicit ETA still must be valid for Working.
   Add and update save `No ETA yet` when a wait mark permits Working without an ETA.
 - A Needs me item needs `--needs-me-sentence`, one sentence on what nate does. The item drops it when it leaves Needs me.
+  For a question with fixed answers, name the answers with `ask --kind choice`.
 - A Blocked item needs `--blocked-by` with the numbers of the items it waits for.
 - A report item follows the same model. Only a Working report goes to Delivered, and a Delivered report leaves only through Works or Not fixed.
 
@@ -806,12 +807,15 @@ An empty optional time removes that time.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
 The ids are `A1`, `A2` and on for each item.
-Only the item's producer or the List producer can open an ask. The target must have a staff row.
+The item producer and the List producer can open asks. The target must have a staff row.
+The owner can also open a choice and withdraw it.
+Use `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`.
+Repeat `--answer` for 2 to 4 different labels. The first button is primary.
 `--config` marks a settings.json, CLAUDE.md or config change. The page shows the same button for it.
 Each ask stores the kind, What, Why, the target, the config flag, the opened time, the closed time and the go id.
 The frontmatter stores the asks as JSON. Old records without the field load with no asks and are not written.
 An open ask makes the item unread, and the log gets an “Ask opened” line.
-Only the item's producer or the List producer can withdraw an ask.
+The item producer and the List producer can withdraw any open ask.
 Withdrawal closes the ask without a go id and saves a withdrawal flag.
 The log records “Ask withdrawn” with the ask, the caller's staff name and the reason.
 The List removes the button for the withdrawn ask. `go_check.py` refuses it.

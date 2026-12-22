@@ -694,6 +694,7 @@ Each result includes `live_value` from a fresh configuration read.
 An unavailable live value is `null`.
 
 Needs me in the Studio shows the rows that stop work now above its item rows (List 3193).
+For a question with fixed answers, name the answers with `ask --kind choice`.
 The console has no For you page and no For you or Go menu entry.
 The group heading says "Stops work now · <n> · oldest first". The oldest request comes first.
 The group has four row kinds: Go request, refused action, command and rebuild.
@@ -3299,6 +3300,16 @@ After a linked change or Studio question saves, the old controls stay inactive u
 If a title save fails after you close the row, the editor shows your draft and the error when you reopen it.
 
 The server still controls the Undo period. A second press during the same save sends no duplicate request.
+
+#### Named answers in Needs me
+
+Use `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`.
+The wide row and the open card show the same 2 to 4 buttons. The first button is primary.
+The Then line tells nate what happens next. The row omits a Needs me sentence that repeats the question.
+One press saves the label and sends the question and answer to the target.
+A repeated press shows the saved answer. The server refuses a different answer.
+Withdraw the old choice before you ask a new question.
+The List uses its delivery ledger and retries pending sends at startup. A choice grants no permission.
 
 #### Asks for nate's Go
 

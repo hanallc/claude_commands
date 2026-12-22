@@ -919,14 +919,19 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, (list_records.AskOpened, list_records.GoGiven)):
         ask = content.ask
         target = names.html(ask.target, owner_name(names.members, ask.target))
-        if isinstance(content, list_records.AskOpened):
+        if isinstance(ask.status, list_records.ChoiceAnswered):
+            body = "Answered " + html.escape(ask.status.answer) + by + ": "
+        elif isinstance(ask.details, list_records.ChoiceDetails):
+            body = "Asked nate to choose " + " / ".join(map(html.escape, ask.details.answers)) + by + ": "
+        elif isinstance(content, list_records.AskOpened):
             body = "Asked nate for " + ("a go" if ask.kind is list_records.AskKind.GO else "approval") + by + ": "
         else:
             body = f"<strong>{ASK_BUTTONS[ask.kind]}</strong>" + by + ": "
         body += item_text_html(ask.what) + " → " + target
     elif isinstance(content, list_records.GoNotDelivered):
         recipient = names.html(content.recipient, owner_name(names.members, content.recipient))
-        body = "Go not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
+        label = "Answer" if content.ask.kind is list_records.AskKind.CHOICE else "Go"
+        body = label + " not delivered to " + recipient + by + ": " + item_text_html(content.ask.what)
     elif isinstance(content, list_records.GoStateChanged):
         ask = content.ask
         body = f"Go request {html.escape(ask.ask_id)} is {html.escape(ask.state.replace('_', ' '))}" + by
@@ -1994,9 +1999,11 @@ def shown_question_cards(cards: list[QuestionCard]) -> tuple[list[QuestionCard],
     return shown, logged
 
 
-ASK_HEADINGS = {list_records.AskKind.GO: "Needs your go", list_records.AskKind.APPROVAL: "Needs your approval"}
+ASK_HEADINGS = {list_records.AskKind.CHOICE: "Your answer",
+                list_records.AskKind.GO: "Needs your go", list_records.AskKind.APPROVAL: "Needs your approval"}
 ASK_BUTTONS = {list_records.AskKind.GO: "Go", list_records.AskKind.APPROVAL: "Approved"}
-ASK_NOTES = {list_records.AskKind.GO: "Pressing Go sends your go to {agent}.",
+ASK_NOTES = {list_records.AskKind.CHOICE: "Your answer goes to {agent}.",
+             list_records.AskKind.GO: "Pressing Go sends your go to {agent}.",
              list_records.AskKind.APPROVAL: "Pressing Approved sends your approval to {agent}."}
 UNIT_ROLES = {"direct": ("a", "unit director"), "merge": ("the", "merge director"), "style": ("the", "style director")}
 KIND_ROLES = {"unit": "unit director", "session": "standalone session"}
@@ -2023,18 +2030,27 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
 
 
 def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note_id: str = "", note: str = "") -> str:
-    """Sign the same approval in the wide row and the item card."""
+    """Sign the same ask in the wide row and the item card."""
     token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
     hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
                      for name, value in (("keeper", entry.keeper), ("id", entry.item.id), ("ask", ask.ask_id), ("token", token)))
     description = f' aria-describedby="{note_id}"' if note_id else ' class="primary"'
     help_text = f'<small id="{note_id}">{note}</small>' if note_id else ''
+    if isinstance(ask.details, list_records.ChoiceDetails):
+        buttons: list[str] = []
+        for index, label in enumerate(ask.details.answers):
+            primary = ' class="primary"' if index == 0 else ""
+            name = html.escape(label)
+            buttons.append(f'<button type="submit" name="answer" value="{name}"{primary}{description if note_id else ""}>{name}</button>')
+        group = '<div class="stop-answers">' + ''.join(buttons) + '</div>'
+        style = ' class="stop-controls"' if note_id else ""
+        return f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form{style}>' + hidden + group + help_text + '</form>'
     return (f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
             + f'<button type="submit"{description}>{ASK_BUTTONS[ask.kind]}</button>' + help_text + '</form>')
 
 
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
-    """Show one box with an Approved button for each open approval ask, and where each given Go went.
+    """Show open approvals, choices and the target of each Go.
 
     Open Go requests show in the Needs me list (go_rows), not in the row.
     """
@@ -5072,10 +5088,10 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     return outcome
 
 
-def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str]:
+def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str, str]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "ask", "token", "page"}
-    if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery"} or any(len(values) != 1 for values in fields.values()):
+    if not required <= fields.keys() <= required | {"words", "delivery-mode", "delivery", "answer"} or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the Go button on this page")
     keeper = staff.StaffId(fields["keeper"][0])
     identity, ask_id = fields["id"][0], fields["ask"][0]
@@ -5086,7 +5102,10 @@ def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str
     if not any(secrets.compare_digest(token, signed_token(secret, keeper, identity, prefix).encode())
                for secret in (form_secret(root), bootstrap_form_secret(root))):
         raise question_record.AnswerRefused("the List token does not match this page")
-    return keeper, identity, ask_id, fields["page"][0], new_item_dialog.optional_feedback(fields.get("words", [""])[0])
+    if "answer" in fields and not fields["answer"][0].strip():
+        raise question_record.AnswerRefused("Select an answer to this question.")
+    words = new_item_dialog.optional_feedback(fields.get("words", [""])[0])
+    return keeper, identity, ask_id, fields["page"][0], words, fields.get("answer", [""])[0]
 
 
 class GoSavedUnsent(OSError):
@@ -5114,14 +5133,24 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
 def save_go(root: Path, ledger: Path, body: str, client: str, *,
             review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
             ) -> tuple[str, SavedActionState | None]:
-    """Write the ledger record, then close the ask with its go id."""
-    keeper, identity, ask_id, page, words = _signed_go(root, body)
+    """Close the ask. Return an empty delivery ID when nate repeats a saved choice."""
+    keeper, identity, ask_id, page, words, answer = _signed_go(root, body)
     with go_ledger.locked(ledger):
         item = list_records.load(keeper, identity)
-        previous = next((ask.go_id for ask in item.asks if ask.ask_id == ask_id and ask.go_id), "")
-        if words and previous:
+        saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
+        if saved and isinstance(saved.details, list_records.ChoiceDetails):
+            if saved.withdrawn:
+                raise question_record.AnswerRefused("This question changed. Your answer was not sent.")
+            if isinstance(saved.status, list_records.ChoiceAnswered) and answer != saved.status.answer:
+                raise question_record.AnswerRefused(f"You already answered {saved.status.answer}.")
+            if answer not in saved.details.answers:
+                raise question_record.AnswerRefused("Select an answer to this question.")
+        elif answer:
+            raise question_record.AnswerRefused("Only a choice takes an answer.")
+        previous = saved.go_id if saved else ""
+        if previous and (words or answer):
             entry = go_ledger.read(ledger, previous)
-            if entry.get("feedback") != words:
+            if words and entry.get("feedback") != words:
                 raise question_record.AnswerRefused("Retry with the words saved for this ask.")
         else:
             members = staff.snapshot()
@@ -5130,7 +5159,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
             if ask is None or target is None:
                 raise question_record.AnswerRefused("This ask is no longer open.")
             try:
-                copy = duty_alert.recipient(staff.Duty.GO_COPIES, members)
+                copy = None if answer else duty_alert.recipient(staff.Duty.GO_COPIES, members)
             except (OSError, ValueError) as error:
                 detail = " ".join(str(error).splitlines())
                 print(f"review-links List Go {identity}: cannot route {staff.Duty.GO_COPIES}: {detail}", file=sys.stderr)
@@ -5142,7 +5171,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
                                      target_name=target.name if words else "",
                                      copy_fallback=copy_fallback)
             try:
-                item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate").item
+                item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer).item
             except the_list.SavedReadFailed as error:
                 raise GoSavedUnsent(str(error)) from error
             except BaseException as error:
@@ -5154,8 +5183,9 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
                              top_priority=TopPriority.SHOWN)
     except Exception as error:
         print(f"review-links List Go {identity}: {error}", file=sys.stderr)
-        return entry["go_id"], None
-    return entry["go_id"], state
+        state = None
+    # Recovery sends any pending answer. A repeated press does not send it.
+    return ("" if answer and previous else entry["go_id"]), state
 
 
 class GoNo(NamedTuple):
@@ -5168,7 +5198,9 @@ class GoNo(NamedTuple):
 
 def save_go_no(root: Path, body: str) -> GoNo:
     """Close an open Go request when nate presses No in the Studio Go box."""
-    keeper, identity, ask_id, _, _ = _signed_go(root, body)
+    keeper, identity, ask_id, _, _, answer = _signed_go(root, body)
+    if answer:
+        raise question_record.AnswerRefused("Only a choice takes an answer.")
     item = list_records.load(keeper, identity)
     if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
         raise question_record.AnswerRefused("This request is no longer open.")
@@ -5197,9 +5229,12 @@ def deliver_go_no(closed: GoNo) -> str:
 
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
     """Resolve a signed delivery request for a Go that already saved."""
-    keeper, identity, ask_id, _, words = _signed_go(root, body)
+    keeper, identity, ask_id, _, words, answer = _signed_go(root, body)
     item = list_records.load(keeper, identity)
-    go_id = next((ask.go_id for ask in item.asks if ask.ask_id == ask_id and ask.go_id), "")
+    saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
+    if answer and (not saved or not isinstance(saved.status, list_records.ChoiceAnswered) or answer != saved.status.answer):
+        raise question_record.AnswerRefused("The answer does not match.")
+    go_id = saved.go_id if saved else ""
     if not go_id or not words or go_ledger.read(ledger, go_id).get("feedback") != words:
         raise question_record.AnswerRefused("No saved Go with these words was found.")
     return go_id
@@ -5229,7 +5264,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     A failed send alerts the item's showrunners and adds a "Go not delivered" log line for nate, once per recipient.
     """
     entry = go_ledger.read(ledger, go_id)
-    found = go_ledger.closed_ask(entry)
+    found = go_ledger.closed_ask(entry, for_delivery=True)
     pending = tuple(staff.StaffId(recipient) for recipient, sent in entry["sent"].items() if not sent)
     words_unconfirmed = entry.get("words_unconfirmed", ())
     retrying_words = tuple(staff.StaffId(recipient) for recipient in words_unconfirmed) if retry_words else ()
@@ -5298,7 +5333,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         return change_page.DeliveryConfirmed()
     owners = tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in pending)
     _ = change_page.alert_delivery_failures(new, 1, source=source, row=item.id, message=message,
-                                            recipients=owners, attempt=go_id, title="List Go needs attention")
+                                            recipients=owners, attempt=go_id,
+                                            title="List answer needs attention" if ask.kind is list_records.AskKind.CHOICE
+                                            else "List Go needs attention")
     reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
     for recipient in reported:
         _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
@@ -6691,7 +6728,7 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 .list-ask dl{display:grid;grid-template-columns:7.5rem minmax(0,1fr);gap:4px 12px;margin:0 0 10px}
 .list-ask dt{color:var(--ink-3)}.list-ask dd{margin:0;overflow-wrap:anywhere}
 .list-ask form{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
-.list-ask button{min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
+.list-ask button:not([name="answer"]){min-height:32px;padding:6px 18px;border:0;border-radius:6px;background:var(--warning);color:#1b1b1b;
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}
@@ -10986,7 +11023,7 @@ document.addEventListener('submit',async event=>{
  event.preventDefault();
  const wide=form.closest('.wait-item');
  const box=wide ?? form.closest('[data-ask]');
- const data=new URLSearchParams(new FormData(form)),path=form.action;
+ const data=new URLSearchParams(new FormData(form,event.submitter)),path=form.action;
  data.set('page',location.href);
  const item=recordFromDetail(form),key=item.dataset.key;
  const hadFocus=box.contains(document.activeElement),asks=box.parentElement;
@@ -11007,8 +11044,9 @@ document.addEventListener('submit',async event=>{
    placeholder.replaceWith(box);
    if(!box.isConnected) goNotice(data,'Not sent: '+reason);
    else{
-    refreshListToken=refused && reason===listTokenRefusal;
-    const message='Not sent: '+unsentListWords(reason,data.get('words'));
+    refreshListToken=refused && (reason===listTokenRefusal || data.has("answer"));
+    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
+     'Not sent: '+unsentListWords(reason,data.get('words'));
     if(wide){
      delete item.dataset.sendHeld;
      showActionFailure(wide.querySelector('[role=alert]'),message);
@@ -11023,6 +11061,7 @@ document.addEventListener('submit',async event=>{
   },message=>goNotice(data,message));
   if(!result) return;
   placeholder.remove();
+  if(result.saved_answer) goNotice(data,'You answered '+result.saved_answer+'.');
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
   view.preserveRecordRowTop(()=>{
    if(wide){

@@ -15,6 +15,10 @@ class Approval(NamedTuple):
     ask: list_records.Ask
 
 
+class Choice(NamedTuple):
+    ask: list_records.Ask
+
+
 class YourAnswer(NamedTuple):
     sentence: str
     opened: datetime | list_records.NoTimestamp
@@ -40,7 +44,7 @@ def mark_time(item: list_records.ListItem) -> datetime | list_records.NoTimestam
 ANSWER = StopKind("Your answer", "answer")
 
 
-type WaitingDecision = Approval | AgentQuestion | YourAnswer
+type WaitingDecision = Approval | Choice | AgentQuestion | YourAnswer
 
 
 def decisions(keeper: staff.StaffId, item: list_records.ListItem,
@@ -51,8 +55,14 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
             item = list_records.load(keeper, item.id)
         except (OSError, ValueError):
             return [YourAnswer("", mark_time(item))]
-    waits: list[WaitingDecision] = [Approval(ask) for ask in the_list.needs_me_asks(item, names.members)]
+    waits: list[WaitingDecision] = []
     questions: set[str] = set()
+    for ask in the_list.needs_me_asks(item, names.members):
+        if ask.kind is list_records.AskKind.CHOICE:
+            waits.append(Choice(ask))
+            questions.add(ask.what.strip())
+        else:
+            waits.append(Approval(ask))
     if the_list.has_open_question_to_nate(item):
         for exchange in the_list.displayed_exchanges(item):
             if (exchange.direction is list_exchange.Direction.QUESTION_TO_NATE
@@ -76,7 +86,7 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
     for wait in decisions(keeper, item, names):
         then = "reads your answer"
         match wait:
-            case Approval(ask):
+            case Approval(ask) | Choice(ask):
                 opened = ask.opened
                 requester = ask.target
                 reason = text(ask.what) + " " + text(ask.why)
@@ -98,6 +108,9 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
                     controls = '<button type="button" class="primary" data-wait-open aria-haspopup="dialog">Open</button>'
                     then = ""
         name = owner_name(requester)
+        outcome = f"{name} {then}" if then else "Not recorded"
+        if isinstance(wait, Choice) and isinstance(wait.ask.details, list_records.ChoiceDetails):
+            outcome = wait.ask.details.then
         moment = opened if isinstance(opened, datetime) else None
         start = "Infinity"
         if moment:
@@ -108,7 +121,7 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
         body = for_you_page.stop_row(title=item.title, title_button=True, kind=ANSWER, reason=f'<p>{reason}</p>',
             controls=actions, number=number, requester=names.html(str(requester), name),
             waits=for_you_page.wait_value(moment, today), stops="", outcome_label="Then",
-            outcome=f"{name} {then}" if then else "Not recorded")
+            outcome=outcome)
         rows.append(f'<article class="stop-row wait-item" data-wait-start="{start}">{body}</article>')
     return (str(min(times)) if times else "Infinity"), ''.join(rows)
 
@@ -127,6 +140,8 @@ STYLE = """
 @media(min-width:961px){.list-table .list-row>td:has(+[data-wait-cell]){padding-right:20px}}
 @media(max-width:960px){.list-table .list-row>td:has(+[data-wait-cell]){padding-bottom:14px}}
 .list-table .list-row td[data-wait-cell]::before{content:none}
+.wait-item form:has(.stop-answers){min-width:0;max-width:100%}
+@media(max-width:680px){.wait-item form:has(.stop-answers){width:100%}}
 .stop-row.wait-item{border-left-color:var(--warning);background:var(--card)}
 .stop-answer{color:var(--warning);background:color-mix(in srgb,var(--warning) 16%,transparent)}
 """

@@ -46,7 +46,7 @@ from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.rebuild import need
 from scripts.review_links import (
-    list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
+    go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
     record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
@@ -63,6 +63,27 @@ from scripts.review_links.review_links_test_support import (
 
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
+    def test_choice_during_list_stop_sends_once_after_release(self) -> None:
+        keeper, unit, item, _, _ = self.go_fixture()
+        choice = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id,
+            what="Which view?", why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page."))
+        token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id,
+                                       go_ledger.token_prefix(choice.ask_id))
+        body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
+                              page=list_page.PAGE_PATH, answer="Undo")).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            with self.list_stop():
+                status, marker, fields = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
+                self.assertEqual((status, marker, fields["reason"]), (202, "held", serve.LIST_STOP_WAIT))
+                sent.assert_not_called()
+            _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
+            status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
+            self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
+            sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], unit.id)
+
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()

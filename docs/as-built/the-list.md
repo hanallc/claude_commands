@@ -415,6 +415,7 @@ It raises `ListError` for other states. No production code calls it yet.
 Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
 Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
 Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+For a question with fixed answers, name the answers with `ask --kind choice`.
 Blocked requires `--blocked-by`.
 A question to nate marks a work item Needs me. An unread reply to nate marks it New answer until Mark read.
 The record and its log save the `marks` field. Answered is a state of Question items.
@@ -482,6 +483,13 @@ Only `done` and `refused` store `result` and `result_at`.
 
 ### Commands and callers
 
+- `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
+  The owner, the item producer and the List producer can open a choice.
+  `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
+  Give each label and the next action on one line.
+  The first label names the primary button.
+  `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
+  The owner can withdraw a choice they opened.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.
