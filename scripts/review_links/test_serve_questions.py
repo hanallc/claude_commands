@@ -218,7 +218,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 code, payload = self.post(list_page.PAGE_PATH, retry)
                 self.assertEqual(code, 200, payload)
-                self.assertEqual(json.loads(payload)["words_delivery"], "unconfirmed")
+                # The saved failure stays until a send proves delivery, also while the retry runs.
+                self.assertEqual(json.loads(payload)["words_delivery"], "failed")
             finally:
                 release.set()
                 worker.join(TEST_HANG_GUARD_SECS)
@@ -918,12 +919,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             clock.return_value = expiry
             delivered = threading.Event()
 
-            def finish_delivery(_submission: list_page.ListActionSubmission) -> None:
+            def finish_delivery(_submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
                 delivered.set()
+                return change_page.DeliveryConfirmed()
 
             with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
                   patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                  patch.object(list_page, "deliver", side_effect=finish_delivery) as deliver):
+                  patch.object(list_page, "deliver_with_outcome", side_effect=finish_delivery) as deliver):
                 code, response = self.post(list_page.PAGE_PATH, body)
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(response)["parked"], "false")
@@ -1002,13 +1004,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("Fixture directory sync failed after replacement.")
             sync_folder(path)
 
-        def finish_delivery(_delivery: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery) -> None:
+        def finish_delivery(_delivery: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery
+                            ) -> change_page.DeliveryOutcome:
             delivered.set()
+            return change_page.DeliveryConfirmed()
 
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=fail_list_sync),
-              patch.object(list_page, "deliver", side_effect=finish_delivery) as deliver):
+              patch.object(list_page, "deliver_with_outcome", side_effect=finish_delivery) as deliver):
             code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
             saved = list_records.load(morty.id, item.id)
             self.assertEqual(saved.state, list_records.ItemState.CLOSED)
@@ -1115,11 +1119,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
             return question_outcome()
 
-        real_deliver = list_page.deliver
+        real_deliver = list_page.deliver_with_outcome
 
-        def deliver(message: list_page.ListActionSubmission) -> None:
+        def deliver(message: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
             try:
-                real_deliver(message)
+                return real_deliver(message)
             finally:
                 if isinstance(message, list_page.ListQuestionDelivery) and message.status.root == self.root:
                     finished.set()
@@ -1131,7 +1135,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(change_page, "send_question", side_effect=send),
-              patch.object(list_page, "deliver", side_effect=deliver)):
+              patch.object(list_page, "deliver_with_outcome", side_effect=deliver)):
             try:
                 with (ThreadPoolExecutor(max_workers=1) as pool,
                       patch.object(change_page, "claim_question", side_effect=claim)):
@@ -1240,7 +1244,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 def retry() -> None:
                     delivery = list_page.submit(recovery_root, body, status)
                     assert isinstance(delivery, list_page.ListQuestionDelivery)
-                    real_deliver(delivery)
+                    _ = real_deliver(delivery)
 
                 with (patch.object(change_page, "recover_page_question", side_effect=recover_delivery),
                       ThreadPoolExecutor(max_workers=2) as executor):
@@ -1484,17 +1488,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         fields = {"keeper": morty.id, "id": item.id, "request": request, "words": words, "until": "",
                   "token": list_page.request_token(self.root, morty.id, item.id, request), "action": "question"}
         finished = threading.Event()
-        real_deliver = list_page.deliver
+        real_deliver = list_page.deliver_with_outcome
 
-        def deliver(submission: list_page.ListActionSubmission) -> None:
+        def deliver(submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
             try:
-                real_deliver(submission)
+                return real_deliver(submission)
             finally:
                 finished.set()
 
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(list_page, "deliver", side_effect=deliver),
+              patch.object(list_page, "deliver_with_outcome", side_effect=deliver),
               patch.object(change_page, "send_question", return_value=question_outcome()) as send):
             for _ in range(2):
                 finished.clear()
@@ -1512,21 +1516,21 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         fields = {"keeper": morty.id, "id": item.id, "request": request, "words": words, "until": "",
                   "token": list_page.request_token(self.root, morty.id, item.id, request), "action": "question"}
         finished = threading.Event()
-        real_deliver = list_page.deliver
+        real_deliver = list_page.deliver_with_outcome
         messages: list[str] = []
 
-        def deliver(submission: list_page.ListActionSubmission) -> None:
+        def deliver(submission: list_page.ListActionSubmission) -> change_page.DeliveryOutcome:
             try:
                 if isinstance(submission, list_page.ListQuestionDelivery):
                     messages.append(submission.delivery.message)
-                real_deliver(submission)
+                return real_deliver(submission)
             finally:
                 finished.set()
 
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty, team))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "counts_strip", return_value=""),
-              patch.object(list_page, "deliver", side_effect=deliver),
+              patch.object(list_page, "deliver_with_outcome", side_effect=deliver),
               patch.object(change_page, "send_to_staff", return_value=None) as alert,
               patch.object(change_page, "send_question", return_value=question_outcome("refused", "Producer offline")) as send):
             code, response = self.post(list_page.PAGE_PATH, urlencode(fields))
