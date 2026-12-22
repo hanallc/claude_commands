@@ -1223,7 +1223,7 @@ class SendTests(SendFixture):
                     self.assertEqual([item.to for item in self.relayed], [f"uds:{self.root / (destination + '.sock')}"])
                 else:
                     self.assertEqual(self.relayed, [])
-                    entry, = send.read_queue(send.queue_path(address))
+                    entry, = send.read_queue(send.queue_path(address.replace(":", "-")))
                     self.assertTrue(entry.get("kept_after_busy"))
                     self.assertIn("kept_notice_at", entry)
                     start.assert_any_call(address)
@@ -1299,7 +1299,7 @@ class SendTests(SendFixture):
         with mock.patch.object(review_hold, "start_kept_delivery"):
             self.assertEqual(self.send_producer("Second report.").outcome, "kept")
         self.assertEqual(self.relayed, [])
-        self.assertFalse(send.read_queue(send.queue_path("session:recipient")))
+        self.assertFalse(send.read_queue(send.queue_path("session-recipient")))
         self.release_producer_batch(at + timedelta(minutes=2))
         group, = self.relayed
         self.assertEqual(group.to, f"uds:{self.root / 'after-clear.sock'}")
@@ -1315,7 +1315,7 @@ class SendTests(SendFixture):
         address = staff.StaffId("session:absent")
         with mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stdout(io.StringIO()):
             _ = send.main(["release-legacy-review", key.value])
-            entry, = send.read_queue(send.queue_path(address))
+            entry, = send.read_queue(send.queue_path(address.replace(":", "-")))
             self.assertTrue(entry.get("kept_after_busy"))
             start.assert_any_call(address)
             self.assertTrue(review_hold.kept_marker(address).exists())
@@ -1325,7 +1325,7 @@ class SendTests(SendFixture):
             notice, = send.read_queue(send.queue_path("staff:owner"))
             for report in reports:
                 self.assertIn(report, notice["text"])
-            self.assertEqual(len(send.read_queue(send.queue_path(address))), 1)
+            self.assertEqual(len(send.read_queue(send.queue_path(address.replace(":", "-")))), 1)
 
     def test_fixed_staff_recipient_requires_the_current_kind_before_transport(self) -> None:
         self.session("runner-session", "runner label")
