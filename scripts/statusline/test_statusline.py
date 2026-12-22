@@ -90,13 +90,12 @@ class ColorTests(unittest.TestCase):
                     f"natedev showrunner | {path}", "claude1 | Opus 5.5 high | 103,438 | weekly 91% left"])
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
             folder = Path(directory) / "rust/hana_catalyst_cables"
-            (folder / ".git").mkdir(parents=True)
-            _ = (folder / ".git/HEAD").write_text("ref: refs/heads/cables\n", encoding="utf-8")
             lines = status_lines({**payload, "session_id": UNIT.id, "workspace": {"current_dir": str(folder)}},
                                  staff_text=staff_text(
                                      staff.StaffRow(OWNER.id, "showrunner", "hana", staff.StaffRoot(), current_session=OWNER.id),
                                      staff.StaffRow(UNIT.id, "unit", "cables", staff.ReportsTo(OWNER.id), current_session=UNIT.id, unit_type=staff.UnitDetails("direct"))), STAFF_ID=UNIT.id)
-            self.assertEqual(lines[0], "cables unit for hana | ~/rust/hana_catalyst_cables | cables")
+            # statusline.sh adds the branch; test_statusline_branches.py checks the complete row.
+            self.assertEqual(lines[0], "cables unit for hana | ~/rust/hana_catalyst_cables")
 
     def test_fixture_role_colors_and_plain_unassigned(self) -> None:
         cases = (
