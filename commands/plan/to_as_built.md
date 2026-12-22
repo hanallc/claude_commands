@@ -25,6 +25,10 @@ a plan doc. Use it when the work shipped without a phased plan — a
 `/unit:direct single` ad hoc task, or any change already in the tree. The plan
 doc argument is then absent and nothing is deleted at the end.
 
+**Sequenced plan.** For `### Item` headings, read each item's state from the List.
+All results are complete when every item is Delivered or Closed.
+If a result has no number, stop and name the result.
+
 This command does not change code and does not commit.
 
 ---

@@ -12,11 +12,13 @@ The first line is `MAC IDLE` when no natedev build or test runs on the Mac for t
 - `kept for cleanup: <owner> <what> since <time>`: a claim whose owner ended keeps its Mac place for cleanup. It holds no work and has no timer. Confirm that the remote work ended, then release it as for `running`.
 - `running`: let the named job finish. The Mac lists each repository claim with its job and start time. `/build:mac status` shows remote work that remains after its owner exits. Confirm that the remote work ended. Read the identity fields from the claim record. Run `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py release --pid <pid> --claim-id <claim_id> --episode <episode> --attempt <attempt>`.
   Claims and holds with a known holder session add ` (showrunner <name>, unit <name>)` after `since <time>`. Missing relationships show `—`; an unknown holder or failed lookup keeps the original line.
-- `held`: wait for the named holder or release your own with `/build:hold release`. A Mac hold past expiry remains until its block file is removed; use `/build:mac unblock`, after `github-warmup` if CI restore failed.
+- `held`: wait for the named holder or release your own with `/build:hold release`. The holder or a producer can end a Mac block with `/build:mac unblock`.
+  A producer from another production must ask the holder's producer and give the answer with `--words`.
+  If CI stays off after release, run `github-warmup`.
   A natedev hold ends by itself at its release time. If its enforcer does not run, it shows `release overdue since HH:MM <zone>`.
 - `unreachable`: run `/build:status --probe` to check the connection, then restore access before retrying Mac work.
 - `state unreadable`: inspect the named path. For a natedev record, use `/build:hold release`.
   It removes your holder file and sets a damaged release record aside.
   Check a damaged Mac claim's holder and running job before repairing its file.
-  Use `/build:mac block` or `/build:mac unblock` for a Mac block.
+  Use `/build:mac block <why> hours N` or `/build:mac unblock` for a Mac block.
   Release a readable claim with `mac_test.py release --pid <pid> --claim-id <claim_id> --episode <episode> --attempt <attempt>`.

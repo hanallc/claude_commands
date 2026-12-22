@@ -42,7 +42,8 @@ class RegistryPublishingTests(RegistryPublishingFixture):
     def test_three_rejected_pushes_say_the_file_is_edited_but_not_shared(self) -> None:
         count = self.install_push_race(always_refuse=True)
         before = self.dirty_state()
-        result = self.edit()
+        result = self.edit("models_registry_edit _agents_save_role_edits worker.implement.model=codex:gpt-b:max "
+                           + "'Save the fixture worker profile'")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(count.read_text(), "3")
         self.assertRegex(result.stdout + result.stderr, "(?i)edited.*not shared")

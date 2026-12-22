@@ -560,7 +560,7 @@ class CloneCommandTests(StaffTestCase):
     def test_codex_clone_forks_the_native_id_with_current_settings_and_a_separate_row(self) -> None:
         home = self.clone_scratch / ".codex4"
         self.source("codex", home, ["codex", "--model", "gpt-5", "-c", 'model_reasoning_effort="low"'],
-                    footer="GPT-5.6 Luna high · Standard")
+                    footer="GPT-5.6 Luna high | 1,000")
         home.mkdir()
         _ = (home / "models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6 Luna"}

@@ -43,6 +43,22 @@ def publish_waiting_rows() -> None:
     _ = live_settings.publish(Path.cwd(), wait=True)
 
 
+def save_worker_profile() -> int:
+    """Apply the default role edit and report store errors as the registry command does."""
+    # A new interpreter resolves DEFAULT_PATH from the fixture home.
+    with mock.patch.object(models_registry, "DEFAULT_PATH", Path.home() / ".claude/config/models.conf"):
+        try:
+            base = models_registry.edit_base(os.environ)
+            edit = registry_rows.RowChange("roles", "worker.implement.model", "worker.implement.model=codex:gpt-b:max")
+            changes = models_registry.role_profile_changes(base.text, [edit])
+            after = registry_rows.replay(base.text, changes, False)
+            _ = models_registry.store_registry(base.path, base.text, after, "Save the fixture worker profile")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
+    return 0
+
+
 def print_publish_pending() -> None:
     """The work of the publish_pending program in the test process.
 
@@ -213,9 +229,7 @@ class RegistryPublishingFixture(RegistryFixture):
         return result.stdout
 
     def edit(self, operation: str = "") -> subprocess.CompletedProcess[str]:
-        if not operation:
-            operation = "models_registry_edit _agents_save_role_edits worker.implement.model=codex:gpt-b:max 'Save the fixture worker profile'"
-        return self.bash(operation)
+        return self.bash(operation) if operation else self.in_process(save_worker_profile)
 
     def dirty_state(self) -> tuple[str, str, str]:
         return (self.git("diff", "--", "dirty.txt", "staged.txt"),

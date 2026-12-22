@@ -7,6 +7,10 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+Each List page calls `workflow.read()` once per build.
+It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
+Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
+
 The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
 The live server serves pages while a background worker repairs the index.
 The Delivered page keeps drafts until the first complete scan.
@@ -423,6 +427,21 @@ The latest start time for the current Working count selects the step. The last e
 The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
 The unit board supplies the display words. No List page uses this rule yet.
 
+The new model adds one to `working_count` each time an item enters Working.
+A type change in Working also starts a new count.
+The same write records the first step.
+
+- Code starts at `writing`.
+- A study starts at `investigating`.
+- A Task or Scheduled item starts at `task_working`.
+- A Question or Plan has no first step.
+
+A tool calls `the_list.record_step` with a `StepStarted` event.
+For a retry, the tool uses the same event ID and start time.
+The List checks the ID and saves a new event under one write lock.
+The step leaves the unread mark unchanged and sends no message.
+The old model keeps the count and adds no step events.
+
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.
 Studio hides unknown log entries. A partial display record cannot replace the full record.
@@ -437,6 +456,19 @@ No command changes these settings in this release.
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
+
+`reserve_numbers` reserves consecutive List numbers without creating items.
+`add` accepts a `ReservedNumber` once. Unused numbers stay empty.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+It rejects circles. A repeat adds no log entry.
+A Queued item with only After links stays Queued when the last linked item finishes.
+For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
+
+`end_queue_row` saves the Queue done entry and the item change together.
+Opening a row starts the owner's Queued item. A start preserves the working count.
+Removing a row closes only a New or Queued item that the row created and the owner still owns.
+When only the entry changes, the item keeps its other fields and its unread mark.
+A retry repairs the queue order without a second entry.
 
 ## Design work on a New item
 
@@ -497,7 +529,12 @@ A Task and a Scheduled item have no mockup or work buttons.
   At server start, Studio retries pending notices with the same key to prevent duplicate messages.
 - A Task with a start time keeps its type and enters Scheduled.
 
-The Scheduled choice creates a Scheduled item with a start time and instructions.
+Select **Scheduled** in **New item** to create a Scheduled item.
+Enter the instruction in the words box.
+Use the date, time, and repeat controls for the schedule.
+The browser sends the local start, the IANA time zone, and the repeat rule with the instruction.
+An empty rule gives one run.
+**Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
 Confirmation keeps the item Working. Delivery needs proof.
@@ -549,6 +586,15 @@ Found work adds no mark. The box highlights the recommended answer.
 - **New item, work on now** (`start`) starts a related item with No ETA yet.
 - **New item, add to queue** (`queue`) puts a related item last in the owner's queue.
 
+**Add it to this item** keeps the reason in the answer log.
+Code returns to `writing` and a study returns to `investigating`.
+A Task returns to `writing` if the new work has a code type.
+It also returns to `writing` if the current count includes `writing`, `reviewing`, `testing` or `merging`.
+The `proving` step alone does not indicate code work.
+Other Tasks return to `task_working`.
+A return from a later step starts a new count.
+If the item already shows the return step, the answer keeps the count and adds no step.
+
 The related item keeps the owner and producer. It names nate as requester and skips New.
 Its description holds the original words. Its status names the item and question that led to it.
 A Bug, Enhancement or Feature starts with design needed. An Investigation or Task has no design field.
@@ -599,7 +645,38 @@ Any staff session can run the queue commands. The item log names the caller.
 It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
 It returns `Ready` or `NotReady` with all reasons in order.
 It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
-It raises `ListError` for other states. No production code calls it yet.
+It raises `ListError` for other states. The work read calls it for Queued items.
+
+### Work read
+
+`scripts/production/work_read.py` calculates the work that one owner sees.
+The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
+The function reads no file or clock and takes no lock. No page or command calls it yet.
+
+Each `WorkRow` gives the item, state, case, action, queue place, reasons and step from `shown_step`.
+The result excludes Questions and old Answered items.
+It uses the counted state for approved Plans and omits Delivered and Closed items.
+Plan counts and After links include items of other owners and Closed items.
+An After link to a Plan uses its counted state.
+
+The rows follow this order.
+
+1. Working items appear by number.
+2. Queued items take consecutive places from 1 in queue order. Items outside that order follow by number.
+   Queued Plans come last by number and have no place.
+3. Scheduled items appear by number.
+4. New items appear by number.
+
+Approved Plans and Scheduled items have no action.
+A holding mark takes priority over style work and other actions. New answer does not hold work.
+Held Queued items keep all readiness reasons. Other held items show only their holding marks.
+Style items without a hold allow the owner to take style tickets.
+The owner can continue other Working items.
+
+Held items and items that are not ready keep their places.
+The first READY item has the TAKE action. Each ready Task with an After link also has TAKE at any place.
+New items can require design, allow design to continue, or wait for a button.
+New Plans without approval follow the hold and design rules.
 
 ### Marks
 

@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from types import CodeType
-from typing import IO, Literal, TextIO, TypedDict, cast, override
+from typing import TYPE_CHECKING, IO, Literal, Protocol, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
@@ -47,6 +47,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import member_launch, pane_record, remote, staff_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production.development_roles import base_kind, staff_kind
+
+if TYPE_CHECKING:
+    from scripts.message import send
 
 _LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 # A TemporaryDirectory that is collected during a test writes a ResourceWarning into the
@@ -1233,6 +1236,11 @@ _release_inbox = review_hold.release_inbox
 _release_request = review_hold.release_request
 
 
+class _NoticeWriter(Protocol):
+    def __call__(self, target: str, sender: str, body: str, reason: str, receipt: str, *,
+                 print_archive: bool = True) -> send.Result: ...
+
+
 @contextmanager
 def guard_message_paths(root: Path) -> Generator[None]:
     """Check the active fixture before a release or a failed notice writes a file."""
@@ -1240,15 +1248,16 @@ def guard_message_paths(root: Path) -> Generator[None]:
 
     private = root.resolve()
     failures: list[str] = []
-    writer = send.save_failed_message
+    writer: _NoticeWriter = send.save_failed_message
     # A nested fixture replaces the outer bound. Keep any writer that the test supplied.
     if isinstance(writer, types.FunctionType) and "fixture_writer" in vars(writer):
-        writer = cast(Callable[[str, str, str, str, str], send.Result], vars(writer)["fixture_writer"])
+        writer = cast(_NoticeWriter, vars(writer)["fixture_writer"])
 
-    def check(path: Path) -> None:
+    def check(path: Path, *, notice: bool = False) -> None:
         if not path.resolve().is_relative_to(private):
-            caller = sys._getframe(2)
-            failures.append(f"Unsafe message write {path} outside {private}, caller {caller.f_code.co_filename}:{caller.f_lineno}")
+            detail = "Unsafe unread notice path. " if notice else ""
+            caller = traceback.extract_stack(limit=3)[0]
+            failures.append(f"{detail}Unsafe message write {path} outside {private}, caller {caller.filename}:{caller.lineno}")
             raise AssertionError(failures[-1])
 
     def inbox() -> Path:
@@ -1262,11 +1271,12 @@ def guard_message_paths(root: Path) -> Generator[None]:
         check(path)
         return path, payload
 
-    def notice(target: str, sender: str, body: str, reason: str, receipt: str) -> send.Result:
+    def notice(target: str, sender: str, body: str, reason: str, receipt: str, *,
+               print_archive: bool = True) -> send.Result:
         for path in (send.STATE, review_hold.message_state_directory(), review_hold.release_log_directory(), Path.home()):
-            check(path)
-        check(send.STATE / "undelivered-messages")
-        return writer(target, sender, body, reason, receipt)
+            check(path, notice=True)
+        check(send.STATE / "undelivered-messages", notice=True)
+        return writer(target, sender, body, reason, receipt, print_archive=print_archive)
 
     setattr(notice, "fixture_writer", writer)
     try:
@@ -1277,6 +1287,10 @@ def guard_message_paths(root: Path) -> Generator[None]:
     finally:
         if failures:
             raise AssertionError(failures[0])
+
+
+def guard_unread_notices(test: unittest.TestCase, root: Path) -> None:
+    _ = test.enterContext(guard_message_paths(root))
 
 
 @contextmanager

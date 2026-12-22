@@ -32,8 +32,8 @@ class PlanFile:
     path: Path
 
     def __post_init__(self) -> None:
-        if self.path.is_absolute() or ".." in self.path.parts or self.path == Path("."):
-            raise ConfigRefused(f"plan: expected a repository-relative file, got {self.path}")
+        if not self.path.name or ".." in self.path.parts:
+            raise ConfigRefused(f"plan: expected a file path without '..', got {self.path}")
         if self.path.as_posix() in ("standby", "permanent"):
             raise ConfigRefused(f"plan: {self.path} names a plan state, not a file")
 
