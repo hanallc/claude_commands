@@ -36,7 +36,7 @@ class AssignIdentityTests(launcher_fixture.FirstDispatchFixture):
             option = "--new-worker" if pass_number == "1" else "--to"
             _ = self.successful("review", option, "project-review", "--lens", "contract", "--pass", pass_number)
             self.assertEqual(self.turn_starts, int(pass_number))
-        self.assertEqual(set(self.assignment_records()), {"project-review"})
+        self.assertEqual(set(self.assignment_records()), {"review"})
         self.assertEqual(len(self.native.fixture.world.launches), 2)
         self.assertEqual([command[command.index("--sandbox") + 1]
                           for _, command, _ in self.native.fixture.world.requests], ["read-only", "read-only"])
@@ -57,7 +57,7 @@ class AssignIdentityTests(launcher_fixture.FirstDispatchFixture):
         self.assertEqual(self.turn_starts, 2)
 
     def test_a_saved_slot_keys_the_claim_and_board_for_a_full_worker_address(self) -> None:
-        name = "project-impl"
+        name = "impl"
         _ = self.successful("implement", "--new-worker", name)
         original = self.assignment_records()[name]
         _ = self.successful("fix", "--to", name, "--fix-cause", "Repair the fixture defect")
@@ -69,6 +69,7 @@ class AssignIdentityTests(launcher_fixture.FirstDispatchFixture):
         self.assertEqual(self.turn_starts, 2)
 
     def test_two_implementation_workers_have_distinct_board_slot_keys(self) -> None:
+        self.native.agent.finish_after = 100
         for name in ("impl", "impl2"):
             _ = self.successful("implement", "--new-worker", name)
         self.assertEqual(set(self.assignment_records()), {"impl", "impl2"})
@@ -89,10 +90,11 @@ class AssignIdentityTests(launcher_fixture.FirstDispatchFixture):
         self.assertTrue(any(event.get("event_type") == "reopened" for event in self.events()))
         self.assertEqual(self.turn_starts, 2)
 
-    def test_new_worker_uses_its_requested_address_and_full_access_sandbox(self) -> None:
-        _ = self.successful("test", "--new-worker", "address-without-role")
-        self.assertEqual(set(self.assignment_records()), {"address-without-role"})
-        row = staff.by_id(staff.StaffId(str(self.assignment_records()["address-without-role"]["staff_id"])))
+    def test_a_new_name_becomes_the_role_and_number_with_a_full_access_sandbox(self) -> None:
+        result = self.successful("test", "--new-worker", "address-without-role")
+        self.assertIn("address-without-role: a worker name is a role and a number. test does this work.", result.stderr)
+        self.assertEqual(set(self.assignment_records()), {"test"})
+        row = staff.by_id(staff.StaffId(str(self.assignment_records()["test"]["staff_id"])))
         assert row is not None
         self.assertEqual(worker_panes.dispatch_role(row), "test")
         command = self.native.fixture.world.requests[0][1]

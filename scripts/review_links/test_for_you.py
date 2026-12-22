@@ -13,11 +13,9 @@ from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from itertools import product
 from pathlib import Path
-from threading import Thread
 from typing import Literal, cast, override
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
@@ -33,7 +31,7 @@ from scripts.production import refused_actions, staff, the_list, update_registra
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.rebuild import need
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, for_you_page, page_frame, review_items, review_page, staff_names
-from scripts.statusline import for_you_count, rebuild_row
+from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
 
 
@@ -518,8 +516,7 @@ class ForYouTests(unittest.TestCase):
         for_you.clear_card(row.clear_id)
         snapshot = self.read()
         self.assertEqual(snapshot.rows, ())
-        self.assertEqual(snapshot.status_line_actions().rebuild_machines, ())
-        self.assertEqual(for_you_count.global_action_count(self.config), "0")
+        self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(0))
         self.assertEqual(len(need.read_needs()), 1)
 
     def test_word_card_names_the_tab_where_the_user_types(self) -> None:
@@ -570,9 +567,6 @@ class ForYouTests(unittest.TestCase):
                 self.assertEqual(set(rows), {key, other})
                 self.assertNotIn("data-stop-at=", for_you_page.card(rows[key]))
                 self.assertIn("data-stop-at=", for_you_page.card(rows[other]))
-                status = for_you.read_for_status_line(self.config)
-                self.assertEqual(status.open_count, for_you.UnavailableOpenCount())
-                self.assertIs(status.status_line_actions().other_count, for_you.OtherActionCountUnavailable.UNAVAILABLE)
 
     def complete_need(self, machine: need.Machine = "natedev", *, commit: str = "c" * 40,
                       reason: str = "Apply completed settings.", at: str = "2026-11-17T12:00:00Z") -> Path:
@@ -790,7 +784,6 @@ class ForYouTests(unittest.TestCase):
         issue, = snapshot.unavailable
         self.assertIn("Rebuild request bad.json", issue.reason)
         self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(2, (for_you.ForYouCountPart.REBUILD_REQUESTS,)))
-        self.assertEqual(snapshot.status_line_actions(), for_you.StatusLineActions(("mac",), 1, partial=True))
         self.assertEqual(next(row for row in snapshot.rows if row.kind == "rebuild").requests[0].reason, "Apply settings.")
 
     def test_damaged_request_counts_the_readable_machine_in_the_same_payload(self) -> None:
@@ -823,12 +816,6 @@ class ForYouTests(unittest.TestCase):
             "available": True, "count": 0, "entries": [], "stale": True, "partial": True,
             "kept_parts": (for_you.ForYouCountPart.REBUILD_REQUESTS,), "unavailable": ["rebuild needs"],
         })
-
-    def test_mac_status_line_reads_the_partial_count(self) -> None:
-        fields = {"available": False, "partial": True, "other_count": 1, "rebuild_machines": ["mac"]}
-        with patch("scripts.review_links.for_you._console_count_payload", return_value=fields):
-            self.assertEqual(for_you.console_status_line_actions(),
-                             for_you.StatusLineActions(("mac",), 1, partial=True))
 
     def refresh_with_revision_history(self, listing: str, *, dirty: bool = False) -> None:
         self.cache.unlink()
@@ -1027,55 +1014,17 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.running_revision, "")
         self.assertEqual(rebuild_row.read_changes(self.config)["natedev"], (commit,))
 
-    def test_global_count_does_not_read_compared_changes(self) -> None:
-        self.write_comparison("rebuild natedev")
-        need.add_need("mac", "b" * 40, "Apply Mac settings.", "console", "staff-a")
-        _ = self.add_action()
-        with (patch.dict(os.environ, {"CONF_DIR": str(self.config.parent)}),
-              patch.object(rebuild_row, "read_compared_changes", return_value={}) as changes):
-            for source, load in (("explicit", lambda: for_you.read_for_status_line(self.config)),
-                                 ("default", for_you.read_for_status_line)):
-                with self.subTest(source=source):
-                    actions = load().status_line_actions()
-                    self.assertEqual(actions, for_you.StatusLineActions(("natedev", "mac"), 1))
-            self.assertEqual(for_you.global_action_count(), "3")
-            self.assertEqual(for_you_count.global_action_count(self.config), "3")
-        changes.assert_not_called()
-
-    def test_mac_console_address_and_statusline_count_use_the_daemon_socket(self) -> None:
-        requests: list[str] = []
-
-        class CountServer(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                requests.append(self.path)
-                self.send_response(200)
-                self.end_headers()
-                _ = self.wfile.write(b'{"available":true,"count":3}')
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
+    def test_mac_console_address_uses_the_daemon_socket(self) -> None:
         def read_address(command: list[str], **options: object) -> str:
             self.assertEqual(command, ["tailscale", "--socket=/var/run/tailscaled.socket", "ip", "-4", "fixture-console"])
             self.assertEqual(options, {"text": True, "stderr": subprocess.DEVNULL, "timeout": 2})
             return "127.0.0.1\n"
 
         _ = write_config_fixture(self.root / "console.conf", "for_you.host=fixture-console\n")
-        with ThreadingHTTPServer(("127.0.0.1", 0), CountServer) as server:
-            port = server.server_port
-            _ = write_config_fixture(self.root / "review_links.conf", f"server_port={port}\n")
-            thread = Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                with (patch.dict(os.environ, {"REVIEW_LINKS_HOST": ""}), patch.object(sys, "platform", "darwin"),
-                      patch.object(subprocess, "check_output", new=read_address)):
-                    self.assertEqual(for_you.console_address(), for_you.ConsoleAddress("127.0.0.1", port))
-                    self.assertEqual(for_you_count.console_action_count(), "3")
-            finally:
-                server.shutdown()
-                thread.join()
-        self.assertEqual(requests, ["/console/for-you.json?view=count"])
+        _ = write_config_fixture(self.root / "review_links.conf", "server_port=8765\n")
+        with (patch.dict(os.environ, {"REVIEW_LINKS_HOST": ""}), patch.object(sys, "platform", "darwin"),
+              patch.object(subprocess, "check_output", new=read_address)):
+            self.assertEqual(for_you.console_address(), for_you.ConsoleAddress("127.0.0.1", 8765))
 
     def test_revision_cache_must_match_the_system_and_configuration(self) -> None:
         self.refresh_with_revision_history(f"{'87bbeb2' + '0' * 33}\x1f2026-11-21T12:00:00Z\x1fUpdate the editor\x1f")
@@ -1359,7 +1308,6 @@ class ForYouTests(unittest.TestCase):
                                  confirmed_systems=confirmed, evaluated_system_paths=expected)
                 answer = replace(answer, failure=rebuild_row.EvaluationFailure("a" * 40, (), 2.0))
                 snapshot = for_you.read(self.config, rebuild=answer)
-                self.assertEqual(set(snapshot.rebuild_machines), wanted)
                 self.assertEqual([row.key for row in snapshot.rows], [f"rebuild/{machine}" for machine in sorted(wanted)])
                 count = snapshot.open_count
                 self.assertNotIsInstance(count, for_you.UnavailableOpenCount)
@@ -1590,7 +1538,7 @@ class ForYouTests(unittest.TestCase):
                 saved_path = "/nix/store/previous-system"
                 changes = rebuild_row.ComparedChanges(saved_path, "c" * 40, "a" * 40, ())
                 _ = rebuild_row.changes_path(self.cache).write_text(json.dumps({machine: asdict(changes)}))
-                self.assertEqual(self.read().rebuild_machines, (machine,))
+                self.assertEqual([row.key for row in self.read().rows], [f"rebuild/{machine}"])
                 self.assertEqual(self.console_payload().get("count"), 1)
 
                 expected = {"natedev": "/nix/store/expected-linux", "mac": "/nix/store/expected-mac"}
@@ -1692,13 +1640,14 @@ class ForYouTests(unittest.TestCase):
                     return value
 
                 with patch.object(Path, "read_text", autospec=True, side_effect=read_then_try_to_publish):
-                    first_count = self.read().rebuild_machines
+                    first_keys = [row.key for row in self.read().rows]
                 if not refreshed:
                     publish()
                 answer = rebuild_row.read(self.config)
                 self.assertTrue(tried_to_publish)
                 self.assertIs(answer.probes.outcome(machine), rebuild_row.RunningProbeOutcome.DID_NOT_RUN)
-                self.assertEqual((first_count, answer.compared, observation.exists()), ((machine,), (machine,), True))
+                self.assertEqual(first_keys, [f"rebuild/{machine}"])
+                self.assertEqual((answer.compared, observation.exists()), ((machine,), True))
 
                 replace_file = os.replace
                 published: list[Path] = []
@@ -1724,7 +1673,7 @@ class ForYouTests(unittest.TestCase):
                 self.assertEqual(published, [self.cache, changes])
 
                 self.write_comparison()
-                self.assertEqual(self.read().rebuild_machines, ())
+                self.assertEqual(self.read().rows, ())
                 self.assertFalse(observation.exists())
 
     def test_the_count_saves_a_need_from_the_same_changes_read(self) -> None:
@@ -1738,9 +1687,9 @@ class ForYouTests(unittest.TestCase):
                 mismatch = rebuild_row.ComparedChanges("/nix/store/older", "b" * 40, "a" * 40, ())
                 reads = 0
 
-                def publish_after_read(cache: Path, watch: need.SourceWatch | None = None) -> dict[str, rebuild_row.CachedChanges]:
+                def publish_after_read(cache: Path) -> dict[str, rebuild_row.CachedChanges]:
                     nonlocal reads
-                    _ = cache, watch
+                    _ = cache
                     reads += 1
                     if reads == 1:
                         _ = path.write_text(json.dumps({machine: asdict(mismatch)}))
@@ -1810,7 +1759,7 @@ class ForYouTests(unittest.TestCase):
                 mismatch = rebuild_row.ComparedChanges("/nix/store/older", "b" * 40, "a" * 40, ())
                 changes = rebuild_row.changes_path(self.cache)
                 _ = changes.write_text(json.dumps({target: asdict(mismatch) for target in rebuild_row.MACHINES}))
-                self.assertEqual(self.read().rebuild_machines, rebuild_row.MACHINES)
+                self.assertEqual([row.key for row in self.read().rows], ["rebuild/mac", "rebuild/natedev"])
                 changes.unlink()
 
                 observations = rebuild_row.observed_need_path(self.cache, machine)
@@ -1868,7 +1817,6 @@ class ForYouTests(unittest.TestCase):
                 self.assertIn(f"{self.cache}: {machine}:", failures[0])
                 with redirect_stderr(StringIO()):
                     snapshot = self.read()
-                self.assertEqual(snapshot.rebuild_machines, (machine,))
                 self.assertEqual([row.key for row in snapshot.rows], [f"rebuild/{machine}"])
 
     def test_a_cache_path_from_an_older_revision_cannot_clear_a_saved_need(self) -> None:
@@ -2051,7 +1999,7 @@ class ForYouTests(unittest.TestCase):
                 damaged = {**asdict(changes), "commits": "bad"}
                 _ = rebuild_row.changes_path(self.cache).write_text(json.dumps({machine: damaged, valid: asdict(changes)}))
                 snapshot = self.read()
-                self.assertEqual(snapshot.rebuild_machines, (valid,))
+                self.assertEqual([row.key for row in snapshot.rows], [f"rebuild/{valid}"])
                 self.assertEqual(snapshot.open_count,
                                  for_you.PartialOpenCount(1, (for_you.ForYouCountPart.REBUILD_COMPARISON,)))
                 self.write_comparison()

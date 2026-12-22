@@ -818,17 +818,19 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(producer_lifecycle.pending_rename(old.name))
         detach.assert_called_once()
 
-    def test_rename_lists_the_vault_files_that_link_to_the_old_folder(self) -> None:
+    def test_rename_changes_the_full_old_path_and_lists_the_other_links(self) -> None:
         _ = fixture_list_producer()
         old = self.producer("dwight")
         documents = self.root / "documents"
         files = {"index.md": "See dwight/README.md.\n", "full.md": f"Open {documents}/dwight/notes.md\n",
-                 "other.md": "See subdwight/x and dwight.md\n"}
+                 "other.md": "See subdwight/x, documents/dwight-2/x and dwight.md\n"}
         for name, text in files.items():
             _ = (documents / name).write_text(text)
         environment = fixture_git_environment(self.root)
         _ = subprocess.run(["git", "init", "-q"], cwd=documents, check=True, env=environment)
         _ = subprocess.run(["git", "add", "."], cwd=documents, check=True, env=environment)
+        added = documents / "added.txt"
+        _ = added.write_bytes(b"dwight wrote ~/documents/dwight/a and documents/dwight/b.\r\n\xff documents/dwight/\r\ndwight")
         sent: list[str] = []
 
         def send(_recipient: str, _summary: str, text: str, *, key: str, repeat_minutes: int) -> dict[str, str]:
@@ -838,12 +840,23 @@ class ProducerLifecycleTests(unittest.TestCase):
 
         with (patch.object(restart_support, "send_message", side_effect=send),
               patch.object(shutdown, "rename_repair_displays", return_value=True)):
-            self.assertEqual(command("rename", old.name, "new")[0], 0)
-        self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
-                                           str(documents / "full.md"), str(documents / "index.md"),
-                                           "Correct them in your own commit."))])
-        for name, text in files.items():
-            self.assertEqual((documents / name).read_text(), text)
+            with patch.object(producer_lifecycle, "_rewrite_file", side_effect=PermissionError("fixture")):
+                code, _, errors = command("rename", old.name, "new")
+            self.assertEqual(code, 2)
+            self.assertIn(f"still have documents/dwight/:\n{added}\n{documents / 'full.md'}\nRun agents rename dwight new again.",
+                          errors)
+            self.assertTrue(producer_lifecycle.pending_rename(old.name))
+            self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
+                                               str(documents / "full.md"), str(documents / "index.md"), "Correct them in your own commit."))])
+            sent.clear()
+            code, output, errors = command("rename", old.name, "new")
+        self.assertEqual((code, sent), (0, []), errors)
+        self.assertIn("new: 3 vault lines have the new folder path", output)
+        self.assertEqual(added.read_bytes(),
+                         b"dwight wrote ~/documents/new/a and documents/new/b.\r\n\xff documents/new/\r\ndwight")
+        self.assertEqual((documents / "full.md").read_text(), f"Open {documents}/new/notes.md\n")
+        for name in ("index.md", "other.md"):
+            self.assertEqual((documents / name).read_text(), files[name])
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")
@@ -1110,15 +1123,12 @@ class ProducerLifecycleTests(unittest.TestCase):
         retain_producer_pane(row)
         creation = producer_creation.record_path(row.name)
         producer_creation.write_record(creation, {"staff": row.id, "opening_confirmed": row.current_session})
-        cache = self.root / "state/counts/statusline-render-v2" / f"s-{row.id}"
-        cache.parent.mkdir(parents=True)
-        _ = cache.write_text("fixture render\n", encoding="utf-8")
         locks = staff.record_path().parent / "rows"
         keys = (row.id, f"producer-first-{row.name}", f"producer-marker-{row.name.casefold()}")
         for key in keys:
             with staff.slot_operation(key, row.name):
                 pass
-        paths = (creation, cache, *(locks / f"{key}.lock" for key in keys))
+        paths = (creation, *(locks / f"{key}.lock" for key in keys))
         self.assertTrue(all(path.is_file() for path in paths))
         self.assertIn("producer-pane", pane_record.read_strict("fixture"))
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar
 from contextlib import redirect_stdout, redirect_stderr
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import io
 import json
 import os
@@ -35,8 +35,9 @@ from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.production.cli_fixture import process_boundary_for_case
 from scripts.production import hold_words
 
-# A dated release ETA far ahead. A clock time such as 23:59 passes for one minute each day.
-FUTURE_RELEASE_ETA = ("--release-eta", "2099-12-31T23:59", "--zone", "UTC")
+# Use a dated end so that tests near midnight can cross into tomorrow.
+FUTURE_RELEASE_ETA = ("--release-eta", (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="minutes")[:16],
+                      "--zone", "UTC")
 
 _finish_writers: ContextVar[Callable[[], None] | None] = ContextVar("finish_hold_writers", default=None)
 

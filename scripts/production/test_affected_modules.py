@@ -26,7 +26,7 @@ from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
 from scripts.lib import conf, conf_reads
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -34,7 +34,7 @@ from scripts.production.extraction_worker_test_support import (
     block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
 )
 from scripts.test_times import module_run
-from scripts.test_times.gate_record import module_read_record
+from scripts.test_times.gate_record import ModuleReadRecord, module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
 
 # Pooled tests use three spawn workers: more than two slices, and a fixed
@@ -64,7 +64,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         for path in (
-            self.module, *STARTUP_FILES, "scripts/test_times/module_run.py",
+            self.module, *TEST_STARTUP_FILES, "scripts/test_times/module_run.py",
             "scripts/production/gate.py", "scripts/aws_target/gate_box.py", "data/read.txt", "data/listed/first.txt",
             "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
         ):
@@ -176,7 +176,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.commit()
         previous = self.key()
         self.assertIsInstance(previous, affected.ModuleInputKey)
-        for path in STARTUP_FILES:
+        for path in TEST_STARTUP_FILES:
             with self.subTest(path=path):
                 self.write(path, "changed\n")
                 self.commit()
@@ -493,6 +493,49 @@ class AffectedModulesTests(unittest.TestCase):
             "scripts/checks/test_a.py": module_read_record(["baseline"], ["baseline"], ["baseline"]),
             "scripts/checks/test_b.py": module_read_record(["later"], ["later"], ["later"]),
         })
+
+    def test_an_early_selection_is_used_only_while_its_inputs_are_the_same(self) -> None:
+        self.write("scripts/shared.py", "VALUE = 1\n")
+        self.add_test("checks/test_shared.py", "from scripts import shared\n")
+        self.add_test("checks/test_reader.py", "VALUE = 1\n")
+        self.certify()
+        self.write("assets/input", "first\n")
+        middle = self.commit()
+        self.write("scripts/shared.py", "VALUE = 2\n")
+        _ = self.commit()
+        path = self.repo / ".git/early-selection"
+        self.assertEqual(affected.read_early_selection(path), affected.NO_EARLY_SELECTION)
+        fresh = affected.RecordsFresh(datetime.now(UTC), 48)
+        reads = {module.relative_to(self.repo).as_posix(): module_read_record([], [], []) for module in self.modules}
+        changed_reads = {**reads, "scripts/checks/test_reader.py": module_read_record([], [], ["assets/input"])}
+
+        def select(records: dict[str, ModuleReadRecord], *, graph: bool) -> affected.AffectedSelection:
+            no_graph = AssertionError("The early selection needs no graph")
+            with (mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads(records, fresh)),
+                  mock.patch.object(affected, "worktree_files", wraps=affected.worktree_files,
+                                    side_effect=None if graph else no_graph) as files):
+                result = affected.select_affected(self.repo, self.base, self.modules, affected.dirty_paths(self.repo),
+                                                  early=affected.read_early_selection(path))
+            assert isinstance(result, affected.AffectedSelection), result
+            self.assertEqual(files.call_count, int(graph))
+            return result
+
+        early = select(reads, graph=True)
+        self.assertEqual([module.name for module in early.modules], ["test_shared.py"])
+        affected.write_early_selection(path, self.repo, early)
+        self.assertEqual(select(reads, graph=False), early)
+
+        with self.subTest(change="new test records name one more module"):
+            self.assertEqual([module.name for module in select(changed_reads, graph=True).modules],
+                             ["test_shared.py", "test_reader.py"])
+        with self.subTest(change="main moved"):
+            _ = self.git("update-ref", "refs/remotes/origin/main", middle)
+            self.assertEqual(select(reads, graph=True).base.commit, middle)
+            _ = self.git("update-ref", "-d", "refs/remotes/origin/main")
+            self.assertEqual(select(reads, graph=False), early)
+        with self.subTest(change="the checkout has an uncommitted change"):
+            self.write("scripts/checks/test_reader.py", "VALUE = 2\n")
+            self.assertIn("test_reader.py", [module.name for module in select(reads, graph=True).modules])
 
     def test_no_recent_ancestor_requires_all_modules(self) -> None:
         log = self.repo / ".git/buildlog/mac/fixture.jsonl"

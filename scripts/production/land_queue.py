@@ -1739,7 +1739,9 @@ def run_claim(group_id: str, *, inherited_merge_fd: int | None = None, daily_lim
             with _reconciled():
                 group = merge_group_record.load(group_id)
                 claim = _saved_claim(group)
-            requests = merge_checkpoint.batch_requests(claim.batch, claim.destination, daily_limit_words)
+            finished = frozenset(member.line for member in group.members if member.row in group.finished_rows)
+            requests = merge_checkpoint.batch_requests(claim.batch, claim.destination, daily_limit_words,
+                                                       finished=finished)
             requests = tuple(request if request.commit == member.row.commit else request._replace(commit=member.row.commit)
                              for request, member in zip(requests, group.members, strict=True))
             production = requests[0].production

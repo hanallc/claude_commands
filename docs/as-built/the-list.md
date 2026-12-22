@@ -627,13 +627,45 @@ Any staff session can run the queue commands. The item log names the caller.
 It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
 It returns `Ready` or `NotReady` with all reasons in order.
 It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
-It raises `ListError` for other states. No production code calls it yet.
+It raises `ListError` for other states. The work read calls it for Queued items.
+
+### Work read
+
+`scripts/production/work_read.py` calculates the work that one owner sees.
+The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
+The function reads no file or clock and takes no lock. No page or command calls it yet.
+
+Each `WorkRow` gives the item, state, case, action, queue place, reasons and step from `shown_step`.
+The result excludes Questions and old Answered items.
+It uses the counted state for approved Plans and omits Delivered and Closed items.
+Plan counts and After links include items of other owners and Closed items.
+An After link to a Plan uses its counted state.
+
+The rows follow this order.
+
+1. Working items appear by number.
+2. Queued items take consecutive places from 1 in queue order. Items outside that order follow by number.
+   Queued Plans come last by number and have no place.
+3. Scheduled items appear by number.
+4. New items appear by number.
+
+Approved Plans and Scheduled items have no action.
+A holding mark takes priority over style work and other actions. New answer does not hold work.
+Held Queued items keep all readiness reasons. Other held items show only their holding marks.
+Style items without a hold allow the owner to take style tickets.
+The owner can continue other Working items.
+
+Held items and items that are not ready keep their places.
+The first READY item has the TAKE action. Each ready Task with an After link also has TAKE at any place.
+New items can require design, allow design to continue, or wait for a button.
+New Plans without approval follow the hold and design rules.
 
 ### Marks
 
 Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
 Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
 Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+For a question with fixed answers, name the answers with `ask --kind choice`.
 Blocked requires `--blocked-by`.
 An unread reply to nate marks the item New answer until Mark read.
 The record and its log save the `marks` field. Answered is a state of Question items.
@@ -701,6 +733,17 @@ Only `done` and `refused` store `result` and `result_at`.
 
 ### Commands and callers
 
+- `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
+  The owner, the item producer and the List producer can open a choice.
+  `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
+  Give each label and the next action on one line.
+  The first label names the primary button.
+  `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
+  The current owner can withdraw any choice on the item.
+  The State column shows each open choice with its answers. The item log keeps the selected answer.
+  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
+  A different sentence keeps the Needs me mark after a choice.
+  A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.

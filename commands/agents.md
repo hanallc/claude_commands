@@ -145,6 +145,8 @@ agents set-model units sol high --account codex2 --request-id R --dry-run
 Use `agents rename OLD NEW` to rename a producer.
 The command keeps the staff id and the conversation.
 It stops the session, moves the document folder to the new name, and starts the same conversation there.
+It changes each document line that has the full old folder path, and prints the number of changed lines.
+If a file still has the full old path, the command lists the file and fails. Run the same command again.
 It sends the renamed session a list of the tracked files that still hold the old name or link to the old folder.
 A producer that renames itself gets the rest from a detached process; the command prints its log path.
 Each live session gets one "OLD is now NEW" message.
@@ -260,6 +262,7 @@ Without `--all`, ACCOUNT filters saved rows by their last session's account.
 An unknown ACCOUNT prints one error and returns status 2 before any stop.
 Without ACCOUNT, selection and role accounts stay unchanged.
 `--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+To restart one live session, use `--all --only ID`; `--only ID` alone starts only a stopped session.
 If a stop includes the caller, restart continues in a detached process before the first stop.
 The caller prints the restart log path and returns.
 Other restarts run in the caller's process.

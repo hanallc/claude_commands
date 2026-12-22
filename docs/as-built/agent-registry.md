@@ -76,8 +76,11 @@ The `claude_account` launch option selects the Claude account for a task.
 Use `claude_account.<subtask>` for a task override.
 The default is `workers`. A `caller` task uses the caller's account.
 
-The resolver and saved launches use internal task IDs.
+The resolver uses internal task IDs. Saved launcher commands keep their original arguments.
 The command accepts the role names in the first column.
+New pass records and agent files use these settings names.
+The history report calls `recorded_role_name` to group old and current names for each role.
+The report leaves old records and unknown names unchanged.
 
 | Role or tool | Internal task ID |
 | --- | --- |

@@ -23,6 +23,7 @@ from typing import Literal, cast, final
 from unittest import mock
 from scripts.accounts import accounts, role_map
 from scripts.agents import set_model, shutdown_record, status_entry, test_stop_resume
+from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
@@ -1260,8 +1261,8 @@ class RetireUnitTests(RetireUnitFixture):
 
                 def rename_before_removal(checked: shutdown.RetiringUnit, tips: merged_branch.BranchTips,
                                           targets: merged_branch.BranchTips, *,
-                                          settings: conf.ConfigRead) -> list[str]:
-                    reasons = branch_refusals(checked, tips, targets, settings=settings)
+                                          settings: conf.ConfigRead, proof: merged_branch.RetirementTargets) -> list[str]:
+                    reasons = branch_refusals(checked, tips, targets, settings=settings, proof=proof)
                     _ = staff.rename(checked.staff_member.id, "renamed-alpha")
                     return reasons
 
@@ -1691,6 +1692,17 @@ class RetireUnitTests(RetireUnitFixture):
                 else:
                     self.assertEqual(pane_record.read_strict(world.session)[old], replacement_publication)
 
+    def use_lagging_merge_branch(self, *, published: bool) -> str:
+        base = git(self.root / "origin.git", "rev-parse", "main")
+        _ = git(self.checkout, "switch", "-c", "integration", base)
+        _ = git(self.checkout, "push", "origin", "integration")
+        if published:
+            _ = git(self.root / "origin.git", "update-ref", "refs/heads/main", "refs/heads/alpha-branch")
+        else:
+            _ = git(self.checkout, "update-ref", "refs/remotes/origin/main", "alpha-branch")
+        _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", retirement_production_of))
+        return base
+
     def test_retirement_removes_the_unit_record_worktree_and_branch(self) -> None:
         from scripts.production import census, unit_phases, live_units
         from scripts.production import session_staff
@@ -1714,6 +1726,51 @@ class RetireUnitTests(RetireUnitFixture):
             "working 0 · waiting to merge 0 · waiting on other work 0 · idle 0 · 0 units",
         ])
 
+        for scenario in ("main only", "merge only", "merge with work", "neither branch", "work after publication"):
+            with self.subTest(scenario=scenario):
+                case = RetireUnitTests()
+                case.setUp()
+                try:
+                    published = scenario != "neither branch"
+                    base = case.use_lagging_merge_branch(published=published)
+                    original = git(case.worktree, "rev-parse", "HEAD")
+                    if scenario == "merge only":
+                        _ = git(case.worktree, "merge", "--no-ff", "-qm", "Merge the old main", "main")
+                    elif scenario == "merge with work":
+                        _ = git(case.worktree, "merge", "--no-ff", "--no-commit", "main")
+                        write_text_atomic(case.worktree / "work.txt", "Work in the merge\n")
+                        _ = git(case.worktree, "commit", "-qam", "Keep the merge resolution")
+                    elif scenario == "work after publication":
+                        write_text_atomic(case.worktree / "work.txt", "Unpublished work\n")
+                        _ = git(case.worktree, "commit", "-qam", "Continue the unit")
+                    tip = git(case.worktree, "rev-parse", "HEAD")
+                    code, output = case.retire()
+                    case.assertEqual(git(case.checkout, "rev-parse", "refs/remotes/origin/main"), base if published else tip)
+                    case.assertEqual(git(case.checkout, "rev-parse", "integration"), base)
+                    case.assertEqual(git(case.root / "origin.git", "rev-parse", "integration"), base)
+                    if scenario in ("main only", "merge only"):
+                        case.assertEqual(code, 0, output)
+                        case.assertNotIn("refused:", output)
+                        case.assertIsNone(staff.by_id(case.unit_staff_id))
+                        case.assertFalse(case.worktree.exists())
+                        case.assertEqual(git(case.checkout, "branch", "--list", "alpha-branch"), "")
+                        case.assertEqual(git(case.checkout, "ls-remote", "--heads", "origin", "alpha-branch"), "")
+                    elif scenario == "merge with work":
+                        case.assertEqual(code, 0, output)
+                        case.assertIn(f"Retirement kept {case.worktree} and its branch refs: "
+                                      + f"unmerged commits on alpha-branch: {tip}.", output)
+                        case.assertIsNone(staff.by_id(case.unit_staff_id))
+                        case.assertEqual(git(case.worktree, "rev-parse", "HEAD"), tip)
+                        case.assertEqual(git(case.checkout, "rev-parse", "alpha-branch"), tip)
+                        case.assertEqual(git(case.root / "origin.git", "rev-parse", "alpha-branch"), original)
+                    else:
+                        case.assertEqual(code, 1, output)
+                        case.assertIn(f"refused: unmerged commits on alpha-branch: {tip}", output)
+                        case.assertTrue(case.worktree.is_dir())
+                        case.assertEqual(git(case.checkout, "rev-parse", "alpha-branch"), tip)
+                        case.assertEqual(git(case.root / "origin.git", "rev-parse", "alpha-branch"), original)
+                finally:
+                    case.doCleanups()
 
         for foreign, placement in ((False, "retained unit shells"), (True, "foreign row"),
                                    (False, "director gone"), (False, "worker in another tab")):
@@ -2159,8 +2216,8 @@ class RetireUnitTests(RetireUnitFixture):
 
                     def change_local_authority(unit: shutdown.RetiringUnit, tips: merged_branch.BranchTips,
                                                targets: merged_branch.BranchTips, *,
-                                               settings: conf.ConfigRead) -> list[str]:
-                        reasons = branch_refusals(unit, tips, targets, settings=settings)
+                                               settings: conf.ConfigRead, proof: merged_branch.RetirementTargets) -> list[str]:
+                        reasons = branch_refusals(unit, tips, targets, settings=settings, proof=proof)
                         if scenario == "local staff row changed":
                             _ = staff.rename(retired.id, renamed)
                         else:
@@ -2304,6 +2361,10 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_retired_record_removal_checks_each_branch_tip_and_preserves_refs(self) -> None:
         cases = (
+            ("main only", ""),
+            ("neither branch", "unmerged commits on alpha-branch (local)"),
+            ("peer main only", ""),
+            ("peer neither branch", "unmerged commits on alpha-branch (mac)"),
             ("merged", ""),
             ("absent", ""),
             ("suffix only", "cannot read origin branch alpha-branch"),
@@ -2347,6 +2408,8 @@ class RetireUnitTests(RetireUnitFixture):
                     ref = "refs/heads/alpha-branch"
                     base = git(origin, "rev-parse", "main")
                     tip = git(origin, "rev-parse", ref)
+                    if scenario.endswith(("main only", "neither branch")):
+                        _ = case.use_lagging_merge_branch(published=scenario.endswith("main only"))
                     checkout_returns = "checkout returns" in scenario
                     missing_peer_record = scenario == "peer checkout record is missing"
                     origin_changes_during_checkout = scenario == "peer checkout request changes the origin tip"
@@ -2370,13 +2433,15 @@ class RetireUnitTests(RetireUnitFixture):
                         _ = staff.set_worktree(case.unit_staff_id, replace(location, machine="mac"), expected=location)
                         if checkout_remains:
                             case.worktree.mkdir()
-                        elif scenario == "peer unmerged":
-                            _ = git(case.checkout, "push", "-q", "origin", "main")
+                        elif scenario in ("peer unmerged", "peer main only", "peer neither branch"):
+                            if scenario == "peer unmerged":
+                                _ = git(case.checkout, "push", "-q", "origin", "main")
                             peer = case.root / "mac-checkout"
                             _ = git(case.root, "clone", "-q", "--branch", "alpha-branch", str(origin), str(peer))
-                            _ = (peer / "work.txt").write_text("Work only on the Mac\n")
-                            _ = git(peer, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                                    "commit", "-qam", "Mac work")
+                            if scenario == "peer unmerged":
+                                _ = (peer / "work.txt").write_text("Work only on the Mac\n")
+                                _ = git(peer, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                        "commit", "-qam", "Mac work")
                             _ = git(case.checkout, "update-ref", "-d", ref, tip)
                             _ = git(origin, "update-ref", "-d", ref, tip)
                             worktrees.write_record(worktrees.new_record(
@@ -2492,7 +2557,7 @@ class RetireUnitTests(RetireUnitFixture):
                                 side_effect=change_facts_after_stop_check))
                         if peer_checkout and (
                             checkout_returns or origin_changes_during_checkout or slow_final_check
-                            or cleanup_timeout or scenario == "peer journal unlink fails"
+                            or cleanup_timeout or scenario in ("peer journal unlink fails", "peer main only")
                         ):
                             _ = checks.enter_context(mock.patch.object(roster, "peer_snapshot",
                                 return_value=roster.Roster([], [])))

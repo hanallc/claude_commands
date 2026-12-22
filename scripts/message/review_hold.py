@@ -35,6 +35,7 @@ from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.python_startup.message_paths import MessagePaths, pause_directory
 from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
 
@@ -96,6 +97,7 @@ PAUSE_FOLLOWUP_NOTICE = "Read the messages that arrived while resume was pending
 class SessionMessageKind(Enum):
     ORDINARY = "ordinary message"
     USER_ANNOUNCEMENT = "user announcement"
+    ARRIVAL_WARNING = "arrival warning"
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ class ReviewMessage:
     key_recipient: str = ""
     once_per_key: bool = False
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
+    arrival_warning: bool = field(default=False, kw_only=True)
     release_by: float = field(default=0, kw_only=True, compare=False)
     notice_at: float = field(default=0, kw_only=True, compare=False)
 
@@ -118,7 +121,8 @@ class DirectorReviewMessage(ReviewMessage):
 
 
 def message_state_directory() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
+    state = os.environ.get("XDG_STATE_HOME", "")
+    return Path(MessagePaths("" if state else str(Path.home()), state).state)
 
 
 @contextmanager
@@ -651,7 +655,7 @@ def director_batch_bytes() -> int:
 
 
 def _review_root() -> Path:
-    return Path.home() / ".local/state/adhoc_review"
+    return Path(MessagePaths(str(Path.home()), "").review)
 
 
 def _legacy_hold_directory() -> Path:
@@ -819,11 +823,12 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
         sender = item.get("sender_staff_id")
         release_by = float(item.get("release_by", 0))
         notice_at = float(item.get("notice_at", 0))
+        arrival_warning = item.get("arrival_warning") is True
         if isinstance(sender, str) and sender:
             messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender),
-                                                  release_by=release_by, notice_at=notice_at))
+                                                  release_by=release_by, notice_at=notice_at, arrival_warning=arrival_warning))
         else:
-            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at))
+            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at, arrival_warning=arrival_warning))
     return tuple(messages)
 
 
@@ -861,7 +866,7 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
 def _legacy_message_fields(message: ReviewMessage) -> dict[str, object]:
     """Keep the original fields for saved receipt hashes."""
     fields: dict[str, object] = asdict(message)
-    del fields["release_by"], fields["notice_at"]
+    del fields["release_by"], fields["notice_at"], fields["arrival_warning"]
     return fields
 
 
@@ -961,7 +966,7 @@ def kept_once(key: str) -> bool:
 
 
 def _pause_root() -> Path:
-    return _review_root() / ".pause-holds"
+    return Path(pause_directory(str(_review_root())))
 
 
 def _pause_lock_path(identity: StaffId) -> Path:
@@ -1945,7 +1950,13 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     return state
 
 
-def _start_release(command: list[str]) -> None:
+def request_notice_delivery(identity: StaffId) -> None:
+    """Return only after the inbox owns the delivery request."""
+    mark_kept(identity)
+    _start_release(kept_command(identity), require_request=True)
+
+
+def _start_release(command: list[str], *, require_request: bool = False) -> None:
     # The release runs in its own scope. In the caller's scope, a caller over its memory limit
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
@@ -1986,7 +1997,7 @@ def _start_release(command: list[str]) -> None:
                         raise
                     report_release_error("release worker", f"Retrying the worker launch. {error}")
     except OSError as error:
-        if command[4:5] == ["--unread"]:
+        if require_request or command[4:5] == ["--unread"]:
             raise
         report_release_error("release worker", f"producer batch release: {error}")
 
@@ -2024,7 +2035,9 @@ def arm_director_group_retry() -> None:
     unit = f"director-group-retry-{sys.platform}"
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
     command, environment = _timer_invocation([str(shell), "--retry"])
-    expected = f" ; argv[]={' '.join(command)} ; "
+    # The remote systemd-run resolves ssh on natedev.
+    program = "/run/current-system/sw/bin/ssh" if command[0] == "ssh" else command[0]
+    expected = f" ; argv[]={' '.join([program, *command[1:]])} ; "
     settings = {arg.removeprefix("--setenv=") for arg in environment}
 
     def retry_state() -> Literal["missing", "current", "busy", "stale"]:
@@ -2046,7 +2059,11 @@ def arm_director_group_retry() -> None:
             return "stale"
         return "busy"
 
-    state = retry_state()
+    try:
+        state = retry_state()
+    except OSError:
+        # A failed read cannot justify a stop. The unit name protects an existing timer.
+        state = "missing"
     if state in ("current", "busy"):
         return
     if state == "stale" and not _stop_timer(unit, known_active=True):
@@ -2081,9 +2098,11 @@ def migrate_director_group_retry(unit: str, identity: str = "") -> int:
 
 
 def start_director_batch_release(identity: StaffId) -> None:
-    arm_director_group_retry()
-    shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-    _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
+    try:
+        arm_director_group_retry()
+    finally:
+        shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+        _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:

@@ -27,7 +27,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
-    repeat_rule, showrunners, staff, the_list, update_registration,
+    repeat_rule, showrunners, staff, the_list, update_registration, workflow,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -54,6 +54,78 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_workflow_words_and_fixed_values(self) -> None:
+        root = self.root / "reviews"
+        bug = self.add("Check the page", item_type=list_records.ItemType.BUG)
+        request = self.add("Choose the layout")
+        request = the_list.update(MORTY.id, request.id, {
+            "marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+            "needs_me_sentence": "Choose a layout."}, source=DWIGHT.name)
+        question = self.answered_list_question()
+        for title in ("Read the report", "Check the result"):
+            item = self.add(title)
+            _ = the_list.close(MORTY.id, item.id, "Complete.", source="nate")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        original = list_page.render(root, include_counts=False).decode()
+        self.assertIn(f'data-script-version="{list_page.WORK_VERSION}"', original)
+        text = text.replace("types.bug.shown=Bug", "types.bug.shown=Defect")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        renamed = list_page.render(root, include_counts=False).decode()
+        version = renamed.split('data-script-version="', 1)[1].split('"', 1)[0]
+        self.assertNotEqual(version, list_page.WORK_VERSION)
+        self.assertIn('"Working": "working"', renamed.split("const stateSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Needs me": "needs me"', renamed.split("const markSearchText=", 1)[1].split(";", 1)[0])
+
+        text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
+        text = text.replace("states.delivered.shown=Delivered", "states.delivered.shown=Ready")
+        text = text.replace("states.closed.shown=Closed", "states.closed.shown=Finished")
+        text = text.replace("marks.needs_me.shown=Needs me", "marks.needs_me.shown=My turn")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            page = list_page.render(root, include_counts=False).decode()
+        reads.assert_called_once()
+        row = page.split(f'data-key="{MORTY.id}/{bug.id}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('data-state="Working"', row)
+        self.assertIn('>In progress</span>', row)
+        self.assertIn('aria-label="Defect" title="Defect" data-item-type="bug"', row)
+        mark = page.split(f'data-key="{MORTY.id}/{request.id}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('data-marks="[&quot;Needs me&quot;]"', mark)
+        self.assertIn('>My turn</span>', mark)
+        self.assertIn('data-state-note="Needs me">You: Choose a layout.</small>', mark)
+        chip = page.split('id="filter-type-bug"', 1)[1].split("</button>", 1)[0]
+        self.assertIn('data-filter-value="bug"', chip)
+        self.assertIn('</span>Defect', chip)
+        self.assertIn('"Working": "in progress"', page.split("const stateSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Needs me": "my turn"', page.split("const markSearchText=", 1)[1].split(";", 1)[0])
+        for words, match, other in (("In progress", bug, question), ("My turn", request, bug)):
+            with self.subTest(search=words):
+                result = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+                rows = {row_match[1]: row_match[2].endswith(" hidden") for row_match in re.finditer(
+                    r'<tbody data-list-item data-key="([^"]+)"([^>]*)>', result)}
+                self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
+                self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
+        self.assertIn("Click Ready to retry.", page)
+        request_detail = self.render_sequence_detail(request)
+        self.assertIn("The next item starts when all items before it are Ready.", request_detail)
+        self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
+        saved = list_page.action_state(MORTY.id, bug, status=change_page.DeliveryStatus(root), include_detail=True,
+                                       top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
+        self.assertIn("The next item starts when all items before it are Ready.", saved.get("detail_html", ""))
+
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            detail = self.render_sequence_detail(question)
+        reads.assert_called_once()
+        self.assertIn('value="turn-into" data-target="Bug"><b>Defect</b>', detail)
+
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            closed = list_page.render_closed_rows(root).decode()
+        reads.assert_called_once()
+        self.assertEqual(closed.count('data-state="Closed"'), 2)
+        self.assertEqual(closed.count('>Finished</span>'), 2)
+
     def test_turn_into_choices_and_plan_owner(self) -> None:
         root = self.root / "reviews"
         question = self.answered_list_question()
@@ -786,7 +858,8 @@ class ListPageTests(ListPageFixture):
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), list_page.form_secret(status.root),
                                        members=members, parking_label="", schedule=list_records.NoSchedule.UNSET,
-                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         self.assertIn('data-later-preset="soon"', form)
         self.assertNotIn("Until delivered", form)
         _, fields = self.cut_question_form(item, status)
@@ -1743,6 +1816,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the org chart actions.")
     def test_browser_org_chart_actions_change_at_the_press_and_roll_back_on_failure(self) -> None:
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
         _ = self.add("Check the new row", list_records.ItemState.NEW, number=51)
         for title, number in (("First queued", 52), ("Second queued", 53)):
             queued = self.add(title, list_records.ItemState.NEW, number=number)
@@ -1787,6 +1863,13 @@ window.fetch=(path,options)=>{
   check(await until(()=>part(row())==='New'),'A failed save puts the row back.');
   check(await until(()=>chart.querySelector('[data-org-error]')?.textContent==='The queue save failed.'),
    'The queue head shows the save failure.');
+  await settle();
+  save=gate();orgTest.save=save.promise;
+  row().querySelector('[data-org-action="queue-start"]').click();
+  check(part(row())==='Working' && chart.querySelector('[data-org-part="Working"] h3')?.textContent==='In progress',
+   'Start now creates the Working section with the configured heading.');
+  save.release();
+  check(await until(()=>part(row())==='New'),'A failed start restores the New row.');
   await settle();
   save=gate();orgTest.save=save.promise;
   const order=queued();
@@ -5183,7 +5266,7 @@ window.fetch=()=>new Promise(resolve=>{
  };
  thumb(1,'not works').click();
  const toast=()=>document.querySelector('[data-send-undo]');
- await ready(toast,'the Undo toast');
+ await ready(toast,'the Undo toast',null);
  check(toast().querySelector('span').textContent==='Sent to builds and morty.',
        'The Undo toast names the owner and producer.');
  check(!change(1).querySelector('details').open,'The change stays collapsed.');

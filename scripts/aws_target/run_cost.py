@@ -265,22 +265,20 @@ def counted_gate_running_interval(reservation: ledger.GateReservation) -> tuple[
     """Select the billable running interval to compare with the settled bill."""
     if not isinstance(reservation.state, ledger.GateTerminated):
         return None
-    end = reservation.termination_observed_at
-    if end is None:
-        # Older records contain only the interval used to price the gate.
-        return reservation.at, reservation.state.at
-    start = reservation.running_started_at
-    if start is None:
-        start = reservation.guest_boot_at
-    if start is None:
-        return None
-    if reservation.termination_reason_code in ledger.SPOT_INTERRUPTION_CODES:
-        interrupted = reservation.spot_interruption_observed_at
-        if interrupted is None:
-            interrupted = end
-        if start <= interrupted < start + 3600:
+    end = reservation.state.at
+    observed = reservation.termination_observed_at
+    if observed is not None:
+        end = min(end, observed)
+        start = reservation.running_started_at
+        if start is None:
+            start = reservation.guest_boot_at
+        if start is None:
             return None
-    return start, end
+        if reservation.termination_reason_code in ledger.SPOT_INTERRUPTION_CODES:
+            interrupted = reservation.spot_interruption_observed_at
+            if start <= (observed if interrupted is None else interrupted) < start + 3600:
+                return None
+    return reservation.at, end
 
 
 def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, home: str,

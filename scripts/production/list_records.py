@@ -4,13 +4,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field, fields as data_fields, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, StrEnum
@@ -526,6 +528,7 @@ class PageFeedback:
 class AskKind(StrEnum):
     GO = "go"
     APPROVAL = "approval"
+    CHOICE = "choice"
 
 
 ASK_ID = re.compile(r"A[1-9][0-9]*")
@@ -543,6 +546,7 @@ class GoState(StrEnum):
 
 
 class NoGoDetails(Enum):
+    CHOICE = "choice ask"
     APPROVAL = "approval ask"
     LEGACY = "Go ask without team details"
 
@@ -552,6 +556,30 @@ class GoRequestDetails:
     team: staff.StaffId
     stops: str
     command: str = ""
+
+
+@dataclass(frozen=True)
+class ChoiceDetails:
+    answers: tuple[str, ...]
+    then: str
+
+    def __post_init__(self) -> None:
+        if not 2 <= len(self.answers) <= 4 or len({" ".join(a.split()) for a in self.answers}) != len(self.answers):
+            raise ListError("a choice needs 2 to 4 different answers")
+        for answer in self.answers:
+            validate_one_line(answer, "--answer")
+        validate_one_line(self.then, "--then")
+
+
+type AskDetails = GoRequestDetails | NoGoDetails | ChoiceDetails
+
+
+@dataclass(frozen=True)
+class ChoiceAnswered:
+    closed: datetime
+    go_id: str
+    answer: str
+    state: ClassVar[GoState] = GoState.GIVEN
 
 
 @dataclass(frozen=True)
@@ -609,12 +637,12 @@ class AskWithdrawnState:
     state: ClassVar[GoState] = GoState.WITHDRAWN
 
 
-type AskStatus = AskOpen | AskGiven | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
+type AskStatus = AskOpen | AskGiven | ChoiceAnswered | GoRunning | GoDone | GoRefused | GoClosedInTab | GoClosedNo | AskWithdrawnState
 
 
 @dataclass(frozen=True)
 class Ask:
-    """Name one action that waits for nate's Go or Approved on the List page."""
+    """Record a question, a Go request or an approval request on the List page."""
 
     ask_id: str
     kind: AskKind
@@ -623,7 +651,7 @@ class Ask:
     target: staff.StaffId
     config: bool
     opened: datetime
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.LEGACY
     status: AskStatus = AskOpen()
 
     def __post_init__(self) -> None:
@@ -636,6 +664,8 @@ class Ask:
 
     @property
     def team(self) -> staff.StaffId | NoGoDetails:
+        if isinstance(self.details, ChoiceDetails):
+            return NoGoDetails.CHOICE
         return self.details.team if isinstance(self.details, GoRequestDetails) else self.details
 
     @property
@@ -652,7 +682,7 @@ class Ask:
 
     @property
     def go_id(self) -> str:
-        return self.status.go_id if isinstance(self.status, (AskGiven, GoRunning, GoResult)) else ""
+        return self.status.go_id if isinstance(self.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)) else ""
 
     @property
     def result(self) -> str:
@@ -1932,9 +1962,20 @@ def _validate_ask(ask: Ask) -> None:
     _ = staff_id(ask.target, "ask target")
     for moment in (ask.opened, ask.closed):
         validate_time(moment)
-    if isinstance(ask.status, (AskGiven, GoRunning, GoResult)):
+    if isinstance(ask.status, (AskGiven, ChoiceAnswered, GoRunning, GoResult)):
         if not ask.go_id or any(char.isspace() for char in ask.go_id):
             raise ListError("a grant needs a go id without spaces")
+    if ask.kind is AskKind.CHOICE:
+        if not isinstance(ask.details, ChoiceDetails):
+            raise ListError("a choice needs answers and a Then line")
+        if isinstance(ask.status, ChoiceAnswered):
+            if ask.status.answer not in ask.details.answers:
+                raise ListError("the answer must match a choice")
+        elif not isinstance(ask.status, (AskOpen, AskWithdrawnState)):
+            raise ListError("invalid choice status")
+        return
+    if isinstance(ask.status, ChoiceAnswered):
+        raise ListError("only a choice can have an answer")
     if ask.kind is AskKind.APPROVAL:
         if ask.details is not NoGoDetails.APPROVAL or not isinstance(ask.status, (AskOpen, AskGiven, AskWithdrawnState)):
             raise ListError("an approval cannot have Go request fields")
@@ -1977,9 +2018,11 @@ def _read_ask(value: object) -> Ask:
     if not isinstance(fields["config"], bool) or text["kind"] not in AskKind:
         raise ListError("invalid List ask")
     kind = AskKind(text["kind"])
+    if explicit_state and kind is AskKind.CHOICE:
+        raise ListError("a choice cannot have a Go state")
     if explicit_state and kind is not AskKind.GO:
         raise ListError("an approval cannot have Go request fields")
-    details: GoRequestDetails | NoGoDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
+    details: AskDetails = NoGoDetails.APPROVAL if kind is AskKind.APPROVAL else NoGoDetails.LEGACY
     if explicit_state and {"team", "stops", "command"} & fields.keys():
         expected.update(("team", "stops"))
         if "command" in fields:
@@ -1989,6 +2032,15 @@ def _read_ask(value: object) -> Ask:
                                    field_text(fields.get("command", ""), "command"))
     state = (GoState(field_text(fields["state"], "state")) if explicit_state else
              GoState.WITHDRAWN if withdrawn else GoState.GIVEN if text["closed"] else GoState.OPEN)
+    if kind is AskKind.CHOICE:
+        expected.update(("answers", "then"))
+        answers = fields.get("answers")
+        if not isinstance(answers, list):
+            raise ListError("a choice needs a list of answers")
+        details = ChoiceDetails(tuple(field_text(a, "answer") for a in cast(list[object], answers)),
+                                field_text(fields.get("then"), "then"))
+        if state is GoState.GIVEN:
+            expected.add("answer")
     if state in (GoState.DONE, GoState.REFUSED):
         expected.update(("result", "result_at"))
     if (fields.keys() != expected or (withdrawn and state is not GoState.WITHDRAWN)
@@ -2008,6 +2060,8 @@ def _read_ask_status(state: GoState, text: dict[str, str], fields: dict[str, obj
     closed = required_time(text["closed"])
     match state:
         case GoState.GIVEN:
+            if "answer" in fields:
+                return ChoiceAnswered(closed, text["go_id"], field_text(fields["answer"], "answer"))
             return AskGiven(closed, text["go_id"])
         case GoState.RUNNING:
             return GoRunning(closed, text["go_id"])
@@ -2777,6 +2831,7 @@ _ACTION_KEYS = {
     "Marked read": {"first_unseen", "through"}, "Reopened": set[str](),
     "Unparked": {"delivered_change", "delivered_item"}, "Linked reviews": {"keys"}, "Unlinked reviews": {"keys"},
     "Removed Evidence copy": {"copy"}, "Ask opened": {"ask"}, "Ask withdrawn": {"ask", "reason"},
+    "Choice answered": {"ask"}, "Answer not delivered": {"ask", "recipient"},
     "Go given": {"ask"}, "Go state changed": {"ask"}, "Go not delivered": {"ask", "recipient"},
     "Step started": {"event_id", "working_count", "tool", "worker", "step", "started"},
     "Not before passed": {"not_before"}, "Queue done": {"row"}, "Plan approved": {"revision", "button"},
@@ -2893,9 +2948,9 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                     raise ListError("an ask withdrawal needs a withdrawn ask")
                 validate_one_line(reason, "withdrawal reason")
                 content = AskWithdrawn(ask, reason)
-            case {"action": "Go given", "ask": value} if len(fields) == 2:
+            case {"action": "Go given" | "Choice answered", "ask": value} if len(fields) == 2:
                 ask = _read_ask(value)
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Choice answered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("a Go needs a closed ask with a go id")
                 content = GoGiven(ask)
             case {"action": "Go state changed", "ask": value} if len(fields) == 2:
@@ -2903,10 +2958,10 @@ def read_log_line(line: str, number: int, read_schedule: Callable[[object], Sche
                 if ask.kind is not AskKind.GO or ask.state in (GoState.GIVEN, GoState.WITHDRAWN):
                     raise ListError("invalid Go state change")
                 content = GoStateChanged(ask)
-            case {"action": "Go not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
+            case {"action": "Go not delivered" | "Answer not delivered", "ask": value, "recipient": str(recipient)} if len(fields) == 3:
                 ask = _read_ask(value)
                 _ = staff_id(recipient, "Go recipient")
-                if not ask.go_id:
+                if not ask.go_id or (fields["action"] == "Answer not delivered") != (ask.kind is AskKind.CHOICE):
                     raise ListError("an undelivered Go needs a closed ask with a go id")
                 content = GoNotDelivered(ask, staff.StaffId(recipient))
             case {"feedback": feedback} if len(fields) == 1:
@@ -2997,6 +3052,50 @@ def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
         _trim_decoded_items(limit)
 
 
+@dataclass(frozen=True)
+class _HeldItem:
+    """An item with the file state and the user zone that it was read in."""
+    stamp: tuple[int, ...]
+    zone: ZoneInfo
+    item: ListItem
+
+
+_held_items: ContextVar[dict[str, _HeldItem] | None] = ContextVar("held List items", default=None)
+
+
+@contextmanager
+def held_list_items() -> Generator[None]:
+    """Read each List item once in this context, and again only when its file changed.
+
+    Each read still looks at the file, so a change by another process is always seen. The detail cache keeps a
+    part of the List only; a push that adds many entries reads the whole List several times for each entry.
+    """
+    if _held_items.get() is not None:
+        yield
+        return
+    token = _held_items.set({})
+    try:
+        yield
+    finally:
+        _held_items.reset(token)
+
+
+def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
+    """The held item, or None when the scan did not read it or its file or the user zone changed."""
+    if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):
+        return saved.item
+    return None
+
+
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    """The state of a file, or None when it cannot be read; the item read then gives the error."""
+    try:
+        state = os.stat(path)
+    except OSError:
+        return None
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+
 def forget_deleted_items(seen: set[Path]) -> None:
     with _list_cache_lock:
         for path in _decoded_items.keys() - seen:
@@ -3036,6 +3135,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
                     sources: list[Path] | None = None, retain: bool = True) -> ListItem:
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
+    held = _held_items.get()
+    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+        if sources is not None:
+            sources.append(path)
+        return saved
+    # The state comes before the text: a write between them leaves an old state, so the next read reads the file.
+    stamp = _file_stamp(str(path)) if held is not None else None
     try:
         text = store.text(identity, sources=sources, path=path)
     except ListError:
@@ -3043,6 +3149,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
             with _list_cache_lock:
                 _forget_decoded_item(path)
         raise
+    if held is not None:
+        fields, body = store.parse_text(identity, text)
+        allowance = AllowanceRead()
+        item = read_item(store, identity, fields, body, allowance=allowance)
+        if stamp is not None and zone is not None and not allowance.read:
+            held[str(path)] = _HeldItem(stamp, zone, item)
+        return item
     limit = _detail_cache_limit() if retain or path in _decoded_items else None
     with _list_cache_lock:
         kept = _decoded_items.get(path)
@@ -3380,6 +3493,8 @@ def scan_list_records(*, require_root: bool = False,
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
+    held = _held_items.get()
+    zone = kept_zone() if held is not None else None
     location = str(path)
     try:
         if not require_root and not record_store.saved_path_exists(path):
@@ -3398,17 +3513,19 @@ def scan_list_records(*, require_root: bool = False,
             if physical in seen:
                 continue
             seen.add(physical)
-            for row in sorted(path.iterdir()):
-                if (row.suffix != ".md" or not store.valid_id(row.stem)
-                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
+            for name in sorted(os.listdir(path)):
+                stem, suffix = os.path.splitext(name)
+                if (suffix != ".md" or not store.valid_id(stem)
+                        or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
-                location = f"{keeper}/{row.stem}"
+                location = f"{keeper}/{stem}"
                 try:
-                    rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
+                    item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
+                    rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:
                     if isinstance(error, RecursionError) and not skip_recursive_rows:
                         raise
-                    if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
+                    if skip_unreadable is None or not skip_unreadable(keeper, stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)

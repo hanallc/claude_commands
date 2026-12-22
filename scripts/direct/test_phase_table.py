@@ -2823,6 +2823,20 @@ class PhaseTableTests(unittest.TestCase):
         self.assertIn(f"unit: {unit.id}\n", text)
         self.assertIn(f"\n# {unit.name}\n", text)
 
+    def test_refresh_finds_the_unit_by_its_outside_plan(self) -> None:
+        self.plan = self.root / "outside.md"
+        self.write_plan(plan_text("# Delivery plan", "### Phase 1 — Outside work  · status: todo"))
+        self.write_state(None)
+        document = self.write_production()
+        _ = recorded_unit("show", "table", self.working_dir, document, plan=str(self.plan))
+        self.write_showrunner()
+        self.mark_unit("table")
+        result = self.run_refresh()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Outside work", (self.vault_root / "show" / "table.md").read_text())
+        _ = recorded_unit("show", "second", self.root / "second", document, plan=str(self.plan))
+        self.assertIsInstance(phase_table.plan_member(self.plan.resolve()), session_staff.NoSuchMember)
+
     def test_refresh_with_no_open_phase_writes_done_count_and_body_heading(self) -> None:
         self.write_production_plan()
         self.write_plan(
