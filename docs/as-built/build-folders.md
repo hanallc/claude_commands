@@ -792,12 +792,13 @@ The next process’s first socket allocation sweeps unlocked entries in `test-so
 The command lists each direct entry under `roots.gate`.
 The list shows `t-` and `targeted-test-` rows first.
 The size includes the folder records. The list shows the age in days when available.
-It reports when the recorded program has ended.
+The list reports each ended program once per row. The JSON keeps each record.
+If a record name is too long, the folder stays. The list shows `this tool cannot check the folder records`.
 The newest time includes the lock and lease files.
 If the command cannot read the gate root, it shows one kept row for that root and lists the other places.
 The standard list keeps a gate row that contains a `.git` file or folder at any depth.
 It also keeps a bare repository that it identifies by name.
-The standard list shows `it holds a Git repository; a person must check it first` for these rows.
+The standard list shows `it may hold a Git repository; a person must check it first` for these rows.
 The sudo list can approve a move for a gate folder of a known kind.
 A `.git` file can move if its `gitdir` points inside the folder or to a missing path.
 An existing path outside the folder keeps the row for review.
@@ -824,7 +825,7 @@ Cleanup can miss a write by a process with the same user ID between the entry's 
 A copy error keeps the source and the copy.
 The gate check uses file names and runs no Git commands.
 The command keeps other rows whose Git directory, registration, alternates, or local origin use the gate root's filesystem.
-These rows show `its Git data is in the memory disk; a person must check it first`.
+These rows show `Git names a place on the memory disk; a person must check it first`.
 The command keeps every folder with a `run.json` recovery record.
 It keeps unknown entries, top-level links, mounts, and folders in use.
 It keeps orphan side files and entries with unreadable evidence.
@@ -834,6 +835,7 @@ It checks the working directory, root directory, executable, open files, and fil
 If it finds a reference to the gate filesystem through a path outside the gate root, it keeps every gate row.
 The list shows `a program can use the folder through another path, and this tool cannot check that`.
 The command keeps a row if any entry belongs to another user.
+The list shows `some files belong to another user, so this tool cannot check all program use`.
 It also keeps a row if the lease start identity is invalid.
 A gate folder that passes the checks shows `stays: the cleanup settings do not name it` if `cleanup.dead` omits it.
 
@@ -866,6 +868,8 @@ For other real folders, it shows the Git branch when available.
 It counts uncommitted changes and commits that Git has not pushed.
 
 The list checks each path, its identity, and mounts. It keeps model folders for known repositories and their parents.
+The list shows `a keep file protects the folder` when a keep file prevents removal.
+For a fixed build folder, the list shows `this tool cannot remove a fixed build folder`.
 The list keeps folders with open files, a live lease, or a held lock. It also checks leases in child folders.
 The command reads `/proc` when it is available. Otherwise it uses `lsof`.
 Without sudo, each machine checks only the programs of the user who runs the command.

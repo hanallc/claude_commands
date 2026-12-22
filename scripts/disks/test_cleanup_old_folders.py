@@ -1243,6 +1243,10 @@ assert not loaded, sorted(loaded)
             _ = build_folders.lease_path(path).write_text(json.dumps(record))
             path.with_suffix(".lock").touch()
 
+        child = dead / "child"
+        child.mkdir()
+        _ = build_folders.lease_path(child).write_bytes(build_folders.lease_path(dead).read_bytes())
+
         def lease_owner(pid: int) -> process_start.Started | process_start.Gone:
             self.assertIn(pid, (42, 43))
             return process_start.Gone() if pid == 42 else process_start.Started(REUSED_GATE_LEASE_START)
@@ -1256,6 +1260,9 @@ assert not loaded, sorted(loaded)
                        if result.startswith("stays: the cleanup settings do not name it")}
             self.assertEqual(unnamed, {repr(str(dead)), repr(str(self.gate / "mg-unleased"))})
             self.assertIn(f"the recorded program ended (PID 42 start {GATE_LEASE_START!r})", rows[repr(str(dead))])
+            owner = f"PID 42 start {GATE_LEASE_START!r}"
+            self.assertEqual(rows[repr(str(dead))].count(f"the recorded program ended ({owner})"), 1)
+            self.assertEqual(self.gate_record(dead)["lease"], [["dead", owner], ["dead", owner]])
             self.assertEqual(self.gate_record(live)["lease"], [["alive", "PID 43"]])
             self.assertIn("a program with PID 43 is still running", rows[repr(str(live))])
             self.assertIn("stays:", rows[repr(str(live))])
@@ -1291,7 +1298,7 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         for path in (marker_folder, marker_file, module.parents[3], bare):
             self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
-                             + r"it holds a Git repository; a person must check it first")
+                             + r"it may hold a Git repository; a person must check it first")
         self.assertEqual(output.splitlines()[1], "4 folders stay")
 
     def gate_checkout_to_move(self, name: str = "t-checkout") -> Path:
@@ -1775,7 +1782,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
             other_owner, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
         self.assertEqual(next(row.outcome for row in other_owner.rows if row.path == path),
-                         removal_guard.Kept("the files belong to another user, and this tool cannot see if a program uses them"))
+                         removal_guard.Kept("some files belong to another user, so this tool cannot check all program use"))
 
         fstat = os.fstat
         parent_info = target.parent.stat()
@@ -2323,7 +2330,7 @@ assert not loaded, sorted(loaded)
         run.assert_not_called()
         for path in (fixture, gate_checkout):
             self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
-                             + r"it holds a Git repository; a person must check it first")
+                             + r"it may hold a Git repository; a person must check it first")
 
     def test_other_rows_keep_git_data_in_the_gate_root_without_starting_git(self) -> None:
         source, worktree = self.git_fixture()
@@ -2344,7 +2351,10 @@ assert not loaded, sorted(loaded)
         _ = (alternate_clone / ".git/objects/info/alternates").write_text(
             f"{gate_alias / gate_repo.name}/.git/objects\n")
         _ = (worktree / ".git").write_text(f"gitdir: {gate_repo}/.git/worktrees/old\n")
-        rows = (worktree, origin_clone, alternate_clone)
+        missing = self.home / "missing-origin-clone"
+        _ = self.git(self.home, "clone", "-q", str(gate_repo), str(missing))
+        _ = self.git(missing, "remote", "set-url", "origin", str(self.gate / "missing-origin"))
+        rows = (worktree, origin_clone, alternate_clone, missing)
         self.write_settings(", ".join(map(str, rows)))
 
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("cleanup started Git")) as run:
@@ -2352,8 +2362,9 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         run.assert_not_called()
         for path in rows:
-            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
-                             + r"its Git data is in the memory disk; a person must check it first")
+            with self.subTest(path=path):
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"Git names a place on the memory disk; a person must check it first")
 
     def test_git_storage_on_the_gate_device_keeps_the_row_without_starting_git(self) -> None:
         source, linked = self.git_fixture()
@@ -2381,7 +2392,7 @@ assert not loaded, sorted(loaded)
                 self.assertEqual((status, errors), (0, ""))
                 run.assert_not_called()
                 self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
-                                 + r"its Git data is in the memory disk; a person must check it first")
+                                 + r"Git names a place on the memory disk; a person must check it first")
 
     def test_missing_gate_root_keeps_git_storage_and_cleans_an_unrelated_folder(self) -> None:
         _, worktree = self.git_fixture()
@@ -2605,7 +2616,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertRegex(output, rf"{str(path.parent)!r}\t{LIST_SIZE}\tstays: "
-                         + r"the files belong to another user, and this tool cannot see if a program uses them")
+                         + r"some files belong to another user, so this tool cannot check all program use")
 
     def test_gate_rows_keep_a_path_open_in_a_nonleader_thread(self) -> None:
         gate = self.candidate("mg-thread", home=self.gate)
@@ -2666,6 +2677,7 @@ assert not loaded, sorted(loaded)
         rows = [line.split("\t")[1] for line in output.splitlines() if line.startswith("natedev\t")]
         self.assertEqual(rows[:2], [repr(str(large)), repr(str(targeted))])
 
+        long_folder = self.candidate("t-" + "x" * 250, home=self.gate)
         file = self.gate / "unrecognized"
         file.touch()
         link = targeted / "alias"
@@ -2678,6 +2690,9 @@ assert not loaded, sorted(loaded)
         ):
             with self.subTest(place=place):
                 self.assertRegex(output, rf"{str(place)!r}\t{LIST_SIZE}\tstays: {re.escape(reason)}")
+
+        self.assertIn(f"{str(long_folder)!r}\tunknown\tstays: this tool cannot check the folder records\n", output)
+        self.assertNotIn(build_folders.lease_path(long_folder).name, output)
 
     def test_child_lease_keeps_parent_in_preview_and_apply(self) -> None:
         payload = self.candidate("old/nested/copy") / "payload"
@@ -2744,6 +2759,14 @@ assert not loaded, sorted(loaded)
         with lock.open("r+") as holder:
             fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertIn("a program holds the folder, or this tool cannot check that", self.command("--host-list")[1])
+
+        _ = build_folders.copy_keep_file(path).write_text("keep this work")
+        _ = build_folders.lease_path(path).write_text(json.dumps({
+            "machine": path.name, "repository": path.parent.name, "pid": 42,
+        }))
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn("stays: a keep file protects the folder", output)
 
     def test_list_only_takes_priority_over_dead_config(self) -> None:
         cases = (
@@ -3117,7 +3140,7 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         self.assertRegex(output, rf"{str(clone)!r}\t{LIST_SIZE}\twould remove")
         self.assertRegex(output, rf"{str(fixture)!r}\t{LIST_SIZE}\tstays: "
-                         + r"it holds a Git repository; a person must check it first")
+                         + r"it may hold a Git repository; a person must check it first")
 
         broken_registration = self.home / "source/.git/worktrees/no-backlink"
         broken_registration.mkdir(parents=True)

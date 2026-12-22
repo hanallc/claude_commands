@@ -10,6 +10,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
+import errno
 import fnmatch
 import hashlib
 import hmac
@@ -290,8 +291,8 @@ SHOWN_MISSING_REFS = 3
 NO_CLEANUP_SETTING = removal_guard.Kept("the cleanup settings do not name it")
 GATE_IF_NAMED = removal_guard.Kept("would remove if named")
 GATE_RECOVERY = "it may hold data that a stopped merge check needs to continue"
-GATE_OTHER_OWNER = "the files belong to another user, and this tool cannot see if a program uses them"
-GATE_GIT_KEEP_REASON = "it holds a Git repository; a person must check it first"
+GATE_OTHER_OWNER = "some files belong to another user, so this tool cannot check all program use"
+GATE_GIT_KEEP_REASON = "it may hold a Git repository; a person must check it first"
 GATE_ALTERNATES = "it may use data from another Git repository; a person must check it first"
 UNKNOWN_FOLDER = "this tool does not know what made this folder, so it does not remove it"
 UNKNOWN_FILE = "this tool does not know what made this file, so it does not remove it"
@@ -300,7 +301,7 @@ FOLDER_BUSY = "a program holds the folder, or this tool cannot check that"
 RECORDS_CHANGED = "the folder records changed"
 GATE_MOVE_LABEL = "would move to disk"
 STANDARD_CLEANUP_ONLY = removal_guard.Kept("use the standard cleanup list to remove this folder")
-GATE_GIT_STORAGE = "its Git data is in the memory disk; a person must check it first"
+GATE_GIT_STORAGE = "Git names a place on the memory disk; a person must check it first"
 TEST_GATE_KINDS = ("t", "targeted-test")
 GATE_PREFIXES = ("merge-gate-recovery", "gate-recovery", "phase-44ca-gate",
                  "merge-gate", "fc", "mg", "g", *TEST_GATE_KINDS)
@@ -2432,6 +2433,14 @@ class WorktreeSidecars:
         return max(modified_ns, self.newest_ns) if isinstance(self.newest_ns, int) else modified_ns
 
 
+def removal_refusal_reason(lease: build_folders.RefusedRemovalLease) -> str:
+    if isinstance(lease, build_folders.KeptCopyRemovalLease):
+        return "a keep file protects the folder"
+    if isinstance(lease, build_folders.FixedFolderRemovalLeaseRefused):
+        return "this tool cannot remove a fixed build folder"
+    return FOLDER_BUSY
+
+
 def inspect_sidecars(parent: int, guard: CleanupGuard, related: tuple[Path, ...]) -> WorktreeSidecars:
     stamps: dict[str, build_folders.SidecarIdentity] = {}
     size = 0
@@ -2442,6 +2451,10 @@ def inspect_sidecars(parent: int, guard: CleanupGuard, related: tuple[Path, ...]
             info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             continue
+        except OSError as error:
+            if error.errno == errno.ENAMETOOLONG:
+                raise removal_guard.ChangedEntry("this tool cannot check the folder records") from error
+            raise
         if path.parent == guard.bounds.gate and info.st_uid != os.geteuid():
             raise removal_guard.ChangedEntry(GATE_OTHER_OWNER)
         key = removal_guard.identity(info)
@@ -2535,7 +2548,7 @@ def review_orphan(path: Path, guard: CleanupGuard, uses: CleanupProcessReview) -
             if isinstance(use, removal_guard.Kept):
                 outcome = use
             elif isinstance(lease, build_folders.RefusedRemovalLease):
-                outcome = removal_guard.Kept(FOLDER_BUSY)
+                outcome = removal_guard.Kept(removal_refusal_reason(lease))
             elif lock in sidecars.stamps and (
                     not isinstance(lease, build_folders.HeldFolderRemovalLease)
                     or lease.sidecar_identities() != sidecars.stamps):
@@ -2776,7 +2789,7 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
                         raise removal_guard.ChangedEntry(owner.keep.reason)
                 with build_folders.folder_removal_lease(path, children=True, wait=False, root=Path("/")) as lease:
                     if isinstance(lease, build_folders.RefusedRemovalLease):
-                        raise removal_guard.ChangedEntry(FOLDER_BUSY)
+                        raise removal_guard.ChangedEntry(removal_refusal_reason(lease))
                     if moving and (candidate.decision is RemovalAssessment.PENDING
                                    or candidate.decision == NO_CLEANUP_SETTING):
                         if isinstance(lease, build_folders.HeldFolderRemovalLease):
@@ -2906,7 +2919,7 @@ def assess(candidates: Sequence[Candidate], guard: CleanupGuard, machine: Machin
                 else:
                     with build_folders.folder_removal_lease(path, children=True, wait=False, root=Path("/")) as lease:
                         if isinstance(lease, build_folders.RefusedRemovalLease):
-                            outcome = removal_guard.Kept(FOLDER_BUSY)
+                            outcome = removal_guard.Kept(removal_refusal_reason(lease))
                         elif isinstance(reason := keep_for_leases(path, tree.lease_owners, pid_check), removal_guard.Kept):
                             outcome = reason
                         elif sidecars.stamps and (not isinstance(lease, build_folders.HeldFolderRemovalLease)
@@ -3155,7 +3168,7 @@ def remove_held_configured_folder(checked: CheckedCleanup, guard: CleanupGuard, 
                                             create=not related and os.path.lexists(
                                                 build_folders.lease_path(path))) as lease:
         if isinstance(lease, build_folders.RefusedRemovalLease):
-            raise removal_guard.ChangedEntry("a folder lock is held or unreadable")
+            raise removal_guard.ChangedEntry(removal_refusal_reason(lease))
         sidecars = inspect_sidecars(checked.parent, guard, related)
         require_no_process_use(path, fds, sidecars=related, gate_root=gate_root)
         entries: dict[Path, CleanupEntry] = {}
@@ -3789,9 +3802,9 @@ def row_result(row: Row, now_ns: int) -> str:
     if row.sidecars and not isinstance(outcome, removal_guard.Kept):
         result += "; the records of the folder go with it"
     if isinstance(row.gate, GateDetails):
-        for lease in row.gate.leases:
-            if lease.state is LeaseState.DEAD:
-                result += f"; the recorded program ended ({lease.owner})"
+        ended = dict.fromkeys(lease.owner for lease in row.gate.leases if lease.state is LeaseState.DEAD)
+        for owner in ended:
+            result += f"; the recorded program ended ({owner})"
         if isinstance(row.gate.newest_ns, int):
             days = (now_ns - row.gate.newest_ns) // (86_400 * 10**9)
             age = "today" if days <= 0 else f"{days} {'day' if days == 1 else 'days'} ago"
