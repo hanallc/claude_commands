@@ -304,6 +304,7 @@ class RuleCounts:
     awaiting_merge: int
     held: int
     input_scope: InputScope
+    _complete: bool | None = field(default=None, compare=False, repr=False)
 
     @property
     def total(self) -> int:
@@ -311,6 +312,8 @@ class RuleCounts:
 
     @property
     def complete(self) -> bool:
+        if self._complete is not None:
+            return self._complete
         return self.current == self.total
 
 
@@ -15295,7 +15298,8 @@ class Ledger:
             return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
                                     style_reader.json_integer(row["open"]), style_reader.json_integer(row["awaiting_merge"]),
-                                    style_reader.json_integer(row["held"]), input_scope=cast(InputScope, row["input_scope"]))
+                                    style_reader.json_integer(row["held"]), cast(InputScope, row["input_scope"]),
+                                    cast(bool, row["complete"]))
                          for row in cast(list[dict[str, object]], report["rules"]))
         return self._count_rows(self._coverage(rule_id, crate))
 
@@ -15305,7 +15309,7 @@ class Ledger:
             rules = [(rule.rule_id, rule.tier, rule.input_scope) for rule in self._catalog]
             result = _decision(self._ticket_writer, "coverage", {"counts": (rules, records)})
             return tuple(RuleCounts(*row) for row in cast(
-                list[tuple[str, Tier, int, int, int, int, int, InputScope]], result))
+                list[tuple[str, Tier, int, int, int, int, int, InputScope, bool]], result))
         states: dict[str, Counter[CellState]] = {}
         held: Counter[str] = Counter()
         for cell, verdict in coverage:

@@ -1415,8 +1415,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:
         rule = self.rule("cli-coverage")
+        complete = self.rule("done")
+        empty = self.rule("process", "tier: E\n")
         self.set_tip(self.initial_tip)
         self.record(rule, self.sources[0], self.initial_tip)
+        for path in self.sources:
+            self.record(complete, path, self.initial_tip)
         seed = self.ledger()
         replies: list[list[tuple[int, str, str]]] = []
 
@@ -1432,6 +1436,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(replies[-1][:3], replies[-1][3:])
             self.assertIn("unknown rule", replies[-1][-1][2])
             self.assertEqual(copy.rule_counts(style_ledger.WholeRepository())[0].current, 1)
+            for locked in (False, True):
+                with copy.selection_write() if locked else nullcontext():
+                    rows = {row.rule_id: row for row in copy.rule_counts(style_ledger.WholeRepository())}
+                    self.assertFalse(rows[rule].complete)
+                    self.assertTrue(rows[complete].complete)
+                    self.assertEqual((rows[empty].total, rows[empty].complete), (0, True))
+                    self.assertIn("| yes |", coverage_report.table_row("done", rows[complete], rows[complete]))
+                    self.assertEqual(copy.summary_of(tuple(rows.values())).rules_done, 1)
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
         self.assertEqual(replies[0], replies[1])
@@ -1469,6 +1481,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         with self.assertRaisesRegex(style_ledger.LedgerError, "unknown rule"):
                             _ = tuple(copy.cells(rule + "#uncovered"))
                         parent = self.cli("status", "--rule", component)
+                        self.assertIn(partial + "\t", parent.stdout)
+                        self.assertTrue(parent.stdout.endswith("\tfalse\n"))
                         replies[-1].append((parent.returncode, parent.stdout, parent.stderr))
                         result = self.cli("status", "--json")
                         replies[-1].append((result.returncode, result.stdout, result.stderr))
