@@ -358,7 +358,9 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
         attach(connection)
         initialize(writer, connection, migrate=migrate)
 
-    def cached(factory: Callable[[], style_reader.TicketWriter]) -> Callable[[], style_reader.TicketWriter]:
+    def cached(module: object, name: str) -> Callable[[], style_reader.TicketWriter]:
+        factory = cast(Callable[[], style_reader.TicketWriter], getattr(module, name))
+
         def get() -> style_reader.TicketWriter:
             writer = factory()
             attach(writer.connection)
@@ -366,8 +368,8 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
         return get
 
     with (mock.patch.object(style_reader.TicketWriter, "__init__", load),
-          mock.patch.object(style_ledger, "_inventory_writer", cached(getattr(style_ledger, "_inventory_writer"))),
-          mock.patch.object(style_next_adapter, "_selection_writer", cached(getattr(style_next_adapter, "_selection_writer")))):
+          mock.patch.object(style_ledger, "_inventory_writer", cached(style_ledger, "_inventory_writer")),
+          mock.patch.object(style_next_adapter, "_selection_writer", cached(style_next_adapter, "_selection_writer"))):
         try:
             yield
         finally:

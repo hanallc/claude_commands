@@ -256,6 +256,32 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         # The fixture changes numeric settings. The reader uses the repository protocol.
         _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
 
+    def test_ticket_comparison_rejects_false_proofs(self) -> None:
+        seed = self.ledger()
+        compare = self.compare_ticket_writers
+        for fault, reason in (("python only", "Rust called no ticket action"),
+                              ("missing call", "Missing ticket actions"),
+                              ("wrong value", "wrong value"),
+                              ("wrong row", "wrong row"),
+                              ("wrong refusal", "wrong refusal")):
+            with self.subTest(fault=fault):
+                def exercise(copy: style_ledger.Ledger) -> object:
+                    if fault == "python only":
+                        return ()
+                    waits = copy.sync_waits()
+                    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+                    if fault == "wrong row" and rust:
+                        with closing(sqlite3.connect(copy.database)) as db, db:
+                            _ = db.execute("CREATE TABLE comparison(value TEXT)")
+                            _ = db.execute("INSERT INTO comparison VALUES ('wrong row')")
+                    if fault == "wrong refusal":
+                        raise style_ledger.LedgerError(fault if rust else "expected refusal")
+                    return fault if rust and fault == "wrong value" else waits
+
+                name = "decide-shared/issues" if fault == "missing call" else "decide-shared/waits"
+                with self.assertRaisesRegex(AssertionError, reason):
+                    compare(seed, (), exercise, proves=(name,), read_only=True)
+
     def test_ticket_writer_missing_extension(self) -> None:
         binary = self.root / "cargo-style"
         binary.touch()
