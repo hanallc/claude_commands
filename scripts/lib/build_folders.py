@@ -5088,7 +5088,6 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
         real = root.resolve()
         if not path.is_relative_to(root):
             for alias in removal_roots():
-                alias = alias.absolute()
                 if alias in path.parents and alias.resolve() == real:
                     return alias, real, build
         return root, real, build
