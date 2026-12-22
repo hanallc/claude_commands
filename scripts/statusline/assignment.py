@@ -13,7 +13,6 @@ import os
 import signal
 import time
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
@@ -25,7 +24,7 @@ if TYPE_CHECKING:
 
 # The Codex footer names its account home here.
 CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
-# A read that hangs ends after this time and releases the lock; the lines then say Unavailable.
+# A read that hangs ends after this time and releases the lock.
 READ_LIMIT_SECONDS = 30
 CLAIM_NAMES = "claim-*"
 
@@ -35,8 +34,6 @@ class SharedRows(TypedDict):
 
     key: str
     at: float
-    for_you: str
-    rebuild: str
     sessions: dict[str, tuple[str, str, str]]
     codex_accounts: dict[str, str]
 
@@ -108,44 +105,15 @@ def session_rows(members: staff.StaffSnapshot | None) -> dict[str, tuple[str, st
     return rows
 
 
-@dataclass(frozen=True)
-class ActionFields:
-    other_count: str
-    waiting_rebuilds: str
-
-
-def read_actions(*, remote: bool, members: staff.StaffSnapshot | None = None) -> ActionFields:
-    """Read the For you fields, and start one rebuild comparison when it is due."""
+def refresh_comparison() -> None:
+    """Start one comparison when the cache is due or expires during the read."""
     from scripts.lib import conf
     from scripts.statusline import rebuild_row
 
-    config = conf.path("statusline")
-    actions_count, waiting_rebuilds = "unavailable", ""
-    refresh_due, deadline, whole = False, 0, False
-    try:
-        from scripts.review_links import for_you
-
-        if remote:
-            actions = for_you.console_status_line_actions()
-        else:
-            snapshot = for_you.read_for_status_line(config, include_reasons=True, members=members)
-            actions = snapshot.status_line_actions()
-            deadline = snapshot.comparison_deadline
-            refresh_due = snapshot.comparison_refresh_due or 0 < deadline <= time.time()
-            whole = not snapshot.unavailable
-        waiting_rebuilds = actions.rebuild_text()
-        actions_count = f"{actions.other_count}+" if actions.partial else str(actions.other_count)
-    except Exception:
-        # Keep the assignment rows when the action read fails.
-        pass
-    if not deadline:
-        refresh_due = refresh_due or rebuild_row._read_cache(config, time.time).refresh_due  # pyright: ignore[reportPrivateUsage]
-    if refresh_due:
-        running = rebuild_row.start_refresh(config)
-        # The count of the last comparison stays while one refresh makes the next comparison.
-        if not remote and not (running and whole and 0 < deadline <= time.time()):
-            actions_count = "unavailable"
-    return ActionFields(actions_count, waiting_rebuilds)
+    config = conf.path(rebuild_row.DEFAULT_CONFIG)
+    answer = rebuild_row.read_comparison_cache(config, time.time)
+    if answer.refresh_due or 0 < answer.comparison_deadline <= time.time():
+        _ = rebuild_row.start_refresh(config)
 
 
 def codex_accounts() -> dict[str, str]:
@@ -173,7 +141,7 @@ def _made_since(target: Path, key: str, asked: float) -> bool:
         return False
 
 
-def make_shared_rows(target: Path, key: str, *, remote: bool) -> None:
+def make_shared_rows(target: Path, key: str) -> None:
     """Read all the sources once and publish the rows, unless another process did so after this call."""
     asked = time.time()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -182,8 +150,10 @@ def make_shared_rows(target: Path, key: str, *, remote: bool) -> None:
             return
         at = time.time()
         members = read_staff(Path(os.environ["STAFF_FILE"]))
-        actions = read_actions(remote=remote, members=members)
-        rows = SharedRows(key=key, at=at, for_you=actions.other_count, rebuild=actions.waiting_rebuilds,
+        # A comparison failure must leave the session rows available.
+        with suppress(Exception):
+            refresh_comparison()
+        rows = SharedRows(key=key, at=at,
                           sessions=session_rows(members), codex_accounts=codex_accounts())
         atomic_file.atomic_sample(target, json.dumps(rows))
         for claim in target.parent.glob(CLAIM_NAMES):
@@ -192,9 +162,7 @@ def make_shared_rows(target: Path, key: str, *, remote: bool) -> None:
 
 def main() -> None:
     _ = signal.alarm(READ_LIMIT_SECONDS)
-    system = os.environ.get("STATUSLINE_SYSTEM") or os.uname().sysname
-    make_shared_rows(Path(os.environ["STATUSLINE_SHARED_ROWS"]), os.environ["STATUSLINE_SHARED_KEY"],
-                     remote=system == "Darwin")
+    make_shared_rows(Path(os.environ["STATUSLINE_SHARED_ROWS"]), os.environ["STATUSLINE_SHARED_KEY"])
 
 
 if __name__ == "__main__":

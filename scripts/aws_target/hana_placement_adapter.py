@@ -50,6 +50,9 @@ class HanaEvidenceRequest(Protocol):
 GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up --workload gates --approve-resources'
 GPU_COMMAND_REQUIRED = 'This target requires a Hana verify command'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
+GPU_PIN_REQUIRED = "This target requires a producer's hana-gpu permission"
+# A Hana step with no hana-gpu pin can take an AWS place for this kind only (List 132).
+ROUTED_GPU_KIND = 'check'
 GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy',
                    'test': 'nextest'}
 # The verify.sh doc command starts with this prefix; the guest sets the same RUSTDOCFLAGS.
@@ -75,6 +78,11 @@ def gpu_local_lint(kind: str, command: tuple[str, ...]) -> GpuLocalLint | None:
         if '--fix' in options:
             return GpuLocalLint(command[7:])
     return None
+
+
+def routed_gpu_refusal(kind: str) -> str:
+    """Give the reason that a step with no hana-gpu pin stays off the box, or '' for a check (List 132)."""
+    return '' if kind == ROUTED_GPU_KIND else GPU_PIN_REQUIRED
 
 
 @dataclass(frozen=True)
@@ -443,13 +451,17 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
 
         policy = cargo_policy(repo, key.command_kind if isinstance(key.command_kind, str) else '', key.command)
     else:
+        kind = key.command_kind if isinstance(key.command_kind, str) else ''
         policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',
-                          key.package, key.command_kind if isinstance(key.command_kind, str) else '', key.command, configuration=configuration)
+                          key.package, kind, key.command, configuration=configuration)
         if not key.command:
             policy = placement.FixedExclusion(GPU_COMMAND_REQUIRED)
-        if (not isinstance(request.constraints.selection, placement.PinnedHost)
-                or request.constraints.selection.target != destination.target):
-            policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
+        selection = request.constraints.selection
+        if not isinstance(selection, placement.PinnedHost):
+            if reason := routed_gpu_refusal(kind):
+                policy = placement.FixedExclusion(reason)
+        elif selection.target != destination.target:
+            policy = placement.FixedExclusion(GPU_PIN_REQUIRED)
     generation = gpu_command_generation(key.command)
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
@@ -480,7 +492,14 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
     for trial in reconcile_trials:
         request_box_cleanup(destination.target, trial)
     if isinstance(policy, placement.AllowedHost):
-        if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session), mac_test.NoMacBlock):
+        from scripts.lib import process_lineage
+        from scripts.lib.process_stat import PROC_ROOT
+
+        owner = key.local_hold_owner
+        lineage = (process_lineage.read_caller_lineage(PROC_ROOT, owner.pid, owner.start_time)
+                   if isinstance(owner, placement.SubmittingOwner) and owner.host == store.host_name()
+                   else process_lineage.UnavailableCallerLineage("the caller identity is unavailable"))
+        if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session, lineage), mac_test.NoMacBlock):
             policy = placement.TemporaryExclusion('blocked')
         elif isinstance(transport, HanaGpuNextestTransport) and any(
                 held.record.get('cleanup_pending') and not held.record.get('gpu_region') for held in claims):
@@ -656,7 +675,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                 raise ValueError(policy.reason)
             if pin != NO_PIN or daily_limit != COUNTED_IN_DAILY_LIMIT:
                 raise ValueError('Cargo requires the normal price and daily limit')
-            if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
+            if not isinstance(mac_test.blocking_claim_block(paths, assignment.session, claim_state.local_lineage(pid)), mac_test.NoMacBlock):
                 raise ValueError('The Cargo target is held')
             return ()
         settings = conf.read(transport.settings)
@@ -667,7 +686,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             raise ValueError(setup.reason)
         if reason := _gpu_lane_refusal(gpu_tests=gpu_tests):
             raise ValueError(reason)
-        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
+        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session, claim_state.local_lineage(pid)), mac_test.NoMacBlock):
             raise ValueError(f'The {label} target is held')
         return setup
 

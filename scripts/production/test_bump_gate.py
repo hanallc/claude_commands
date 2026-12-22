@@ -60,6 +60,8 @@ class BumpGateTests(unittest.TestCase):
                 + '"${BUILDLOG_FIRST_STEP_SINCE:--}"\n'
                 + 'if [[ "$2" == merge && "$#" == 2 ]]; then\n'
                 + '    echo "        FAIL [   0.001s] (1/1) bin checks::flaky"\n'
+                + '    echo "     Summary [   0.001s] 1 test run: 0 passed, 1 failed, 0 skipped"\n'
+                + '    echo "        FAIL [   0.001s] (1/1) bin checks::flaky"\n'
                 + '    exit 1\n'
                 + 'fi\n'
             )

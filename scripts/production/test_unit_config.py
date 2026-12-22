@@ -696,7 +696,8 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertFalse(dead.exists())
 
     def test_plan_states_port_and_responsibilities_round_trip_without_tracking(self) -> None:
-        for plan in (config.PlanFile(Path("docs/a plan.md")), config.StandbyPlan(), config.PermanentPlan()):
+        for plan in (config.PlanFile(Path("docs/a plan.md")), config.PlanFile(Path("/absolute")),
+                     config.StandbyPlan(), config.PermanentPlan()):
             for port in (config.NoAppPort(), config.AppPort(8124)):
                 with self.subTest(plan=plan, port=port):
                     value = config.UnitConfig(plan, port, ("nightly-review",))
@@ -720,7 +721,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             self.assertIn(str(self.source), missing.reason)
         for text in ('plan = [', 'plan="standby"\nport="1234"\nresponsibilities=[]\n',
                      'plan="../elsewhere"\nresponsibilities=[]\n',
-                     'plan="/absolute"\nresponsibilities=[]\n',
+                     'plan="."\nresponsibilities=[]\n',
                      'plan="standby"\nresponsibilities="nightly-review"\n'):
             with self.subTest(text=text):
                 _ = self.source.write_text(text)
