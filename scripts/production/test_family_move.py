@@ -1,6 +1,7 @@
 """Test the move plan and the history that the List keeps."""
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from hashlib import sha256
@@ -52,10 +53,20 @@ class FamilyMoveTests(ListPageFixture):
                            answer=list_exchange.ExchangeAnswer("Use columns.", NOW, list_exchange.AnswerRead.READ))
         for reason, source, held in (
                 ("open instead of closed", closed, replace(closed, answer=list_exchange.QuestionWithoutAnswer.OPEN)),
+                ("wrong direction", closed, replace(closed, direction=list_exchange.Direction.ANSWER_TO_NATE)),
+                ("missing binding", closed, replace(closed, binding=list_exchange.UnboundExchange.LEGACY)),
                 ("wrong reply author", answered, replace(answered, answerer=DWIGHT.id))):
             with self.subTest(reason=reason):
                 stale = replace(after, filed_exchanges=(held,))
                 self.assertEqual(family_move.missing_history(stale, the_list.MovedQuestion((source,))), (source,))
+        held_reply = replace(after, filed_exchanges=(answered,))
+        for conflict in (replace(closed, question="Another layout?"),
+                         replace(answered, answer=list_exchange.ExchangeAnswer("Use rows.", NOW, list_exchange.AnswerRead.READ))):
+            with self.assertRaisesRegex(list_records.ListError, f"{item.id}.*{exchange.exchange_id}"):
+                _ = family_move.missing_history(held_reply, the_list.MovedQuestion((conflict,)))
+        corrected = replace(closed, asker=MORTY.id, asked_at=NOW)
+        self.assertEqual(the_list.MovedQuestion((corrected,)).merged(held_reply),
+                         (replace(answered, asker=MORTY.id, asked_at=NOW),))
         fields_after, body_after = store.read(item.id)
         del fields_after["filed_exchanges"]
         self.assertEqual((fields_after, body_after), (original, body))
@@ -87,12 +98,14 @@ class FamilyMoveTests(ListPageFixture):
             return (line(row["key"], Path(row["path"])),)
 
         def compare(context: family_move.MoveContext, notes: tuple[str, ...]) -> family_move.Comparison[tuple[str, ...]]:
-            if notes[0] in context.item.latest_status.splitlines():
+            if notes[0] in context.item.description.splitlines():
                 return family_move.Comparison(family_move.HistoryComplete.MATCH)
             return family_move.Comparison(notes)
 
         def save(keeper: staff.StaffId, identity: str, notes: tuple[str, ...]) -> None:
-            _ = the_list.update(keeper, identity, {"latest_status": "\n".join(notes)}, source="nate")
+            store = list_records.item_store(keeper)
+            fields, body = store.read(identity)
+            store.write(identity, {**fields, "description": "\n".join(notes)}, body)
 
         def change_source(row: family_move.PlannedRecord) -> None:
             old = line(row["key"], source)
@@ -100,19 +113,59 @@ class FamilyMoveTests(ListPageFixture):
 
         family = Family.EFFICIENCY
         steps = family_move.FamilyMove(
-            records=lambda: ((key, source, False) for key in keys),
+            moved_fields=frozenset({"description"}), records=lambda: ((key, source, False) for key in keys),
             digest=lambda key, path: sha256(line(key, path).encode()).hexdigest(),
             read=read, compare=compare, join=lambda first, second: first + second, save=save,
             describe=lambda notes: f"{len(notes)} notes", change_source=change_source,
             change_history=lambda keeper, identity: save(keeper, identity, ("Changed",)))
         self.enterContext(patch.dict(family_move.FAMILY_MOVES, {family: steps}))
+        approved = self.root / "approved.json"
+        self.assertEqual(family_move.main(["map", family, "--out", str(approved)]), 0)
+        plan = family_move.make_plan(family)
+        self.assertEqual(plan.writes, (item.id,))
+        changed = plan.records[0].copy()
+        changed.update(group="registered", item="L22", open=True, path="other", digest="changed")
+        wrong = replace(plan, keeper=DWIGHT.id, records=(changed,), writes=("L22",))
+        other = self.root / "other.json"
+        family_move.write_map(wrong, other)
+        with self.assertRaises(family_move.MoveFault) as refused:
+            _ = family_move.move(family, other)
+        for field in ("keeper", "group", "item", "open", "path", "digest", keys[1], "writes"):
+            self.assertIn(field, str(refused.exception))
+        self.assertEqual(list_records.load(MORTY.id, item.id), before)
         with patch.object(os, "kill", side_effect=InterruptedError), self.assertRaises(InterruptedError):
-            family_move_proof.die(family)
+            family_move_proof.die(family, approved, "first")
         self.assertEqual(list_records.load(MORTY.id, item.id), before)
         self.assertFalse(list_settings.is_moved(family))
-        self.assertTrue(family_move.move(family))
+        queue = self.root / "state" / MORTY.id / "queue.json"
+        _ = queue.write_text('{"items":[]}')
+        pending = steps.pending
+
+        def break_queue(plan: family_move.Plan) -> dict[str, family_move.ItemWrite]:
+            writes = pending(plan)
+            original = writes[item.id]
+
+            def change_order() -> None:
+                original.save()
+                _ = queue.write_text('{"items":["L1"]}')
+
+            writes[item.id] = replace(original, save=change_order)
+            return writes
+
+        with patch.object(steps, "pending", break_queue), patch.object(list_settings, "write_routes",
+                side_effect=AssertionError("The inventory must pass before the route changes.")):
+            self.assertFalse(family_move.move(family, approved))
+        self.assertEqual(queue.read_text(), '{"items":[]}')
+        self.assertEqual(list_records.load(MORTY.id, item.id), before)
+        self.assertTrue(family_move.move(family, approved))
+        report = family_move.report_path(family)
+        self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+        self.assertIn("- Beta", report.read_text())
+        self.assertTrue(all(check.passed for check in family_move.check(family)))
         self.assertEqual(list_stop.main(["release"]), 0)
-        self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, "- Alpha\n- Beta")
+        self.assertEqual(list_records.load(MORTY.id, item.id).description, "- Alpha\n- Beta")
+        _ = queue.write_text(json.dumps({"items": [item.id]}))
+        self.assertTrue(all(check.passed for check in family_move.check(family)))
         proof = Proof()
         family_move_proof.faults(family, proof)
         self.assertTrue(proof.passed)

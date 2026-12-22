@@ -458,6 +458,14 @@ class AnswerSourceTests(unittest.TestCase):
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual((exchange.answer.text, exchange.answer.time), ("Use the local runner.", FIRST_REPLY))
 
+        wrong = replace(exchange, asked_at=START.replace(tzinfo=ZoneInfo("Asia/Taipei")))
+        held = replace(item, filed_exchanges=(wrong,))
+        for log, previous, expected in ((record.item.get("review_log", ""), held, START),
+                                        ("", held, wrong.asked_at), ("", item, list_exchange.TimeNotRecorded.ABSENT)):
+            record.item["review_log"] = log
+            result = answer_sources.moved_question(record, previous, destination, MEMBERS, was_open=False)
+            self.assertEqual(result.exchanges[0].asked_at, expected)
+
     def test_move_keeps_a_closed_submission_without_a_reply(self) -> None:
         request = origin("request-1234567890")
         key = self.native("unanswered", {
@@ -476,6 +484,14 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
         self.assertIsNone(moved.registration)
 
+        record.item["followups"] = [{"followup": "Which host?", "reply": "The local host."}]
+        record.item["followup"] = {"text": "How long?", "sent": FILED}
+        result = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        first, pair, pending = result.exchanges
+        self.assertEqual(first.question, exchange.question)
+        self.assertEqual(pair.answerer, list_exchange.UNRECORDED_ANSWERER)
+        self.assertEqual((pending.question, pending.answer), ("How long?", list_exchange.QuestionWithoutAnswer.CLOSED))
+
     def test_moved_route_keeps_the_planned_state_of_an_unanswered_question(self) -> None:
         record = self.cut_native_question("planned-state")
         item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
@@ -486,6 +502,13 @@ class AnswerSourceTests(unittest.TestCase):
         moved = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=True)
         exchange, = moved.exchanges
         self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
+
+        stored.item["review_log"] = encode((ReviewLog(FIRST_REPLY, "nate", "answer: First."),
+                                             ReviewLog(SECOND_ASK, "nate", "answer: Second.")))
+        result = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=False)
+        self.assertEqual([(row.exchange_id, row.answer.text) for row in result.exchanges
+                          if isinstance(row.answer, list_exchange.ExchangeAnswer)],
+                         [("initial:answer:0", "First."), ("initial", "Second.")])
 
     def test_studio_question_keeps_its_answer_box_after_a_zone_change(self) -> None:
         record = self.cut_native_question("zone-change")

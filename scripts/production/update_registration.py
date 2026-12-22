@@ -2415,9 +2415,6 @@ def question_request(record: QuestionRecord) -> reply_proofs.StaffQuestionReques
 
 
 def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner: str = "") -> int:
-    if not list_question_path(path) and list_settings.is_moved(list_settings.Family.QUESTIONS):
-        # The move keeps the old note unchanged. Do not start a proof journal for it.
-        return 0
     owner = staff.StaffId(legacy_owner)
     if not owner:
         try:
@@ -2443,6 +2440,14 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner
             proofs.append((identity, reply_proofs.NoteProof(reply=removal.proof.reply)))
         if not isinstance(removal.proof.request, reply_proofs.NoStaffQuestionRequest):
             proofs.append((_staff_question_identity(record), reply_proofs.NoteProof(request=removal.proof.request)))
+        if not list_question_path(path) and list_settings.is_moved(list_settings.Family.QUESTIONS):
+            # The registration and the old note use the same proof identity. Keep the note intact.
+            if not run.dry_run:
+                for proof_key, proof in proofs:
+                    if reply_proofs.read(proof_key) == reply_proofs.NoteProof():
+                        with reply_proofs.publishing(proof_key, proof, moving=True):
+                            pass
+            return 0
         return run.apply(path, text, removal, proofs,
                          # TEMPORARY: removed in List 2973 phase 2
                          lambda changed: _write_question_text(record, changed, write=write_locked_atomic,
@@ -3688,8 +3693,8 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         item["list_withdrawal"] = fields
         item["closed_by"] = withdrawal.source
         saved = replace(current, item=item, status="closed")
-        if list_question_path(current.path):
-            # The caller saves the registration with the close under the List lock.
+        if list_question_path(current.path) or list_settings.is_moved(list_settings.Family.QUESTIONS):
+            # The caller saves the withdrawal with the close under the List lock.
             return saved
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")

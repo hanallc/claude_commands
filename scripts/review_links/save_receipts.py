@@ -18,7 +18,7 @@ from scripts.lib import conf
 from scripts.production import change_review, list_exchange, list_records, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
-    list_page, list_question_delivery, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
+    list_page, list_question_delivery, moved_saves, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
     review_submissions, send_hold, serve, studio_page,
 )
 from scripts.review_links.send_hold import Done as Done, NotDone as NotDone, Partly as Partly, Receipt as Receipt
@@ -41,6 +41,10 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
         result = kill_action.KillActions(root).receipt(fields["reference"], int(fields["kill_number"]))
         return NotDone() if isinstance(result, kill_action.NoStopRoute) else Done({"result": result})
     if re.fullmatch(change_browser.FOLDER + r"/changes\.html", route.path):
+        if moved_saves.is_moved(fields["row"]):
+            moved = moved_receipt(root, fields["row"], request_id, fields["feedback"])
+            if not isinstance(moved, NotDone):
+                return moved
         due = 0.0
         if send_hold.valid_hold_id(request_id):
             hold_path = root / send_hold.HOLD_FOLDER / f"{request_id}.json"
@@ -55,7 +59,13 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
         return _go(root, fields, route.path == go_ledger.GO_NO_PATH, request_id)
     if route.path == for_you_page.CLEAR_PATH:
-        return _clear(fields["card"])
+        card = fields["card"]
+        if card.startswith("close-refusal/"):
+            owner, filename, _ = for_you.refusal_close_parts(card)
+            key = f"question/{owner}/{filename}"
+            if moved_saves.is_moved(key):
+                return moved_receipt(root, key, request_id, "")
+        return _clear(card)
     if route.path == console_tune.PAGE_PATH:
         return _setting(fields)
     if route.path == images.PAGE_PATH:
@@ -71,6 +81,15 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
                 return Done({"answer": "", "delivery_pending": False, "detail_unavailable": True, **receipt.response})
             return receipt
 
+        if moved_saves.is_moved(fields.get("row", "")):
+            original = _review(root, attempt)
+            if not isinstance(original, NotDone) and not (isinstance(original, Done) and "studio_url" in original.response):
+                return page_reply(original)
+            moved = moved_receipt(root, fields["row"], request_id, fields.get("feedback", ""))
+            if isinstance(moved, Partly) or isinstance(original, NotDone) and isinstance(moved, Done):
+                return moved
+            if isinstance(original, Done):
+                return original
         if fields.get("outcome") == "done":
             try:
                 action = ActionStore().get(fields["row"])
@@ -90,6 +109,34 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
                 return page_reply(notice)
         return page_reply(outcome)
     return NotDone()
+
+
+def moved_message_sent(root: Path, key: str, request: str) -> bool:
+    return isinstance(moved_receipt(root, key, request, ""), Done)
+
+
+def moved_receipt(root: Path, key: str, request: str, words: str) -> Receipt:
+    """Only the request proves a save. The old record always reads as closed."""
+    row = moved_saves.destination(key)
+    if isinstance(row, moved_saves.StoredRecord):
+        draft = moved_saves.task_draft(request)
+        filing = _filing(root, draft)
+        if not isinstance(filing, Done):
+            return filing
+        folder = review_submissions._request_folder(draft)  # pyright: ignore[reportPrivateUsage]
+        target = the_list.review_reservation(folder / "list-number")
+        if isinstance(target, the_list.NextNumber):
+            return Partly("filing-receipt")
+        url = review_page.report_url(target)
+    else:
+        notice = the_list.feedback_requests(row.item).get(request)
+        if notice is None or notice.action != "moved-form":
+            return NotDone()
+        if notice.state != "sent":
+            return Partly("owner-message")
+        url = moved_saves.studio_url(row)
+    return Done({"outcome": "saved", "answer": "Saved", "words_saved": bool(words.strip()),
+                 "studio_url": url, "detail_closed": True})
 
 
 def _browser(root: Path, fields: dict[str, str], due: float) -> Receipt:

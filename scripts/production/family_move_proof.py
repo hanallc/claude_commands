@@ -11,55 +11,49 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.for_you.action import ActionListItem
 from scripts.list_copy.box import SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, list_records, list_settings, staff
+from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import change_page, moved_saves, page_frame, review_link, review_page
+from scripts.review_links import answer_sources, change_page, for_you, list_page, moved_saves, page_frame, review_link, review_page
 
 CODE = Path(__file__).resolve().parents[2]
-MOVED_FIELDS = ("filed_exchanges", "conversation", "question_registration")
+APPROVED = SEALED / "work/approved.json"
 
 
 def content() -> dict[str, backup.Entries]:
     return {store.name: backup.scan(store) for store in list_stop.read_settings().stores}
 
 
-def items(keeper: str) -> dict[str, tuple[dict[str, str], str]]:
-    """Read each item without the fields that a move adds."""
-    store = list_records.item_store(list_records.staff_id(keeper, "keeper"))
-    found: dict[str, tuple[dict[str, str], str]] = {}
-    for path in store.folder().glob("L*.md"):
-        fields, body = store.parse_text(path.stem, path.read_text(encoding="utf-8"))
-        found[path.stem] = ({name: value for name, value in fields.items() if name not in MOVED_FIELDS}, body)
-    return found
+def die(family: Family, approved: Path, point: str) -> None:
+    """End the process at one write boundary in the sealed copy."""
+    def end() -> None:
+        os.kill(os.getpid(), signal.SIGKILL)
 
+    write = list_settings.write_routes
 
-def unchanged_items(keeper: str, before: dict[str, tuple[dict[str, str], str]]) -> bool:
-    """Report each changed field without printing the words of the item."""
-    after = items(keeper)
-    for identity in sorted(before.keys() ^ after.keys()):
-        print(f"{identity}: {'added' if identity in after else 'missing'}")
-    for identity in sorted(before.keys() & after.keys()):
-        old, old_body = before[identity]
-        new, new_body = after[identity]
-        for name in sorted(old.keys() | new.keys()):
-            if old.get(name) != new.get(name):
-                print(f"{identity}: {name} changed")
-        if old_body != new_body:
-            print(f"{identity}: body changed")
-    return after == before
+    def after_route(folder: Path, routes: Mapping[Family, Route]) -> None:
+        write(folder, routes)
+        end()
 
+    if point in ("last", "route", "switch"):
+        if point == "route":
+            with patch.object(list_settings, "write_routes", after_route):
+                _ = family_move.move(family, approved)
+        else:
+            method = "start_check" if point == "last" else "switch"
+            with patch.object(list_stop.ListStop, method, side_effect=end):
+                _ = family_move.move(family, approved)
+        return
 
-def die(family: Family) -> None:
-    """Start the move and end this process after its first item."""
     steps = family_move.FAMILY_MOVES[family]
     pending = steps.pending
 
@@ -70,13 +64,13 @@ def die(family: Family) -> None:
 
         def save_and_die() -> None:
             original.save()
-            os.kill(os.getpid(), signal.SIGKILL)
+            end()
 
         writes[first] = replace(original, save=save_and_die)
         return writes
 
     with patch.object(steps, "pending", interrupt):
-        _ = family_move.move(family)
+        _ = family_move.move(family, approved)
 
 
 def fails(family: Family, name: str, path: Path, change: Callable[[], None]) -> bool:
@@ -106,7 +100,7 @@ def faults(family: Family, proof: Proof) -> None:
     members = staff.snapshot()
     for row in plan.moved():
         current = list_records.load(plan.keeper, row["item"])
-        link = steps.inspect(plan, row, current, members).link
+        link = steps.inspect(plan, row, current, members, current).link
         if isinstance(link, Path):
             proof.timed("the check finds a missing question number link",
                         lambda path=link: fails(family, "number link check", path, path.unlink))
@@ -128,6 +122,50 @@ def faults(family: Family, proof: Proof) -> None:
              lambda: list_settings.write_routes(routes.parent, {family: Route.SOURCE})),
             ("an old link to a wrong item", "route check", saved_plan, change_destination)):
         proof.timed(f"the check finds {label}", lambda n=name, f=file, c=change: fails(family, n, f, c))
+
+
+def question_place(keeper: staff.StaffId) -> tuple[str, str, tuple[str, ...]]:
+    item = list_records.load(keeper, "L2528")
+    page = list_page.action_state(keeper, item)
+    tabs = tuple(row.tab for row in for_you.read(read_only=True, include_running_revision=False).open_rows
+                 if row.item == ActionListItem(item.number))
+    return page.get("reply_chip", ""), page.get("needs_me", ""), tabs
+
+
+def question_writes(keeper: staff.StaffId, proof: Proof) -> None:
+    action = list_exchange.ConversationAction
+    nate = list_exchange.Nate.USER
+    item = list_records.load(keeper, "L2528")
+    recipient = item.producer if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
+    ask = the_list.save_message(keeper, item.id, sender=nate, recipient=recipient, action=action.ASK,
+                                request="proof-followup", words="Which layout did you use?")
+    assert ask is not None
+    reply = the_list.save_message(keeper, item.id, sender=recipient, reply_to=ask.message.id, action=action.REPLY,
+                                  request="proof-reply", words="The wide layout.")
+    saved = list_records.load(keeper, item.id).conversation
+    proof.check("L2528 saves the follow-up and reply", saved is not None and reply is not None
+                and saved.messages[-2:] == (ask.message, reply.message), 0)
+
+    members = staff.snapshot()
+    path = the_list.allocate_question(keeper, members)
+    folder = record_store.default_question_folder(keeper)
+    with update_registration.question_numbers() as numbers:
+        number = numbers.next_id(folder)
+        fields = update_registration.OutstandingItem(since=the_list.now().isoformat(), text="Choose a layout",
+                                                      question="Use the wide layout?", asked_by=keeper, review_id=number)
+        record = update_registration.QuestionRecord(path, keeper, keeper, fields, "open")
+        with numbers.write(path, number, keeper, folder=folder, new_record=True):
+            answer_sources.create_question(record, members)
+    opened = list_records.load(keeper, path.stem)
+    conversation = opened.conversation
+    assert conversation is not None
+    proof.check("a new question waits for nate", conversation.membership() is list_exchange.ConversationMembership.QUESTIONS, 0)
+    answer = the_list.save_message(keeper, opened.id, sender=nate, reply_to=conversation.first,
+                                   action=action.ANSWER, request="proof-answer", words="Yes.")
+    closed = list_records.load(keeper, opened.id)
+    proof.check("the new question saves the answer", answer is not None and closed.conversation is not None
+                and closed.conversation.replies().get(conversation.first) == answer.message, 0)
+    proof.check("the answer closes the new question", closed.state is list_records.ItemState.CLOSED, 0)
 
 
 def old_forms(proof: Proof) -> None:
@@ -175,25 +213,61 @@ def main() -> int:
         return 2
     family = Family(sys.argv[-1])
     if sys.argv[1] == "die":
-        die(family)
+        die(family, APPROVED, sys.argv[2])
+        return 1
     proof = Proof()
     before = content()
-    keeper = family_move.make_plan(family).keeper
-    old_items = items(keeper)
-    process = subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", "die", family],
-                             cwd=CODE, check=False)
-    record = admission.read()
-    proof.check("the move dies after one item, and the List stays stopped",
-                process.returncode == -signal.SIGKILL and record is not None and record.state is StopState.CHANGING, 0)
-    proof.timed("recovery", lambda: list_stop.main(["recover"]) == 0)
-    proof.timed("the data after the recovery is the old data", lambda: content() == before)
-    proof.timed("the full move with its check", lambda: family_move.move(family))
+    plan = family_move.make_plan(family)
+    states: dict[str, list_records.ItemState] = {}
+    place: tuple[str, str, tuple[str, ...]] = ("", "", ())
+    if family is Family.QUESTIONS:
+        states = {identity: list_records.load(plan.keeper, identity).state
+                  for identity in ("L600", "L1015", "L898", "L901", "L1048", "L1071", "L1077")}
+        place = question_place(plan.keeper)
+    family_move.write_map(plan, APPROVED)
+    for point in ("first", "last", "route", "switch"):
+        process = subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, family],
+                                 cwd=CODE, check=False)
+        record = admission.read()
+        late = point in ("route", "switch")
+        expected = StopState.CHECKING if late else StopState.CHANGING
+        proof.check(f"SIGKILL at {point} leaves the expected stop and route",
+                    process.returncode == -signal.SIGKILL and record is not None and record.state is expected
+                    and list_settings.is_moved(family) == late, 0)
+        proof.timed(f"recovery at {point}", lambda: list_stop.main(["recover"]) == 0)
+        proof.timed(f"the data and route after {point} match the backup",
+                    lambda: content() == before and not list_settings.is_moved(family))
+        if not proof.passed:
+            return 1
+
+    def fail_route(current: family_move.Plan) -> bool:
+        proof.check("the inline failure follows the route write", list_settings.is_moved(current.family), 0)
+        return False
+
+    with patch.object(family_move, "route_matches", fail_route):
+        proof.timed("the inline check fails", lambda: not family_move.move(family, APPROVED))
+    proof.timed("the failed check restores and releases the List",
+                lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content() == before)
+    proof.timed("the full move with its check", lambda: family_move.move(family, APPROVED))
     proof.check("the List stays stopped after the move", admission.is_stopped(), 0)
-    proof.timed("no other field of an item is different", lambda: unchanged_items(keeper, old_items))
+    if not proof.passed:
+        return 1
+    proof.timed("the inventory and all checks pass during the stop", lambda: family_move.show_check(family))
     proof.timed("release", lambda: list_stop.main(["release"]) == 0)
+    released = content()
+    proof.timed("recovery after release cannot restore old data",
+                lambda: list_stop.main(["recover"]) == 0 and content() == released and list_settings.is_moved(family))
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
     if family is Family.QUESTIONS:
+        keeper = list_settings.active_keeper()
+        if keeper and isinstance(keeper.doc, staff.LiveDoc):
+            keeper.doc.path.parent.mkdir(parents=True, exist_ok=True)
+        for identity, state in states.items():
+            proof.check(f"{identity} keeps its state", list_records.load(plan.keeper, identity).state is state, 0)
+        proof.check("L2528 keeps its Answered chip and For you placement",
+                    place[0] == the_list.ListChip.ANSWERED and question_place(plan.keeper) == place, 0)
+        question_writes(plan.keeper, proof)
         old_forms(proof)
     return 0 if proof.passed else 1
 

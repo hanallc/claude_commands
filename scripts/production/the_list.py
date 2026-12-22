@@ -4404,6 +4404,25 @@ class MovedQuestion:
     exchanges: tuple[list_exchange.FiledExchange, ...]
     registration: MovedRegistration | None = None
 
+    def merged(self, item: ListItem) -> tuple[list_exchange.FiledExchange, ...]:
+        """Keep item replies and their evidence. The source supplies the original question time and asker."""
+        saved = {(entry.source_key, entry.exchange_id): entry for entry in item.filed_exchanges}
+        for source in self.exchanges:
+            key = source.source_key, source.exchange_id
+            held = saved.get(key)
+            if held is not None:
+                if held.question != source.question:
+                    raise ListError(f"{item.id}: conflicting question in {key[0]}/{key[1]}.")
+                if isinstance(held.answer, list_exchange.ExchangeAnswer):
+                    if isinstance(source.answer, list_exchange.ExchangeAnswer):
+                        if held.answer.text != source.answer.text:
+                            raise ListError(f"{item.id}: conflicting reply in {key[0]}/{key[1]}.")
+                        source = replace(source, answer=replace(source.answer, read=held.answer.read))
+                    else:
+                        source = replace(held, asked_at=source.asked_at, asker=source.asker)
+            saved[key] = source
+        return tuple(saved.values())
+
 
 def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestion) -> None:
     """Add the history of an old record to its item. Each other field of the item stays as it is."""
@@ -4414,8 +4433,7 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
     with lock, store.locked():
         stored = store.read(identity)
         item = list_records.read_item(store, identity, stored.fields, stored.body)
-        added = {(entry.source_key, entry.exchange_id): entry for entry in (*item.filed_exchanges, *moved.exchanges)}
-        changed = replace(item, filed_exchanges=tuple(added.values()))
+        changed = replace(item, filed_exchanges=moved.merged(item))
         if registration is not None:
             link = update_registration.question_link(registration.record)
             if not link.name.startswith("Q") or record_store.saved_path_exists(link):

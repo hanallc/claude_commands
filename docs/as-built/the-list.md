@@ -721,10 +721,11 @@ The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an 
 
 ## Move old questions to List items
 
-Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts three commands for questions.
+Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts four commands for questions.
 
 - `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
-- `move questions` starts a List stop. It makes a new plan and a backup before it writes to the List.
+- `map questions --out FILE` writes the map for approval. Each source key occurs once.
+- `move questions --map FILE` compares the approved map with a fresh map under the stop. Each difference prevents the move.
 - `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
 
 The plan includes every `issues/question-*.md` file in hanadocs and every Markdown file in each owner's `questions` folder.
@@ -732,17 +733,30 @@ A file without a Review number still counts. A closed question without an item s
 An open question without an item stops the move.
 
 The tool saves the keeper and each file's key, path, checksum, destination and open state in `family-moves/questions.json` under the showrunner state folder.
+The map includes the registration group and the items that need writes.
+The keeper must match the active List producer.
 It adds missing exchanges to existing items. A closed submission without a reply keeps its question as closed.
-For a first time without a zone, the move keeps a matching saved time or uses the first log entry's zone.
+The old record key identifies the file. A submission uses the exchange key `submission/question/<id>` on the item.
+Different questions or different replies at the same exchange stop the move before the first write.
+The move keeps an item-only reply with its time, author and evidence.
+The source supplies the asker and time. A time with a zone keeps its zone.
+For a time without a zone, the move uses the first log entry's zone, then a saved time with the same clock reading.
 If neither gives a zone, the time stays unrecorded.
 
 An open question that still needs an answer on its question item gets a conversation, a registration and a link by question number.
 The move keeps each item's state, type, owner, queue position, marks and update time. It sends no messages.
 The old files stay unchanged.
 
-The tool sets `questions` to `moved` in the List folder's `.routes.json` during the stop.
-It checks source checksums, destinations, history and routes.
-The history check compares reply authors and the open or closed state of unanswered questions.
+The tool backs up the stores and saves a private inventory beside the plan before it writes items.
+It compares item fields, bodies, queue files, queue positions, marks and staff top priorities during this stop.
+Only the declared fields on planned items can change.
+The private report shows the values before and after each item write. The tool prints its path.
+The tool checks the sources, destinations, history, links and inventory before it writes the route.
+It then sets `questions` to `moved` in `.routes.json`, verifies the active route and switches the stop.
+The history check uses the original inventory for saved times and replies.
+It compares each exchange, direction, binding, registration field and conversation message.
+A log entry that repeats a paired question or reply supplies evidence for that exchange.
+The move keeps other prompts, earlier answers and closed pending questions. An unknown reply author stays unknown.
 The number link check reads `list-question-links/<owner>/Q<n>` for each registered question in the plan.
 Each link must name the planned item as `<keeper>/L<n>.md`.
 A successful move leaves the List stopped.
@@ -750,7 +764,8 @@ After approval, `scripts/list_stop/list_stop.py release` resumes work with the n
 Before release, `scripts/list_stop/list_stop.py recover` restores the backup after an interruption or a decision to restore.
 
 Run `scripts/production/family_move_proof.py questions` only inside a sealed List copy.
-The proof interrupts the move after one item, restores the backup and compares the data.
+The proof interrupts the move after the first item, last item and route write, and before the switch.
+It checks recovery at each point and after a failed route check. Recovery after release leaves the new data intact.
 It then runs the full move and checks that each simulated fault causes the expected check to fail.
 
 ### Add a record family
@@ -759,7 +774,7 @@ It then runs the full move and checks that each simulated fault causes the expec
 2. Give `records` a key, path and open state for each record. Make `digest` cover only that record.
 3. Use one history type for `read`, `compare`, `join`, `save` and `describe`.
 4. Return a `Comparison` with missing history or `HistoryComplete.MATCH`. Omit the link for a family without registration.
-5. Supply `change_source` and `change_history` for the proof.
+5. Declare `moved_fields`. Supply `change_source` and `change_history` for the proof.
 6. Test the plan, combined history, recovery and fault checks in `test_family_move.py`.
 7. Run `scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py FAMILY`.
 

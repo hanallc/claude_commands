@@ -31,7 +31,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.rebuild import need
 from scripts.review_links import (
     change_page, console_tune, for_you, for_you_page, go_ledger, image_store, images, list_page,
-    new_item, new_item_dialog, review_page, save_receipts, send_hold, serve, studio_page,
+    moved_saves, new_item, new_item_dialog, review_page, save_receipts, send_hold, serve, studio_page,
 )
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER, DWIGHT
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
@@ -476,6 +476,44 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             self.assertIs(recovered.response["words_saved"], True)
             self.assertIs(recovered.response["delivery_pending"], False)
             self.assertIs(recovered.response["detail_unavailable"], True)
+
+    def test_moved_request_after_restart(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        request = send_hold.new_hold_id()
+        action = review_page.PAGE_PATH
+        headers = {"Content-Type": "application/x-www-form-urlencoded", review_page.SAVE_ATTEMPT_HEADER: uuid4().hex}
+        headers.update({"Host": f"127.0.0.1:{self.port}", "Origin": f"http://127.0.0.1:{self.port}"})
+        _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
+        body = case.body(key, "answer", "Keep the window open.").encode()
+        folder = self.root / "interrupted"
+        replay = send_hold.replay_to(self.server.bound_address, self.port)
+        first = serve.StudioSendHolds(folder, replay)
+        with first.direct(action, headers, body, request) as pending:
+            assert isinstance(pending, send_hold.DirectSave)
+            list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+            self.assertIsInstance(save_receipts.check(action, headers, body, request), NotDone)
+            with patch.object(list_page, "deliver"):
+                url = moved_saves.save(self.server.review_cache, case.status, key, request, "Answer", "Keep the window open.")
+            self.assertEqual(save_receipts.check(action, headers, body, request), Partly("owner-message"))
+            interrupted = (folder / f"{request}.json").read_bytes()
+            pending.result = send_hold.HeldResponse(200, "application/json", b"{}")
+        self.assertTrue(first.stop_if_idle())
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for _ in range(2):
+                # Restore the request as it was before the server recorded the HTTP result.
+                _ = (folder / f"{request}.json").write_bytes(interrupted)
+                restarted = serve.StudioSendHolds(folder, replay)
+                restarted.recover()
+                result = restarted.result(request)
+                assert isinstance(result, send_hold.HeldResponse)
+                self.assertEqual(result.status, 200, result.body)
+                self.assertEqual(cast(dict[str, str], json.loads(result.body))["studio_url"], url)
+                self.assertTrue(restarted.stop_when_idle(TEST_HANG_GUARD_SECS))
+                self.assertIsInstance(save_receipts.check(action, headers, body, request), Done)
+            sent.assert_called_once()
+        item = list_records.load(row.keeper, row.item.id)
+        notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
+        self.assertEqual((notice.request, notice.state), (request, "sent"))
 
     def test_review_validate(self) -> None:
         for outcome in ("validate", "feedback", "works", "not works"):

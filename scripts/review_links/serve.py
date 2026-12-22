@@ -66,7 +66,7 @@ from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyPro
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import family_routes, for_you_page, moved_saves, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
+from scripts.review_links import for_you_page, moved_saves, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -2960,6 +2960,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if length <= 0:
                 raise ValueError("empty answer")
             body = self.rfile.read(length).decode("utf-8")
+            fields = parse_qs(body, keep_blank_values=True)
+            key = fields.get("row", [""])[0]
+            if "outcome" in fields and moved_saves.is_moved(key) and secrets.compare_digest(
+                    fields.get("token", [""])[0].encode(), change_browser.row_token(browser, key).encode()):
+                with server.list_store_access():
+                    url = moved_saves.save(server.review_cache, server.delivery_status, key,
+                                           self.moved_request(body), review_page.submitted_button(fields),
+                                           fields.get("feedback", [""])[0])
+                self.json_response(200, {"answer": "Saved", "outcome": "saved", "studio_url": url})
+                return
             with change_page.file_change_actions(review_actions.file_change_work):
                 delivery, answer = change_browser.submit(browser, body, server.delivery_status)
         except review_items.ReviewRecordChanged as error:
@@ -3115,11 +3125,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if card.startswith("close-refusal/"):
                     owner, filename, _ = for_you.refusal_close_parts(card)
                     key = f"question/{owner}/{filename}"
-                    if family_routes.is_moved(key):
-                        request = proof.partition(".")[0] if replay else self.hold_request_id()
+                    if moved_saves.is_moved(key):
+                        request = self.moved_request(card)
                         with server.list_store_access():
                             url = moved_saves.save(server.review_cache, server.delivery_status, key,
-                                                   request or card, "Close item", "")
+                                                   request, "Close item", "")
                         self.json_response(200, {"outcome": "saved", "studio_url": url})
                         return
                 for_you.clear_card(card)
@@ -4628,6 +4638,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         except (OSError, ValueError) as error:
             print(f"review-links Review save report: {error}", file=sys.stderr)
 
+    def moved_request(self, body: str) -> str:
+        if self.direct_save is not None:
+            return self.direct_save.hold
+        return self.hold_request_id() or self.review_save_attempt() or hashlib.sha256(body.encode()).hexdigest()
+
     def review_post(self) -> None:
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == '1'
@@ -4644,7 +4659,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if re.fullmatch(r'[0-9a-f]{32}', held_attempt):
                 attempt = held_attempt
         attempts = server.review_attempts
-        if replay and attempt:
+        if replay and attempt and not moved_saves.is_moved(fields["row"][0]):
             interrupted = attempts.interrupted(attempt)
             if isinstance(interrupted, InterruptedReviewSave) and self.review_save_logged(
                     server, fields['row'][0], fields['feedback'][0], interrupted.since):
@@ -4673,12 +4688,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.review_attempts.reserve_response(attempt, ReservedResponseSave(hold_id, delivery_id, target, attempt))
 
         try:
-            if family_routes.is_moved(key):
+            if moved_saves.is_moved(key):
                 if not self.signed_review_save(fields):
                     raise ValueError("Use the answer form on this page.")
-                replay_id = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "").partition(".")[0]
-                request = hold_id if isinstance(hold_id, str) else self.hold_request_id() or replay_id
-                request = request or attempt or fields.get("request", [""])[0] or hashlib.sha256(body.encode()).hexdigest()
+                request = hold_id if isinstance(hold_id, str) else self.moved_request(body)
                 button = review_page.submitted_button(fields)
                 with server.list_store_access():
                     url = moved_saves.save(server.review_cache, server.delivery_status, key, request, button, words)
@@ -6210,6 +6223,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             request = self.hold_request_id()
             if not send_hold.valid_hold_id(request):
                 request = ""
+            if not request and route.path in (*CARD_SAVE_PATHS, for_you_page.CLEAR_PATH):
+                form = parse_qs(body.decode(errors="replace"))
+                old_key = form.get("row", [""])[0]
+                card = form.get("card", [""])[0]
+                if card.startswith("close-refusal/"):
+                    old_key = "question/" + card.split("/", 1)[1].rsplit("/", 1)[0]
+                if moved_saves.is_moved(old_key):
+                    # Older forms have no Undo ID. Keep their identity across a restart.
+                    request = hashlib.sha256(self.review_save_attempt().encode() + body).hexdigest()[:24]
             holds = server.send_holds
             with ExitStack() as work:
                 try:
@@ -7041,9 +7063,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                         recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
                     recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
                     recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
-                    recover("first message", partial(
-                        review_actions.recover_submission_deliveries, self.delivery_status, review_page.PAGE_PATH,
-                        stopping=stopping))
+
+                    def first_messages() -> None:
+                        review_submissions.recover_stored_question_messages(self.delivery_status.root, stopping=stopping)
+                        review_actions.recover_submission_deliveries(self.delivery_status, review_page.PAGE_PATH,
+                                                                    stopping=stopping)
+
+                    recover("first message", first_messages)
                 finally:
                     self.delivery_status.startup_recovery_pending.clear()
                 # Recover Go first because its message includes the producer's next-step notice.
