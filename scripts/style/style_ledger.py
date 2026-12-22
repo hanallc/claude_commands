@@ -14685,7 +14685,7 @@ class Ledger:
         if lint_groups:
             mechanisms = [style_rules.parse_frontmatter(item.path)["mechanism"] for item, _ in lint_groups]
             tools = cast(list[LintTool], _decision(writer, "coverage", {"tools": mechanisms}))
-            runs = {tool: self._lint_coverage(tool, tip) for tool in dict.fromkeys(tools)}
+            runs: dict[LintTool, LintCoverage] = {tool: self._lint_coverage(tool, tip) for tool in dict.fromkeys(tools)}
             paths_by_tool: dict[LintTool, dict[str, list[str]]] = {tool: {} for tool in runs}
             for (item, paths), tool in zip(lint_groups, tools, strict=True):
                 paths_by_tool[tool][item.rule_id] = [path for path, _, _ in paths]
