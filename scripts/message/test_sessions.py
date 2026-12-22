@@ -258,6 +258,21 @@ class SessionLookupTests(ShutdownTestCase):
         self.assertEqual((replacement.returncode, replacement.stdout, replacement.stderr),
                          (0, str(self.socket_path) + "\n", ""))
 
+    def test_member_socket_prefers_the_exact_staff_id_to_an_old_live_session(self) -> None:
+        with socket.socket(socket.AF_UNIX) as old:
+            previous = self.socket_path.with_name("old.sock")
+            old.bind(str(previous))
+            self.record("old.json", session_id="original", socket_path=previous)
+            self.record("new.json", session_id="replacement")
+            member = replace(self.members["original"], current_session=staff.StaffId("replacement"))
+            for row in (member, replace(member, worktree=staff.RemovedWorktree("natedev", self.root / "old")),
+                        replace(member, doc=staff.WrappedDoc("natedev", self.root / "wrapped.md"))):
+                with self.subTest(row=row):
+                    self.members[row.id] = row
+                    result = self.run_cli("member-socket", "session:original")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (0, str(self.socket_path) + "\n", ""))
+
     def test_a_saved_pid_identifies_a_live_relay_without_a_name_or_entrypoint_hint(self) -> None:
         self.record("relay.json", name="ordinary-looking-name", session_id="sid-relay")
         write_relay_record(self.root / "state/message", os.getpid(), "natedev")

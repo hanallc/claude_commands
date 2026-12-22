@@ -137,6 +137,8 @@ LEDGER_UNREADABLE = "ledger_unreadable"
 # Answers that let an edit through unchecked, as the engine's own edit hook does: an unenrolled
 # repository, and a ledger it cannot read (a scratch clone has none), since ledger loss fails open.
 FAILS_OPEN = frozenset({UNCONFIGURED, LEDGER_UNREADABLE})
+# A claim overlaps other holders, and the caller lets it record no order with them.
+ORDER_NEEDED = "order_needed"
 SESSION_ENVIRONMENT = BERTH_SESSION_ENV
 PHASE_BINDINGS = "berth-owner-bindings"
 INSTANCE_NAMES_DIR = "berth_instances"
@@ -425,20 +427,33 @@ def _held_reservation(root: Path, phase: OpenPhase, phase_session: str) -> tuple
     return (Acquisition(*mapped, baseline), board) if baseline else None
 
 
+def _refuse_unavailable_hold(phase: OpenPhase, held: Acquisition | None) -> None:
+    """Refuse a bound edit when the phase's recorded reservation is not the one that it holds."""
+    if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1":
+        return
+    state = read_state(phase.directory)
+    kind = state.get("kind")
+    if isinstance(kind, str) and kind in HOLDS_RESERVATION:
+        fields = _object(state.get(PENDING_FIELD if kind == PENDING else "active_phase_reservation"))
+        if (held is None or (held.reservation_id, held.coordination_run_id)
+                != (fields.get("reservation_id"), fields.get("coordination_run_id"))):
+            raise StateRefused(f"{phase.directory}: the held reservation is unavailable")
+
+
+def verify_phase_edit(root: Path, session_id: str, phase: OpenPhase) -> None:
+    """Raise the refusals of `check_phase_edit` that need no claim."""
+    key = _require_work_name(run_directory(phase.directory), session_id, phase.phase)
+    if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
+        _refuse_unavailable_hold(phase, _held_acquisition(root, phase, key))
+
+
 def phase_check(root: Path, scopes: list[str], session_id: str, phase: OpenPhase | None, *,
                 exact: bool = False) -> CheckAnswer:
     """Check the edited paths under the stored work name."""
     berth_session = _require_work_name(run_directory(phase.directory), session_id, phase.phase) if phase is not None else session_id
     reservation = _held_reservation(root, phase, berth_session) if phase is not None else None
-    held = reservation[0] if reservation is not None else None
-    if phase is not None and os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
-        state = read_state(phase.directory)
-        kind = state.get("kind")
-        if isinstance(kind, str) and kind in HOLDS_RESERVATION:
-            fields = _object(state.get(PENDING_FIELD if kind == PENDING else "active_phase_reservation"))
-            if (held is None or (held.reservation_id, held.coordination_run_id)
-                    != (fields.get("reservation_id"), fields.get("coordination_run_id"))):
-                raise StateRefused(f"{phase.directory}: the held reservation is unavailable")
+    if phase is not None:
+        _refuse_unavailable_hold(phase, reservation[0] if reservation is not None else None)
     if reservation is not None and not exact:
         acquisition, board = reservation
         extent = _object(board.get("race_extent"))
@@ -456,7 +471,7 @@ def phase_check(root: Path, scopes: list[str], session_id: str, phase: OpenPhase
 
 def check_phase_edit(root: Path, scopes: list[str], session_id: str,
                      phase: OpenPhase, phases: list[OpenPhase], *, exact: bool = False,
-                     owner: staff.StaffRow | None = None) -> CheckAnswer:
+                     owner: staff.StaffRow | None = None, may_order: bool = True) -> CheckAnswer:
     """Keep the phase checkout fixed while the hook checks and records the edit."""
     with phase_lock(phase.directory):
         current = phase_worktree(phase.directory).root.resolve()
@@ -468,7 +483,7 @@ def check_phase_edit(root: Path, scopes: list[str], session_id: str,
             if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
                 key = _start_work_name(phase, owner=owner, session_id=session_id)
             if _uses_explicit_claim(phase, key, owner) and _held_acquisition(root, phase, key) is None:
-                claimed = _claim_work(phase, scopes, session_id, owner=owner)
+                claimed = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
                 if claimed.status != CLEAR:
                     return claimed
         answer = phase_check(root, scopes, session_id, phase, exact=exact)
@@ -3192,7 +3207,12 @@ def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) ->
 
 
 def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
-                owner: staff.StaffRow | None = None, order: ClaimOrder | None = None) -> CheckAnswer:
+                owner: staff.StaffRow | None = None, order: ClaimOrder | None = None,
+                may_order: bool = True) -> CheckAnswer:
+    """Claim the scopes. When other holders overlap, record this work after each holder that `order` does not name.
+
+    Without `may_order`, an overlap records no claim and no order, and the answer is ORDER_NEEDED with the holders.
+    """
     root = phase.worktree.root
     run = run_directory(phase.directory)
     key = _require_work_name(run, session_id, phase.phase)
@@ -3226,6 +3246,8 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
         holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
     except StateRefused as error:
         return CheckAnswer("malformed", str(error), None)
+    if not may_order:
+        return CheckAnswer(ORDER_NEEDED, f"Overlapping holders are {', '.join(holders)}.", None)
     requested: ClaimOrder = order or {}
     if missing := set(requested).difference(holders):
         return CheckAnswer("claim_refused", f"The order names nonholders {', '.join(sorted(missing))}. "
@@ -3327,17 +3349,26 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
     return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping), {}
 
 
+def _refuse_pending_release(directory: Path) -> None:
+    if (directory / RELEASED_FILE).is_file() and (directory / STATE_FILE).is_file():
+        raise StateRefused(f"{directory}: confirm the pending release before editing")
+
+
+def verify_adhoc_edit(run: Path, root: Path) -> None:
+    """Raise the refusal of `check_adhoc_edit` that needs no claim."""
+    _refuse_pending_release(_adhoc_edit_phase(run, root).directory)
+
+
 def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, *,
-                     owner: staff.StaffRow | None = None) -> CheckAnswer:
+                     owner: staff.StaffRow | None = None, may_order: bool = True) -> CheckAnswer:
     """Claim the first edit in a folder with no open work."""
     from scripts.berth import work_name
 
     phase = _adhoc_edit_phase(run, root)
     with phase_lock(phase.directory):
+        _refuse_pending_release(phase.directory)
         marker = phase.directory / RELEASED_FILE
         if marker.is_file():
-            if (phase.directory / STATE_FILE).is_file():
-                raise StateRefused(f"{phase.directory}: confirm the pending release before editing")
             (phase.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
             marker.unlink()
         if not read_state(phase.directory):
@@ -3363,13 +3394,19 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
                 raise
             _write_state(phase.directory, {"kind": AWAITING_FIRST_TOUCH, "phase": phase.phase})
         _ = _start_work_name(phase, owner=owner, session_id=session_id)
-        answer = _claim_work(phase, scopes, session_id, owner=owner)
+        # Name the files before the claim. If the caller ends after the claim, the release still knows them.
+        earlier = _read_phase_files(phase.directory)
+        files = dict.fromkeys([*earlier, *scopes])
+        write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
+        answer = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
         if answer.status == CLEAR:
             answer = phase_check(root, scopes, session_id, phase, exact=True)
         if answer.status == CLEAR:
             _ = _record_own_acquisition_locked(answer, root, [phase], session_id, phase)
-            files = dict.fromkeys([*_read_phase_files(phase.directory), *scopes])
-            write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
+        elif earlier:
+            write_text_atomic(phase.directory / FILES_FILE, "\n".join(earlier) + "\n")
+        else:
+            (phase.directory / FILES_FILE).unlink()
         return answer
 
 

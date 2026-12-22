@@ -388,6 +388,46 @@ check(!paused.hidden && working.hidden,'Answering shows the paused question.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_new_answer_search_finds_each_row_that_shows_it(self) -> None:
+        # List 6010: a reply pill or a reply with no saved mark kept the row out of the search.
+        question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
+        answer = question_record.Answer("The check passed.", NOW.isoformat())
+        waiting = question_record.Question("Q2", NOW.isoformat(), "Which cable?", recipient=MORTY.id)
+        base = self.add("Check the cable")
+        mark = frozenset({list_records.ItemMark.NEW_ANSWER})
+        asked = replace(base, item_type=list_records.ItemType.QUESTION, state=list_records.ItemState.NEW)
+        answered = (replace(question, answer=answer),)
+        items = (("a reply pill and the saved mark", asked, mark, (*answered, waiting)),
+                 ("a reply with no saved mark", base, list_records.NO_ITEM_MARKS, answered),
+                 ("no reply", base, list_records.NO_ITEM_MARKS, (question,)))
+        rows: list[list_page.ListRecord] = []
+        for number, (_, item, marks, questions) in enumerate(items, 1):
+            row = replace(item, number=number, marks=marks, questions=questions)
+            if questions[0].answer is not None:
+                reply = list_records.ItemChange(NOW, list_records.QuestionAnswered("Q1"), MORTY.name)
+                row = replace(row, unread_since=NOW, log=(*row.log, reply))
+            rows.append(list_page.ListRecord(MORTY.id, row))
+        with patch.object(list_page, "records", return_value=rows):
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False,
+                                              query=urlencode({"q": "New answer"})).decode()
+            shown: dict[str, tuple[bool, bool]] = {}
+            for number, (name, *_) in enumerate(items, 1):
+                body = markup.split(f'data-number="{number}"', 1)[1]
+                shown[name] = ("data-new-answer" in body.split("</tr>", 1)[0], not body.split(">", 1)[0].endswith(" hidden"))
+            self.assertEqual(shown, {"a reply pill and the saved mark": (True, True),
+                                     "a reply with no saved mark": (True, True), "no reply": (False, False)})
+            self.browser_row_expansion(r'''
+const input=document.querySelector('#list-search');
+const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
+input.value='New answer';input.dispatchEvent(new Event('input'));
+await changed;
+for(const row of rows) check(row.hidden===!row.querySelector('.list-row [data-new-answer]'),
+ 'The search shows row '+row.dataset.number+' only with New answer.');
+check(rows.filter(row=>!row.hidden).length===2,'The search finds two rows.');
+check(rows.some(row=>!row.hidden && row.dataset.replyPill),'One found row has a reply pill.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_state_sort_uses_paused_before_and_after_a_save(self) -> None:
         _ = self.add("Compare the colors", number=1)
         _ = self.add("Check the cable", number=2, marks=frozenset({list_records.ItemMark.PAUSED}))
@@ -1211,24 +1251,26 @@ document.body.append(result);
                 seen.mkdir()
                 try:
                     self.studio_click(button)
-                    self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
+                    self.studio_wait("[...window.saveOutbox.active.values()].some(entry=>"
+                                     + f"entry.path.includes('delivered-seen=1') && entry.failedAt) && {mark}?.hidden"
+                                     + f" && {notice}.hidden && !{notice}.textContent")
+                    if omit_record:
+                        path = list_records.folder(MORTY.id) / f"{entry.id}.md"
+                        record = path.read_bytes()
+                        row = f'document.querySelector(\'[data-list-item][data-number="{entry.number}"]\')'
+                        path.unlink()
+                        try:
+                            _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                            self.studio_wait(f"!{row} && !{mark} && {notice}.hidden")
+                        finally:
+                            _ = path.write_bytes(record)
+                        _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                        self.studio_wait(f"!!{row} && {notice}.hidden && !{notice}.textContent")
                 finally:
                     seen.rmdir()
                     _ = seen.write_bytes(original)
-                if omit_record:
-                    path = list_records.folder(MORTY.id) / f"{entry.id}.md"
-                    record = path.read_bytes()
-                    row = f'document.querySelector(\'[data-list-item][data-number="{entry.number}"]\')'
-                    path.unlink()
-                    try:
-                        _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-                        self.studio_wait(f"!{row} && !{mark} && {notice}.hidden")
-                    finally:
-                        _ = path.write_bytes(record)
-                    _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-                    self.studio_wait(f"!!{mark} && !{notice}.hidden && {notice}.textContent.includes('Click Delivered to retry.')")
-                self.studio_click(button)
-                self.studio_wait(f"!{mark} && {notice}.hidden")
+                _ = self.studio_evaluate("window.dispatchEvent(new Event('online'))")
+                self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
             def refresh_after_late_save(entry: list_records.ListItem) -> None:
                 deliver_on_open_page(entry, 7)
@@ -1246,7 +1288,7 @@ document.body.append(result);
  };
 })()""")
                 self.studio_click(button)
-                self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('The save can still finish.')")
+                self.studio_wait(f"!!window.completeDeliveredSave && {mark}?.hidden && {notice}.hidden && !{notice}.textContent")
                 self.assertIs(self.studio_evaluate("window.completeDeliveredSave()"), True)
                 _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
@@ -2362,10 +2404,11 @@ window.fetch=(url,options)=>{
         setup = '''<script>
 const requests=[];let finishPost;
 window.fetch=async(_path,options={})=>{
+ if(String(_path).endsWith('/confirm')) return Response.json({});
  if(options.method!=='POST') throw new Error('Fixture refresh refused');
  requests.push(new URLSearchParams(options.body));
- return new Promise(resolve=>finishPost=result=>resolve({headers:new Headers(),ok:result.ok!==false,status:result.ok===false ? 400 : 200,
-  json:async()=>({unread:'false',...result})}));
+ return new Promise(resolve=>finishPost=result=>resolve(Response.json({unread:'false',...result},
+  {status:result.ok===false ? 400 : 200})));
 };
 </script>'''
         probe = '''<script>
@@ -2393,17 +2436,17 @@ window.fetch=async(_path,options={})=>{
    !removed.querySelector('[value="read"]'),'Remove clears the unread controls before the response');
   check([...removed.querySelectorAll('button')].every(button=>button.disabled),'Remove disables the form buttons');
   submit('106','remove');check(requests.length===1,'a second Remove press sends nothing');
-  finishPost({item_state:'Closed',parked:'false'});await flush();await flush();
+  finishPost({item_state:'Closed',parked:'false'});while(removed.dataset.sending) await flush();
   check(row('106').hidden,'Remove stays outside Working after success');
   await choose('all','106');check(visible()==='106','Remove keeps the item in All as Closed');
   check(row('106').querySelector('.list-state').textContent==='Closed','Remove updates the state text');
   await choose('working','105');row('105').querySelector('.list-toggle').click();
   const refused=submit('105','remove');check(row('105').hidden,'a refused Remove hides the row while pending');
-  finishPost({headers:new Headers(),ok:false,reason:'The fixture refuses this close.'});await flush();await flush();
+  finishPost({headers:new Headers(),ok:false,reason:'The fixture refuses this close.'});while(refused.dataset.sending) await flush();
   check(!row('105').hidden && row('105').dataset.state==='Working','a refused Remove restores the row');
   check(row('105').dataset.unread==='true' && row('105').dataset.unread==='true' &&
    refused.querySelector('[value="read"]'),'a refused Remove restores the unread controls');
-  check(refused.querySelector('[data-send-status]').textContent==='Not saved: The fixture refuses this close.','a refused Remove shows its reason');
+  check(refused.querySelector('[data-send-status]').textContent==='The fixture refuses this close.','a refused Remove shows its reason');
   const restore=document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}) ?? [];
   for(const animation of restore) animation.finish();
   await Promise.allSettled(restore.map(animation=>animation.finished));
@@ -2414,7 +2457,7 @@ window.fetch=async(_path,options={})=>{
   check(document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}).length,
    'Park animates the row when it leaves Working');
   submit('105','park');check(requests.length===3,'a second Park press sends nothing');
-  finishPost({item_state:'Working',parked:'true'});await flush();await flush();
+  finishPost({item_state:'Working',parked:'true'});while(parked.dataset.sending) await flush();
   check(row('105').hidden,'Park stays outside Working after success');
   await choose('parked','105');check(visible()==='105','Park updates the Parked view');
   check(!document.querySelector('[data-record-inline-view]') && !parked.querySelector('[data-send-status]').textContent,
@@ -2466,7 +2509,7 @@ window.fetch=async(_path,options={})=>{
     tell.fontWeight==='600',theme+' uses the filled accent style for Tell.');
    if(theme==='light') checkContrast(tell,'Tell');
   });
-  submit('58','tell');finishPost({item_state:'Working',parked:'false',unread:'true'});await flush();await flush();
+  submit('58','tell');finishPost({item_state:'Working',parked:'false',unread:'true'});while(form.dataset.sending) await flush();
   check(row('58').dataset.unread==='true' && row('58').dataset.unread==='true','an unread response restores the dot');
   const read=form.querySelector('[value="read"]');
   check(Boolean(read),'an unread response restores Mark read');
@@ -2480,7 +2523,7 @@ window.fetch=async(_path,options={})=>{
      theme+' uses the accent style for Mark read.');
     if(theme==='light') checkContrast(style,'Mark read');
    });
-   submit('58','read');finishPost({item_state:'Working',parked:'false',unread:'false'});await flush();await flush();
+   submit('58','read');finishPost({item_state:'Working',parked:'false',unread:'false'});while(form.dataset.sending) await flush();
    check(row('58').dataset.unread!=='true' && !form.querySelector('[value="read"]'),'the restored Mark read button works');
    check(!form.querySelector('[data-suggested]'),'The form clears the suggestion after Mark read.');
    check(!row('58').hidden,'Mark read keeps the row in All');
@@ -6129,25 +6172,27 @@ document.body.append(result);
  show('working');
  const remove=submit('remove');
  check(row.hidden,'Remove immediately hides the row in Working');
- losePost();await flush();
+ losePost();
+ while(form.dataset.sending) await flush();
  check(!row.hidden && row.dataset.state==='Working','the lost response restores the Working row');
  await finishRowMotion();
  check(submit('remove').id===remove.id,'the exact Remove retry uses the same ID');
  show('blocked');
- finishPost({reason:'Fixture refuses Remove'});await flush();
+ finishPost({reason:'Fixture refuses Remove'});
+ while(form.dataset.sending) await flush();
  const hiddenStatus=document.querySelector('[data-hidden-action-status]');
  check(row.hidden && hiddenStatus.getClientRects().length>0 &&
-  hiddenStatus.textContent==='Item 1: Not saved: Fixture refuses Remove',
+  hiddenStatus.textContent==='Item 1: Fixture refuses Remove',
   'the refusal is visible when the Blocked filter hides the restored row');
  show('working');
  check(!row.hidden && row.dataset.state==='Working','the refusal restores the confirmed row to Working');
  const noticeBox=hiddenStatus.getBoundingClientRect();
- check(!recordIsOpen(row) && hiddenStatus.textContent==='Item 1: Not saved: Fixture refuses Remove' &&
+ check(!recordIsOpen(row) && hiddenStatus.textContent==='Item 1: Fixture refuses Remove' &&
   noticeBox.height>0 && noticeBox.top>=0 && noticeBox.bottom<=innerHeight,
   'the Blocked filter closed the row, so the page notice shows the refusal in view');
  row.querySelector('.list-toggle').click();
  const notice=form.querySelector('[data-send-status]');
- check(notice.getClientRects().length>0 && notice.textContent==='Not saved: Fixture refuses Remove',
+ check(notice.getClientRects().length>0 && notice.textContent==='Fixture refuses Remove',
   'the refusal is visible on the reopened row');
  check(hiddenStatus.hidden,'the page hides the extra notice when the reopened row shows the refusal');
 ''', window_size=(800, 720))  # Item 941: the nine Show chips need more height than the default window.
@@ -6200,7 +6245,8 @@ document.body.append(result);
  const park=submit('park');
  await loseParkPost();
  check(requests[1]?.get('request')===park.id && readKey===undefined,'Park retries before reading the item.');
- losePost();await flush();
+ losePost();
+ await waitForAction(()=>finishReadback);
  check(row.hidden && readKey===row.dataset.key,'Park reads the current item after both responses are lost.');
  finishReadback({item_state:'Working',unread:'true',parked:'true',parked_until:'Dec 3 00:00 EST',park_request_saved:true});
  await flush();
@@ -6211,7 +6257,9 @@ document.body.append(result);
  check(requests.length===2 && form.querySelector('[data-send-status]').hidden,
   'A saved receipt confirms Park without another request or failure line.');
  row.querySelector('.list-toggle').click();
- submit('remove');losePost();await flush();
+ finishReadback=undefined;
+ submit('remove');losePost();
+ await waitForAction(()=>finishReadback);
  finishReadback({item_state:'Closed',unread:'false',parked:'true',parked_until:'Dec 3 00:00 EST'});
  await flush();
  // Item 941: Closed holds the removed item, and All shows it.
@@ -6240,7 +6288,8 @@ document.body.append(result);
  const park=submit(PARK_ACTION);
  check(row.hidden,'The pending park hides the row from Working.');
  await loseParkPost();
- losePost();await flush();
+ losePost();
+ await waitForAction(()=>finishRefresh);
  check(readRequest===park.id,'The item read uses the original request ID.');
  const refreshed=document.querySelector('[data-number="1"]');
  check(refreshed===row && !row.hidden && row.dataset.parked==='false' && recordIsOpen(row),
@@ -6281,14 +6330,15 @@ document.body.append(result);
  check(requests[1]?.toString()===requests[0].toString(),'The retry sends the exact Park request.');
  const notice=form.querySelector('[data-send-status]');
  const above=document.querySelector('[data-hidden-action-status]');
- finishPost({status:403,reason:'The fixture refuses the signed request.'});await flush();
+ finishPost({status:403,reason:'The fixture refuses the signed request.'});
+ await waitForAction(()=>readReceipt || !form.dataset.sending);
  check(readReceipt && notice.hidden && above.hidden,'A refused retry waits for the receipt before showing a failure.');
  readReceipt?.();await flush();
  check(isLinked()===!saved,'Only a missing receipt restores the link.');
  const visible=[recordDetails(row).querySelector('[data-send-status]'),above]
   .filter(status=>status?.getClientRects().length);
  check(saved ? visible.length===0 :
-  visible.length===1 && visible[0].textContent.endsWith('Not saved: The fixture refuses the signed request.'),
+  visible.length===1 && visible[0].textContent.endsWith('The fixture refuses the signed request.'),
   'A refused retry shows one failure line only when the receipt is missing.');
  if(!saved){
   check(row.querySelector('[data-parked-note]').textContent==='Parked until '+previous,

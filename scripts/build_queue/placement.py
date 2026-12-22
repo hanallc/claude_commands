@@ -535,7 +535,7 @@ class ReservedHost:
 
 @dataclass(frozen=True)
 class NoLocalHoldOwner:
-    """Remote host evidence does not depend on a local caller lineage."""
+    """This provider needs no local process identity for hold or block checks."""
 
 
 @dataclass(frozen=True)

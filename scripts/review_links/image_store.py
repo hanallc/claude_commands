@@ -87,6 +87,7 @@ class ImageRecord(ImageReference, ImageHeading):
     # Set after all recipients accept the answer.
     feedback_at: NotRequired[str]
     questions: NotRequired[list[question_record.StoredQuestion]]
+    question_pictures: NotRequired[dict[str, dict[str, str]]]
 
 
 class AnswerDeliveryProgress(TypedDict):
@@ -99,6 +100,7 @@ class AnswerDeliveryProgress(TypedDict):
 
 class ImageAnswer(AnswerDeliveryProgress):
     message: str
+    joined_pictures: NotRequired[list[str]]
     words: NotRequired[str]
     pending: NotRequired[bool]
     redirected: NotRequired[dict[str, str]]
@@ -285,6 +287,8 @@ def _answer_fields(fields: dict[str, object], identity: str) -> ImageAnswers:
         if not isinstance(message := attempt.get("message"), str):
             raise ValueError(f"{identity}: missing image answer message")
         saved: ImageAnswer = {**_delivery_progress(attempt, identity), "message": message}
+        if "joined_pictures" in attempt:
+            saved["joined_pictures"] = cast(list[str], attempt["joined_pictures"])
         if "words" in attempt:
             if not isinstance(words := attempt["words"], str):
                 raise ValueError(f"{identity}: invalid image answer words")
@@ -852,6 +856,8 @@ def read_record(folder: Path) -> ImageRecord:
         record["sequence"] = _sequence(fields["sequence"], record)
     if isinstance(feedback_at := fields.get("feedback_at"), str):
         record["feedback_at"] = feedback_at
+    if "question_pictures" in fields:
+        record["question_pictures"] = cast(dict[str, dict[str, str]], fields["question_pictures"])
     if "questions" in fields:
         questions = fields["questions"]
         if not isinstance(questions, list):
@@ -945,7 +951,7 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     if not IDENTITY.fullmatch(identity):
         raise ValueError("Invalid image ID.")
     folder.mkdir(mode=0o700 if private else 0o777, parents=True, exist_ok=True)
-    draft = folder / (DRAFT_PREFIX + identity)
+    draft = folder / (DRAFT_PREFIX + identity + "-" + secrets.token_hex(8))
     draft.mkdir(mode=0o700 if private else 0o755)
     try:
         files = {stem: stem + source.suffix.casefold() for stem, source in sources}

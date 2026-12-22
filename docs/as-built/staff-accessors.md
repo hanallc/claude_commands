@@ -492,6 +492,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/owner_report.py` | read | snapshot, by_id, page_name, qualified_name and the row types find what the Unit value of each open item means |
+| `scripts/production/work_read.py` | read | none (StaffId type for the owner of the work) |
 | `scripts/production/producer_names.py` | read | snapshot gives the current and former names of each producer for the end check (List 3016), and of each showrunner and unit for `--sessions` (List 3019); UNIT_TYPES marks a kind word |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check each producer_map row that /tune saves; the row holds staff IDs and no name |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
@@ -591,6 +592,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a saved yes record |
 | `scripts/review_links/question_answers.py` | read | StaffId (type) identifies the keeper of the question. |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
+| `scripts/review_links/pause_actions.py` | read | `StaffRow` and `StaffSnapshot` (types) name the unit and the staff file. `member_machine` finds the machine of a stopped worker. |
+| `scripts/review_links/picture_saves.py` | read | `snapshot` finds the item of a Review reply that gets a picture. `StaffId` names the recipient of a picture. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
@@ -598,7 +601,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |
 | `scripts/review_links/review_submissions.py` | read | snapshot and by_id find the active recipient and locate the saved record for retries and replies. |
 | `scripts/review_links/new_item.py` | read | snapshot, active, by_current_session and caller_identity resolve the /new_item assignee and this session, name the active producers, and guess a name that is not known |
+| `scripts/review_links/save_proof.py` | write | In a sealed copy, `set_doc` and `LiveDoc` give the List producer a document folder of the copy. |
 | `scripts/review_links/save_receipts.py` | read | `snapshot`, `by_id` and `delivery_recorded` find the record and the owner message of a stored save. `StaffId` and `TopItem` (types) name the keeper and the top item. |
+| `scripts/review_links/unapplied_saves.py` | read | `snapshot` finds the destination and the reply target of words that did not apply. `StaffId` (type) names the keeper and the producer. |
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |

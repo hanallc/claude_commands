@@ -42,6 +42,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const remainingPictures=()=>[...box().querySelectorAll('[data-list-picture]:not([hidden])')];
  const keptPictures=()=>remainingPictures().map(line=>line.querySelectorAll('img').length).join(',')==='1,2';
  const toast=()=>document.querySelector('[data-send-undo]');
+ const pressedAt=hold=>JSON.parse(localStorage.getItem('console-save:'+hold))?.pressedAt;
  const reloadHold=sessionStorage.getItem('picture-delete-reload');
  if(reloadHold==='saved'){
   check(!picture(),'The reloaded page omits the deleted picture.');
@@ -49,8 +50,9 @@ class ListPageFirefoxTests(ListPageFixture):
   check(box().querySelector('li:last-child .item-link-label').textContent==='example.test/layout','The ordinary link stays.');
  }else if(reloadHold){
   check(!sessionStorage.getItem('picture-delete-release'),'Reload leaves the hold on the server.');
-  const {hold,undo}=JSON.parse(reloadHold);
+  const {hold,undo,pressed}=JSON.parse(reloadHold);
   await wait(()=>picture()?.hidden);
+  check(pressed && pressedAt(hold)===pressed,'Reload keeps the original press time.');
   check(keptPictures(),'Only the third picture row stays hidden after reload.');
   if(undo){
    await wait(()=>toast()?.querySelector('button'));
@@ -63,9 +65,9 @@ class ListPageFirefoxTests(ListPageFixture):
    const fetchPage=window.fetch;
    window.fetch=async(url,options)=>{
     const response=await fetchPage(url,options);
-    if(options?.body?.get?.('action')==='delete-picture'){
+    if(new URLSearchParams(options?.body).get('action')==='delete-picture'){
      const next=await response.clone().json();
-     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false}));
+     sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:next.hold,undo:false,pressed:pressedAt(next.hold)}));
     }
     return response;
    };
@@ -88,8 +90,8 @@ class ListPageFirefoxTests(ListPageFixture):
  let currentHold;
  const fetchPage=window.fetch;
  window.fetch=async(url,options)=>{
-  if(options?.body?.get?.('action')==='delete-picture'){
-   tokens.push(options.body.get('token'));
+  if(new URLSearchParams(options?.body).get('action')==='delete-picture'){
+   tokens.push(new URLSearchParams(options.body).get('token'));
    if(tokens.length===1) return Response.json({reason:'Delete refused.'},
                                              {status:400,headers:{'X-Send-Hold':'refused'}});
    const response=await fetchPage(url,options);
@@ -125,7 +127,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(tokens.length===3 && tokens.every(token=>/^[a-f0-9]{64}$/.test(token)),
        'Each click sends one signed delete to Studio.');
  if(failures.length) throw Error(failures.join(' '));
- sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true}));
+ sessionStorage.setItem('picture-delete-reload',JSON.stringify({hold:currentHold.hold,undo:true,pressed:pressedAt(currentHold.hold)}));
  history.replaceState(null,'',location.pathname);
  location.reload();
  return;
@@ -523,6 +525,10 @@ const park=preset=>card=>{
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_retry_settles_priority_after_preparation_fails(self) -> None:
         self.check_priority_words_in_browser("prepare-failure")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_browser_loses_both_replies_after_saving_words_before_priority(self) -> None:
+        self.check_priority_words_in_browser("interrupted")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_priority_post_respects_an_earlier_retry_refusal(self) -> None:

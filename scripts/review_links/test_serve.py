@@ -12,6 +12,7 @@ import importlib.util
 import json
 import gzip
 import os
+import stat
 import re
 import select
 import shutil
@@ -51,7 +52,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
+    list_page, refusal_answer_index, review_page, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -65,6 +66,57 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_console_health_replaces_one_file_in_the_hold_folder(self) -> None:
+        folder = self.root / send_hold.HOLD_FOLDER
+        first = self.request("/console/health")
+        self.assertEqual((first.status, cast(object, json.loads(first.body))), (200, {"ok": True}))
+        probe, = folder.iterdir()
+        data = probe.read_bytes()
+        self.assertTrue(data)
+        _ = probe.write_bytes(b"old")
+        second = self.request("/console/health")
+        self.assertEqual((second.status, second.body), (200, first.body))
+        self.assertEqual(list(folder.iterdir()), [probe])
+        self.assertEqual(probe.read_bytes(), data)
+
+        for directory in (False, True):
+            def fail_sync(descriptor: int) -> None:
+                if stat.S_ISDIR(os.fstat(descriptor).st_mode) == directory:
+                    raise OSError("Disk sync failed.")
+
+            with self.subTest(directory=directory), patch.object(os, "fsync", fail_sync):
+                reply = self.request("/console/health")
+                self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (503, {"code": "console_down"}))
+
+    def test_console_health_reports_a_read_only_hold_folder(self) -> None:
+        folder = self.root / send_hold.HOLD_FOLDER
+        folder.mkdir(exist_ok=True)
+        self.addCleanup(folder.chmod, folder.stat().st_mode)
+        folder.chmod(0o500)
+        reply = self.request("/console/health")
+        self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (503, {"code": "console_down"}))
+
+    def test_console_health_answers_during_a_page_build(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        pages = self.server.console_pages
+
+        def busy_pages() -> tuple[console.ConsolePage, ...]:
+            started.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return pages()
+
+        with patch.object(self.server, "console_pages", busy_pages), ThreadPoolExecutor(max_workers=1) as requests:
+            page = requests.submit(self.request, "/console/")
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                reply = self.request("/console/health")
+                self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (200, {"ok": True}))
+                self.assertFalse(page.done())
+            finally:
+                release.set()
+            self.assertEqual(page.result().status, 200)
 
     def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
         from scripts.buildlog import filesystem
@@ -1707,7 +1759,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
             raise OSError("Fixture publication error.")
 
-        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root), MODELS_CONFIG_FILE=str(self.root / "models.conf")):
+            status, content = self.post_context_after_failed_publication(advance_then_fail)
+            recovered = save_receipts.check(accounts_page.PAGE_PATH, {}, b"context_role=unit&context_tokens=300000",
+                                            send_hold.new_hold_id())
+            self.assertEqual(recovered, send_hold.Done(cast(dict[str, object], json.loads(content))))
         self.assertEqual((status, json.loads(content)), (200, {
             "state": "saved", "window": 333000,
             "notice": "Max context is saved locally. Publication failed. Fixture publication error.",

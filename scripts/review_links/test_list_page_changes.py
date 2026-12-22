@@ -1874,7 +1874,7 @@ class ListPageTests(ListPageFixture):
  window.fetch=(url,options)=>{
   if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'missing'}));
   if(url!==location.pathname || options?.method!=='POST') return originalFetch(url,options);
-  check(options.body.get('words')==='I will use that width.','Mark read sends the words beside it.');
+  check(new URLSearchParams(options.body).get('words')==='I will use that width.','Mark read sends the words beside it.');
   if(++posts===1) return Promise.resolve(Response.json({state:'read'}));
   return Promise.resolve(Response.json({words_saved:true,item_state:'Closed',unread:'false',detail_closed:true,
    reply_chip:'closed',reply_pill:'closed'}));
@@ -1882,7 +1882,9 @@ class ListPageTests(ListPageFixture):
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  check(!ask.disabled,'Words enable Ask a follow-up.');
  submit.click();
- await until(()=>form.querySelector('[data-send-status]').textContent.startsWith('Not saved'));
+ await until(()=>posts===1 && !form.dataset.sending && !submit.disabled);
+ const notice=form.querySelector('[data-send-status]');
+ check(notice.hidden && !notice.textContent,'An unconfirmed save shows no error.');
  check(words.value==='I will use that width.','An unconfirmed save keeps the draft.');
  submit.click();
  await until(()=>item.dataset.state==='Closed');
@@ -1975,7 +1977,7 @@ class ListPageTests(ListPageFixture):
  saved(older);
  await paint();
  const inDialog=await linked();
- check(status(inDialog).textContent===reviewSaveUnknown,'Keep the newer report when it moves to the dialog.');
+ check(status(inDialog).hidden && !status(inDialog).textContent && inDialog.elements.words.value==="Table words.",'Keep the newer report when it moves to the dialog.');
  missing(reports[0].reply);
  await paint();
  check(status(inDialog).textContent==='Save failed at 7:30 AM; sent to save-holder','Show the newer alert in the dialog.');
@@ -2931,7 +2933,7 @@ class ListPageTests(ListPageFixture):
  const notice=()=>card()?.querySelector('[data-send-status]');
  const undo=()=>document.querySelector('[data-send-undo]:has(button)');
  const words='Use the wide layout for the first page.';
- const failure='Not saved: The fixture refuses Answer.';
+ const failure='The fixture refuses Answer.';
  await until(form);
  const original=form();
  choice().click();
@@ -2956,7 +2958,7 @@ class ListPageTests(ListPageFixture):
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await until(()=>form() && form()!==window.returnedQuestionForm);
  const notice=card().querySelector('[data-send-status]');
- check(notice.textContent==='Not saved: The fixture refuses Answer.' && !notice.hidden,
+ check(notice.textContent==='The fixture refuses Answer.' && !notice.hidden,
   'The rebound form shows the refusal.');
  check(form().elements.feedback.value==='Use the wide layout for the first page.' &&
   card().querySelectorAll('input[name=choice]')[1].checked,'The rebound form keeps the words and choice.');
@@ -3090,12 +3092,12 @@ class ListPageTests(ListPageFixture):
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.querySelector('[value="answer"]').click();
  };
- const second='Not saved: Keep the second answer.';
+ const second='Keep the second answer.';
  send(1,'Use the short label.');
  await until(()=>notice(1)?.textContent===second && !forms()[1]?.dataset.sending);
  check(notice(0).hidden && !notice(1).hidden,'The refusal appears only on the second card.');
  send(0,'Use the wide layout.');
- await until(()=>notice(0)?.textContent==='Not saved: Keep the first answer.' && !forms()[0]?.dataset.sending);
+ await until(()=>notice(0)?.textContent==='Keep the first answer.' && !forms()[0]?.dataset.sending);
  check(notice(1).textContent===second && !notice(1).hidden,'An action on the first card keeps the second refusal.');
  window.previousQuestionForms=forms();
  document.activeElement.blur();
@@ -3109,7 +3111,7 @@ class ListPageTests(ListPageFixture):
   return form && form!==window.previousQuestionForms[index];
  }));
  const messages=cards().map(card=>card.querySelector('[data-send-status]').textContent);
- check(messages.join('|')==='Not saved: Keep the first answer.|Not saved: Keep the second answer.',
+ check(messages.join('|')==='Keep the first answer.|Keep the second answer.',
   'The refreshed cards show their own refusal.');
 """)
         self.assertEqual(save.call_count, 2)

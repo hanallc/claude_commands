@@ -1,7 +1,6 @@
 """Paste an image into a console words box.
 
-The box shows only the typed words and a thumbnail for each image. The box value still ends with one
-"Image: <path>" line for each image, so each send button and each saved draft takes the image with the words.
+The box shows local thumbnails. The outbox sends pictures after the words.
 """
 from __future__ import annotations
 
@@ -10,11 +9,11 @@ import json
 from scripts.review_links import new_item_dialog
 
 PATH = "/console/pasted-image"
+PICTURE_PATH = "/console/save-picture"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
-[data-paste-sending]{display:none!important}
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
 .paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
@@ -68,7 +67,6 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
   preview(this);
  },
 });
-// Keep the submitter so the normal form handler sends the same action after the upload.
 const uploads = new WeakMap();
 function unsaved(box) {
  const found = parts.get(box);
@@ -77,26 +75,31 @@ function unsaved(box) {
 }
 document.hasUnresolvedImagePaste = box => box ? unsaved(box).length > 0 :
  [...document.querySelectorAll(BOX)].some(field => unsaved(field).length);
-window.deferPasteSend = (form, send) => {
- const tiles = [...form.querySelectorAll('[data-upload]')].filter(tile => uploads.has(tile));
- if (!tiles.length) return false;
- const card = form.closest('[data-list-item]') || form;
- if (card.hasAttribute('data-paste-sending') || tiles.some(tile => tile.dataset.upload === 'failed')) return true;
- card.setAttribute('data-paste-sending', '');
- Promise.all(tiles.map(tile => uploads.get(tile).saved)).then(() => {
-  card.removeAttribute('data-paste-sending');
-  if (form.isConnected && !window.deferPasteSend(form, send)) send();
- });
- return true;
+// Keep the selection across a scope dialog. Cancel leaves the tiles in the box.
+window.selectPastedPictures = box => {
+ const tiles = unsaved(box);
+ if (!tiles.length) return;
+ return () => {
+  const pictures = tiles.map(tile => uploads.get(tile)?.take()).filter(Boolean);
+  if (!pictures.length) return;
+  const restore = () => {
+   for (const file of pictures) addPreview(partsOf(box), file);
+  };
+  return {rows: saveOutbox.describe(pictures, LIMIT), pictures, restore};
+ };
 };
-document.addEventListener('submit', event => {
- const form = event.target, button = event.submitter;
- if (!window.deferPasteSend(form, () => {
-  if (!button || button.form === form) form.requestSubmit(button);
- })) return;
- event.preventDefault();
- event.stopImmediatePropagation();
-}, true);
+window.stagePastedPictures = (id, selection) => {
+ const batch = selection?.();
+ if (batch) saveOutbox.stage(id, batch.rows, batch.pictures, batch.restore);
+};
+// Review and Images submit one feedback field synchronously.
+window.takePastedPictures = body => {
+ const event = window.event;
+ if (event?.type !== 'submit') return;
+ const box = event.target.elements?.feedback;
+ if (marked(box) && new URLSearchParams(body).get('feedback') === box.value)
+  return window.selectPastedPictures(box)?.();
+};
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {
  for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
@@ -212,18 +215,6 @@ function deleteImage(box, name) {
 }
 // A page can clear a box without an input event after a send, so the previews follow the box while they show.
 setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
-function insert(box, path) {
- images.set(box, [...(images.get(box) || []), path]);
- box.dispatchEvent(new Event('input', {bubbles: true}));
-}
-function readImage(file) {
- return new Promise((resolve, reject) => {
-  const reader = new FileReader();
-  reader.addEventListener('load', () => resolve(reader.result.split(',', 2)[1]));
-  reader.addEventListener('error', () => reject(new Error('Could not read the pasted image.')));
-  reader.readAsDataURL(file);
- });
-}
 document.addEventListener('input', event => {
  const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
  if (box) preview(box);
@@ -233,83 +224,34 @@ function imageRefusal(file) {
  if (!file.size || file.size > LIMIT) return `Paste an image of at most ${LIMIT} bytes.`;
  return '';
 }
-function uploadImage(found, file, before) {
+function addPreview(found, file) {
  const {previews, status, errors} = found;
  const refusal = imageRefusal(file);
  const url = refusal ? '' : URL.createObjectURL(file);
- const controller = new AbortController();
- const {signal} = controller;
- function discard(cancel = true) {
+ const tile = refusal ? document.createElement('div') : imageTile(url, discard);
+ function discard() {
   if (!uploads.delete(tile)) return;
-  if (cancel) controller.abort();
   if (url) URL.revokeObjectURL(url);
   tile.remove();
   previews.hidden = !previews.childElementCount;
-  updateStatus();
- }
- function updateStatus() {
-  status.textContent = errors.firstElementChild?.dataset.reason ||
-   (previews.querySelector('[data-upload=pending]') ? 'Saving the image…' : '');
- }
- const tile = refusal ? document.createElement('div') : imageTile(url, discard);
- const note = document.createElement('span');
- note.setAttribute('role', 'status');
- tile.append(note);
- function failed(reason) {
-  tile.dataset.upload = 'failed';
-  tile.classList.add('paste-image-error');
-  note.textContent = refusal ? file.name : file.name + ': ' + reason;
-  if (!refusal) {
-   const retry = document.createElement('button');
-   retry.type = 'button';
-   retry.textContent = 'Retry';
-   retry.addEventListener('click', () => {
-    discard();
-    uploadImage(found, file);
-    found.box.focus();
-   });
-   tile.append(retry);
-  }
-  const remove = tile.querySelector('.paste-image-remove') || document.createElement('button');
-  remove.type = 'button';
-  remove.textContent = 'Delete image';
-  remove.className = '';
-  if (refusal) remove.addEventListener('click', discard);
-  tile.append(remove);
-  updateStatus();
- }
- async function save() {
-  await before;
-  if (signal.aborted) return;
-  try {
-   const data = await readImage(file);
-   signal.throwIfAborted();
-   const response = await fetch(PATH, {method: 'POST', signal, headers: {'Content-Type': 'application/json'},
-                                       body: JSON.stringify({media_type: file.type, base64_data: data})});
-   const reply = await response.json().catch(() => null);
-   if (signal.aborted) return;
-   if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-   discard(false);
-   insert(found.box, reply.path);
-  } catch (error) {
-   if (!signal.aborted) failed(error.message || 'The image was not saved.');
-  } finally {
-   if (!document.querySelector('[data-upload=pending]')) document.dispatchEvent(new Event('paste-image-idle'));
-  }
+  status.textContent = errors.firstElementChild?.dataset.reason || '';
  }
  if (refusal) {
+  tile.dataset.upload = 'failed';
   tile.dataset.reason = refusal;
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.textContent = 'Delete image';
+  remove.addEventListener('click', discard);
+  tile.append(file.name, remove);
   errors.append(tile);
-  failed(refusal);
+  status.textContent = errors.firstElementChild.dataset.reason;
  } else {
   tile.dataset.upload = 'pending';
   previews.append(tile);
   previews.hidden = false;
-  updateStatus();
  }
- const saved = refusal ? before : save();
- uploads.set(tile, {saved, discard});
- return saved;
+ uploads.set(tile, {discard, take() { discard(); return file; }});
 }
 document.addEventListener('paste', event => {
  const box = event.target.closest?.(BOX);
@@ -318,8 +260,8 @@ document.addEventListener('paste', event => {
  if (!files.length) return;
  event.preventDefault();
  const found = partsOf(box);
- let previous;
- for (const file of files) previous = uploadImage(found, file, previous);
+ for (const file of files) addPreview(found, file);
+ box.dispatchEvent(new Event('input', {bubbles: true}));
 });
 })();</script>"""
 

@@ -4,13 +4,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field, fields as data_fields, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, StrEnum
@@ -33,6 +35,10 @@ from scripts.production.list_destination import ListDestination
 
 class ListError(ValueError):
     """The item cannot accept the requested operation."""
+
+
+class ActionChanged(ListError, question_record.AnswerRefused):
+    """The item no longer permits the action on the signed form."""
 
 
 class ItemState(StrEnum):
@@ -415,7 +421,7 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
@@ -488,7 +494,7 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
@@ -511,7 +517,7 @@ class PageFeedback:
     @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
-                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+                or (self.action in ("park", "unpause", "moved-form") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -3056,6 +3062,50 @@ def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
         _trim_decoded_items(limit)
 
 
+@dataclass(frozen=True)
+class _HeldItem:
+    """An item with the file state and the user zone that it was read in."""
+    stamp: tuple[int, ...]
+    zone: ZoneInfo
+    item: ListItem
+
+
+_held_items: ContextVar[dict[str, _HeldItem] | None] = ContextVar("held List items", default=None)
+
+
+@contextmanager
+def held_list_items() -> Generator[None]:
+    """Read each List item once in this context, and again only when its file changed.
+
+    Each read still looks at the file, so a change by another process is always seen. The detail cache keeps a
+    part of the List only; a push that adds many entries reads the whole List several times for each entry.
+    """
+    if _held_items.get() is not None:
+        yield
+        return
+    token = _held_items.set({})
+    try:
+        yield
+    finally:
+        _held_items.reset(token)
+
+
+def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
+    """The held item, or None when the scan did not read it or its file or the user zone changed."""
+    if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):
+        return saved.item
+    return None
+
+
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    """The state of a file, or None when it cannot be read; the item read then gives the error."""
+    try:
+        state = os.stat(path)
+    except OSError:
+        return None
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+
 def forget_deleted_items(seen: set[Path]) -> None:
     with _list_cache_lock:
         for path in _decoded_items.keys() - seen:
@@ -3095,6 +3145,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
                     sources: list[Path] | None = None, retain: bool = True) -> ListItem:
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
+    held = _held_items.get()
+    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+        if sources is not None:
+            sources.append(path)
+        return saved
+    # The state comes before the text: a write between them leaves an old state, so the next read reads the file.
+    stamp = _file_stamp(str(path)) if held is not None else None
     try:
         text = store.text(identity, sources=sources, path=path)
     except ListError:
@@ -3102,6 +3159,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
             with _list_cache_lock:
                 _forget_decoded_item(path)
         raise
+    if held is not None:
+        fields, body = store.parse_text(identity, text)
+        allowance = AllowanceRead()
+        item = read_item(store, identity, fields, body, allowance=allowance)
+        if stamp is not None and zone is not None and not allowance.read:
+            held[str(path)] = _HeldItem(stamp, zone, item)
+        return item
     limit = _detail_cache_limit() if retain or path in _decoded_items else None
     with _list_cache_lock:
         kept = _decoded_items.get(path)
@@ -3439,6 +3503,8 @@ def scan_list_records(*, require_root: bool = False,
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
+    held = _held_items.get()
+    zone = kept_zone() if held is not None else None
     location = str(path)
     try:
         if not require_root and not record_store.saved_path_exists(path):
@@ -3457,17 +3523,19 @@ def scan_list_records(*, require_root: bool = False,
             if physical in seen:
                 continue
             seen.add(physical)
-            for row in sorted(path.iterdir()):
-                if (row.suffix != ".md" or not store.valid_id(row.stem)
-                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
+            for name in sorted(os.listdir(path)):
+                stem, suffix = os.path.splitext(name)
+                if (suffix != ".md" or not store.valid_id(stem)
+                        or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
-                location = f"{keeper}/{row.stem}"
+                location = f"{keeper}/{stem}"
                 try:
-                    rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
+                    item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
+                    rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:
                     if isinstance(error, RecursionError) and not skip_recursive_rows:
                         raise
-                    if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
+                    if skip_unreadable is None or not skip_unreadable(keeper, stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
@@ -3730,7 +3798,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
                     "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")

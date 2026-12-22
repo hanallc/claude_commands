@@ -682,6 +682,20 @@ class ContextWindowSaved:
     notice: str = ""
 
 
+def _context_receipt(role: models_registry.CompactRole) -> Path:
+    return review_link.review_root() / f".context-publication-{role}.json"
+
+
+def context_notice(role: models_registry.CompactRole, window: int) -> str:
+    """Return the publication warning for the current limit of this role."""
+    try:
+        fields = cast(dict[str, object], json.loads(_context_receipt(role).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return ""
+    notice = fields.get("notice")
+    return notice if fields.get("window") == window and isinstance(notice, str) else ""
+
+
 def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveFailed:
     from scripts.review_links.console_tune import Refused, SaveFailed
 
@@ -702,11 +716,19 @@ def save_context(role: str, tokens: str) -> ContextWindowSaved | Refused | SaveF
         window = RoleContextWindows.from_registry(saved.text).windows.get(role, models_registry.AutomaticWindow.AUTO)
         if window is models_registry.AutomaticWindow.AUTO and requested is not models_registry.AutomaticWindow.AUTO:
             raise ValueError(f"The registry has no saved max context for {role}.")
+        limit = 0 if window is models_registry.AutomaticWindow.AUTO else window
+        receipt = _context_receipt(role)
+        notice = ""
+        if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
+            notice = f"Max context is saved locally. Publication failed. {saved.detail}"
+            atomic_file.write_text_atomic(receipt, json.dumps({"window": limit, "notice": notice}), new_file_mode=0o600)
+        elif saved.changed or saved.publication is models_registry.RegistryPublication.SHARED:
+            receipt.unlink(missing_ok=True)
+        else:
+            notice = context_notice(role, limit)
+        return ContextWindowSaved(role, window, notice)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return SaveFailed(f"Max context could not be saved. {error}")
-    if saved.publication is models_registry.RegistryPublication.UNCONFIRMED:
-        return ContextWindowSaved(role, window, f"Max context is saved locally. Publication failed. {saved.detail}")
-    return ContextWindowSaved(role, window)
 
 
 # The busy line of each role, in SVG pixels: the line area, then the hour labels under it.
@@ -3197,8 +3219,11 @@ function saveContext(editor,tokens){
      const body=new URLSearchParams({context_role:role,
       context_tokens:window==='' ? contextAuto : String(Number(window)-contextReserve)});
      const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
+      slot:'context/'+role,replace:true,itemName:role,buttonName:'Max context',
       headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
      const result=await pageSaveReply(response);
+     if(result.replaced) return result;
+     if(result.applied && result.window===undefined) return window;
      if(result.state!=='saved' || !Number.isInteger(result.window)){
       throw new Error(result.reason || 'Max context could not be saved.');
      }
@@ -3462,7 +3487,7 @@ async function requestMove(action,fields){
   const failure=response.status<500 ? new PageSaveRefusal(result.reason) : new Error(result.reason);
   throw Object.assign(failure,{reason:result.reason,refused:result.state==='refused'});
  }
- if(action!=='preview') noteSaveSuccess('Accounts');
+ if(action!=='preview') noteAccountSuccess('Accounts');
  return result;
 }
 const moveEndpoint=servedMoveForm ? {
@@ -3687,10 +3712,10 @@ document.addEventListener('click',async event=>{
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({clear_moves:batch}).toString()});
   await pageSaveReply(response);
-  noteSaveSuccess('Accounts');
+  noteAccountSuccess('Accounts');
  }catch(error){
   if(history.isConnected) history.replaceWith(before);
-  showSaveFailure(failure,'Accounts',error);
+  showAccountFailure(failure,'Accounts',error);
  }finally{
   if(!hold()) void updates.refresh(true);
  }
@@ -3712,9 +3737,9 @@ document.addEventListener('click',async event=>{
   const response=await fetch(location.pathname,{method:'POST',signal,
    headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(form).toString()});
   await pageSaveReply(response);
-  noteSaveSuccess('Accounts');
+  noteAccountSuccess('Accounts');
  }catch(error){
-  back();showSaveFailure(failure,'Accounts',error);
+  back();showAccountFailure(failure,'Accounts',error);
  }finally{
   pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
@@ -3855,19 +3880,21 @@ async function publish(save){
  try{
   const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   slot:'color/'+save.key,replace:true,itemName:save.name,buttonName:'Save',
    body:new URLSearchParams({key:save.key,value:save.value}).toString()});
-  await pageSaveReply(response);
+  const result=await pageSaveReply(response);
+  if(result.replaced) return;
   noteSaveSuccess('Accounts');
   for(const button of swatches(save.key)) button.dataset.savedColor=save.value;
  }catch(error){
-  for(const button of swatches(save.key)) button.dataset.savedColor=save.oldColor;
-  paint(save.key,save.oldColor);
-  if(selected?.dataset.colorKey===save.key){picker.value=pickerColor(selected,save.oldColor);readHex();}
-  showSaveFailure(message,'Accounts',error,save.name+': '+pageSaveLine(error));
+  if(pending.at(-1)===save){
+   const color=savedColor(save.key);
+   paint(save.key,color);
+   if(selected?.dataset.colorKey===save.key){picker.value=pickerColor(selected,color);readHex();}
+   showSaveFailure(message,'Accounts',error,save.name+': '+pageSaveLine(error));
+  }
  }finally{
-  pending.shift();pendingSaves.delete(save);
-  const next=pending[0];
-  if(next){next.oldColor=savedColor(save.key);void publish(next);}
+  pending.splice(pending.indexOf(save),1);pendingSaves.delete(save);
   if(selected?.dataset.colorKey!==save.key) restore(save.key);
   updates.changed();
   if(!pendingSaves.size) void updates.refresh(true);
@@ -3876,10 +3903,10 @@ async function publish(save){
 popup.querySelector('[data-color-save]').addEventListener('click',()=>{
  if(!readHex()){picker.reportValidity();return;}
  const button=selected,key=button.dataset.colorKey,pending=queue(key);
- const save={key,name:button.dataset.colorName,value:picker.value,oldColor:button.dataset.savedColor};
+ const save={key,name:button.dataset.colorName,value:picker.value};
  paint(key,save.value);pending.push(save);pendingSaves.add(save);
  showActionFailure(message);close(false);
- if(pending.length===1) void publish(save);
+ void publish(save);
 });
 addEventListener('resize',position);addEventListener('scroll',position,{passive:true});
 function closeMoveDialog(){
@@ -4623,7 +4650,7 @@ document.addEventListener('click',async event=>{
   await readMoveReceipts();
  }catch(failure){
   cancelingMoves.delete(id);back();renderQueuedProfiles();
-  showSaveFailure(view.querySelector('[data-queued-profile-error]'),'Accounts',failure);
+  showAccountFailure(view.querySelector('[data-queued-profile-error]'),'Accounts',failure);
  }finally{
   cancelingMoves.delete(id);
  }
@@ -4833,12 +4860,12 @@ async function saveMove(form,button=null){
    const fault=response.ok || response.status>=500;
    if(!button) throw fault ? new Error(reason) : new PageSaveRefusal(reason);
    const refused=response.status===400 && JSON.parse(retryRefusals).includes(result?.reason);
-   if(fault) showSaveFailure(failure,'Accounts',new Error(reason),fallback);
+   if(fault) showAccountFailure(failure,'Accounts',new Error(reason),fallback);
    else showActionFailure(failure,refused ? result.reason : fallback);
   }
-  else{saved=true;noteSaveSuccess('Accounts');}
+  else{saved=true;noteAccountSuccess('Accounts');}
  }catch(error){
-  showSaveFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
+  showAccountFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
  }finally{
   if(!saved) back?.();
   pendingMoves.delete(save);updates.changed();
@@ -4860,6 +4887,7 @@ document.addEventListener('click',async event=>{
  try{
   const response=await heldFetch.setting(location.pathname,{method:'POST',
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   slot:'credit/'+creditAccount,replace:true,itemName:creditAccount,buttonName:'Credit use',
    body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
   let result;
   try{result=await response.json();}catch{throw new Error('The server reply is unreadable.');}
@@ -5094,7 +5122,7 @@ async function submitSharedMove(){
   else{
    showMoveDialogAgain();
    moveError.textContent=reason;moveError.hidden=!reason;
-   if(fault) showSaveFailure(moveError,'Accounts',fault,reason);
+   if(fault) showAccountFailure(moveError,'Accounts',fault,reason);
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
   }
  }
@@ -5150,7 +5178,7 @@ async function submitMoveDialog(){
    capacityRefused=now && result.state==='capacity-refused';
    if(capacityRefused) (moveRefusals[target] ??= {})[group]=reason;
   }
-  if(accepted) noteSaveSuccess('Accounts');
+  if(accepted) noteAccountSuccess('Accounts');
   else if(response.ok || response.status>=500) fault=new Error(result?.reason || 'The server did not confirm the save.');
  }catch(error){
   // Use the action's message for a failed request.
@@ -5164,7 +5192,7 @@ async function submitMoveDialog(){
   else{
    showMoveDialogAgain();
    showMoveFailure(now,busy,focused,reason);
-   if(fault) showSaveFailure(moveError,'Accounts',fault,moveError.textContent);
+   if(fault) showAccountFailure(moveError,'Accounts',fault,moveError.textContent);
   }
  }
 }
@@ -5214,6 +5242,7 @@ quotaClear.addEventListener('click',async()=>{
  try{
   const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+   slot:'quota/'+quotaAccount,itemName:quotaAccount,buttonName:'Clear',
    body:new URLSearchParams({quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset})});
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
