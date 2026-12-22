@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from enum import Enum, StrEnum
 from importlib import import_module
 from pathlib import Path
-from typing import Literal, cast, override
+from typing import Literal, NotRequired, cast, override
 
 from scripts.list_stop.admission import admitted
 from scripts.production.list_destination import InvestigationError, ListDestination
@@ -428,6 +428,15 @@ class InvestigationRead(Enum):
     FROM_DISK = 'Read the Investigation from disk.'
 
 
+def moved_review_status(record: Investigation) -> InvestigationState:
+    """Use the current item record for delivery. Keep an old card without a request closed."""
+    if record.state is InvestigationState.OPEN and not (
+            isinstance(record.submission, new_item_dialog.ReviewSubmission)
+            or any(event.who == "nate" and event.words.startswith("question:") for event in record.log)):
+        return InvestigationState.READ
+    return record.state
+
+
 def read_review_record(path: Path, *, content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK
                        ) -> Investigation:
     if new_records.list_path(path):
@@ -435,10 +444,12 @@ def read_review_record(path: Path, *, content: record_store.RecordText | Investi
     store = _store(review_owner(path))
     identity = (content.fields['id'] if isinstance(content, record_store.RecordText)
                 else store.field(path.stem, 'id', path=path))
-    record = _load(store, identity, path, content=content)
     if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
-        return replace(record, state=InvestigationState.READ)
-    return record
+        if isinstance(content, record_store.RecordText):
+            return replace(_load(store, identity, path, content=content, read_proof=False), state=InvestigationState.READ)
+        record = _current(store, identity, path)
+        return replace(record, state=moved_review_status(record))
+    return _load(store, identity, path, content=content)
 
 
 def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Investigation]]:
@@ -462,6 +473,8 @@ def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, reques
         if not isinstance(found, NoListSubmission):
             return found
     for path in review_record_paths(owner, strict=True):
+        if not record_store.read_header(path, keys=frozenset(("review_submission",)), strict=True).get("review_submission"):
+            continue
         item = read_review_record(path)
         if (item.kind == kind and isinstance(item.submission, new_item_dialog.ReviewSubmission)
                 and item.submission.request_id == request_id):
@@ -519,10 +532,25 @@ def move_source(path: Path) -> Investigation:
     return _load(store, store.field(path.stem, "id", path=path), path, read_proof=False)
 
 
-def history_fields(record: Investigation, report: list_records.ListReport) -> dict[str, object]:
+class MovedInvestigationDetails(new_records.InvestigationDetails):
+    filed: str
+    answered: str
+    read: str
+    answer: str
+    review_log: list[review_events.StoredReviewLog]
+    kind: str
+    purpose: str
+    review_presence: str
+    title: str
+    cli_output: str
+    original_question: NotRequired[str]
+    at_move: NotRequired[MovedInvestigationDetails]
+
+
+def history_fields(record: Investigation, report: list_records.ListReport) -> MovedInvestigationDetails:
     """Keep the source dates and events under the fixed key. The item owns the work state."""
-    fields: dict[str, object] = {
-        "filed": record.filed, "answered": record.answered, "read": record.read,
+    fields: MovedInvestigationDetails = {
+        "cli_output": record.cli_output.value, "filed": record.filed, "answered": record.answered, "read": record.read,
         "answer": record.answer, "waiting_why": record.waiting_why, "review_log": review_events.rows(record.log),
         "kind": record.kind.value, "purpose": record.purpose.value, "review_presence": record.review_presence.value,
         "title": record.title,
@@ -530,7 +558,7 @@ def history_fields(record: Investigation, report: list_records.ListReport) -> di
     if record.question != report.words:
         fields["original_question"] = record.question
     if isinstance(record.submission, new_item_dialog.ReviewSubmission):
-        fields["review_submission"] = json.loads(json.dumps(new_item_dialog.stored_submission(record.submission)))
+        fields["review_submission"] = cast(dict[str, object], json.loads(json.dumps(new_item_dialog.stored_submission(record.submission))))
     return fields
 
 
@@ -552,22 +580,27 @@ def item_record(item: list_records.ListItem, destination: ListDestination, key: 
     """Read one investigation even when several reports share the same item."""
     _, owner, identity = key.split("/")
     report = investigation_report(item, key)
-    details = cast(dict[str, object], item.record_details[key])
-    fields = {name: value for name, value in details.items() if isinstance(value, str)}
+    fields = cast(MovedInvestigationDetails, item.record_details[key])
     origin: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
-    if "review_submission" in details:
-        submission = new_item_dialog.read_submission(details["review_submission"])
+    if "review_submission" in fields:
+        submission = new_item_dialog.read_submission(fields["review_submission"])
         origin = submission
         if read_proof:
             origin = submission.with_reply_proof(reply_proofs.read(submission.proof_identity(identity)).reply)
-    log = review_events.from_rows(cast(list[review_events.StoredReviewLog], details["review_log"]))
+    log = review_events.from_rows(fields["review_log"])
     state = InvestigationState.ANSWER_READY if fields["answered"] else InvestigationState.OPEN
-    if fields["read"] or item.state is list_records.ItemState.CLOSED:
+    pending = isinstance(origin, new_item_dialog.ReviewSubmission) and any(
+        isinstance(entry.what, list_records.PageFeedback) and entry.what.request == origin.request_id
+        and entry.what.state == "pending" for entry in item.log)
+    if pending:
+        state = InvestigationState.OPEN
+    elif fields["read"] or item.state is list_records.ItemState.CLOSED:
         state = InvestigationState.READ
     return Investigation(identity, staff.StaffId(owner), fields["title"], state, fields["filed"], fields["answered"],
                          fields["read"], fields.get("original_question", report.words), fields["answer"], log,
                          fields["waiting_why"], InvestigationKind(fields["kind"]), origin, destination,
-                         InvestigationPurpose(fields["purpose"]), review_presence=InvestigationReviewPresence(fields["review_presence"]))
+                         InvestigationPurpose(fields["purpose"]), CliFilingOutput(fields["cli_output"]),
+                         review_presence=InvestigationReviewPresence(fields["review_presence"]))
 
 
 def investigation_report(item: list_records.ListItem, key: str) -> list_records.ListReport:
@@ -585,7 +618,7 @@ def _current(store: Investigations, identity: str, path: Path, *, sources: list[
     key = f"investigation/{store.owner}/{identity}"
     destination = moved_destination(key)
     if isinstance(destination, NoListDestination):
-        return read_review_record(path)
+        return replace(_load(store, identity, path, sources=sources), state=InvestigationState.READ)
     item = list_records.load(destination.keeper, f"L{destination.number}", sources=sources)
     return item_record(item, destination, key)
 
@@ -601,9 +634,9 @@ def _save_on_item(record: Investigation) -> Investigation:
         report = investigation_report(item, key)
         fields = history_fields(record, report)
         if record.id.startswith("I"):
-            previous = cast(dict[str, object], item.record_details[key])
+            previous = cast(MovedInvestigationDetails, item.record_details[key])
             # Keep the original values when a later action changes the investigation.
-            original = cast(dict[str, object], previous.get("at_move", previous))
+            original = previous.get("at_move", previous)
             if fields != original:
                 fields["at_move"] = original
         changed = replace(item, record_details={**item.record_details, key: fields})
@@ -622,7 +655,9 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
     items: list[Investigation] = []
     roots = record_store.known_folders(record_store.RecordKind.INVESTIGATION, owner)
     listed = list_paths_by_owner(sources=sources)
-    for path in (*record_store.stored_paths(roots, sources=sources), *listed.get(owner, ())):
+    old = () if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources) else record_store.stored_paths(
+        roots, sources=sources)
+    for path in (*old, *listed.get(owner, ())):
         if sources is not None:
             sources.append(path)
         if "archive" in path.parts and not _record_id(path):
@@ -871,6 +906,17 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, 
         if not question.strip():
             raise InvestigationError("question must not be empty")
         with recipient_locks(owner):
+            for row in list_records.scan_list_records():
+                for key in moved_keys(row.item):
+                    if not key.startswith(f"investigation/{owner}/") or (
+                            row.item.record_details[key].get("cli_output") != CliFilingOutput.PENDING):
+                        continue
+                    report = item_record(row.item, row.destination, key)
+                    if _cli_filing_words(report.title, report.question, report.waiting_why) == requested:
+                        yield review_record_path(owner, report.id), report
+                        current = load(owner, report.id)
+                        _ = _save_on_item(replace(current, cli_output=CliFilingOutput.NONE))
+                        return
             report = NewInvestigation(
                 owner, title, question, reason, InvestigationKind.INVESTIGATION,
                 InvestigationPurpose.LIST_INVESTIGATION, _NO_REVIEW_SUBMISSION, lambda _id, _path: None,

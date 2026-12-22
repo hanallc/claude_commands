@@ -4506,7 +4506,7 @@ class MovedQuestion:
 @dataclass(frozen=True)
 class MovedInvestigations:
     reports: tuple[ListReport, ...]
-    details: new_records.RecordDetails
+    details: dict[str, investigation.MovedInvestigationDetails]
     exchanges: tuple[list_exchange.FiledExchange, ...]
 
     def merged(self, item: ListItem) -> ListItem:
@@ -4952,7 +4952,10 @@ def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason:
     _ = report_route(owner, members)
     with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
         finish_cli_investigation(path, members)
-        yield report.id
+        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS) and isinstance(report.list_destination, list_destination.ListDestination):
+            yield f"L{report.list_destination.number}"
+        else:
+            yield report.id
 
 
 def finish_cli_investigation(path: Path, members: staff.StaffSnapshot) -> None:

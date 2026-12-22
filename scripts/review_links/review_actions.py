@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
+from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast
@@ -1209,11 +1210,61 @@ def submission_delivery_path(saved: review_submissions.SavedSubmission, status: 
     return path
 
 
+class MovedNotice(Enum):
+    ABSENT = "The item has no notice."
+    PENDING = "The notice needs delivery."
+    SENT = "The recipient has the notice."
+
+
+def moved_first_notice(saved: review_submissions.SavedSubmission) -> MovedNotice:
+    record = saved.record
+    if isinstance(record, investigation.Investigation) and review_submissions.stored_investigation(record):
+        target = record.list_destination
+        if isinstance(target, list_destination.ListDestination):
+            item = list_records.load(target.keeper, f"L{target.number}")
+            notice = the_list.feedback_requests(item).get(saved.request_id)
+            if notice is not None and notice.action == "moved-form":
+                return MovedNotice.SENT if notice.state == "sent" else MovedNotice.PENDING
+    return MovedNotice.ABSENT
+
+
+def recover_moved_submission(root: Path, saved: review_submissions.SavedSubmission) -> None:
+    """Keep both claims across a stop between the two deliveries."""
+    record = saved.record
+    assert isinstance(record, investigation.Investigation)
+    status = change_page.DeliveryStatus(root)
+    with status.locked():
+        if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
+            return
+        notice = moved_first_notice(saved)
+        if notice is MovedNotice.ABSENT and not review_submissions.first_message_pending(saved):
+            return
+        copy = save_submission_assignee_copy(saved, status)
+    if notice is not MovedNotice.SENT:
+        if not review_submissions.send_moved_notice(root, investigation.investigation_record_key(record), saved):
+            return
+    with ExitStack() as claims:
+        delivery = claim_saved_assignee_copy(copy, status, claims=claims)
+        if isinstance(delivery, change_page.MessageDelivery):
+            outcome = change_page.deliver_with_outcome(delivery, status)
+            if not isinstance(outcome, change_page.DeliveryConfirmed):
+                return
+    review_submissions.clear_initial_delivery(saved.address)
+
+
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
                                claims: ExitStack, *, words: str = "", evidence_page: str = ""
                                ) -> SubmissionDeliveries:
     if address.kind is not new_item_dialog.SubmissionKind.QUESTION:
-        ensure_submission_list_item(address)
+        with review_submissions.submission_for_delivery(address) as filing:
+            if isinstance(filing, review_submissions.NoNativeSubmission):
+                return SubmissionDeliveries()
+            saved = filing.saved()
+            _ensure_list_filing(saved)
+        if (review_submissions.stored_investigation(saved.record)
+                and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
+            recover_moved_submission(status.root, saved)
+            return SubmissionDeliveries()
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
         if isinstance(located, review_submissions.NoNativeSubmission):
@@ -1221,7 +1272,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         saved = located.saved()
         if not saved.awaiting_reply:
             # A replay must leave the first message for recovery until the moved save succeeds.
-            if ((review_submissions.stored_question(saved.record) or review_submissions.stored_investigation(saved.record))
+            if (review_submissions.stored_question(saved.record)
                     and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
                 return SubmissionDeliveries()
             copy = save_submission_assignee_copy(saved, status)

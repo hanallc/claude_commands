@@ -245,11 +245,7 @@ def normalize_search_text(text: str) -> str:
     return search_fold.fold(text)
 
 
-def investigation_search(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
-    """Keep each old number with its source owner, even on a shared item."""
-    if not item.record_details:
-        return ""
-    sources: list[str] = []
+def investigation_sources(item: list_records.ListItem) -> Iterator[tuple[staff.StaffId, str]]:
     for key in investigation.moved_keys(item):
         _, record_owner, number = key.split("/")
         report = investigation.investigation_report(item, key)
@@ -258,8 +254,21 @@ def investigation_search(item: list_records.ListItem, members: staff.StaffSnapsh
                 owner = recipient
             case _:
                 owner = record_owner
-        sources.append(normalize_search_text(members.page_name(owner) + "/" + number))
-    return "\n".join(sources)
+        yield staff.StaffId(owner), number
+
+
+def source_owners(item: list_records.ListItem) -> set[staff.StaffId]:
+    return {owner for owner, _ in investigation_sources(item)}
+
+
+def encoded_sources(item: list_records.ListItem) -> str:
+    return json.dumps(sorted(record_table.identity_value(owner) for owner in source_owners(item)))
+
+
+def investigation_search(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
+    """Keep each old number with its source owner, even on a shared item."""
+    return "\n".join(normalize_search_text(members.page_name(owner) + "/" + number)
+                     for owner, number in investigation_sources(item))
 
 
 def matches_investigation(sources: str, search: str) -> bool:
@@ -382,6 +391,23 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
     return pill.label if pill is not None else item.state.value
 
 
+def count_report_owners(item: list_records.ListItem, chip: ListChip, selected: Mapping[str, str],
+                        counts: Mapping[str, Counter[str]], matches_tags: bool) -> bool:
+    """Count the item once for All and once for each distinct owner."""
+    owners = source_owners(item)
+    owner = selected.get("owner", "")
+    effective = owner if owner in owners else item.owner
+    before = counts["owner"]["all"]
+    matches = record_table.count_filter_row(
+        FILTER_FACETS, {"itemType": type_value(list_records.item_type(item)), "chip": chip,
+                        "owner": effective, "producer": item.producer},
+        selected, counts, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
+    if owners and counts["owner"]["all"] > before:
+        for other in {*owners, item.owner} - {effective}:
+            counts["owner"][f"staff:{other}"] += 1
+    return matches
+
+
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
                    counts: Mapping[str, Counter[str]], *, needs_me: bool, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
@@ -405,11 +431,7 @@ def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str
     effective = next((choice for choice in chips if choice == selected["show"]), chips[0])
     show_counts = counts["show"]
     before = show_counts["all"]
-    item = entry.item
-    matches = record_table.count_filter_row(
-        FILTER_FACETS, {"itemType": type_value(list_records.item_type(item)), "chip": effective,
-                        "owner": item.owner, "producer": item.producer},
-        selected, counts, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
+    matches = count_report_owners(entry.item, effective, selected, counts, matches_tags)
     if show_counts["all"] > before:
         for other in chips:
             if other is not effective:
@@ -3328,7 +3350,8 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
             sections.append(review_page.submission_assets(key, record.submission))
         if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
             sections.append(review_page.waiting_reason_html(record.waiting_why))
-        filed = datetime.fromisoformat(record.filed)
+        zone = user_zone()
+        filed = review_items.aware(datetime.fromisoformat(record.filed), zone)
         prefix = html.escape(key, quote=True)
         owner = names.html(record.source_owner, names.members.page_name(record.source_owner))
         body = f" <small>— {owner}</small>" + item_text_html(record.title)
@@ -3336,7 +3359,8 @@ def investigation_history(entry: ListRecord, today: datetime, names: staff_names
         for index, event in enumerate(record.log):
             speaker = names.html(event.who, names.members.page_name(event.who))
             body = f" <small>— {speaker}</small>" + item_text_html(event.words, paragraphs=True)
-            rows.append((event.time, log_row(f"{prefix}-{index}", event.time, body, today)))
+            moment = review_items.aware(event.time, zone)
+            rows.append((moment, log_row(f"{prefix}-{index}", moment, body, today)))
     return "".join(sections)
 
 
@@ -4169,6 +4193,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     }
     if sources := investigation_search(item, names.members):
         attributes["investigations"] = sources
+        attributes["source-owners"] = encoded_sources(item)
     if conversation_membership(item) is not None:
         attributes["conversation-chip"] = reply.chip.value
     if item.conversation is not None:
@@ -5991,8 +6016,8 @@ class ListQuery:
         return cls({
             "type": kind if kind in (type_value(t) for t in list_workflows.offered_types(model)) or (untyped and kind == NO_TYPE) else "",
             "show": show if show in ListChip and show != ListChip.ALL else "",
-            "owner": owner if owner and (any(entry.item.owner == owner for entry in items)
-                                       or any(entry.item.owner == owner and any(investigation.moved_keys(entry.item))
+            "owner": owner if owner and (any(entry.item.owner == owner or owner in source_owners(entry.item) for entry in items)
+                                       or any(owner in source_owners(entry.item) or entry.item.owner == owner and any(investigation.moved_keys(entry.item))
                                               for entry in closed)) else "",
             "producer": producer if producer in producers else "",
         }, read_tag_query(first("tag")), first("q"), keys,
@@ -6148,6 +6173,7 @@ def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay, me
                "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner}
         if sources := investigation_search(item, members):
             row["investigations"] = sources
+            row["sourceOwners"] = encoded_sources(item)
         if item.title != text.title:
             row["displayTitle"] = item.title
         if text.request:
@@ -6292,6 +6318,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     }
     if sources := investigation_search(row.studio.display, names.members):
         attributes["investigations"] = sources
+        attributes["source-owners"] = encoded_sources(row.studio.display)
     if item.producer == item.keeper:
         attributes["keeper-produces"] = "true"
     if display["report"]:
@@ -6578,6 +6605,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     for index, (entry, parked, schedule) in enumerate(ordered_items):
         row_facts = facts[entry.key]
         owners.add(entry.item.owner)
+        owners.update(source_owners(entry.item))
         mark = top_priority_mark(TopPriority.SHOWN, members, entry.item)
         if mark is TopPriorityMark.TOP_ITEM:
             top_items.append(entry)
@@ -6648,14 +6676,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
+        owners.update(source_owners(entry.item))
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
         if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text),
                                               search, labels, members=members, parked=False):
-            _ = record_table.count_filter_row(
-                FILTER_FACETS, {"itemType": type_value(list_records.item_type(entry.item)), "chip": ListChip.CLOSED,
-                                "owner": entry.item.owner, "producer": entry.item.producer},
-                selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
+            _ = count_report_owners(entry.item, ListChip.CLOSED, selection.selected, chip_totals, matches_tags)
         # A link can open its Closed item before the Closed rows load.
         if (folder_identity(entry.keeper), entry.item.number) in targets or selection.reveals(entry, False):
             row_owners.add(entry.item.owner)
@@ -7970,7 +7996,7 @@ const suggestedActions=''' + json.dumps({
     for state in list_records.ItemState
 }) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
-const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
+const filterFacets=''' + json.dumps(record_table.filter_facets({**FILTER_FIELDS, "owner": "filterOwner"})) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
 const linkRevealFields=''' + json.dumps(LINK_REVEAL_FIELDS) + r''';
 const parkedSearchLabel=''' + json.dumps(PARKED_SEARCH_LABEL) + r''';
@@ -9749,6 +9775,20 @@ const tableView=createRecordTable({content:()=>content,
  readTextSelection:query=>query || listSearchQuery ? selectedListText() : null,
  applied:(items,active,{rows,matches,count,textSelection})=>{
   closedRowsSelection={active,matches,count};
+  // The shared filter counts the matching owner. Add the other owners of each report.
+  const extra=new Map();
+  for(const row of [...rows,...closedPending]){
+   const data=row.dataset;
+   if(!data.sourceOwners) continue;
+   const ids=new Set([data.owner,...JSON.parse(data.sourceOwners)]);
+   const effective=[...ids].find(id=>decodeURIComponent(id)===active.owner) ?? data.owner;
+   if(!matches(row,{...active,owner:''})) continue;
+   for(const id of ids) if(id!==effective) extra.set(id,(extra.get(id) ?? 0)+1);
+  }
+  if(extra.size) for(const button of filterControl.buttons(filterControl.row(content,'owner'))){
+   const id=filterControl.value(button).slice(staffChipPrefix.length);
+   if(extra.has(id)) filterControl.setCount(button,Number(button.dataset.filterCount)+extra.get(id));
+  }
   loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
   for(const row of rows){
@@ -9806,13 +9846,16 @@ const tableView=createRecordTable({content:()=>content,
   }
   placeUndoNotices();
  },
- eligibleChip:(data,search,{filters,show})=>{
+ eligibleChip:(data,search,{filters,show,owner})=>{
   if(closedHidden(data) || search && !matchesWords(data,search)) return;
   const tags=listTagSelection(filters.tag);
   if(tags.length){
    const itemTags=data.tags ? JSON.parse(data.tags) : [];
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
+  const source=owner && data.sourceOwners && JSON.parse(data.sourceOwners).find(id=>decodeURIComponent(id)===owner);
+  const effective=source || data.owner;
+  if(data.filterOwner!==effective) data.filterOwner=effective;
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,

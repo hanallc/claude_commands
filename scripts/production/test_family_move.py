@@ -16,7 +16,7 @@ from scripts.production import family_move, family_move_proof, investigation, li
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import new_item_dialog
+from scripts.review_links import new_item_dialog, reply_tokens
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
 
@@ -34,6 +34,10 @@ class FamilyMoveTests(ListPageFixture):
             _ = investigation.review_action(owner, record.id, "read", "Keep the first one.",
                 path=investigation.InvestigationReviewCopy(investigation.review_record_path(owner, record.id), record))
         keys = tuple(map(investigation.investigation_record_key, (opened, read, stored)))
+        read_path = investigation.review_record_path(owner, read.id)
+        archive = read_path.parent.parent / "archive"
+        archive.mkdir(exist_ok=True)
+        _ = read_path.rename(archive / read_path.name)
         original = {path: path.read_bytes() for path in investigation.review_record_paths(owner)}
         active = self.add("Check the menu")
         closed = the_list.close(owner, self.add("Previous report").id, "Finished.", source="nate")
@@ -93,7 +97,10 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual(answered.answer, "Use the left menu.")
         self.assertEqual([entry.words for entry in answered.log[:2]], ["question: Check the left menu.", "Compare the labels."])
         _ = investigation.review_action(owner, opened.id, "question", "Which label?")
+        source = investigation.review_record_path(owner, opened.id)
+        self.assertEqual(investigation.read_review_record(source).state, investigation.InvestigationState.OPEN)
         _ = investigation.answer(owner, opened.id, "Use File.")
+        self.assertEqual(investigation.read_review_record(source).state, investigation.InvestigationState.ANSWER_READY)
         _ = investigation.mark_read(owner, opened.id, "Keep File.")
         _ = investigation.remove(owner, opened.id, caller=MORTY, members=staff.snapshot())
         final = investigation.load(owner, opened.id)
@@ -104,8 +111,62 @@ class FamilyMoveTests(ListPageFixture):
         for line in family_move.check(family):
             self.assertTrue(line.passed, line.faults)
         self.assertEqual({path: path.read_bytes() for path in original}, original)
+        current = list_records.load(owner, active.id)
+        details = current.record_details[keys[0]]
+        damaged = replace(current, record_details={**current.record_details, keys[0]: {"at_move": details.get("at_move")}})
+        with store.locked():
+            the_list.save_item(store, damaged)
+        self.assertIn("history check", [line.name for line in family_move.check(family) if not line.passed])
         list_settings.write_routes(store.folder(), {family: Route.SOURCE})
         self.assertEqual(investigation.load(owner, opened.id), opened)
+
+    def test_interrupted_filings_resume_on_the_original_items(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        owner = MORTY.id
+        family = Family.INVESTIGATIONS
+        folder = list_records.folder(owner)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        members = staff.snapshot()
+        command = (owner, "Study the menu", "Check the menu size.", "Choose a size.", members)
+        number = ""
+        with self.assertRaises(InterruptedError), the_list.file_cli_investigation(*command) as number:
+            raise InterruptedError(number)
+        report = investigation.load(owner, number)
+        destination = report.list_destination
+        assert isinstance(destination, ListDestination)
+        study = f"L{destination.number}"
+        request = f"r6-{'a' * 32}-bug-{owner}"
+        submission = new_item_dialog.ReviewSubmission(request, "b" * 64, new_item_dialog.NoEvidence(), (),
+                                                      reply_proof=reply_tokens.mint())
+        bug = investigation.write_record(owner, "Fix the menu", "Fix the width.", waiting_why="Check it.",
+                                         kind=investigation.InvestigationKind.BUG, submission=submission)
+        path = investigation.review_record_path(owner, bug.id)
+        item = self.add(bug.title, state=list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        _ = the_list.link(owner, item.id, (investigation.investigation_record_key(bug),), source="nate")
+        plan = family_move.make_plan(family)
+        proof = Proof()
+        trial = family_move_proof.InvestigationRequests.before_move(owner, item.id)
+        family_move.write_plan(plan)
+        for change in family_move.missing_words(plan).values():
+            change.save()
+        list_settings.write_routes(folder, {family: Route.MOVED})
+        trial.replay(proof, "release")
+        family_move_proof.investigation_links(plan, proof)
+        self.assertTrue(proof.passed)
+        before = {row.item.id for row in list_records.scan_list_records()}
+        with the_list.file_cli_investigation(*command) as repeated:
+            self.assertEqual(repeated, study)
+        self.assertEqual({row.item.id for row in list_records.scan_list_records()}, before)
+        self.assertIs(investigation.load(owner, number).cli_output, investigation.CliFilingOutput.NONE)
+        current = investigation.read_review_record(path)
+        self.assertIs(current.state, investigation.InvestigationState.OPEN)
+        changed = replace(submission, assignment=new_item_dialog.ChosenAssignee(DWIGHT.id))
+        investigation.write_review_submission(path, current, changed)
+        self.assertEqual(investigation.find_review_submission(owner, bug.kind, request),
+                         (path, investigation.load(owner, bug.id)))
+        self.assertEqual(investigation.load(owner, bug.id).submission, changed)
+        family_move_proof.start_workflows(plan, proof)
+        self.assertTrue(proof.passed)
 
     def test_plan_keeps_unnumbered_files_and_saves_only_missing_history(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
@@ -293,7 +354,7 @@ class FamilyMoveTests(ListPageFixture):
 
         family = Family.EFFICIENCY
         steps = family_move.FamilyMove(
-            moved_fields=frozenset({"description"}), records=lambda: ((key, source, False) for key in keys),
+            moved_fields=frozenset({"description"}), records=lambda _: ((key, source, False) for key in keys),
             digest=lambda key, path: sha256(line(key, path).encode()).hexdigest(),
             read=read, compare=compare, join=lambda first, second: first + second, save=save,
             describe=lambda notes: f"{len(notes)} notes", change_source=change_source,

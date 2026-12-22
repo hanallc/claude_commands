@@ -130,7 +130,7 @@ class FamilyMove:
     """Bind one history type to the reader, comparison, merge and writer of a family."""
 
     def __init__[History](
-        self, *, records: Callable[[], Iterable[tuple[str, Path, bool]]], digest: Callable[[str, Path], str],
+        self, *, records: Callable[[obsolete_records.OldRecords], Iterable[tuple[str, Path, bool]]], digest: Callable[[str, Path], str],
         read: Callable[[MoveContext], History],
         compare: Callable[[MoveContext, History], Comparison[History]],
         join: Callable[[History, History], History], save: Callable[[staff.StaffId, str, History], None],
@@ -241,7 +241,7 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     records: list[PlannedRecord] = []
     lost: list[str] = []
     steps = FAMILY_MOVES[family]
-    for key, path, is_open in steps.records():
+    for key, path, is_open in steps.records(known):
         item = STORED
         if row := known.targets.get(key):
             item = row.item.id
@@ -268,7 +268,7 @@ def make_plan(family: Family) -> Plan:
     return _prepare(family)[0]
 
 
-def _old_questions() -> Iterable[tuple[str, Path, bool]]:
+def _old_questions(_: obsolete_records.OldRecords) -> Iterable[tuple[str, Path, bool]]:
     docs = Path.home() / "rust/hanadocs"
     for path in sorted([*state_root().glob("*/questions/*.md"), *docs.glob("issues/question-*.md")]):
         record = update_registration.read_question_record(path)
@@ -462,18 +462,11 @@ def investigation_destination(key: str) -> ListDestination | investigation.NoLis
     return investigation.NoListDestination.ABSENT
 
 
-def _old_investigations() -> Iterable[tuple[str, Path, bool]]:
-    for path in sorted(state_root().glob("*/investigations/I*.md")):
-        fields = issues.located_numbered_note(path.read_bytes().decode()).decoded_fields()
-        key = f"investigation/{fields['owner']}/{fields['id']}"
-        yield key, path, fields["state"] != investigation.InvestigationState.READ
-
-
 def _investigation_digest(key: str, path: Path) -> str:
     return obsolete_records.OldSource("investigation", path).digest(key)
 
 
-def _check_source_words(path: Path, report: list_records.ListReport, details: dict[str, object]) -> None:
+def _check_source_words(path: Path, report: list_records.ListReport, details: investigation.MovedInvestigationDetails) -> None:
     """Read the old body and all events independently of the investigation reader."""
     note = issues.located_numbered_note(path.read_bytes().decode())
     fields = note.decoded_fields()
@@ -486,7 +479,7 @@ def _check_source_words(path: Path, report: list_records.ListReport, details: di
     answer = note.body[length:].removeprefix(investigation.ANSWER_SECTION)
     if details.get("original_question", report.words) != note.body[:length] or details.get("answer") != answer:
         raise MoveFault(f"{path}: missing question or answer.")
-    for name in ("waiting_why", "title", "filed", "answered", "read"):
+    for name in ("waiting_why", "title", "filed", "answered", "read", "cli_output"):
         if details.get(name) != fields.get(name, ""):
             raise MoveFault(f"{path}: missing {name}.")
     events = cast(list[review_events.StoredReviewLog], json.loads(fields.get("review_log") or "[]"))
@@ -561,7 +554,11 @@ def _verify_investigation(context: MoveContext, original: list_records.ListItem)
     history = _read_investigation(replace(context, item=original))
     item = context.item
     key = context.planned["key"]
-    details = cast(dict[str, object], item.record_details.get(key, {}))
+    try:
+        _ = investigation.item_record(item, context.destination, key, read_proof=False)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return HistoryCheck(False, NoRegistration.UNREGISTERED)
+    details = cast(investigation.MovedInvestigationDetails, item.record_details[key])
     complete = (details.get("at_move", details) == history.details[key]
                 and all(report in list_records.item_reports(item) for report in list_records.item_reports(history.merged(original)))
                 and all(entry in item.filed_exchanges for entry in (*original.filed_exchanges, *history.exchanges))
@@ -581,7 +578,7 @@ def _change_investigation_history(keeper: staff.StaffId, identity: str) -> None:
 
 FAMILY_MOVES = {
     Family.INVESTIGATIONS: FamilyMove(
-        moved_fields=the_list.INVESTIGATION_FIELDS, records=_old_investigations, digest=_investigation_digest,
+        moved_fields=the_list.INVESTIGATION_FIELDS, records=lambda known: known.investigations, digest=_investigation_digest,
         read=_read_investigation, compare=_compare_investigation, verify=_verify_investigation,
         join=_join_investigations, save=the_list.save_moved_investigations, describe=_describe_investigations,
         change_source=_change_note_source, change_history=_change_investigation_history),
@@ -704,7 +701,7 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
         for number in (state_root() / "list-question-links").glob("*/Q*"):
             if number.is_file() and number.read_text().strip() in mapped - destinations:
                 link_faults.append(f"{number} names an item without a registration.")
-    current = Counter(key for key, _, _ in FAMILY_MOVES[family].records())
+    current = Counter(key for key, _, _ in FAMILY_MOVES[family].records(known))
     expected_keys = Counter(row["key"] for row in plan.records)
     for key in (current - expected_keys).elements():
         source_faults.append(f"{key}: added or repeated source")

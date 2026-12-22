@@ -2186,7 +2186,9 @@ addEventListener('load',async()=>{
         family_move.missing_words(plan)[study.id].save()
         # Another owner can have the same old number.
         other = self.add("Other problem", state=list_records.ItemState.NEW, owner=OWNER.id, item_type=list_records.ItemType.BUG)
-        duplicate = replace(second, id=first.id, owner=MORTY.id)
+        earlier = datetime(2026, 11, 1, 9, 20)
+        duplicate = replace(second, id=first.id, owner=MORTY.id,
+                            log=(review_events.ReviewLog(earlier, "nate", "Keep the menu."),))
         key = investigation.investigation_record_key(duplicate)
         bug = the_list.report_from_investigation(duplicate, list_records.ReportKind.BUG, key)
         the_list.save_moved_investigations(MORTY.id, other.id, the_list.MovedInvestigations(
@@ -2204,6 +2206,11 @@ addEventListener('load',async()=>{
                 visible = {match[1] for match in re.finditer(r'<tbody data-list-item data-key="[^"]+/(L\d+)"([^>]*)>', page)
                            if not match[2].endswith(" hidden")}
                 self.assertEqual(visible, found, search)
+            for owner in (OWNER.id, OTHER.id, DWIGHT.id):
+                query = urlencode({"owner": owner, "type": "investigation"})
+                page = list_page.render(root, include_counts=False, query=query).decode()
+                self.assertIn(f'data-filter-value="staff:{owner}" aria-pressed="true" data-filter-count="1"', page)
+                self.assertRegex(page, r'data-filter-value="investigation" aria-pressed="true" data-filter-count="1"')
             query = urlencode({"type": "investigation", "owner": DWIGHT.id, "show": "needs-me"})
             page = list_page.render(root, include_counts=False, query=query).decode()
             self.assertRegex(page, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
@@ -2217,6 +2224,11 @@ addEventListener('load',async()=>{
             self.assertNotIn("original evidence is unavailable", detail)
         if shutil.which("google-chrome"):
             self.browser_row_expansion(r"""
+ const sourceOwner=chip('owner','staff:'+SOURCE_ID);
+ sourceOwner.click();
+ check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===STUDY,'The source owner selects the study.');
+ check(sourceOwner.dataset.filterCount==='1','The source owner counts the study once.');
+ chip('owner','all').click();
  const words=document.querySelector('#list-search');
  words.value=SOURCE;
  words.dispatchEvent(new Event('input'));
@@ -2226,7 +2238,8 @@ addEventListener('load',async()=>{
  words.dispatchEvent(new Event('input'));
  chip('show','all').click();
  check(rows.filter(row=>!row.hidden).map(row=>row.dataset.number).join()===BUG,'The other owner selects the bug.');
-""".replace("OTHER_SOURCE", json.dumps(f"{MORTY.name}/{first.id}")).replace("SOURCE", json.dumps(f"{OWNER.name} {first.id}"))
+""".replace("SOURCE_ID", json.dumps(OTHER.id)).replace("OTHER_SOURCE", json.dumps(f"{MORTY.name}/{first.id}"))
+                .replace("SOURCE", json.dumps(f"{OWNER.name} {first.id}"))
                 .replace("STUDY", json.dumps(str(study.number))).replace("BUG", json.dumps(str(other.number))))
         body = urlencode(self.fields(study, "turn-into", target="Plan"))
         with self.studio_review_server() as origin:
@@ -2253,6 +2266,11 @@ addEventListener('load',async()=>{
         closed = the_list.close(MORTY.id, other.id, "Finished.", source="nate")
         with patch.object(investigation, "read_review_record", side_effect=AssertionError("Read the old file")):
             detail = self.render_sequence_detail(closed)
+            self.assertIn(f'datetime="{earlier.replace(tzinfo=user_zone()).isoformat()}"', detail)
+            query = urlencode({"show": "closed", "owner": MORTY.id})
+            page = list_page.render(root, include_counts=False, query=query, rows_from=list_page.StudioRows.PUBLISHED).decode()
+            self.assertIn(f'data-filter-value="staff:{MORTY.id}" aria-pressed="true" data-filter-count="1"', page)
+            self.assertIn('data-filter-value="closed" aria-pressed="true" data-filter-count="1"', page)
             self.assertIn(duplicate.question, detail)
             self.assertIn(MORTY.name, detail)
             query = urlencode({"q": f"{MORTY.name}/{first.id}", "show": "closed", "owner": OWNER.id, "type": "bug"})

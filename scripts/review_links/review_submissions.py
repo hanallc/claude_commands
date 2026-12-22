@@ -1189,8 +1189,6 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                     return _located(address, path, owner, issue.value("proposal_id"), issue)
             case SubmissionKind.INVESTIGATION | SubmissionKind.BUG:
                 report = investigation.read_review_record(path)
-                if stored_investigation(report):
-                    report = replace(investigation.load(report.owner, report.id), state=investigation.InvestigationState.READ)
                 if (report.owner == owner and report.kind.value == address.kind.value
                         and isinstance(report.submission, ReviewSubmission)):
                     return _located(address, path, owner, report.id, report)
@@ -3183,6 +3181,18 @@ def _save_stored_message(root: Path, key: str, request: str, button: str, words:
     _ = save(root, key, request, button, words)
 
 
+def first_message_pending(saved: SavedSubmission) -> bool:
+    return (_request_folder(saved.request_id) / "first-message.json").is_file()
+
+
+def send_moved_notice(root: Path, key: str, saved: SavedSubmission) -> bool:
+    """Check the item after the send. A saved notice can still need delivery."""
+    _save_stored_message(root, key, saved.request_id, "New item", saved.words)
+    sent = cast(Callable[[Path, str, str], bool],
+                import_module("scripts.review_links.save_receipts").moved_message_sent)
+    return sent(root, key, saved.request_id)
+
+
 def recover_stored_question_messages(root: Path, *, stopping: Callable[[], bool]) -> None:
     """Keep an unclaimed first message after the family moves."""
     from scripts.production import change_routing
@@ -3202,8 +3212,12 @@ def recover_stored_question_messages(root: Path, *, stopping: Callable[[], bool]
                 saved = located.saved()
             if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
                 continue
-            _save_stored_message(root, key, saved.request_id, "New item", saved.words)
-            clear_initial_delivery(address)
+            if stored_investigation(saved.record):
+                recover = cast(Callable[[Path, SavedSubmission], None],
+                               import_module("scripts.review_links.review_actions").recover_moved_submission)
+                recover(root, saved)
+            elif send_moved_notice(root, key, saved):
+                clear_initial_delivery(address)
         except Exception as error:
             print(f"Review stored message {address.request_id}: {error}", file=sys.stderr)
 

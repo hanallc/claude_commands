@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from scripts.production.question_test_support import legacy_question_store
-from scripts.production import list_destination
+from scripts.production import family_move, list_destination
 from scripts.production import list_records, list_settings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import file_lock
@@ -76,6 +76,56 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
             self.assertEqual(sent.call_count, 2)
         self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
         self.assertNotEqual(first.address, second.address)
+
+    def test_moved_investigation_retries_only_the_missing_first_message(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        assignee = fixture_member("producer", name="study-assignee").id
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, row.keeper),
+                          page="review", page_recipient=new_item_dialog.PageRecipient.PRODUCER,
+                          assignment=new_item_dialog.ChosenAssignee(assignee))
+        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        original = saved.path.read_bytes()
+        key = review_items.submission_review_key(saved)
+        _ = the_list.link(row.keeper, row.item.id, (key,), source="nate")
+        family = list_settings.Family.INVESTIGATIONS
+        planned = family_move.PlannedRecord(key=key, path=str(saved.path), digest="", item=row.item.id,
+                                            open=True, group="history")
+        plan = family_move.Plan(family, row.keeper, (planned,))
+        family_move.write_plan(plan)
+        family_move.missing_words(plan)[row.item.id].save()
+        list_settings.write_routes(list_records.folder(row.keeper), {family: list_settings.Route.MOVED})
+        with review_submissions.submission_for_delivery(saved.address) as located:
+            assert isinstance(located, review_submissions.LocatedSubmission)
+            self.assertTrue(located.saved().awaiting_reply)
+        body = json.dumps({"request_id": saved.request_id}).encode()
+
+        def receipt() -> save_receipts.Receipt:
+            return save_receipts.check(new_item_dialog.NEW_ITEM_PATH, {}, body, saved.request_id)
+
+        def save_only(root: Path, source: str, identity: str, button: str, words: str) -> str:
+            return moved_saves.save_message(change_page.DeliveryStatus(root), source, identity, button, words,
+                                            deliver=lambda _: None)
+
+        with patch.object(moved_saves, "save_stored_message", save_only):
+            review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+        self.assertEqual([entry.address for entry in review_submissions.pending_initial_deliveries(case.root)], [saved.address])
+        self.assertEqual(receipt(), save_receipts.Partly("owner-message"))
+        # A previous server could remove the marker while the item still needed delivery.
+        review_submissions.clear_initial_delivery(saved.address)
+        self.assertEqual(receipt(), save_receipts.Partly("owner-message"))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            with (patch.object(review_actions, "claim_saved_assignee_copy", side_effect=OSError("Server stopped.")),
+                  self.assertRaisesRegex(OSError, "Server stopped")):
+                _ = review_actions.prepare_submission_delivery(saved, saved.words, case.status)
+            self.assertEqual(receipt(), save_receipts.Partly("assignee-message"))
+            for _ in range(2):
+                _ = review_actions.prepare_submission_delivery(saved, saved.words, change_page.DeliveryStatus(case.root))
+                self.assertIsInstance(receipt(), save_receipts.Done)
+            owner = row.item.producer if isinstance(row.item.owner, list_records.UnassignedOwner) else row.item.owner
+            self.assertEqual([call.args[0] for call in sent.call_args_list], [owner, assignee])
+            for call in sent.call_args_list:
+                self.assertIn(saved.words, cast(str, call.args[2]))
+        self.assertEqual(saved.path.read_bytes(), original)
 
     def test_registered_delivery_and_late_screenshot_with_inline_proof(self) -> None:
         case, _, row = self.filed_studio_team_question()

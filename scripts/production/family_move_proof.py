@@ -17,7 +17,8 @@ import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import cache
 from http.client import HTTPConnection
 from threading import Thread
 from typing import cast
@@ -30,11 +31,11 @@ from scripts.list_copy.box import BOX_ADDRESS, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
-from scripts.production import investigation, obsolete_records
+from scripts.production import investigation, list_workflows, obsolete_records
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
-from scripts.review_links import review_link, review_page, send_hold, serve
+from scripts.review_links import review_items, review_link, review_page, save_receipts, send_hold, serve, studio_page
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -380,44 +381,134 @@ def old_forms(proof: Proof) -> None:
         cache.close()
 
 
-def prepare_investigations(proof: Proof) -> None:
-    """Apply step 14 rule 1 only to a sealed copy that predates the join."""
-    if not SEALED.is_dir():
-        raise RuntimeError("The preparation needs a sealed copy.")
-    pairs = {
-        "morty": {29: 225, 30: 279, 46: 367, 50: 401, 53: 404, 57: 413, 60: 414, 61: 416},
-        "sdlc": {21: 321, 26: 319, 27: 320, 28: 321, 52: 405, 58: 414, 59: 410},
-    }
-    known = obsolete_records.old_records()
+def investigation_links(plan: family_move.Plan, proof: Proof) -> None:
+    """Read the old cards in one batch. Keep one destination index for this read-only pass."""
     members = staff.snapshot()
-    missing: dict[str, str] = {}
-    for name, numbers in pairs.items():
-        owner = members.resolve_member_reference(name)
-        if not isinstance(owner, staff.StaffRow):
-            raise ValueError(f"Cannot find the owner {name}.")
-        for number, target in numbers.items():
-            key = f"investigation/{owner.id}/I{number}"
-            identity = f"L{target}"
-            if key not in known.rows[identity].item.reviews:
-                missing[key] = identity
-    if not missing:
-        print("SKIP preparation. The copy already has the investigation links.")
-        return
-    family = Family.INVESTIGATIONS
-    before = content(family)
-    try:
-        _ = family_move.make_plan(family)
-    except family_move.MoveFault as error:
-        proof.check("a bug without an item stops the move before a write",
-                    all(f"{key}: no destination" in str(error) for key in missing) and content(family) == before, 0)
-    else:
-        proof.check("a bug without an item stops the move before a write", False, 0)
-    if not proof.passed:
-        return
-    path = SEALED / "work/investigation-joins.tsv"
-    _ = path.write_text("kind\tkey\titem\taction\treason\n" + "".join(
-        f"investigation\t{key}\t{identity}\tjoin\tStep 14 rule 1\n" for key, identity in missing.items()))
-    proof.timed("prepare the investigation links in the sealed copy", lambda: obsolete_records.run_joins(path) == 0)
+    numbers: dict[staff.StaffId, set[str]] = {}
+    for row in plan.records:
+        _, owner, number = row["key"].split("/")
+        numbers.setdefault(staff.StaffId(owner), set()).add(number)
+    cards = review_items.investigation_items(members, owners=tuple(numbers), states=(review_items.ReviewState.DONE,),
+                                             linked_ids=numbers)
+    short = full = submissions = expected = 0
+    with (patch.object(obsolete_records, "old_records", new=cache(obsolete_records.old_records)),
+          patch.object(family_move, "read_plan", new=cache(family_move.read_plan))):
+        for row in plan.moved():
+            key = row["key"]
+            source = investigation.move_source(Path(row["path"]))
+            name = f"{members.page_name(source.owner)}/{source.id}"
+            card = review_page.legacy_item(cards, name, "investigation")
+            aliases = [key]
+            if card is not None and card.key == key:
+                aliases.append(card.key)
+            if source.submission_scope:
+                expected += 1
+                aliases.append(source.submission_scope)
+            for index, alias in enumerate(aliases):
+                target = moved_saves.destination(alias)
+                if (not isinstance(target, list_records.ScannedListRow) or target.keeper != plan.keeper
+                        or target.item.id != row["item"] or key not in target.item.record_details):
+                    print(f"Wrong destination for {alias}. Expected {row['item']}.")
+                elif alias == source.submission_scope:
+                    submissions += 1
+                elif index == 0:
+                    full += 1
+                else:
+                    short += 1
+            if card is None or card.key != key:
+                print(f"Cannot open {name} as {key}.")
+    total = len(plan.moved())
+    proof.check(f"{short} of {total} short names open the item", short == total, 0)
+    proof.check(f"{full} of {total} full keys open the item", full == total, 0)
+    proof.check(f"{submissions} of {expected} submission links open the item", submissions == expected, 0)
+    proof.check("the old investigation cards read as closed", {card.key for card in cards} >= {
+        row["key"] for row in plan.records}, 0)
+
+
+def studio_form(keeper: staff.StaffId, item: list_records.ListItem, action: str, words: str) -> dict[str, str]:
+    root = review_link.review_root()
+    attempt, token = list_page.signed_item_request(list_page.ListRecord(keeper, item), list_page.form_secret(root))
+    return dict(keeper=keeper, id=item.id, request=attempt, token=token, action=action, words=words, until="")
+
+
+def submit_studio(fields: dict[str, str], *, send: bool = True) -> None:
+    delivery, _ = list_page.save_action(review_link.review_root(), urlencode(fields))
+    if send:
+        list_page.deliver(delivery)
+
+
+def receipt(fields: dict[str, str]) -> send_hold.Receipt:
+    return save_receipts.check(studio_page.PAGE_PATH, {}, urlencode(fields).encode(), fields["request"][:32])
+
+
+@dataclass(frozen=True)
+class InvestigationRequests:
+    complete: dict[str, str]
+    result: send_hold.Done
+    partial: dict[str, str]
+
+    @classmethod
+    def before_move(cls, keeper: staff.StaffId, identity: str) -> InvestigationRequests:
+        complete = studio_form(keeper, list_records.load(keeper, identity), "tell", "Keep the first proof message.")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            submit_studio(complete)
+        result = receipt(complete)
+        if not isinstance(result, send_hold.Done) or sent.call_count != 1:
+            raise ValueError(f"{identity} did not finish the first request.")
+        return cls(complete, result, {}).next_partial(keeper, identity)
+
+    def next_partial(self, keeper: staff.StaffId, identity: str) -> InvestigationRequests:
+        partial = studio_form(keeper, list_records.load(keeper, identity), "tell", "Send the missing proof message.")
+        submit_studio(partial, send=False)
+        if not isinstance(receipt(partial), send_hold.Partly):
+            raise ValueError(f"{identity} did not keep the pending request.")
+        return replace(self, partial=partial)
+
+    def replay(self, proof: Proof, step: str) -> None:
+        deliveries: list[str] = []
+
+        def accept(recipient: staff.StaffId, sender: str, message: str, **options: str) -> change_page.DeliveryConfirmed:
+            assert recipient and sender and options
+            deliveries.append(message)
+            return change_page.DeliveryConfirmed()
+
+        with patch.object(change_page, "send_to_staff", new=accept):
+            before = receipt(self.complete)
+            submit_studio(self.complete)
+            proof.check(f"{step} keeps the complete attempt and result without a send",
+                        before == self.result == receipt(self.complete) and not deliveries, 0)
+            pending = receipt(self.partial)
+            submit_studio(self.partial)
+            submit_studio(self.partial)
+            proof.check(f"{step} sends only the missing message once", isinstance(pending, send_hold.Partly)
+                        and isinstance(receipt(self.partial), send_hold.Done)
+                        and len(deliveries) == 1 and self.partial["words"] in deliveries[0], 0)
+
+
+def start_workflows(plan: family_move.Plan, proof: Proof) -> None:
+    """Use the signed Work on now form on one assigned item of each workflow."""
+    remaining = {list_workflows.Workflow.STUDY, list_workflows.Workflow.CODE}
+    for row in plan.moved():
+        item = list_records.load(plan.keeper, row["item"])
+        kind = list_records.item_type(item)
+        if not isinstance(kind, list_records.ItemType):
+            continue
+        workflow = list_workflows.workflow(kind)
+        if (workflow not in remaining or isinstance(item.owner, list_records.UnassignedOwner)
+                or item.state not in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)):
+            continue
+        fields = studio_form(plan.keeper, item, "work-on-now", "")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            submit_studio(fields)
+        started = list_records.load(plan.keeper, item.id)
+        proof.check(f"Studio starts {workflow} on {item.id}", started.state is list_records.ItemState.WORKING
+                    and started.record_details == item.record_details and sent.call_count == 1
+                    and isinstance(receipt(fields), send_hold.Done), 0)
+        remaining.remove(workflow)
+        if not remaining:
+            return
+    for workflow in remaining:
+        proof.check(f"no assigned New or Queued {workflow} item", False, 0)
 
 
 def investigation_place(plan: family_move.Plan) -> tuple[str, ...]:
@@ -448,19 +539,24 @@ def main() -> int:
         die(family, APPROVED, sys.argv[2])
         return 1
     proof = Proof()
-    if family is Family.INVESTIGATIONS:
-        prepare_investigations(proof)
-        if not proof.passed:
-            return 1
-    before = content(family)
-    plan = family_move.make_plan(family)
+    try:
+        plan = family_move.make_plan(family)
+    except family_move.MoveFault as error:
+        print(f"FAIL before the first write: {error}", file=sys.stderr)
+        return 1
     states: dict[str, list_records.ItemState] = {}
     place: tuple[str, str, tuple[str, ...]] = ("", "", ())
     if family is Family.QUESTIONS:
         states = {identity: list_records.load(plan.keeper, identity).state
                   for identity in ("L600", "L1015", "L898", "L901", "L1048", "L1071", "L1077")}
         place = question_place(plan.keeper)
-    position = investigation_place(plan) if family is Family.INVESTIGATIONS else ("",)
+    position: tuple[str, ...] = ("",)
+    if family is Family.INVESTIGATIONS:
+        position = investigation_place(plan)
+        trial = InvestigationRequests.before_move(plan.keeper, position[0])
+    else:
+        trial = None
+    before = content(family)
     family_move.write_map(plan, APPROVED)
     for point in ("first", "last", "switch", "route", "release"):
         process = subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, family],
@@ -488,6 +584,9 @@ def main() -> int:
     proof.timed("recover after the failed check", lambda: list_stop.main(["recover"]) == 0)
     proof.timed("recovery restores and releases the List",
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
+    if trial is not None and proof.passed:
+        trial.replay(proof, "restore")
+        trial = trial.next_partial(plan.keeper, position[0])
     proof.timed("the full move with its check", lambda: family_move.move(family, APPROVED))
     proof.check("the List stays stopped on the source route", admission.is_stopped() and not list_settings.is_moved(family), 0)
     if not proof.passed:
@@ -501,15 +600,16 @@ def main() -> int:
         proof.timed("release", lambda: family_move.release(family))
     if not proof.passed:
         return 1
-    if family is Family.INVESTIGATIONS:
+    if trial is not None:
         proof.check(f"{position[0]} keeps its owner, queue place and Studio display", position == investigation_place(plan), 0)
-        proof.check("the old investigation files read as closed", all(
-            investigation.read_review_record(Path(row["path"])).state is investigation.InvestigationState.READ
-            for row in plan.records), 0)
+        trial.replay(proof, "release")
+        investigation_links(plan, proof)
     elif family is not Family.QUESTIONS:
         check_released(family, proof)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
+    if family is Family.INVESTIGATIONS and proof.passed:
+        start_workflows(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():
             proof.check(f"{identity} keeps its state", list_records.load(plan.keeper, identity).state is state, 0)

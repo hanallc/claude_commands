@@ -564,6 +564,7 @@ class OldRecords:
     sources: dict[str, OldSource]
     rows: dict[str, list_records.ScannedListRow]
     targets: dict[str, list_records.ScannedListRow]
+    investigations: tuple[tuple[str, Path, bool], ...] = ()
 
 
 def old_records() -> OldRecords:
@@ -582,11 +583,15 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
         if row.item.id in rows:
             raise ValueError(f"Ambiguous item {row.item.id}")
         rows[row.item.id] = row
-    for path in sorted(root.glob("*/investigations/I*.md")):
+    investigations: list[tuple[str, Path, bool]] = []
+    owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
+    paths = (path for owner in owners for path in investigation.review_record_paths(owner, strict=True))
+    for path in sorted(paths, key=lambda path: ("archive" in path.relative_to(root).parts, path)):
         fields = {name: value.text for name, value in issues.located_numbered_note(path.read_text()).fields.items()}
         key = f"investigation/{fields['owner']}/{fields['id']}"
         stored = (fields.get("kind") != investigation.InvestigationKind.BUG
                   and fields["state"] == investigation.InvestigationState.READ and not fields.get("list_destination"))
+        investigations.append((key, path, fields["state"] != investigation.InvestigationState.READ))
         sources[key] = OldSource("investigation", path, stored)
         if fields.get("list_destination"):
             destinations.append((key, ListDestination.decode(fields["list_destination"])))
@@ -644,7 +649,7 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
             aliases.append((origin.source_key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
                 metadata.owner, str(metadata.fields.get("review_id", "")), request)))
     targets = item_links.old_item_targets(rows.values(), aliases, destinations)
-    return OldRecords(sources, rows, withdrawn | targets)
+    return OldRecords(sources, rows, withdrawn | targets, tuple(investigations))
 
 
 def destination_map(records: OldRecords) -> str:

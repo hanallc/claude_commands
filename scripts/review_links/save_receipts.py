@@ -18,7 +18,7 @@ from scripts.lib import conf
 from scripts.production import change_review, list_exchange, list_records, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
     answer_sources, review_actions, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
-    list_page, list_question_delivery, moved_saves, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
+    list_page, list_question_delivery, moved_saves, new_item, new_item_dialog, org_chart, question_record, review_events, review_items, review_link, review_page,
     review_submissions, send_hold, serve, studio_page, unapplied_saves,
 )
 from scripts.review_links.send_hold import Done as Done, NotDone as NotDone, Partly as Partly, Receipt as Receipt
@@ -562,18 +562,26 @@ def _filing(root: Path, request: str) -> Receipt:
         return Done({"id": saved.id, "list_key": f"{keeper}/{saved.id}", "readback": saved.claim.readback,
                      "receipt": new_item.filing_receipt(saved.claim.assignment, saved.id),
                      "notice_warning": saved.claim.notice_warning})
-    if (folder / "first-message.json").is_file():
-        return Partly("owner-message")
     located = review_submissions.locate_native_submission(saved.address, saved, search_stores=False)
     if not isinstance(located, review_submissions.LocatedSubmission):
         return NotDone()
+    submission = located.saved()
+    moved = review_actions.moved_first_notice(submission)
+    if moved is review_actions.MovedNotice.PENDING or (
+            moved is review_actions.MovedNotice.ABSENT and (folder / "first-message.json").is_file()):
+        return Partly("owner-message")
     status = change_page.DeliveryStatus(root)
     for row in (saved.request_id, saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX):
-        source = review_actions.submission_delivery_path(located.saved(), status, row)
+        source = review_actions.submission_delivery_path(submission, status, row)
         page = status.metadata_page(change_page.ReviewPage(source, source.parent, (row,), ""))
-        if isinstance(page, change_page.ReviewMessagePage) and not page.delivery_confirmed():
-            return Partly("owner-message") if row == saved.request_id else Partly("assignee-message")
-    return Done({"id": saved.id, "key": review_items.submission_review_key(located.saved())})
+        if isinstance(page, change_page.ReviewMessagePage):
+            if not page.delivery_confirmed():
+                return Partly("owner-message") if row == saved.request_id else Partly("assignee-message")
+        elif moved is review_actions.MovedNotice.SENT and row != saved.request_id:
+            assignment = submission.details.assignment
+            if isinstance(assignment, new_item_dialog.ChosenAssignee) and assignment.id != submission.owner:
+                return Partly("assignee-message")
+    return Done({"id": saved.id, "key": review_items.submission_review_key(submission)})
 
 
 def _deleted(root: Path, identity: str) -> Receipt:
