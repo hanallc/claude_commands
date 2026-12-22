@@ -19,7 +19,7 @@ import time
 import unittest
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, cast, override
@@ -36,12 +36,13 @@ from scripts.lib.build_copies_test_support import interrupt_copy_after_staging, 
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import sweep, tmp_sweep
+from scripts.message import session_send
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import retired_units, staff
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees, worktrees
 
 # This exceeds the highest assignable PID on Linux and macOS.
@@ -1263,18 +1264,15 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         with mock.patch.object(sweep, "send_sweep_keep") as send:
             with (mock.patch.object(finished_output, "_build_process_scan_failure", return_value="the scan failed"),
                   redirect_stderr(io.StringIO())):
-                for count in (0, 1, 2):
+                for count in (0, 1, 1):
                     status, printed = self.run_sweep("report")
                     self.assertEqual(status, 0, printed)
                     self.assertEqual(send.call_count, count)
-            # The send uses --once-per-key, so the same key reaches the duty holder once.
-            first, second = send.call_args_list
-            self.assertEqual(first, second)
-            self.assertEqual(first.args[0], ((root, "the scan failed"),))
+            send.assert_called_once_with(((root, "the scan failed"),), mock.ANY)
             self.assertTrue(marker.exists())
             status, printed = self.run_sweep("report")
             self.assertEqual(status, 0, printed)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_count, 1)
         self.assertFalse(marker.exists())
         self.assertTrue(path.is_dir())
 
@@ -1396,7 +1394,6 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(str(path), records)
 
     def test_expired_copy_with_uncommitted_work_stays(self) -> None:
-        kept: list[tuple[Path, str]] = []
         for number, name in enumerate(("source.txt", "untracked.txt"), 1):
             with self.subTest(name=name):
                 path = self.idle_copy(number)
@@ -1407,8 +1404,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
                 self.assertNotIn(f"listed for removal: {path}", printed)
                 self.assertEqual((path / name).read_text(), "unsaved work\n")
-                kept.append((path, finished_worktrees.WorktreeKeepReason.DIRTY.value))
-                send.assert_called_once_with(tuple(kept), mock.ANY)
+                send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
@@ -1421,7 +1417,109 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
         send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.AWAITING_MAIN.value),), mock.ANY)
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
+        self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
         self.assertNotIn('"copy release"', self.records())
+
+    def unpublished_copy(self, number: int) -> tuple[Path, str]:
+        path = self.idle_copy(number)
+        _ = (path / "source.txt").write_text(f"unpublished {number}")
+        return path, commit_repository(path, f"Work in copy {number}")
+
+    def notice_inbox(self) -> Path:
+        holder = duty_holder_fixture(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
+        _ = (self.root / "staff.json").write_text(staff.StaffSnapshot((holder,)).encode())
+        sender = self.root / "sender.py"
+        _ = sender.write_text("""import json, sys
+from pathlib import Path
+with Path.home().joinpath("inbox").open("a") as output:
+    print(json.dumps(sys.argv[sys.argv.index("--text") + 1]), file=output)
+sys.exit(int(Path.home().joinpath("status").read_text()))
+""")
+        _ = (self.root / "status").write_text("0")
+        _ = self.enterContext(mock.patch.object(session_send, "SEND_SCRIPT", sender))
+        return self.root / "inbox"
+
+    def test_retired_copy_keeps_uncommitted_ignored_and_busy_work_outside_main(self) -> None:
+        _ = (self.source / ".git/info/exclude").write_text("private.txt\n")
+        reasons = checkout_safety.WorktreeKeepReason
+        for number, reason in enumerate((reasons.DIRTY, reasons.IGNORED_FILES, reasons.IN_USE), 1):
+            with self.subTest(reason=reason):
+                path, tip = self.unpublished_copy(number)
+                if reason is not reasons.IN_USE:
+                    name = "source.txt" if reason is reasons.DIRTY else "private.txt"
+                    _ = (path / name).write_text("unsaved")
+                working = path if reason is reasons.IN_USE else self.root
+                observed: dict[Path, checkout_safety.WorktreeKeepReason] = {}
+                with chdir(working), self.assertRaisesRegex(finished_output.CopyCheckoutKept, reason.value):
+                    _ = finished_output.check_numbered_checkout(
+                        path, path, observed.__setitem__, delete_started=False, retired=True,
+                        read_directories=lambda: checkout_safety.ProcessDirectoriesRead((Path.cwd(),)))
+                self.assertEqual(observed[path], reason)
+                self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), tip)
+                self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
+
+    def test_retired_copy_survives_failed_write_wrong_ref_and_changed_head(self) -> None:
+        inbox = self.notice_inbox()
+        for number, case in enumerate(("write", "wrong ref", "changed HEAD"), 1):
+            with self.subTest(case=case):
+                path, tip = self.unpublished_copy(number)
+                ref = worktrees.discarded_ref(f"unit-{number}", tip)
+                notices = sweep.SweepNotices(observed={path})
+                retired = sweep.RetiredBuildSweep(build_folders.build_root(), frozenset({"unit"}), notices)
+                if case == "write":
+                    lock = self.source / ".git" / (ref + ".lock")
+                    lock.parent.mkdir(parents=True)
+                    lock.touch()
+                    reason = "cannot lock ref"
+                elif case == "wrong ref":
+                    _ = worktrees.git(self.source, "update-ref", ref, self.commit)
+                    reason = "does not hold"
+                else:
+                    reason = "HEAD changed"
+
+                def save(head: checkout_safety.CheckedRetiredHead) -> None:
+                    retired.rescue(path, head, preview=False)
+                    if case == "changed HEAD":
+                        _ = worktrees.git(path, "reset", "--hard", self.commit)
+
+                with redirect_stdout(io.StringIO()) as output:
+                    _ = finished_output.remove_finished_numbered_copy(
+                        finished_output.FinishedNumberedCopy(path), cutoff="any age",
+                        on_kept=notices.kept_checkouts.__setitem__, save_retired=save, require_retirement=lambda: None)
+                self.assertIn(reason, output.getvalue())
+                notices.publish()
+                message = inbox.read_text().splitlines()[-1]
+                self.assertIn(reason, message)
+                self.assertIn(str(path), message)
+                if case == "write":
+                    self.assertEqual(list(sweep.rescue_directory().glob("*.json")), [])
+                self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(),
+                                 self.commit if case == "changed HEAD" else tip)
+
+    def test_stopped_sweep_retries_one_message_for_all_new_folders_and_refs(self) -> None:
+        inbox = self.notice_inbox()
+        stopped = sweep.RetiredBuildSweep(build_folders.build_root(), frozenset({"unit"}), sweep.SweepNotices())
+        for number in (1, 2):
+            path, tip = self.unpublished_copy(number)
+            stopped.rescue(path, checkout_safety.CheckedRetiredHead(tip, self.source, True), preview=False)
+        kept = {self.idle_copy(3): checkout_safety.WorktreeKeepReason.DIRTY,
+                self.idle_copy(4): checkout_safety.WorktreeKeepReason.IGNORED_FILES}
+        for status, count in ((2, 1), (1, 2), (0, 2)):
+            with self.subTest(status=status), redirect_stderr(io.StringIO()) as errors:
+                _ = (self.root / "status").write_text(str(status))
+                sweep.SweepNotices(observed=set(kept), kept_checkouts=kept).publish()
+                messages = inbox.read_text().splitlines()
+                self.assertEqual(len(messages), count, errors.getvalue())
+                self.assertEqual(messages[0], messages[-1])
+                self.assertIn("2 kept folders and 2 hidden copies", messages[-1])
+                self.assertIn("Ask the producer", messages[-1])
+                for folder, reason in kept.items():
+                    self.assertIn(f"{folder}: {reason.value}", messages[-1])
+                for number in (1, 2):
+                    self.assertIn(f"Work in copy {number}", messages[-1])
+        stopped.rescue(path, checkout_safety.CheckedRetiredHead(tip, self.source, True), preview=False)
+        sweep.SweepNotices().publish()
+        self.assertEqual(len(inbox.read_text().splitlines()), 2)
 
     def test_expired_copy_with_a_live_process_stays(self) -> None:
         path = self.idle_copy(1)
@@ -1504,7 +1602,10 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 self.assertEqual(status, 0, printed)
                 self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
                 self.assertNotIn(f"removed numbered copy {str(path)!r}", printed)
-                send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
+                if mode == "report":
+                    send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
+                else:
+                    send.assert_not_called()
         self.assertEqual((path / "untracked.txt").read_text(), "unsaved work\n")
         self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
         self.assertNotIn('"copy release"', self.records())

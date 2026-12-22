@@ -372,7 +372,13 @@ It accepts only marked build locks or empty old locks.
 It checks the lock contents and keep file again before it removes the lock and lease.
 It checks the copy lease before it asks Git about unsaved work.
 The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
-Git must confirm that a numbered copy has no unsaved work.
+A numbered copy with uncommitted changes or ignored files that tools cannot recreate stays.
+Only the retired unit rule can remove a clean copy with commits outside `origin/main`.
+The list and the dry run show the commit count and the proposed ref.
+Before removal, the sweep saves the tip in the main repository under `refs/rescue/discarded/<unit>-<number>/<first 12 commit ID characters>`.
+It checks the ref and all reachable objects. It checks HEAD, the checkout and the retirement again under the removal locks.
+The copy stays if any check or the save fails.
+A separate Git store, a shallow repository or an alternate object store prevents this save.
 The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
 Only a full sweep can delete a retirement record.
 All current and former names must be free and absent from every build repository.
@@ -432,9 +438,14 @@ Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
-Each sweep, including a report run, sends the `build-folder-sweep-alerts` duty holder one message if any folders need a person.
-The message lists each path and reason in path order.
-The key covers each path, device, inode and reason. The sender skips an unchanged list.
+Each sweep, including a report run, sends at most one message to the `build-folder-sweep-alerts` duty holder.
+The message lists new kept folders and their reasons in path order.
+The sweep records each folder identity and reason type in `~/.local/state/removal-lists/sweep-keeps`.
+After the sender accepts the message, the sweep skips that combination until the folder clears or the reason changes.
+Before it creates a rescue ref, the sweep writes a pending notice in `~/.local/state/removal-lists/sweep-rescues`.
+Each message includes all pending copies with verified refs. Each entry gives the folder, unit, commit IDs, titles and a Git branch command.
+The holder asks the producer whether to use or drop each copy.
+The sweep retries a failed send. The message key covers all entries.
 If the list exceeds the message limit, the sweep saves the full list beside the failure markers.
 The message gives the remaining count and the file path.
 The duty holder also receives nightly sweep failures.
@@ -445,7 +456,6 @@ The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
-The sweep records those failures in `~/.local/state/removal-lists/sweep-keeps`.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
 The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.

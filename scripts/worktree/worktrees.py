@@ -5613,6 +5613,8 @@ def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) 
 
     for tip in tips:
         if git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+            if not url:
+                raise Refused(1, f"the repository lacks commit {tip}")
             _ = origin_deletion.fetch_without_refs(run, url, tip)
     for tip in tips:
         ref = discarded_ref(branch, tip)
@@ -5626,6 +5628,13 @@ def ref_exists(repo: Path, ref: str) -> bool:
     if result.returncode not in (0, 2):
         raise Refused(1, failure_detail(result))
     return result.returncode == 0
+
+
+def require_complete_store(repo: Path) -> None:
+    if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        raise Refused(1, "cannot verify the full history in a shallow repository")
+    if any(line.startswith("alternate:") for line in git(repo, "count-objects", "-v").stdout.splitlines()):
+        raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
 
 
 def discard_branch(word: str, branch: str, approved: set[str]) -> None:
@@ -5647,10 +5656,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
                 raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
         tips = tuple(dict.fromkeys(tip for tip in (local, origin.tip) if tip))
         require_unused_branch(repo, branch, tips)
-        if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
-            raise Refused(1, "cannot verify the full history in a shallow repository")
-        if any(line.startswith("alternate:") for line in git(repo, "count-objects", "-v").stdout.splitlines()):
-            raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
+        require_complete_store(repo)
         saved: list[str] = []
         for tip in sorted(approved.difference(tips)):
             if ref_exists(repo, discarded_ref(branch, tip)):

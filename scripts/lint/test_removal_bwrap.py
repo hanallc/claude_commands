@@ -78,6 +78,7 @@ raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))
 
 
 RETIRED_BUILD_PROOF = r"""
+import shlex
 import fcntl
 import json
 import os
@@ -98,6 +99,7 @@ root = Path("/build/proof")
 source = home / "rust/proof"
 staff = home / "staff.json"
 data = json.loads(staff.read_text())
+data["rows"][1]["duties"] = ["build-folder-sweep-alerts"]
 unit = data["rows"][-1]
 data["rows"].append(dict(unit, id="s00000000021", name="exited",
                          exited=dict(since="2026-01-01T00:00:00+00:00", by="operator", why="test")))
@@ -135,7 +137,19 @@ for name in ("gone", "ahead"):
                                 selection=build_copies.ExactCopyRequest(1)) as copy:
         if name == "ahead":
             (copy.path / "file").write_text("private")
-            commit_repository(copy.path, "Keep this commit")
+            first = commit_repository(copy.path, "Keep this commit")
+            (copy.path / "file").write_text("second")
+            tip = commit_repository(copy.path, "Keep the second commit")
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", source, *args], text=True).strip()
+
+ref = "refs/rescue/discarded/ahead-1/" + tip[:12]
+inbox = home / "inbox"
+(home / "receive.py").write_text('''import sys
+from pathlib import Path
+Path.home().joinpath("inbox").write_text(sys.argv[sys.argv.index("--text") + 1])
+''')
 
 kind = removal_approval.RemovalKind.RETIRED_UNIT_BUILD
 approval = home / removal_approval.SANDBOX_APPROVALS / (kind.value + ".json")
@@ -146,6 +160,7 @@ import json, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from scripts.lint import sweep
+sweep.session_send.SEND_SCRIPT = Path.home() / "receive.py"
 def claim(event, args):
     if event == "os.remove" and args[0] == "prodnames.lock":
         assert "STAFF_OPERATION_FD" not in os.environ
@@ -176,6 +191,7 @@ assert "cannot check staff" in text and inventory(root) == before, text
 staff.write_bytes(original)
 text = run("--unused-folders", "--dry-run")
 assert str(root / "gone/1") in text and inventory(root) == before, text
+assert "2 commits in " + ref in text and not git("for-each-ref", "refs/rescue"), text
 text = run("--unused-folders")
 assert "proof record is missing" in text and inventory(root) == before, text
 approval.unlink()
@@ -192,11 +208,13 @@ for mode in ("report", "report", "report", "remove"):
         run("prove", kind.value, *lists)
     text = run("--unused-folders")
     assert "report only" in text and inventory(root) == before, text
+    assert "2 commits in " + ref in text and not git("for-each-ref", "refs/rescue"), text
+    assert not list(sweep.rescue_directory().glob("*.json"))
     listing = Path(next(line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("removal list: ")))
     lists.append(str(listing))
     rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
     assert {r.path for r in rows} == {root / p for p in (
-        "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "unknown/late", "unknown/changed")}, (text, rows)
+        "ahead", "ahead/1", "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "unknown/late", "unknown/changed")}, (text, rows)
     assert all(sweep.row_kind(row) is kind for row in rows)
 approval.write_bytes(saved)
 text = run(take=True)
@@ -206,8 +224,15 @@ assert (root / "unknown/Cargo.lock").read_text() == "version = 4"
 assert (root / "unknown/changed.lock").read_text() == "private data"
 assert "keep file" in text and (root / "unknown/late.lock").read_bytes() == b"", text
 assert "worktree is present" in text and (root / "unknown/work").is_dir(), text
-assert sorted(p.name for p in root.iterdir()) == ["ahead", "busy", "claimed", "exited", "reused", "unit", "unknown"], text
-assert set(records.iterdir()) == set(paths.values()) - {paths["gone"]}, text
+assert sorted(p.name for p in root.iterdir()) == ["busy", "claimed", "exited", "reused", "unit", "unknown"], text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
+assert git("rev-parse", ref) == tip and git("rev-parse", ref + "^") == first
+assert git("show", ref + ":file") == "second" and git("show", ref + "^:file") == "private"
+message = inbox.read_text()
+assert "Keep this commit" in message and "Keep the second commit" in message, message
+branch = next(line for line in message.splitlines() if line.startswith("git -C "))
+subprocess.run(shlex.split(branch), check=True)
+assert git("rev-parse", "refs/heads/ahead-1") == tip
 (home / "worktrees/proof/claimed/work").mkdir(parents=True)
 after = inventory(root)
 text = run("--unused-folders")
@@ -215,9 +240,9 @@ assert inventory(root) == after, text
 os.chdir(home)
 text = run("--unused-folders", "--repo", str(source))
 assert inventory(root) == {p: v for p, v in after.items() if p.parts[0] != "busy"}, text
-assert set(records.iterdir()) == set(paths.values()) - {paths["gone"]}, text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"]}, text
 text = run("--unused-folders")
-assert set(records.iterdir()) == set(paths.values()) - {paths["gone"], paths["busy"]}, text
+assert set(records.iterdir()) == set(paths.values()) - {paths["ahead"], paths["gone"], paths["busy"]}, text
 private.chmod(0o700)
 """
 

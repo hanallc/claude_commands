@@ -1560,8 +1560,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         try:
             for location in locations:
                 # Only a staged checkout shows a started delete; the checkout at its own path gets the Git checks.
-                check_numbered_checkout(path, location, on_kept, delete_started=location != path,
-                                        read_directories=read_directories)
+                _ = check_numbered_checkout(path, location, on_kept, delete_started=location != path,
+                                            read_directories=read_directories)
         except CopyCheckoutKept as error:
             print(f"kept {str(path)!r}: {error}")
             return True
@@ -1701,29 +1701,33 @@ PERSON_KEEP_REASONS = frozenset({
 def check_numbered_checkout(path: Path, location: Path,
                             on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
-                            ) -> None:
+                            retired: bool = False) -> checkout_safety.CheckedRetiredHead | None:
     """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
 
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
     the hand command and the unit release save a removal with no Git check.
     """
-    read = read_directories or _numbered_copy_directories
+    read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:
-        reason = checkout_safety.checkout_keep_reason(
-            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP))
+        reason = checkout_safety.inspect_checkout(
+            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired)
+        if isinstance(reason, checkout_safety.CheckedRetiredHead):
+            return reason
     if reason is not None:
-        if reason in PERSON_KEEP_REASONS:
+        if retired or reason in PERSON_KEEP_REASONS:
             on_kept(path, reason)
         raise CopyCheckoutKept(reason.value)
+    return None
 
 
 def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | Literal["any age"],
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                                   on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
                                   = ignore_kept_checkout,
+                                  save_retired: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
                                   require_retirement: Callable[[], None] | None = None) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
@@ -1731,7 +1735,15 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | 
     size = 0
 
     def check_checkout(location: Path, *, delete_started: bool) -> None:
-        check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started)
+        head = check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started,
+                                       retired=save_retired is not None)
+        if save_retired is not None and head is not None and head.outside_main:
+            save_retired(head)
+            current = check_numbered_checkout(row.path, location, on_kept, delete_started=False, retired=True)
+            if current is None or current.commit != head.commit or current.repository != head.repository:
+                reason = checkout_safety.WorktreeKeepReason.HEAD_CHANGED
+                on_kept(row.path, reason)
+                raise CopyCheckoutKept(reason.value)
 
     try:
         size = _folder_file_bytes(path)

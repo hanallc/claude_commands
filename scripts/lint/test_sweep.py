@@ -530,7 +530,7 @@ class AllMachineSweepTests(unittest.TestCase):
     def test_kept_folder_sends_to_the_duty_holder(self) -> None:
         with (mock.patch.object(send_budget, "seconds", return_value=5),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
-            sweep.send_sweep_keep(((Path("/fixture/kept"), "Folder kept."),), "fixture-key")
+            _ = sweep.send_sweep_keep(((Path("/fixture/kept"), "Folder kept."),), "fixture-key")
         sender.assert_called_once_with(session_send.send_argv(
             "--to", f"staff:{self.alert_holder.id}", "--from", "sweep", "--text",
             "1 build folder needs a person before removal:\n/fixture/kept: Folder kept.", "--key", "fixture-key", "--once-per-key", urgent=False),
@@ -540,7 +540,7 @@ class AllMachineSweepTests(unittest.TestCase):
         rows = ((Path("/fixture/a"), "unsaved work"), (Path("/fixture/b"), "長" * 50000))
         with (tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
-            sweep.send_sweep_keep(rows, "sweep-folders:fixture")
+            _ = sweep.send_sweep_keep(rows, "sweep-folders:fixture")
             command = cast(list[str], sender.call_args.args[0])
             message = command[command.index("--text") + 1]
             report = Path(home) / removal_guard.LIST_DIRECTORY / "sweep-keeps/fixture.txt"
@@ -562,7 +562,7 @@ class AllMachineSweepTests(unittest.TestCase):
                   mock.patch.object(send_budget, "seconds", return_value=5),
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
                   redirect_stdout(io.StringIO())):
-                sweep.send_sweep_keep(((Path("/fixture/kept"), "Folder kept."),), "fixture-key")
+                _ = sweep.send_sweep_keep(((Path("/fixture/kept"), "Folder kept."),), "fixture-key")
                 self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         kept, nightly = sender.call_args_list
         for call in (kept, nightly):
@@ -688,7 +688,9 @@ class SweepTests(SweepCase):
             args = ["--unused-folders", "--repo", str(source)]
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
-            assess.return_value = (finished_worktrees.FinishedWorktree(finished), *rows[1:])
+            self.assertEqual(send.call_count, 1)
+            new = finished_worktrees.KeptWorktree(write(unit / "new/file").parent, kept.DIRTY)
+            assess.return_value = (finished_worktrees.FinishedWorktree(finished), *rows[1:], new)
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
         self.assertEqual(assess.call_count, 3)
         assert assess.call_args is not None
@@ -705,10 +707,7 @@ class SweepTests(SweepCase):
         for row in rows:
             self.assertIn(f"kept {row.path}: {row.reason.value}\n", printed.getvalue())
         commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
-        self.assertEqual(len(commands), 3)
-        self.assertEqual(commands[0], commands[1])
-        command = commands[0]
-        changed = commands[2]
+        command, changed = commands
         self.assertNotEqual(command[command.index("--key") + 1], changed[changed.index("--key") + 1])
         self.assertIn("--once-per-key", changed)
         self.assertEqual(command[command.index("--to") + 1], "staff:retirement-showrunner")
@@ -719,21 +718,23 @@ class SweepTests(SweepCase):
             f"{rows[0].path}: {kept.DIRTY.value}",
         ])
         self.assertEqual(changed[changed.index("--text") + 1].splitlines(), [
-            "1 build folder needs a person before removal:", f"{rows[1].path}: {kept.DIRTY.value}",
+            "1 build folder needs a person before removal:", f"{new.path}: {kept.DIRTY.value}",
         ])
 
     def test_sweep_notices_require_a_second_guard_refusal(self) -> None:
         path = write(self.output_root / "refused/file").parent
         refusal = finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, "fixture refusal")
         with mock.patch.object(sweep, "send_sweep_keep") as send:
-            for failures, expected in ((True, 0), (False, 0), (True, 0), (True, 1)):
+            for failures, expected in ((True, 0), (False, 0), (True, 0), (True, 1), (True, 1)):
                 notices = sweep.SweepNotices(observed={path})
                 if failures:
                     notices.record_failure(path, refusal)
                 notices.publish()
                 self.assertEqual(send.call_count, expected)
-        assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], ((path, "fixture refusal"),))
+            changed = sweep.SweepNotices()
+            changed.record_failure(path, replace(refusal, detail="fixture refusal from pid 42"))
+            changed.publish()
+        send.assert_called_once_with(((path, "fixture refusal"),), mock.ANY)
 
 
     def test_repository_worktree_scope_uses_the_resolved_repository(self) -> None:
