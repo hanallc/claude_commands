@@ -1,8 +1,10 @@
 """Test the move plan and the history that the List keeps."""
 from __future__ import annotations
 
+import io
 import json
 import os
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
@@ -10,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.list_stop import admission, list_stop
+from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.proof import Proof
 from scripts.production import change_move, family_move, family_move_proof, list_exchange, list_records, list_settings
 from scripts.production import record_store, staff, the_list, update_registration
@@ -206,6 +208,26 @@ class FamilyMoveTests(ListPageFixture):
         stored.path.unlink()
         self.assertEqual([line.name for line in family_move.check(family) if not line.passed], ["source count"])
 
+    def test_changed_item_gives_the_fault_and_starts_no_stop(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        folder = record_store.default_question_folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        fields = update_registration.OutstandingItem(since="2026-11-09T10:05+07:00", text="Layout",
+                                                      question="Which layout?", asked_by=DWIGHT.id)
+        record = update_registration.QuestionRecord(folder / "question-layout.md", MORTY.id, DWIGHT.id, fields, "closed")
+        update_registration.write_question_record(record)
+        item = self.add("Choose a layout")
+        _ = the_list.link(MORTY.id, item.id, (update_registration.staff_question_source_key(record),), source="nate")
+        family = Family.QUESTIONS
+        family_move.write_plan(family_move.make_plan(family))
+        family_move.missing_words(family_move.read_plan(family))[item.id].save()
+        saved = list_records.item_store(MORTY.id).path(item.id).read_bytes()
+        with (patch.object(list_stop, "list_stop") as stop,
+              self.assertRaisesRegex(family_move.MoveFault, f"The approved map differs:\n{item.id}: removed from the writes")):
+            _ = family_move.move(family, family_move.plan_path(family))
+        stop.assert_not_called()
+        self.assertEqual(list_records.item_store(MORTY.id).path(item.id).read_bytes(), saved)
+
     def test_two_questions_keep_their_receipts_when_the_same_item_changes(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
         folder = record_store.default_question_folder(MORTY.id)
@@ -228,20 +250,79 @@ class FamilyMoveTests(ListPageFixture):
         store = list_records.item_store(plan.keeper)
         stored, body = store.read(item.id)
         store.write(item.id, {**stored, "filed_exchanges": list_exchange.encode(opened)}, body)
+        receipts: set[Path] = set()
         for row in opened:
             with the_list.lock_exchange_source(row.source_key) as source:
                 digest = sha256(list_exchange.encode((row,)).encode()).hexdigest()
-                _ = source.reservation.with_suffix(".saved").write_text(f"{plan.keeper}/{item.id} {digest}\n")
+                receipt = source.reservation.with_suffix(".saved")
+                receipts.add(receipt)
+                _ = receipt.write_text(f"{plan.keeper}/{item.id} {digest}\n")
         plan = family_move.make_plan(family)
         family_move.write_plan(plan)
         _ = family_move.inventory_path(family).write_text(json.dumps(family_move.inventory(plan)))
-        family_move.missing_words(plan)[item.id].save()
+        writes = family_move.missing_words(plan)
+        allowed = family_move_proof.permitted(plan, writes, "first")
+        self.assertEqual({path for path in allowed.files if path.suffix == ".saved"}, receipts)
+        writes[item.id].save()
         list_settings.write_routes(store.folder(), {family: Route.MOVED})
         for line in family_move.check(family):
             self.assertTrue(line.passed, line)
         for row in saved.filed_exchanges:
             self.assertEqual(the_list.confirmed_exchanges(row.source_key, ListDestination(plan.keeper, item.number), (row,)),
                              frozenset({row}))
+
+    def test_review_rebuilds_handoffs_after_question_restore_and_release(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json .list-handoffs.json .list-handoffs.stamps\n"))
+        admission.prepare()
+        folder = record_store.default_question_folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        moved: dict[str, list[str]] = {}
+        for layout in ("wide", "narrow"):
+            fields = update_registration.OutstandingItem(since="2026-11-09T10:05+07:00", text="Layout",
+                                                          question=f"Use the {layout} layout?", asked_by=DWIGHT.id)
+            record = update_registration.QuestionRecord(folder / f"question-{layout}.md", MORTY.id, DWIGHT.id, fields, "closed")
+            update_registration.write_question_record(record)
+            key = update_registration.staff_question_source_key(record)
+            item = self.add(f"Check the {layout} layout")
+            _ = the_list.link(MORTY.id, item.id, (key,), source="nate")
+            moved[item.id] = [key]
+
+        index = the_list.handoff_index_path()
+        stamps = index.with_suffix(".stamps")
+        items = list_records.folder(MORTY.id)
+
+        def read(expected: dict[str, list[str]]) -> None:
+            saved = the_list.ReviewHandoffIndex().read(lambda path, error, match: self.fail(f"{path} {match}: {error}"))
+            self.assertEqual({row["id"]: row["exchange_keys"] for row in saved["rows"].values()}, expected)
+            self.assertEqual(json.loads(index.read_bytes()), saved)
+            status = items.stat()
+            self.assertEqual(json.loads(stamps.read_bytes()), {str(items): f"{status.st_dev}:{status.st_ino}:{status.st_mtime_ns}"})
+
+        family = Family.QUESTIONS
+        approved = self.root / "approved.json"
+        family_move.write_map(family_move.make_plan(family), approved)
+        for step in ("restore", "restore after a read", "release"):
+            with self.subTest(step=step):
+                read({})
+                original = index.read_bytes(), stamps.read_bytes()
+                self.assertTrue(family_move.move(family, approved))
+                self.assertEqual((index.read_bytes(), stamps.read_bytes()), original)
+                if step == "restore after a read":
+                    read(moved)
+                cached = index.read_bytes(), stamps.read_bytes()
+                if step == "release":
+                    self.assertTrue(family_move.release(family))
+                else:
+                    self.assertEqual(list_stop.main(["recover"]), 0)
+                self.assertEqual((index.read_bytes(), stamps.read_bytes()), cached)
+                expected = moved if step == "release" else {}
+                read(expected)
+                revisions = record_store.file_stamp(index), record_store.file_stamp(stamps)
+                read(expected)
+                self.assertEqual((record_store.file_stamp(index), record_store.file_stamp(stamps)), revisions)
 
     def test_release_checks_again_and_can_resume_after_the_route_write(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
@@ -277,6 +358,41 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual(family_move.main(["release", family]), 0)
         self.assertFalse(admission.is_stopped())
         self.assertTrue(list_settings.is_moved(family))
+
+    def test_move_proof_rejects_a_goal_write_even_when_recovery_restores_it(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
+        admission.prepare()
+        _ = self.add("Keep the goal")
+        goal = self.root / "state" / MORTY.id / "main-goal.json"
+        _ = goal.write_text("old")
+        family = Family.QUESTIONS
+        plan = family_move.make_plan(family)
+        approved = self.root / "approved.json"
+        family_move.write_map(plan, approved)
+        allowed = family_move_proof.permitted(plan, family_move.missing_words(plan), "switch")
+        before = {goal: backup.entry(goal)}
+        switch = list_stop.ListStop.switch
+
+        def wrong_write(stop: list_stop.ListStop) -> None:
+            _ = goal.write_text("wrong")
+            switch(stop)
+
+        with patch.object(list_stop.ListStop, "switch", wrong_write):
+            self.assertTrue(family_move.move(family, approved))
+        changed = {goal: backup.entry(goal)}
+        self.assertEqual(list_stop.main(["recover"]), 0)
+        restored = {goal: backup.entry(goal)}
+        self.assertEqual(restored, before)
+        proof = Proof()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            family_move_proof.compare(proof, family, "move", before, changed, restored, {goal}, allowed)
+        self.assertFalse(proof.passed, output.getvalue())
+        self.assertIn("FAIL move changes only permitted paths", output.getvalue())
+        self.assertIn("PASS move preserves all files outside the backup", output.getvalue())
 
     def test_shared_file_move_restores_then_keeps_both_rows_on_one_item(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
