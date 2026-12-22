@@ -309,7 +309,7 @@ class MessageKeyRecords(MutableMapping[str, object]):
             self.positions.clear()
             self.changes.clear()
             _remove_changes(path)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
 
     def _render_base(self, changes: dict[str, object]) -> bytes:

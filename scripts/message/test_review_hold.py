@@ -1071,6 +1071,21 @@ class MessageKeyTests(unittest.TestCase):
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), dict(fresh))
 
+        base = self.base.read_bytes()
+        records = self.read()
+        records["four"] = {"last": {}}
+        _ = self.changes.write_bytes(b"broken\n")
+        with redirect_stderr(io.StringIO()) as errors:
+            review_hold.write_message_keys(self.root, records)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("could not join", errors.getvalue())
+        self.assertEqual(self.base.read_bytes(), base)
+        damaged, saved = self.changes.read_bytes().splitlines()
+        self.assertEqual(damaged, b"broken")
+        self.assertEqual(json.loads(saved), {"four": records["four"]})
+        with self.assertRaises(ValueError):
+            _ = self.read()
+
     def test_marked_base_keeps_the_append_after_a_full_or_partial_read(self) -> None:
         for mark in ({"last": {"reader": "old"}}, {"once_accepted": True}, {"once_confirmed": True}):
             for full_read in (False, True):
