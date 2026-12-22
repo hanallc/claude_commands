@@ -212,26 +212,13 @@ def _key_line(key: str, value: object) -> bytes:
     return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
 
 
-def _base_header(source: os.stat_result) -> bytes:
-    return json.dumps([source.st_ino, source.st_size, source.st_mtime_ns]).encode("ascii") + b"\n"
-
-
-def _read_changes(path: Path, header: bytes) -> dict[str, object]:
+def _read_changes(path: Path) -> dict[str, object]:
     try:
         stream = path.open("rb")
     except FileNotFoundError:
         return {}
     changes: dict[str, object] = {}
     with stream:
-        first = stream.readline()
-        if not first.endswith(b"\n"):
-            return {}
-        if first != header:
-            match cast(object, json.loads(first)):
-                case [int(), int(), int()]:
-                    return {}
-                case _:
-                    raise ValueError(f"Invalid message key header in {path}")
         for line in stream:
             if not line.endswith(b"\n"):
                 break
@@ -245,9 +232,8 @@ def _read_changes(path: Path, header: bytes) -> dict[str, object]:
 class MessageKeyRecords(MutableMapping[str, object]):
     """Read a changed key first. Decode a base record only when a caller needs it."""
 
-    def __init__(self, text: bytes, header: bytes, changes: dict[str, object]) -> None:
+    def __init__(self, text: bytes, changes: dict[str, object]) -> None:
         self.text: bytes = text
-        self.header: bytes = header
         self.changes: dict[str, object] = changes
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
@@ -304,28 +290,19 @@ class MessageKeyRecords(MutableMapping[str, object]):
             return
         base = directory / "keys.json"
         path = directory / "keys.changes"
-        source = base.stat()
-        if source.st_size < LARGE_KEY_FILE or _base_header(source) != self.header:
-            # Another write under this lock can join the files before this snapshot is saved.
-            current = cast(MutableMapping[str, object], read_message_keys(directory, require_readable=True))
-            for key, value in updates.items():
-                if value is None:
-                    _ = current.pop(key, None)
-                else:
-                    current[key] = value
-            write_message_keys(directory, current)
-        else:
-            line = json.dumps(updates, separators=(",", ":")).encode("ascii") + b"\n"
-            if not _append_changes(path, self.header, line):
-                # Include any other changes that the caller saved under the same lock.
-                changes = _read_changes(path, self.header)
-                changes.update(updates)
-                data = _joined_keys(self.text or base.read_bytes(), changes)
+        # A stop after the rename can leave both files. They must agree on the last edit.
+        size = _append_changes(path, updates)
+        if size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+            text = base.read_bytes()
+            changes = _read_changes(path)
+            if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
+                data = _joined_keys(text, changes)
                 write_bytes_atomic(base, data)
-                path.unlink(missing_ok=True)
-                self.text = data
-                self.changes.clear()
-                self.header = _base_header(base.stat())
+            else:
+                records = cast(dict[str, object], json.loads(text))
+                _apply_changes(records, changes)
+                write_text_atomic(base, json.dumps(records, separators=(",", ":")) + "\n")
+            _remove_changes(path)
         self.before.update(deepcopy(updates))
 
 
@@ -341,32 +318,39 @@ def _joined_keys(text: bytes, changes: dict[str, object]) -> bytes:
     return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
 
 
-def _append_changes(path: Path, header: bytes, line: bytes) -> bool:
-    """Return False when this write must join the files."""
-    if len(header) + len(line) >= LARGE_KEY_FILE:
-        return False
+def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> None:
+    for key, value in changes.items():
+        if value is None:
+            _ = records.pop(key, None)
+        else:
+            records[key] = value
+
+
+def _remove_changes(path: Path) -> None:
+    path.unlink()
+    sync_folder(path.parent)
+
+
+def _append_changes(path: Path, updates: dict[str, object]) -> int:
+    line = json.dumps(updates, separators=(",", ":")).encode("ascii") + b"\n"
     try:
         stream = path.open("r+b")
     except FileNotFoundError:
-        stream = None
-    if stream is not None:
-        with stream:
-            if stream.readline() == header:
-                end = stream.seek(0, os.SEEK_END)
-                if end + len(line) >= LARGE_KEY_FILE:
-                    return False
-                _ = stream.seek(-1, os.SEEK_END)
-                if stream.read(1) != b"\n":
-                    _ = stream.seek(0)
-                    end = stream.read().rindex(b"\n") + 1
-                    _ = stream.truncate(end)
-                    _ = stream.seek(end)
-                _ = stream.write(line)
-                stream.flush()
-                os.fsync(stream.fileno())
-                return True
-    write_bytes_atomic(path, header + line, mode=0o600)
-    return True
+        write_bytes_atomic(path, line, mode=0o600)
+        return len(line)
+    with stream:
+        end = stream.seek(0, os.SEEK_END)
+        if end:
+            _ = stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                _ = stream.seek(0)
+                end = stream.read().rfind(b"\n") + 1
+                _ = stream.truncate(end)
+                _ = stream.seek(end)
+        _ = stream.write(line)
+        stream.flush()
+        os.fsync(stream.fileno())
+        return end + len(line)
 
 
 def prepare_message_keys(directory: Path) -> None:
@@ -401,16 +385,29 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
             try:
                 stream = path.open("rb")
             except FileNotFoundError:
-                return {}
+                records: dict[str, object] = {}
+                _apply_changes(records, _read_changes(directory / "keys.changes"))
+                if not path.exists():
+                    return records
+                continue
             with stream:
                 source = os.fstat(stream.fileno())
                 data = stream.read()
-                if source.st_size < LARGE_KEY_FILE or not (data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER)):
-                    return cast(object, json.loads(data))
-                header = _base_header(source)
-                changes = _read_changes(directory / "keys.changes", header)
-                if header == _base_header(path.stat()):
-                    return MessageKeyRecords(data, header, changes)
+                changes = _read_changes(directory / "keys.changes")
+                try:
+                    current = path.stat()
+                except FileNotFoundError:
+                    continue
+                if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
+                    continue
+                if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                    return MessageKeyRecords(data, changes)
+                decoded = cast(object, json.loads(data))
+                if changes:
+                    if not isinstance(decoded, dict):
+                        raise ValueError(f"Invalid message keys in {path}")
+                    _apply_changes(cast(dict[str, object], decoded), changes)
+                return decoded
         raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
@@ -421,8 +418,19 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
 def write_message_keys(directory: Path, keys: object) -> None:
     if isinstance(keys, MessageKeyRecords):
         keys.save(directory)
-    else:
-        write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
+        return
+    path = directory / "keys.changes"
+    pending = path.exists()
+    if pending:
+        # A full snapshot includes the changes from its read. Keep replay safe until removal.
+        changes = _read_changes(path)
+        records = cast(dict[str, object], keys)
+        edits = {key: records.get(key) for key, old in changes.items() if records.get(key) != old}
+        if edits:
+            _ = _append_changes(path, edits)
+    write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
+    if pending:
+        _remove_changes(path)
 
 
 class KeyChanges[T](MutableMapping[str, T]):

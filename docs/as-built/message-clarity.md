@@ -218,8 +218,7 @@ Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 Send replaces a small `keys.json` atomically.
 For a large file, Send appends one line to `keys.changes` under the shared lock.
-The first line identifies the base by inode, size and modification time in nanoseconds.
-Each later line contains all changed records from one write. A null value removes a key.
+Each line contains all changed records from one write. A null value removes a key.
 The last change for a key takes precedence over the base.
 A reader ignores an incomplete final line. The next writer removes that part.
 A strict reader reports damage to a complete line.
@@ -227,11 +226,13 @@ If the base changes during a read, the reader tries again, up to three reads in 
 At `LARGE_KEY_FILE`, Send combines the changes with the base and replaces the base before it removes the change file.
 The same rules apply in `notice-recovery`.
 
-An older program reads only the base. If it replaces the base, readers ignore changes for the previous base.
-This can lose claims, acceptance records, copy counts and retry times.
-A missing record can cause another delivery. A stale acceptance can suppress a retry.
-Stop old writers before the first new write. Keep the message queues and batches until delivery.
-A repeat is acceptable. A lost message is not.
+Readers apply the changes even if an older program replaces the base with a small file.
+Changes to different keys survive. If both programs change the same key, the change file takes precedence.
+The older program can lose its edit to that key.
+Send saves the final edit before the join. A stop after replacement can leave both files.
+A reader can safely apply the same changes again.
+A full write includes the changes and removes the change file after replacement.
+
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
