@@ -5920,7 +5920,7 @@ if [[ "$CMD" == final || ( "$CMD" == test && ( ${#ARGS[@]} -eq 1 \
     fi
     load_metadata
 fi
-if [[ "$VERIFY_MULTI_TEST" == 1 ]]; then load_metadata; fi
+if [[ "${VERIFY_MULTI_TEST:-0}" == 1 ]]; then load_metadata; fi
 # The test key needs the package dependencies from Cargo metadata.
 if [[ "$CMD" == test && ! -s "$GATE_METADATA_FILE" ]]; then
     set_gate_metadata 2>/dev/null || true
