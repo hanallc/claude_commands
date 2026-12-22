@@ -2729,8 +2729,13 @@ On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
 **Tell <producer>** is the filled button and **Ask question** is second; the other buttons are quiet.
 The parking note stands next to **Unpark** and **Park**.
-In the Studio, write `Run this command:` in its own Next step paragraph.
-Leave a blank line and put one command in the final paragraph.
+In Studio, put one command in backticks after `Run this command:` on the same line in Next step.
+You can also use `run this command:` in a sentence.
+Studio keeps the label above the command and shows the remaining text below it.
+Studio omits a period that ends the sentence directly after the closing backtick.
+
+Alternatively, put `Run this command:` in its own paragraph.
+Leave a blank line and put the command in the final paragraph.
 Use one code fence to include blank lines in the command.
 The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
