@@ -2243,14 +2243,15 @@ A read gets the kept page while these inputs stay the same.
 - Studio checks the Review copies and inline question targets that the render used.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
-Studio accepts a page only before the refresh deadline.
+Studio starts no source check at or after the refresh deadline.
+A check that starts before the deadline can still accept the page after the deadline.
 Studio can skip the source checks if the render started at or after both the read start and the last completed save.
 If the page also shows the saved inputs, Studio accepts it and wakes the worker to check for later changes.
 In all other cases, Studio accepts the page if its inputs and sources are current.
 A save that leaves them unchanged requires no new render.
 
 The live server sets the refresh deadline at half of `page_request_timeout_seconds`. Delivery checks use the same deadline.
-Studio starts no source check after the deadline. The other half allows time for a check already in progress.
+The other half allows time for a check already in progress.
 When the wait ends, the server can return an empty `202` with `Cache-Control: no-store` and the delivery headers.
 The shared render continues. The browser returns `X-Studio-Refresh` on each retry.
 This header identifies the server cache and the original start time on its monotonic clock.
@@ -2269,7 +2270,8 @@ A real request failure uses the usual error status.
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once and wakes the worker, which renders the new version.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
-- After a save, an answer or an Undo from a browser, a load waits for a page whose render started after that save ended.
+- After a save, an answer or an Undo from a browser, a load uses the kept page only if it is current.
+  Otherwise, the load waits for a render that includes the save.
   An item that the user answered does not come back in an old page.
 - The first load after a server start has no kept page, so it waits for the render.
 - A link to one item gets the old page only if that page shows the item.

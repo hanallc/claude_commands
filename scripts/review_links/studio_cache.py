@@ -35,6 +35,7 @@ from scripts.production.staff import StaffSnapshot
 from scripts.review_links import page_frame, record_table, settings_page, studio_page
 
 if TYPE_CHECKING:
+    from scripts.review_links import list_page
     from scripts.review_links.review_items import ReviewItem
 
 
@@ -512,6 +513,7 @@ class StudioInputs:
     revision: str
     theme: settings_page.ThemeChoice
     publication: Mapping[str, ReviewItem] | None = None
+    held_unlinks: list_page.HeldSequenceUnlinks = field(default_factory=lambda: {})
 
     @cached_property
     def folders(self) -> ListFolders | None:
@@ -1170,7 +1172,7 @@ class StudioPageCache:
             screen = _screen(body, record_table.MIN_WINDOW_ROWS)
             # Keep the selected Review copies without retaining the whole publication.
             page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag,
-                              replace(inputs, publication=None), stamps,
+                              replace(inputs, publication=None, held_unlinks={}), stamps,
                               started, time.monotonic() - started, screen, pending=tuple(stamps.pending),
                               folders=stamps.folders, reviews=stamps.reviews)
             if self.report is not None:

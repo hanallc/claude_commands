@@ -165,6 +165,27 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(fresh.version, snapshot.version)
                 notify.assert_called()
 
+    def test_sequence_undo_during_render_keeps_the_unheld_version(self) -> None:
+        cache = self.server.studio_cache
+        folder = self.root / "list"
+        target = list_page.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
+        held = list_page.HeldSequenceUnlink("hold", target, time.time() + 30)
+        sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
+
+        def render(_root: Path, *, held_unlinks: list_page.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
+            shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
+            return shown.version.encode()
+
+        def build(query: str) -> bytes:
+            # The hold starts after the cache reads its inputs. Undo ends it before the source check.
+            with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
+                return self.server.studio_build(query)
+
+        with patch.object(cache, "build", build), patch.object(list_page, "render", side_effect=render):
+            page = cache.read("")
+            self.assertTrue(cache.current(page))
+            self.assertIn(sequence.version.encode(), page.body)
+
     def test_a_slow_studio_refresh_keeps_rendering_after_202(self) -> None:
         cache = self.server.studio_cache
         path = studio_page.PAGE_PATH

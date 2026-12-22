@@ -7014,10 +7014,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         sources = studio_cache.source_stamps()
         reviews: list_page.ImmediateReviewRecords
         if sources is not None and sources.inputs is not None:
+            held_unlinks = sources.inputs.held_unlinks
             publication = sources.inputs.publication
             reviews = list_page.LinkedReviewRead.FROM_DISK if publication is None else publication
         else:
             reviews = self.list_review_records()
+            held_unlinks = self.send_holds.sequence_unlinks()
         if sources is not None and isinstance(reviews, review_page.ReviewCardRecords):
             reads = review_page.StudioReviewReads(ref(reviews))
             sources.reviews = reads.current
@@ -7026,7 +7028,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                                    status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
                                    source_stamps=sources,
-                                   held_unlinks=self.send_holds.sequence_unlinks(),
+                                   held_unlinks=held_unlinks,
                                    review_records=(list_page.LinkedReviewRead.AFTER_RENDER
                                                    if reviews is list_page.LinkedReviewRead.FROM_DISK
                                                    else reviews))
@@ -7046,7 +7048,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         records = self.list_review_records()
         publication = records if isinstance(records, review_page.ReviewCardRecords) else None
         return studio_cache.StudioInputs(members, user_zone(), repr((publication is not None, held_ids)),
-                                         settings_page.theme(self.store_folder), publication)
+                                         settings_page.theme(self.store_folder), publication, held_unlinks=unlinks)
 
     def studio_watch_inputs(self) -> studio_cache.StudioInputs:
         """Check the local staff stamp before reading staff for the Studio worker."""
