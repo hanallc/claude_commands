@@ -317,6 +317,10 @@ def draft_identity(body: bytes) -> bytes:
     return json.dumps(draft, sort_keys=True).encode()
 
 
+def _refused(saved: ReleasedFile) -> bool:
+    return 400 <= saved["status"] < 500
+
+
 def released_file(response: HeldResponse) -> ReleasedFile:
     saved: ReleasedFile = {"state": "released", "status": response.status, "content_type": response.content_type,
                            "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
@@ -1026,15 +1030,19 @@ class Holds:
             raise StoreError("The picture receipt is unavailable.")
 
     def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
-        """Keep the digest and picture receipts after the page receives the result."""
+        """Keep the digest and picture receipts after the page receives the result.
+
+        A refusal keeps its response, because another tab can still hold the words.
+        """
         with self._lock:
             saved = self._unwritten.get(hold_id) or self._existing(hold_id)
             if saved is BadFile.UNREADABLE or saved["state"] != "released":
                 return
-            confirmed: ConfirmedFile = {"state": "confirmed", "digest": saved.get("digest", ""),
-                                        "confirmed_at": time.time()}
-            if "pictures" in saved:
-                confirmed["pictures"] = saved["pictures"]
+            confirmed: ReleasedFile | ConfirmedFile = saved
+            if not _refused(saved):
+                confirmed = {"state": "confirmed", "digest": saved.get("digest", ""), "confirmed_at": time.time()}
+                if "pictures" in saved:
+                    confirmed["pictures"] = saved["pictures"]
             if isinstance(browser, save_log.BrowserDelay):
                 target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
                 save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser,
@@ -1136,8 +1144,13 @@ class Holds:
                     continue
                 try:
                     saved = self._read_hold(path)
-                    if saved is not BadFile.UNREADABLE and saved["state"] == "released" and saved["released_at"] < oldest:
-                        self.confirm(path.stem)
+                    if saved is not BadFile.UNREADABLE and saved["state"] == "released":
+                        if _refused(saved):
+                            # A refusal stays as long as an applied result and its confirmation mark together.
+                            if saved["released_at"] < oldest - result_keep_seconds():
+                                path.unlink(missing_ok=True)
+                        elif saved["released_at"] < oldest:
+                            self.confirm(path.stem)
                     elif (saved is BadFile.UNREADABLE
                             or saved["state"] == "confirmed" and saved["confirmed_at"] < oldest
                             or saved["state"] == "undone" and saved["undone_at"] < oldest
