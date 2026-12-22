@@ -1063,6 +1063,18 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
+_result_wakes: ContextVar[dict[StaffId, Callable[[], object]]] = ContextVar("result_wakes", default={})
+
+
+def defer_result_wake(identity: StaffId, wake: Callable[[], object]) -> bool:
+    """The pause lock owns this wake until the sender releases the lock."""
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        return False
+    mark_kept(identity)
+    _ = _result_wakes.set({**_result_wakes.get(), identity: wake})
+    return True
+
+
 def request_kept_delivery(identity: StaffId) -> bool:
     """The sender starts delivery when it releases its own pause lock."""
     mark_kept(identity)
@@ -1167,7 +1179,11 @@ def _after_pause_lock_release(identity: StaffId) -> None:
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
             _start_release(_release_command(key))
-    if kept_marker(identity).exists():
+    wakes = _result_wakes.get().copy()
+    if wake := wakes.pop(identity, None):
+        _ = _result_wakes.set(wakes)
+        _ = wake()
+    elif kept_marker(identity).exists():
         start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob("kept-*"):
         with suppress(OSError):
@@ -1990,6 +2006,7 @@ def _start_release(command: list[str]) -> bool:
         if command[4:5] == ["--unread"]:
             raise
         report_release_error("release worker", f"producer batch release: {error}")
+        return False
     return saved
 
 

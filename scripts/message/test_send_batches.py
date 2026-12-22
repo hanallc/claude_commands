@@ -2171,6 +2171,8 @@ class SendTests(SendFixture):
     def test_peer_queue_keeps_the_stop_policy_after_key_replacement(self) -> None:
         director = self.result_mailboxes()
         address = "staff:director"
+        self.session("alternate", "alternate")
+        self.staff_rows["alternate"] = replace(self.staff_rows["alternate"], duties=(staff.Duty.UNROUTED_ALERTS,))
         for stopped in (True, False):
             with self.subTest(stopped=stopped):
                 body = f"Detached run: peer stop {stopped}"
@@ -2191,9 +2193,12 @@ class SendTests(SendFixture):
                     remote = send.parse(args)
                     index = args.index("--result-context")
                     older = send.parse(args[:index] + args[index + 2:])
+                    args[index + 1] = '{"role":"handoff","after_stop":"false"}'
+                    invalid = send.parse(args)
 
                 with mock.patch.object(send, "_send", self.busy_director):
                     self.assertEqual(send.send(older).outcome, "retry")
+                    self.assertEqual(send.send(invalid).outcome, "retry")
                     self.assertFalse(send.read_queue(send.queue_path(address)))
                     self.assertEqual(source.read_bytes(), pending)
                     self.assertEqual(send.send(remote).outcome, "queued")
@@ -2206,6 +2211,7 @@ class SendTests(SendFixture):
                 send.deliver_kept(director)
                 self.assertTrue(any(body in m.text for m in self.relayed))
                 self.assertEqual(body in duty, not stopped)
+                self.assertNotIn(body, send.pending("staff:alternate"))
                 self.assertNotIn(body, send.pending(send.staff_queue_key(send.PENDING_READER)))
 
     def test_ordinary_failure_cannot_block_a_later_result(self) -> None:
@@ -2325,30 +2331,23 @@ class SendTests(SendFixture):
 
     def test_main_settlement_preserves_a_result_wrapped_after_claim(self) -> None:
         self.result_mailboxes()
-        source = subprocess.run(["git", "show", "36f1ebe70238ed35e290fa913d33c66961d7f30c:scripts/message/send.py"],
-                                capture_output=True)
-        self.assertEqual(source.returncode, 0, source.stderr)
+        fixture = Path(__file__).with_name("main_settlement.fixture")
         old = types.ModuleType("scripts.message.main_send")
-        old.__file__ = send.__file__
-        with (mock.patch.dict(sys.modules, {old.__name__: old}),
-              mock.patch.multiple(review_hold, release_marked_group=review_hold.release_marked_group,
-                                  release_clock=review_hold.release_clock,
-                                  release_log_directory=review_hold.release_log_directory)):
-            exec(compile(source.stdout, send.__file__, "exec"), vars(old))
-            old.STATE = send.STATE
-            worker = self.staff_rows["recipient"]
-            old.queue_run_result(worker.id, "claimed", "Detached run: claimed")
-            paths, entries, receipt = old.claim_kept(worker)
-            self.assertEqual(len(entries), 1)
-            path, = paths
-            send.restore_kept_notices()
-            wrapped = path.read_bytes()
-            self.assertIn(b"run_result_v1", wrapped)
-            with (mock.patch.object(old, "send_kept", return_value=old.Result("sent", "accepted")),
-                  mock.patch.object(old, "send_worker_result", return_value=old.Result("sent", "accepted"))):
-                self.assertEqual(old.deliver_kept_group(worker, paths, entries, receipt), 0)
-            self.assertEqual(wrapped, path.read_bytes())
-            self.assertIn("Detached run: claimed", send.pending("staff:recipient"))
+        vars(old).update(vars(send))
+        exec(compile(fixture.read_bytes(), str(fixture), "exec"), vars(old))
+        worker = self.staff_rows["recipient"]
+        old.queue_run_result(worker.id, "claimed", "Detached run: claimed")
+        paths, entries, receipt = old.claim_kept(worker)
+        self.assertEqual(len(entries), 1)
+        path, = paths
+        send.restore_kept_notices()
+        wrapped = path.read_bytes()
+        self.assertIn(b"run_result_v1", wrapped)
+        with (mock.patch.object(old, "send_kept", return_value=old.Result("sent", "accepted")),
+              mock.patch.object(old, "send_worker_result", return_value=old.Result("sent", "accepted"))):
+            self.assertEqual(old.deliver_kept_group(worker, paths, entries, receipt), 0)
+        self.assertEqual(wrapped, path.read_bytes())
+        self.assertIn("Detached run: claimed", send.pending("staff:recipient"))
 
     def test_mixed_versions_preserve_an_expired_result_across_worker_read(self) -> None:
         director = self.result_mailboxes()

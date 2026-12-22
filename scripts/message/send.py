@@ -5426,8 +5426,18 @@ def kept_claim(owner: str) -> dict[str, str]:
         return {}
 
 
-def kept_turn(owner: str) -> AbstractContextManager[bool]:
-    return delivery_turn(Message(owner, "", "", "", "deliver-kept", sent_header=""))
+_after_kept_turn: ContextVar[ExitStack | None] = ContextVar("after_kept_turn", default=None)
+
+
+@contextmanager
+def kept_turn(owner: str) -> Generator[bool]:
+    with ExitStack() as callbacks:
+        token = _after_kept_turn.set(_after_kept_turn.get() or callbacks)
+        try:
+            with delivery_turn(Message(owner, "", "", "", "deliver-kept", sent_header="")) as acquired:
+                yield acquired
+        finally:
+            _after_kept_turn.reset(token)
 
 
 def _pending_mailbox_matches(mailbox: ClaudeMailbox, own: str, membership: staff.StaffSnapshot) -> bool:
@@ -8540,8 +8550,7 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--recipient-kind", choices=get_args(staff.Kind),
                             help="require a current staff row of this kind at the fixed staff ID in --to")
     _ = parser.add_argument("--owner-generation", type=int, default=0, help=argparse.SUPPRESS)
-    _ = parser.add_argument("--result-context", type=lambda raw: read_result_context(json.loads(raw)),
-                            default=OrdinaryMessage.ORDINARY, help=argparse.SUPPRESS)
+    _ = parser.add_argument("--result-context", default=OrdinaryMessage.ORDINARY, help=argparse.SUPPRESS)
     _ = parser.add_argument("--peer-receipt", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--prior-copies", type=int, default=0, help=argparse.SUPPRESS)
     _ = parser.add_argument("--forwarded-kept", action="store_true", help=argparse.SUPPRESS)
@@ -8598,6 +8607,15 @@ def parse(argv: list[str]) -> Options:
     _ = body.add_argument("--text")
     _ = body.add_argument("--file")
     args = parser.parse_args(argv)
+    raw_context = attr(args, "result_context")
+    if isinstance(raw_context, str):
+        try:
+            args.result_context = read_result_context(json.loads(raw_context))
+        except ValueError as error:
+            if not as_str(attr(args, "peer_receipt")).startswith("run-result-v1:"):
+                parser.error(str(error))
+            # The peer must retry a result with an invalid policy.
+            args.result_context = OrdinaryMessage.ORDINARY
     forwarded_stamp = optional_str(attr(args, "forwarded_sender_stamp"))
     relay_staff = optional_str(attr(args, "forwarded_relay_staff"))
     if relay_staff is not None and forwarded_stamp is None:
@@ -8965,6 +8983,11 @@ def result_peer_key(target: str, key: str, text: str) -> str:
 
 def submit_peer_copy(options: Options) -> Result:
     """Keep the count on the submitting host even when SSH loses the reply."""
+    if options.peer_receipt.startswith("run-result-v1:"):
+        try:
+            _ = read_result_context(options.result_context)
+        except ValueError as error:
+            return Result("retry", str(error))
     key = "peer-copy:" + options.peer_receipt
     target = options.to
     with delivery_turn(Message(target, "", "", "", key)) as acquired:
@@ -11571,17 +11594,41 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
 _resume_requests: ContextVar[frozenset[str]] = ContextVar("resume_requests", default=frozenset())
 
 
-def request_result_delivery(identity: staff.StaffId, *, timer: bool = False) -> None:
-    """Use the existing release path if the inbox cannot save the wake request."""
+def request_result_delivery(identity: staff.StaffId, *, timer: bool = False) -> bool:
+    """Recover an unowned result after the caller releases the worker and message locks."""
+    if review_hold.defer_result_wake(identity, partial(request_result_delivery, identity, timer=timer)):
+        return False
     try:
-        saved = review_hold.start_kept_delivery(identity, timer=True) if timer else review_hold.request_kept_delivery(identity)
+        owned = review_hold.start_kept_delivery(identity, timer=True) if timer else review_hold.request_kept_delivery(identity)
     except OSError:
-        saved = False
-    if saved is False:
-        retries: dict[staff.StaffId, float] = {}
-        release_kept(identity, retries, ready=not timer)
-        if identity in retries:
-            review_hold.start_kept_delivery(identity, timer=True)
+        owned = False
+    if owned is not False:
+        return bool(owned)
+    if callbacks := _after_kept_turn.get():
+        _ = callbacks.callback(recover_result_wake, identity, timer)
+        return False
+    recover_result_wake(identity, timer)
+    return True
+
+
+def recover_result_wake(identity: staff.StaffId, timer: bool) -> None:
+    if not timer:
+        with suppress(OSError):
+            _ = take_kept_request(identity)
+    retries: dict[staff.StaffId, float] = {}
+    release_kept(identity, retries, ready=not timer)
+    if identity in retries:
+        with suppress(OSError):
+            if review_hold.start_kept_delivery(identity, timer=True):
+                return
+    folder = review_hold.release_inbox()
+    with (folder / "owner").open("a") as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if retries or any(release_requests(folder, None)):
+            _ = run_release_worker(folder, owner.fileno(), recovery=retries)
 
 
 def request_queued_run_result(identity: staff.StaffId, run_id: str) -> None:
@@ -11862,8 +11909,8 @@ def reconcile_run_results(identity: staff.StaffId, *, resume: bool = False, ende
             _rewrite_queue(path, rows)
             _forget_kept_receipts_locked(receipts)
     if wake:
-        saved = review_hold.request_kept_delivery(identity)
-        _ = _resume_requests.set(frozenset(unclaimed) if saved else frozenset())
+        owned = request_result_delivery(identity)
+        _ = _resume_requests.set(frozenset(unclaimed) if owned else frozenset())
 
 
 class CanceledRunResult(Result):
@@ -12732,6 +12779,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     if len(entries) > 1:
         # A group keeps the retry status of its rows. The delivery limit counts submitted copies.
         group: UnkeyedMessage = {
+            "turn_order": entry["turn_order"],
             "kept_after_busy": True,
             "to": owner, "stable_recipient": owner, "from": "send.py", "time": entry["time"],
             "summary": "Kept messages", "reason": entry["reason"], "key": None, "review_batch": True,
@@ -13043,6 +13091,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if (accepted or len(entries) > 1) and not (worker_result and park or entry.get("socket_reply") and event == "parked"):
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None)
         ids = {item["kept_id"] for item in entries if "kept_id" in item}
+        pending_turns: set[str] = set()
         for path in paths:
             remaining: list[QueueRow] = []
             finished: list[QueuedMessage] = []
@@ -13072,6 +13121,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     else:
                         _ = row.message.pop("kept_receipt", None)
                     _ = row.message.pop("kept_notice_at", None)
+                    if needs_release(row.message):
+                        pending_turns.add("turn:" + row.message["kept_id"])
                     remaining.append(_new_queue_row(row.message))
                 elif not accepted:
                     row.message["delivered_unconfirmed"] = True
@@ -13082,7 +13133,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 log_kept_locked(item, "parked" if park and not worker_result else event if accepted else "delivered-unconfirmed", result.detail)
         sync_folder(paths[0].parent)
         remaining_claims = {key: value for key, value in kept_claim(owner).items()
-                            if key.removeprefix("turn:") not in ids}
+                            if key in pending_turns or key.removeprefix("turn:") not in ids}
         if remaining_claims:
             write_atomic(kept_claim_path(owner), json.dumps(remaining_claims))
         else:
@@ -13905,7 +13956,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     summary = options.summary or _message_summary(text)
     if options.forwarded_kept:
         # The sending machine owns the row and its copy count.
-        forwarded: UnkeyedMessage = {"to": options.to, "from": options.sender or "send.py", "text": text,
+        forwarded: UnkeyedMessage = {"turn_order": 0, "to": options.to, "from": options.sender or "send.py", "text": text,
                                      "time": now().isoformat(), "key": None, "summary": summary, "reason": "peer retry"}
         options = options._replace(kept_entry=forwarded)
     resolved = _review_route(options, membership, owner)
@@ -15606,7 +15657,8 @@ def confirm_release_owner() -> bool:
         return False
 
 
-def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, inherited: bool = False) -> int:
+def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, inherited: bool = False,
+                       recovery: dict[staff.StaffId, float] | None = None) -> int:
     """One machine owns this inbox. New requests wake the owner through the pipe."""
     idle_seconds = 2 * review_hold.batch_retry_seconds()
     lifetime = conf.read("send").value("release_worker_max_seconds", conf.positive_whole, default=idle_seconds)
@@ -15617,12 +15669,12 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
     with (os.fdopen(os.open(pipe, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as wake,
           selectors.DefaultSelector() as selector):
         _ = selector.register(wake, selectors.EVENT_READ)
-        retries: dict[staff.StaffId, float] = {}
+        retries: dict[staff.StaffId, float] = {} if recovery is None else recovery
         failed: dict[Path, tuple[int, int]] = {}
         deferred: dict[Path, DeferredRelease] = {}
         notices: dict[staff.StaffId, float] = {}
         groups: ReleaseGroups = {}
-        if not inherited:
+        if not inherited and recovery is None:
             notices = release_waiting_batches(retries, respect_deadlines=True, collect_into=groups)
         updates: list[set[staff.StaffId]] = []
 
@@ -15665,6 +15717,11 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                 # The next notice can precede every delivery timer.
                 if review_hold.arm_kept_timer(min(notices, key=notices.__getitem__), due):
                     due = None
+            if recovery is not None and remaining <= 0:
+                # A finisher cannot replace itself with a successor process.
+                until = time.monotonic() + lifetime
+                drain = True
+                continue
             if remaining <= 0:
                 reason = "The worker reached its lifetime."
                 if retries:
@@ -15683,6 +15740,8 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                 timeout = idle_seconds if due is None else max(0.0, due - now().timestamp())
                 if deferred:
                     timeout = min(timeout, max(0.0, min(retry.deadline for retry in deferred.values()) - time.monotonic()))
+                if recovery is not None and due is None and not deferred:
+                    timeout = 0
                 if selector.select(min(timeout, remaining)):
                     _ = os.read(wake.fileno(), 65536)
                     drain = time.monotonic() < until
@@ -15705,6 +15764,9 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                 return 0
             drain = True
             if time.monotonic() >= until:
+                if recovery is not None:
+                    until = time.monotonic() + lifetime
+                    continue
                 if remaining > 0:
                     log_release_wait("release worker", None, "The worker reached its lifetime.", None)
                 hand_over_release_worker(descriptor)

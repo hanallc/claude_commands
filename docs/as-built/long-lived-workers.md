@@ -737,7 +737,9 @@ The finisher saves the result before it marks the run finished.
 If admission fails, the record stays open and the finisher returns 75.
 The next finish reuses the same result ID and retry budget.
 After completion, the finisher only requests delivery of an existing result.
-If the release request fails, the sender tries the existing mailbox directly.
+A pause lock defers the request until unlock.
+If the request write or worker launch fails, the sender tries the existing mailbox directly.
+If the retry has no worker or timer, the sender takes the inbox lock and runs the release loop.
 A repeated finish checks the unread result under the worker lock before it restores a parked pass.
 The finisher combines duplicate wake requests only in the current process.
 A new process checks the queue again. A claimed result keeps its retry deadline.
@@ -757,10 +759,12 @@ It reserves the rest for delivery.
 The sender checks the session and the result body before it accepts an initial receipt.
 The queue assigns a turn number at admission.
 The sender saves a new turn number with the claim before each delivery attempt.
+A parked result keeps its new turn number while director delivery or duty delivery remains pending.
 The lowest number goes first. File order and line order decide ties.
 Old rows with no valid turn number start at zero.
 The sender saves the result role and the stop policy with each result.
-A peer must accept both fields before it can take the result.
+A peer checks both fields before it checks a receipt or changes the key.
+If either field is missing or invalid, the peer requests a retry.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
 The director queue can take the source only after a successful release request.
 The duty reader receives the full message if the director cannot receive it.
