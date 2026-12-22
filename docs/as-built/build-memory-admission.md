@@ -2218,7 +2218,9 @@ A `doc` step takes the slot like each other step. In a step list, it uses its li
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
-A run that waits only for its repository limit holds back no step of another repository.
+A run that waits for its repository limit holds back no step of another repository.
+This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
+A step that has its run place and waits for a GPU test slot or for memory holds back all later steps.
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
