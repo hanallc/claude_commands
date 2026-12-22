@@ -1,9 +1,9 @@
-# Render the assignment, path, account, model, usage, actions and the adhoc review count.
+# Render the assignment, path, account, model, usage and the adhoc review count.
 # statusline.sh supplies the shared rows of all sessions. A direct caller supplies the fields as arguments.
 
 # A session uses the shared rows for this many seconds before one new read starts (List 5965).
 def shared_rows_seconds: 5;
-# The rows still show while that read runs. Older rows never show: the line waits for new rows or says Unavailable.
+# The rows still show while that read runs. For older rows, the line waits for new rows.
 def shared_rows_limit: 3 * shared_rows_seconds;
 
 def trim: gsub("^\\s+|\\s+$"; "");
@@ -112,14 +112,17 @@ def shared_fields:
   .session_id as $id
   | ($ARGS.named.shared | try fromjson catch null) as $shared
   | (if ($shared | type) == "object" and $shared.key == $ARGS.named.key and ($shared.at | type) == "number"
+        and ($shared.sessions | type == "object"
+             and all(.[]; type == "array" and length == 3 and all(.[]; type == "string")))
+        and ($shared.codex_accounts | type == "object")
      then now - $shared.at else -1 end) as $age
   | if $age >= 0 and $age <= shared_rows_limit then
       ($shared.sessions[$id | strings] // ["unassigned", "unassigned", ""]) as [$assignment, $role, $adhoc]
       | {state: (if $age <= shared_rows_seconds then "use" else "start \($shared.at)" end),
-         fields: {$assignment, $role, $adhoc, for_you: $shared.for_you, rebuild: $shared.rebuild,
+         fields: {$assignment, $role, $adhoc,
                   codex_account: ($shared.codex_accounts[$ENV.STATUSLINE_CODEX_HOME // ""] // "")}}
     elif $ARGS.named.last == "" then {state: "wait"}
-    else {state: "none", fields: {for_you: "unavailable"}} end;
+    else {state: "none", fields: {}} end;
 
 (if type == "object" then . else error("Expected one status payload") end)
 | ($ARGS.named | has("shared")) as $from_shell
@@ -173,15 +176,7 @@ def shared_fields:
      else "Review: " + (sub("(?<count>[0-9]+) (?<word>adhoc items?)";
                             "\u001b[1m\(.count)\u001b[22m \(.word)" | color($colors; "counts.adhoc_items")))
      end) as $review_row
-| ($render.for_you // "") as $actions
-| ([($render.rebuild // ""),
-    (if $actions == "unavailable" then "Unavailable"
-     elif ($actions | test("\\A([1-9][0-9]*|[0-9]+\\+)\\z")) then
-       "\u001b[1m" + $actions + "\u001b[22m" + (if $actions == "1" then " action" else " actions" end)
-     else "" end)]
-   | map(select(. != ""))
-   | if length == 0 then "" else "For you: " + join(", ") end) as $action_row
-| [$first_line, $second_line, $action_row, $review_row] | map(select(. != "")) | join("\n")
+| [$first_line, $second_line, $review_row] | map(select(. != "")) | join("\n")
 | if $from_shell then
     # The shell reads the branch of a unit's folder and adds it to the end of the first row.
     "\($state)\n"

@@ -832,23 +832,6 @@ class UnavailableForYouPayload(TypedDict):
 type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
 
 
-def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
-    """Send the count from current stores and the native status line fields."""
-    status = snapshot.status_line_actions()
-    count = snapshot.count_with_current_stores()
-    payload: dict[str, object] = {"available": isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable,
-                                  "rebuild_machines": status.rebuild_machines}
-    if isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable:
-        payload["count"] = count.value
-    if status.rebuild_reasons:
-        payload["rebuild_reasons"] = dict(status.rebuild_reasons)
-    if isinstance(status.other_count, int):
-        payload["other_count"] = status.other_count
-    if status.partial:
-        payload["partial"] = True
-    return payload
-
-
 def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
     """Read the cards and count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.

@@ -30,32 +30,13 @@ from scripts.rebuild import need
 DEFAULT_CONFIG: str | Path = "statusline"
 MACHINES = ("natedev", "mac")
 CHANGE_LIMIT = 5
-SHORT_REASON_LIMIT = 60
 CHANGES_NOT_READ = "Changes not read yet"
-REASON_NOT_READ = "reason not read"
 
 
-def rebuild_names(machines: Iterable[str], reasons: Mapping[str, str] | None = None) -> str:
-    """Name each waiting machine and show its short reason when supplied."""
+def rebuild_names(machines: Iterable[str]) -> str:
+    """Write the machine names in the order of the comparison cache."""
     waiting = set(machines)
-    labels: list[str] = []
-    for machine in MACHINES:
-        if machine not in waiting:
-            continue
-        label = f"rebuild {machine}"
-        reason = (reasons.get(machine) or REASON_NOT_READ) if reasons is not None else ""
-        labels.append(f"{label}: {reason}" if reason else label)
-    return ", ".join(labels)
-
-
-def short_reason(reason: str, more: int = 0) -> str:
-    """Fit a reason and its remaining count in the status line."""
-    words = " ".join("".join(char for char in reason if char.isprintable() or char.isspace()).split())
-    suffix = f" +{more}" if more > 0 else ""
-    limit = SHORT_REASON_LIMIT - len(suffix)
-    if len(words) > limit:
-        words = words[:limit - 1].rstrip() + "…"
-    return words + suffix
+    return ", ".join(f"rebuild {machine}" for machine in MACHINES if machine in waiting)
 
 
 @dataclass(frozen=True)
@@ -470,7 +451,7 @@ def more_changes(total: int) -> str:
     return f"+{total - CHANGE_LIMIT} more" if total > CHANGE_LIMIT else ""
 
 
-def comparison_reason(changes: ComparedChanges | None, *, configured_subject: str = "", compact: bool = False) -> str:
+def comparison_reason(changes: ComparedChanges | None, *, configured_subject: str = "") -> str:
     """Name pending subjects or changed paths."""
     subjects = tuple(change.reason for change in commits_with_subjects(changes))
     entries = subjects or (changes.paths if changes else ())
@@ -479,15 +460,12 @@ def comparison_reason(changes: ComparedChanges | None, *, configured_subject: st
             if changes.active_revision.endswith("-dirty"):
                 return "The running build has local changes."
             return "The two revisions have the same files."
-        reason = f"{CHANGES_NOT_READ} · {configured_subject}" if configured_subject else CHANGES_NOT_READ
-        return short_reason(reason) if compact else reason
+        return f"{CHANGES_NOT_READ} · {configured_subject}" if configured_subject else CHANGES_NOT_READ
     prefix = ""
     if not subjects:
         compared_paths = changes is not None and changes.paths_between_revisions
         prefix = ("Files changed between revisions: " if compared_paths
                   else "Files changed in the configured commit: ")
-    if compact:
-        return short_reason(prefix + entries[0], len(entries) - 1)
     shown = entries[:CHANGE_LIMIT]
     more = more_changes(len(entries))
     return prefix + " · ".join((*shown, more) if more else shown)
@@ -761,7 +739,7 @@ def read_compared_changes(config: str | Path, answer: RebuildAnswer) -> dict[str
 def read(config: str | Path = DEFAULT_CONFIG, *, clock: Callable[[], float] = time.time,
          read_only: bool = False) -> RebuildAnswer:
     """Combine cached comparisons and open rebuild needs. A read-only call leaves observations intact."""
-    answer = _read_cache(config, clock, read_only=read_only)
+    answer = read_comparison_cache(config, clock, read_only=read_only)
     errors: list[str] = []
     try:
         needs = tuple(need.read_needs(errors))
@@ -867,7 +845,7 @@ def _observe_machine_need(cache: Path, machine: str, answer: RebuildAnswer, *,
     return ObservedMachineNeed(comparison.needed, False)
 
 
-def _read_cache(config: str | Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
+def read_comparison_cache(config: str | Path, clock: Callable[[], float], *, read_only: bool = False) -> RebuildAnswer:
     """Read the configured comparison cache without evaluating systems."""
     try:
         source = conf.path(config)

@@ -11050,7 +11050,7 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
     if copy is not None and copy.action == "action-words":
         return copy
     notice = notices.get(request)
-    if notice is not None and notice.carries_action_words:
+    if notice is not None and not notice.assignment_notice and notice.carries_action_words:
         return notice
     return NoPageRequest.ABSENT
 
