@@ -1074,9 +1074,13 @@ def main() -> int:
         http_forms(plan, proof, claim)
     if not proof.passed:
         return 1
-    recover_answer(plan.keeper, moved_parent, claim, proof)
+    # The check of the changes compares each item field, so it runs before the recovery edits an item.
+    if family is not Family.CHANGES:
+        recover_answer(plan.keeper, moved_parent, claim, proof)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
+    if family is Family.CHANGES:
+        recover_answer(plan.keeper, moved_parent, claim, proof)
     if family is Family.CHANGES and proof.passed:
         assert verdict
         recover_verdict(plan.keeper, verdict, proof)
