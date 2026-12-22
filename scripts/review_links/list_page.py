@@ -43,6 +43,7 @@ from scripts.review_links.review_page import linked_review_keys as linked_review
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import picture_links, question_record, schedule_controls
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
+from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, HeldSequenceUnlinks, SequenceUnlinkTarget
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
@@ -2747,45 +2748,15 @@ def delay_note_html(item: list_records.ListItem) -> str:
             + f' {item_names(the_list.after_numbers(item))}</small>')
 
 
-@dataclass(frozen=True)
-class HeldSequenceUnlink:
-    """An unlink that the server still holds for Undo."""
-
-    hold: str
-    target: SequenceUnlinkTarget
-    undo_until: float
-
-
-@dataclass(frozen=True)
-class SequenceUnlinkTarget:
-    """Identify the member to unlink and the Sequence on the source card."""
-
-    folder: Path
-    keeper: staff.StaffId
-    source: int
-    number: int
-    links: tuple[the_list.SequenceLink, ...]
-
-    @property
-    def removed_links(self) -> frozenset[the_list.SequenceLink]:
-        return frozenset(link for link in self.links if link.involves(self.number))
-
-    def replacement_links(self) -> set[the_list.SequenceLink]:
-        kept = the_list.sequence_links_after_unlink(self.keeper, self.links, self.source, self.number)
-        return kept.difference(self.links)
-
-    @staticmethod
-    def read(body: str) -> SequenceUnlinkTarget | None:
-        if parse_qs(body).get("action") != ["sequence-unlink"]:
-            return None
-        fields = list_action_fields(body)
-        keeper, identity, _, _ = _list_request(fields)
-        number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
-                                    number, links)
-
-
-type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
+def sequence_unlink_target(body: str) -> SequenceUnlinkTarget | None:
+    """Read the member that a request removes from its Sequence."""
+    if parse_qs(body).get("action") != ["sequence-unlink"]:
+        return None
+    fields = list_action_fields(body)
+    keeper, identity, _, _ = _list_request(fields)
+    number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
+    return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
+                                number, links)
 
 
 @dataclass(frozen=True)

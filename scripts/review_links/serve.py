@@ -67,6 +67,7 @@ from scripts.review_links import accounts_page, alerts_page, branch_page, change
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
+from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, SequenceUnlinkTarget
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -6218,7 +6219,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return original.decode("utf-8")
 
         try:
-            target = (list_page.SequenceUnlinkTarget.read(list_body())
+            target = (list_page.sequence_unlink_target(list_body())
                       if route.path in LIST_ACTION_PATHS and not picture_delete else None)
             if picture_delete or target is not None:
                 if not self.same_origin(required=True):
@@ -6414,7 +6415,7 @@ class StudioSendHolds(send_hold.Holds):
                  tracked_paths: frozenset[str] = send_hold.NO_TRACKED_PATHS) -> None:
         super().__init__(folder, replay, record_replay=record_replay, tracked_paths=tracked_paths,
                          other_paths=OTHER_POST_PATHS)
-        self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
+        self._held_unlinks: dict[str, HeldSequenceUnlink] = {}
 
     def picture_deletes(self) -> dict[str, send_hold.HeldFields]:
         """Read the active picture deletes and their remaining Undo time."""
@@ -6461,25 +6462,25 @@ class StudioSendHolds(send_hold.Holds):
     def _schedule(self, hold_id: str, saved: send_hold.PendingFile) -> None:
         if saved.get("accepted_list") and saved["path"] in LIST_ACTION_PATHS:
             try:
-                target = list_page.SequenceUnlinkTarget.read(base64.b64decode(saved["body"], validate=True).decode())
+                target = list_page.sequence_unlink_target(base64.b64decode(saved["body"], validate=True).decode())
             except (OSError, ValueError):
                 target = None
             if target is not None:
-                self._held_unlinks[hold_id] = list_page.HeldSequenceUnlink(
+                self._held_unlinks[hold_id] = HeldSequenceUnlink(
                     hold_id, target, saved["due"] - send_hold.RELEASE_GRACE_SECONDS)
         super()._schedule(hold_id, saved)
 
-    def sequence_unlinks(self) -> dict[Path, tuple[list_page.HeldSequenceUnlink, ...]]:
+    def sequence_unlinks(self) -> dict[Path, tuple[HeldSequenceUnlink, ...]]:
         """Return only active unlinks, including ones the server is writing."""
         with self._lock:
             self._held_unlinks = {hold: unlink for hold, unlink in self._held_unlinks.items() if hold in self._active}
             unlinks = tuple(self._held_unlinks.values())
-        folders: dict[Path, list[list_page.HeldSequenceUnlink]] = {}
+        folders: dict[Path, list[HeldSequenceUnlink]] = {}
         for unlink in unlinks:
             folders.setdefault(unlink.target.folder, []).append(unlink)
         return {folder: tuple(unlinks) for folder, unlinks in folders.items()}
 
-    def hold_sequence(self, target: list_page.SequenceUnlinkTarget, path: str, headers: Mapping[str, str],
+    def hold_sequence(self, target: SequenceUnlinkTarget, path: str, headers: Mapping[str, str],
                       body: bytes, seconds: int, request_id: str, validate: Callable[[], None]) -> send_hold.HeldFields:
         """Join an active unlink after checking this tab's signed request."""
         validate()

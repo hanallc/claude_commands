@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action
-from scripts.review_links import go_ledger, review_save_bug
+from scripts.review_links import go_ledger, review_save_bug, sequence_unlinks
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
@@ -146,8 +146,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   patch.object(reviews, "_snapshot", replace(snapshot, item_targets=targets))):
                 self.assertIsNot(cache.read(""), page)
             page = cache.read("")
-            target = list_page.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
-            held = list_page.HeldSequenceUnlink("hold", target, time.time())
+            target = sequence_unlinks.SequenceUnlinkTarget(folder, keeper, 1, 2, ())
+            held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time())
             with patch.object(self.server.send_holds, "sequence_unlinks", return_value={folder: (held,)}):
                 self.assertFalse(cache.current(page))
             with patch.object(settings_page, "theme", return_value=settings_page.Theme.DARK):
@@ -168,11 +168,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_sequence_undo_during_render_keeps_the_unheld_version(self) -> None:
         cache = self.server.studio_cache
         folder = self.root / "list"
-        target = list_page.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
-        held = list_page.HeldSequenceUnlink("hold", target, time.time() + 30)
+        target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
+        held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
         sequence = list_page.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc))
 
-        def render(_root: Path, *, held_unlinks: list_page.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
+        def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
             shown = replace(sequence, held_unlinks=held_unlinks.get(folder, ()))
             return shown.version.encode()
 

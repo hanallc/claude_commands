@@ -35,8 +35,8 @@ from scripts.production.staff import StaffSnapshot
 from scripts.review_links import page_frame, record_table, settings_page, studio_page
 
 if TYPE_CHECKING:
-    from scripts.review_links import list_page
     from scripts.review_links.review_items import ReviewItem
+    from scripts.review_links.sequence_unlinks import HeldSequenceUnlinks
 
 
 type ReadStamps = dict[Path, record_store.FileStamp]
@@ -513,7 +513,7 @@ class StudioInputs:
     revision: str
     theme: settings_page.ThemeChoice
     publication: Mapping[str, ReviewItem] | None = None
-    held_unlinks: list_page.HeldSequenceUnlinks = field(default_factory=lambda: {})
+    held_unlinks: HeldSequenceUnlinks = field(default_factory=lambda: {})
 
     @cached_property
     def folders(self) -> ListFolders | None:
