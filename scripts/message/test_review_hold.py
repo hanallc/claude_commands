@@ -818,3 +818,32 @@ class DirectorBatchNoticeSizeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     _ = unittest.main()
+
+
+class MessageKeyTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = self.root / "keys.json"
+        self.changes = self.root / "keys.changes"
+        self.initial = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * review_hold.LARGE_KEY_FILE}}
+        review_hold.write_message_keys(self.root, self.initial)
+        review_hold.prepare_message_keys(self.root)
+
+    def read(self) -> review_hold.MessageKeyRecords:
+        records = review_hold.read_message_keys(self.root, require_readable=True)
+        assert isinstance(records, review_hold.MessageKeyRecords)
+        return records
+
+    def test_one_change_keeps_the_large_base(self) -> None:
+        original = self.base.read_bytes()
+        inode = self.base.stat().st_ino
+        records = self.read()
+        records["one"] = {"last": {"reader": "new"}}
+        review_hold.write_message_keys(self.root, records)
+        self.assertEqual(self.base.stat().st_ino, inode)
+        self.assertEqual(self.base.read_bytes(), original)
+        header, change = self.changes.read_bytes().splitlines()
+        self.assertTrue(header)
+        self.assertEqual(json.loads(change), {"one": records["one"]})
+        self.assertEqual(self.read()["one"], records["one"])
