@@ -2533,6 +2533,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertTrue(all(isinstance(answer, approved_renames.AppliedInCode) for answer in answers.values()))
                 self.assertEqual(self.ledger_contents(copy), before)
                 replies.append(answers)
+            with copy.selection_write():
+                self.assertEqual(copy.proposal_applied_check(findings, commit), replies[-1])
+                self.assertEqual(copy.applied_check(findings[0], commit), replies[-1][findings[0].finding_id])
             self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
             copy.tip_done(commit)
 
@@ -2561,6 +2564,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 command(2, "built", ids[0], "--commit", checkpoint)
                 command(2, "built", ids[0], "--commit", "absent")
                 command(2, "built", "absent", "--commit", checkpoint)
+                command(2, "built", "absent", "--commit", "missing-merge")
+                command(2, "built", "absent", "--commit", self.initial_tip)
                 with closing(sqlite3.connect(copy.database)) as db, db:
                     _ = db.execute("UPDATE tickets SET state='merged' WHERE id='1'")
                 command(2, "built", ids[0], "--commit", self.initial_tip)
@@ -2609,6 +2614,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.recheck_merged_findings(), ())
             self.assertEqual(copy.recheck_merged_findings(), ())
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot mark a built finding built"):
+                _ = copy.mark_built_at_merge(ids, copy.synced_commit(), style_ledger.NotReadByPerson())
             copy.record_person_applied({ids[0]: style_ledger.ReadByPerson("ana")})
             copy.return_to_filed({ids[0]: style_ledger.NotReadByPerson(), ids[1]: style_ledger.ReadByPerson("sam")})
             with self.assertRaisesRegex(style_ledger.LedgerError, "not built"):

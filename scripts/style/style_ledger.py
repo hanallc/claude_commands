@@ -96,6 +96,13 @@ class BuiltEntryEvidence:
         return self.applied
 
 
+@dataclass(frozen=True)
+class _CheckedBuild(BuiltEntryEvidence):
+    """Rust selected the outcome from the admission and the applied proof."""
+
+    decision: AppliedCheck
+
+
 # `removed` closes a ticket cell whose file the ticket's own commits deleted; it is not a verdict on code.
 Verdict = Literal["clean", "fixed", "exception", "held", "waived", "removed"]
 LintTool = Literal["clippy", "mend", "rustfmt"]
@@ -6375,10 +6382,10 @@ class Ledger:
 
     def applied_check(self, finding: HeldFinding, commit: str) -> AppliedCheck:
         """Whether the finding's change is in the code at commit."""
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             revision = self.selection_revision()
             policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
-            reply = self._ticket_read("rename_proofs", ids=[finding.finding_id], commit=commit, policy=str(policy),
+            reply = self._proof_read("rename_proofs", ids=[finding.finding_id], commit=commit, policy=str(policy),
                                       applied_only={"kind": finding.kind, "path": finding.path, "line": finding.line,
                                                     "text": finding.text, "before": finding.before, "after": finding.after})
             if self._held(finding.finding_id) != finding or self.selection_revision() != revision:
@@ -6446,7 +6453,7 @@ class Ledger:
 
     def _built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
         """A built boundary requires current-snapshot admission beside the applied/person proof."""
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             return self._held_built_check(finding, commit)
         check = self.applied_check(finding, commit)
         source = self._commit_file(commit, finding.path)
@@ -6482,7 +6489,7 @@ class Ledger:
         ids = tuple(finding.finding_id for finding in findings)
         try:
             reply = style_finding.rename_proofs(self.repo, self.database, ids, commit,
-                                                ticket=self._ticket_read if self._ticket_snapshot_available() else None)
+                                                ticket=self._proof_read if self._ticket_writer is not None else None)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
         self._check_finding_reply(reply, revision)
@@ -6497,21 +6504,24 @@ class Ledger:
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
         edits = [{"kind": item.kind, "path": item.path, "line": item.line, "text": item.text,
                   "before": item.before, "after": item.after} for item in findings]
-        reply = self._ticket_read("rename_proofs", ids=ids, commit=checkpoint, policy=str(policy),
-                                  merge_edits=edits, merge_branch=branch)
+        reply = self._proof_read("build", decision={"checkpoint": {
+            "ids": ids, "checkpoint": checkpoint, "policy": str(policy), "edits": edits, "branch": branch,
+        }})
         rows = tuple(map(json_object, json_list(reply["findings"])))
-        # Only the full proof reads another ledger snapshot. The write checks every filed row under the lock.
-        if (tuple(row["id"] for row in rows) != ids or self.revision() != revision
-                or ("observed" in reply and (self._requested_findings(ids) != findings
-                    or json_object(reply["observed"])["ledger_revision"] != {"revision": revision}))):
+        if (tuple(row["id"] for row in rows) != ids or reply["revision"] != revision
+                or self._requested_findings(ids) != findings or self.revision() != revision):
             raise ChangedBeforeLock("the findings changed during merge; rerun")
         return rows, reply.get("at_checkpoint") is True
 
     def _held_built_check(self, finding: HeldFinding, commit: str) -> BuiltEntryEvidence:
-        if not self._ticket_snapshot_available() and (self._finding_source == style_config.ReaderSource.PYTHON
+        if self._ticket_writer is None and (self._finding_source == style_config.ReaderSource.PYTHON
                                                       or self._connection.in_transaction):
             return self._built_check(finding, commit)
-        row, = self._rust_rename_proofs((finding,), commit)
+        if self._ticket_writer is not None:
+            rows, _ = self._merge_proofs((finding,), commit, "")
+            row, = rows
+        else:
+            row, = self._rust_rename_proofs((finding,), commit)
         return self._built_evidence(row)
 
     @staticmethod
@@ -6525,7 +6535,10 @@ class Ledger:
                     permission = style_finding.rename_refusal(admission)
                 case status:
                     raise LedgerError(f"cargo style finding returned unknown rename admission {status!r}")
-            return BuiltEntryEvidence(style_finding.applied_check(row["rename_applied"]), permission)
+            applied = style_finding.applied_check(row["rename_applied"])
+            if "outcome" in row:
+                return _CheckedBuild(applied, permission, style_finding.applied_check(row["outcome"]))
+            return BuiltEntryEvidence(applied, permission)
         except (KeyError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding rename proofs: {error}") from error
 
@@ -6541,7 +6554,7 @@ class Ledger:
         findings = finding if isinstance(finding, tuple) else (finding,)
         if not findings:
             return {}
-        if not self._ticket_snapshot_available() and (self._finding_source == style_config.ReaderSource.PYTHON
+        if self._ticket_writer is None and (self._finding_source == style_config.ReaderSource.PYTHON
                                                       or self._connection.in_transaction):
             answers = {item.finding_id: self.applied_check(item, commit) for item in findings}
         else:
@@ -6575,7 +6588,9 @@ class Ledger:
         results: list[dict[str, object]] = []
         failures: list[FindingNotBuilt] = []
         for identity, evidence in checks:
-            check = evidence.outcome
+            if not isinstance(evidence, _CheckedBuild):
+                raise LedgerError("missing Rust build outcome")
+            check = evidence.decision
             outcome: str | dict[str, object]
             if isinstance(check, AppliedInCode):
                 outcome = "applied"
@@ -7425,7 +7440,7 @@ class Ledger:
         if not _decision(writer, "finding-recheck"):
             return ()
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
-        reply = self._ticket_read("recheck_merged", policy=str(policy))
+        reply = self._proof_read("recheck_merged", policy=str(policy))
         effect = json_object(reply["effect"])
         ids = [text(item["identity"]) for item in map(json_object, json_list(effect["recheck"]))]
         failures: list[FindingNotBuilt] = []
@@ -7434,8 +7449,7 @@ class Ledger:
             if isinstance(cause, AppliedInCode):
                 raise LedgerError("the recheck reported an applied finding as a failure")
             failures.append(FindingNotBuilt(text(row["identity"]), cause))
-        with self._connection:
-            _ = self._connection.execute("BEGIN IMMEDIATE")
+        with self._proof_write():
             revision = self.revision()
             if reply["revision"] != revision or ids != _decision(writer, "finding-recheck"):
                 raise ChangedBeforeLock("the merged findings changed before the recheck")
@@ -7445,7 +7459,7 @@ class Ledger:
 
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
         """Check the build evidence for filed findings with merged proposal tickets."""
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             with self.git_operation("held recheck-merged"):
                 return retry_on_change(self._rust_recheck_merged)
         with self.git_operation("held recheck-merged"), self._connection:
@@ -12678,8 +12692,7 @@ class Ledger:
 
     def _rust_marks(self, writer: style_reader.TicketWriter, operation: str, inputs: dict[str, object]) -> dict[str, object]:
         """Read and apply the marks under one write lock."""
-        with self._connection:
-            _ = self._connection.execute("BEGIN IMMEDIATE")
+        with self._proof_write():
             reply = json_object(_decision(writer, "finding-marks", {operation: inputs}))
             now = _now()
             for effect in json_list(reply["effects"]):
@@ -12693,26 +12706,13 @@ class Ledger:
             raise LedgerError("the build reader needs the ticket extension")
 
         def attempt() -> dict[str, object]:
-            try:
-                selected = json_object(_decision(writer, "build-inputs", {operation: inputs}))
-            except LedgerError:
-                # The command checks the merge before it checks the finding names.
-                if operation == "mark_built_at_merge":
-                    merge = text(inputs["merge"])
-                    try:
-                        commit = _git(self.repo, "rev-parse", "--verify", f"{merge}^{{commit}}")
-                    except CheckCouldNotRun as error:
-                        raise LedgerError(f"{merge}: no such commit") from error
-                    tip = self.synced_commit()
-                    if not self._is_ancestor(commit, tip):
-                        raise LedgerError(f"{merge} is not on the synced branch at {tip[:7]}")
-                raise
+            selected = json_object(_decision(writer, "build-inputs", {operation: inputs}))
             if "effects" in selected:
                 return selected
-            reply = self._ticket_read("build_proof", inputs=selected)
-            if reply.get("status") == "binding_proof":
+            reply = selected if selected.get("status") == "full_proof" else self._proof_read("build_proof", inputs=selected)
+            if reply.get("status") in ("binding_proof", "full_proof"):
                 policy = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
-                reply = self._ticket_read("build", decision={operation: {**inputs, "policy": policy}})
+                reply = self._proof_read("build", decision={operation: {**inputs, "policy": policy}})
             effects = [json_object(item) for item in json_list(reply["effects"])]
             ids: list[str] = []
             for effect in effects:
@@ -12723,8 +12723,7 @@ class Ledger:
                 return self._held_rows("WHERE h.finding_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
 
             findings = rows() if ids else ()
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+            with self._proof_write():
                 if (reply["revision"] != self.revision()
                         or (ids and (len(findings) != len(ids) or rows() != findings))):
                     raise ChangedBeforeLock("the findings changed before the build update")
@@ -12744,7 +12743,7 @@ class Ledger:
         The git check runs before the write lock; if the finding or its ticket change before the lock, it starts again.
         """
 
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             _ = self._rust_build("mark_built", {"id": finding_id})
             return
 
@@ -12782,9 +12781,6 @@ class Ledger:
                     raise ChangedBeforeLock(f"{finding_id}: the finding changed while it was marked built; rerun")
                 # A person's reading was of the old build, so a new build clears it.
                 now = _now()
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    self._write_build_change(now, {"built": {"identity": finding_id, "person": ""}})
-                    return
                 _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (finding_id,))
                 _ = self._connection.execute("UPDATE held_findings SET state='built',person_read_by='',built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
                                              (now, now, finding_id))
@@ -12828,7 +12824,7 @@ class Ledger:
         The git work runs before the write lock. If the synced tip or a row that decides a finding changes before the
         lock, it starts again.
         """
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             reply = self._rust_build("mark_built_at_merge", {
                 "names": names, "merge": merge, "by": reading.by if isinstance(reading, ReadByPerson) else None,
             })
@@ -12891,9 +12887,6 @@ class Ledger:
                 now = _now()
                 for item in built:
                     by = item.reading.by if isinstance(item.reading, ReadByPerson) else ""
-                    if self._ticket_source is style_config.ReaderSource.RUST:
-                        self._write_build_change(now, {"built": {"identity": item.finding_id, "person": by}})
-                        continue
                     _ = self._connection.execute("DELETE FROM rename_dispositions WHERE finding_id=?", (item.finding_id,))
                     _ = self._connection.execute(
                         "UPDATE held_findings SET state='built',person_read_by=?,built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
