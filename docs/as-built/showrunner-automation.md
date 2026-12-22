@@ -296,6 +296,8 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 See <PhaseEnd/> in `docs/direct/phase_end.md` for the checkpoint, review, next launch and shrink order.
 <NextPhase/> in `commands/unit/direct.md` uses the headings of the current plan.
 A moved owner finishes a phased plan through <RunSummary/> before it selects work from the List.
+The showrunner does not select its next item: a moved owner takes its top ready item.
+Nate answers the found-work question of a moved owner. The showrunner settles add-ons only for an owner that did not move.
 
 - `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan doc and an approved next-items file, refuses any other staged path, commits `shrink(<plan-slug>): phase N — <title>`, runs `<PushCheckpoint/>` and owns no reservation.
 - The shrink notice is `phase <N> shrink <hash> — plan doc only.` or `… — plan doc and <next-items path>.`
