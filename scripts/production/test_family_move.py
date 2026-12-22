@@ -135,6 +135,59 @@ class FamilyMoveTests(ListPageFixture):
             self.assertEqual(the_list.confirmed_exchanges(row.source_key, ListDestination(plan.keeper, item.number), (row,)),
                              frozenset({row}))
 
+    def test_review_rebuilds_handoffs_after_question_restore_and_release(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json .list-handoffs.json .list-handoffs.stamps\n"))
+        admission.prepare()
+        folder = record_store.default_question_folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        moved: dict[str, list[str]] = {}
+        for layout in ("wide", "narrow"):
+            fields = update_registration.OutstandingItem(since="2026-11-09T10:05+07:00", text="Layout",
+                                                          question=f"Use the {layout} layout?", asked_by=DWIGHT.id)
+            record = update_registration.QuestionRecord(folder / f"question-{layout}.md", MORTY.id, DWIGHT.id, fields, "closed")
+            update_registration.write_question_record(record)
+            key = update_registration.staff_question_source_key(record)
+            item = self.add(f"Check the {layout} layout")
+            _ = the_list.link(MORTY.id, item.id, (key,), source="nate")
+            moved[item.id] = [key]
+
+        index = the_list.handoff_index_path()
+        stamps = index.with_suffix(".stamps")
+        items = list_records.folder(MORTY.id)
+
+        def read(expected: dict[str, list[str]]) -> None:
+            saved = the_list.ReviewHandoffIndex().read(lambda path, error, match: self.fail(f"{path} {match}: {error}"))
+            self.assertEqual({row["id"]: row["exchange_keys"] for row in saved["rows"].values()}, expected)
+            self.assertEqual(json.loads(index.read_bytes()), saved)
+            status = items.stat()
+            self.assertEqual(json.loads(stamps.read_bytes()), {str(items): f"{status.st_dev}:{status.st_ino}:{status.st_mtime_ns}"})
+
+        family = Family.QUESTIONS
+        approved = self.root / "approved.json"
+        family_move.write_map(family_move.make_plan(family), approved)
+        for step in ("restore", "restore after a read", "release"):
+            with self.subTest(step=step):
+                read({})
+                original = index.read_bytes(), stamps.read_bytes()
+                self.assertTrue(family_move.move(family, approved))
+                self.assertEqual((index.read_bytes(), stamps.read_bytes()), original)
+                if step == "restore after a read":
+                    read(moved)
+                cached = index.read_bytes(), stamps.read_bytes()
+                if step == "release":
+                    self.assertTrue(family_move.release(family))
+                else:
+                    self.assertEqual(list_stop.main(["recover"]), 0)
+                self.assertEqual((index.read_bytes(), stamps.read_bytes()), cached)
+                expected = moved if step == "release" else {}
+                read(expected)
+                revisions = record_store.file_stamp(index), record_store.file_stamp(stamps)
+                read(expected)
+                self.assertEqual((record_store.file_stamp(index), record_store.file_stamp(stamps)), revisions)
+
     def test_release_checks_again_and_can_resume_after_the_route_write(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
         _ = write_config_fixture(self.root / "config/list_stop.conf", (
