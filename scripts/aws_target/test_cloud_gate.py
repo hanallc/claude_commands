@@ -7576,8 +7576,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 cloud_gate.save(self.folder / cloud_gate.RESULT_FILE, result)
                 with (mock.patch.dict(os.environ, {'BUILDLOG_DIR': str(buildlog)}),
                       mock.patch.object(store, 'host_file', return_value=destination) as host_file):
-                    cloud_gate_run.import_record(self.folder, result)
-                    cloud_gate_run.import_record(self.folder, result)
+                    _ = cloud_gate_run.import_record(self.folder, result)
+                    _ = cloud_gate_run.import_record(self.folder, result)
                 self.assertEqual(host_file.call_args.args[0], 'aws')
                 # The result leaves the gate copy for the store, beside the gate run record.
                 self.assertFalse((self.folder / cloud_gate.RESULT_FILE).exists())
@@ -7606,7 +7606,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(store, 'host_file', return_value=destination),
               mock.patch('scripts.buildlog.record.keep_result', side_effect=OSError('fixture store is full')),
               mock.patch('scripts.test_times.gate_record.report_not_written') as reported):
-            cloud_gate_run.import_record(self.folder, result)
+            _ = cloud_gate_run.import_record(self.folder, result)
         self.assertTrue((self.folder / cloud_gate.RESULT_FILE).exists())
         self.assertNotIn('result', cloud_gate.read(self.folder / 'imported.json'))
         reported.assert_called_once()
@@ -7617,7 +7617,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         prefix = b'{"id":"older-record"}\n' * 10000 + b'invalid JSON\n'
         _ = destination.write_bytes(prefix)
 
-        cloud_gate_run.import_record(self.folder, self.result())
+        _ = cloud_gate_run.import_record(self.folder, self.result())
 
         saved = cloud_gate.read(self.folder / 'import-boundary.json')
         self.assertEqual(saved, {'id': 'gate-attempt', 'destination': str(destination), 'offset': len(prefix)})
@@ -7642,11 +7642,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with mock.patch('scripts.test_times.gate_record.keep_failure_logs') as keep_failure_logs:
             with mock.patch.object(cloud_gate, 'save', side_effect=interrupt_imported_save):
                 with self.assertRaisesRegex(OSError, 'fixture interrupted'):
-                    cloud_gate_run.import_record(self.folder, result)
+                    _ = cloud_gate_run.import_record(self.folder, result)
             self.assertFalse(imported.exists())
             store.append_line(destination, {'id': 'another-record'})
             contents = destination.read_bytes()
-            cloud_gate_run.import_record(self.folder, cloud_gate.read(result_path))
+            _ = cloud_gate_run.import_record(self.folder, cloud_gate.read(result_path))
 
         keep_failure_logs.assert_called_once()
         self.assertEqual(destination.read_bytes(), contents)
@@ -7655,13 +7655,13 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_reused_import_folder_ignores_the_previous_record_marker(self) -> None:
         destination = store.host_file('aws', self.now)
-        cloud_gate_run.import_record(self.folder, self.result())
+        _ = cloud_gate_run.import_record(self.folder, self.result())
         first_end = destination.stat().st_size
         result = self.result()
         result['attempt'] = 'next-attempt'
         ledger.mapping(result['record'])['id'] = 'gate-next-attempt'
 
-        cloud_gate_run.import_record(self.folder, result)
+        _ = cloud_gate_run.import_record(self.folder, result)
 
         self.assertEqual([row['id'] for row in store.locked_rows(destination)], ['gate-attempt', 'gate-next-attempt'])
         self.assertEqual(cloud_gate.read(self.folder / 'import-boundary.json'),
@@ -7674,8 +7674,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with destination.open('ab') as handle:
             _ = handle.write(b'{"id":"unfinished')
 
-        cloud_gate_run.import_record(self.folder, self.result())
-        cloud_gate_run.import_record(self.folder, self.result())
+        _ = cloud_gate_run.import_record(self.folder, self.result())
+        _ = cloud_gate_run.import_record(self.folder, self.result())
 
         self.assertEqual(cloud_gate.read(self.folder / 'import-boundary.json')['offset'], whole_end)
         rows = [ledger.mapping(cast(object, json.loads(line))) for line in destination.read_bytes().splitlines()]
@@ -9231,6 +9231,25 @@ print('200', end='')
         self.assertEqual(output.getvalue().splitlines(), [
             'AWS gate: shared result from claim holder (gate-fixture). The gate failed with 0 modules.'])
 
+    def test_missing_kept_result_ends_the_wait_without_a_verdict(self) -> None:
+        result = self.root / 'holder.json'
+        kept = self.root / 'kept.json.gz'
+        cloud_gate.save(result, {'attempt': 'fixture', 'result_file': str(kept)})
+        state = cloud_gate_run.AwsGateRequestWait('holder', self.root / 'removed.json', result)
+        self.assertIsNone(cloud_gate_run.wait_for_aws_gate_result(state, mock.Mock(), 0, 0))
+        # A cut file ends as damaged JSON does.
+        _ = kept.write_bytes(gzip.compress(b'{"gate": {}}')[:-9])
+        with self.assertRaisesRegex(ValueError, 'The kept AWS gate result is damaged'):
+            _ = cloud_gate_run.wait_for_aws_gate_result(state, mock.Mock(), 0, 0)
+
+    def test_same_request_shares_the_verdict_after_an_import_error(self) -> None:
+        with mock.patch.object(cloud_gate_run, 'import_record', side_effect=OSError('fixture import error')):
+            self.run_matching_requests(self.repo, holder_has_result=True, inline=True)
+
+    def test_same_request_shares_the_verdict_when_the_store_is_full(self) -> None:
+        with mock.patch('scripts.buildlog.record.keep_result', side_effect=OSError('fixture store is full')):
+            self.run_matching_requests(self.repo, holder_has_result=True, inline=True)
+
     def test_same_request_launches_after_the_holder_ends_without_a_result(self) -> None:
         self.run_matching_requests(self.repo, holder_has_result=False)
 
@@ -9242,7 +9261,7 @@ print('200', end='')
         self.run_matching_requests(self.repo, holder_has_result=False, journal_removed=True)
 
     def run_matching_requests(self, other: Path, *, holder_has_result: bool, journal_removed: bool = False,
-                              passed: bool = False) -> None:
+                              passed: bool = False, inline: bool = False) -> None:
         self.configure_targets('\n'.join(('targets=natedev,claude-aws', 'kind.claude-aws=scaler',
                                          'settings.claude-aws=cloud_gate.conf', 'enabled.claude-aws=on')))
         deployment: dict[str, object] = {'image': 'fixture-image', 'template': 'fixture-template',
@@ -9354,6 +9373,16 @@ print('200', end='')
                                        + f'The gate {verdict} with 2 modules.'])
             self.assertEqual(second, original)
             self.assertEqual(workers, ['first'])
+            folder = Path(gate.checked_git(
+                self.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates')) / attempts[0]
+            claim_row = cloud_gate.read(folder.parent / 'first.json')
+            if inline:
+                self.assertNotIn('result_file', claim_row)
+                self.assertEqual(gate_box.decode_run(claim_row['result']), second.run)
+            else:
+                self.assertNotIn('result', claim_row)
+                kept = ledger.text(cloud_gate.read(folder / 'imported.json'), 'result')
+                self.assertEqual(claim_row['result_file'], str((store.root() / kept).absolute()))
         else:
             self.assertEqual(notices, [])
             self.assertIsInstance(original, cloud_gate.CloudDeclined)
@@ -10923,6 +10952,47 @@ print('200', end='')
         self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))],
                          ['gate-' + ledger.text(current, 'attempt')])
 
+    def test_assigned_gate_resumes_from_an_older_attempt(self) -> None:
+        self.configure_targets('targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\nenabled.claude-aws=on')
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        ledger.CostLedger(self.state).record_inventory(
+            ledger.ResourceInventory(int(time.time()), (), 'fixture', builder_removed=True))
+        claim = placement.ProviderClaimReference('scaler', 'claude-aws', WHOLE_MAC, 'first', 'episode', 'first')
+        binding = gate_dispatch.GateDispatchBinding(claim, self.root / 'first.json', self.state,
+                                                   self.root / 'build_targets.conf', self.settings)
+        holder = placement.ClaimHolderIdentity(store.host_name(), os.getpid(), 'fixture')
+        dispatch = cloud_gate_run.AssignedCloudGate(binding, holder)
+        dispatch.journal.begin(binding, holder)
+
+        def stop(command: Sequence[str]) -> int:
+            _ = self._finish_gate_for_resume(command)
+            raise SystemExit('fixture controller crash')
+
+        def run(service: Callable[[Sequence[str]], int]) -> cloud_gate.CloudDeclined | cloud_gate_run.CloudCompleted:
+            return cloud_gate_run.run(self.repo, mode=gate.SuiteMode.GATE, full=False,
+                                      module_time_limit_s=1800, dispatch=dispatch, service=service)
+
+        with self.assertRaisesRegex(SystemExit, 'fixture controller crash'):
+            _ = run(stop)
+        folder, = dispatch.journal.read().folders
+        self.assertFalse((folder / 'imported.json').exists())
+        current = folder.parent / 'first.json'
+        later = uuid4().hex
+        cloud_gate.save(current, {**cloud_gate.read(current), 'attempt': later})
+        service = mock.Mock(side_effect=AssertionError('A completed gate needs no service'))
+        with redirect_stdout(StringIO()):
+            outcome = run(service)
+        service.assert_not_called()
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        saved = cloud_gate.read(current)
+        self.assertEqual(saved['attempt'], later)
+        self.assertNotIn('result', saved)
+        kept = ledger.text(cloud_gate.read(folder / 'imported.json'), 'result')
+        self.assertEqual(saved['result_file'], str((store.root() / kept).absolute()))
+        state = cloud_gate_run.AwsGateRequestWait('first', dispatch.journal.path, current)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(cloud_gate_run.wait_for_aws_gate_result(state, service, 0, 0), outcome)
+
     def test_complete_unimported_gate_resumes_without_a_service(self) -> None:
         folder = self._unimported_gate(status=1)
         (self.state / 'gate-deployment.json').unlink()
@@ -11003,7 +11073,7 @@ print('200', end='')
 
     def test_complete_imported_gate_starts_a_new_attempt(self) -> None:
         folder = self._unimported_gate()
-        cloud_gate_run.import_record(folder, cloud_gate.read(folder / cloud_gate.RESULT_FILE))
+        _ = cloud_gate_run.import_record(folder, cloud_gate.read(folder / cloud_gate.RESULT_FILE))
         self.assertFalse((folder / cloud_gate.RESULT_FILE).exists())
 
         with redirect_stdout(StringIO()):
@@ -11064,7 +11134,7 @@ print('200', end='')
 
         with mock.patch.object(cloud_gate, 'save', side_effect=interrupt_before_receipt):
             with self.assertRaisesRegex(SystemExit, 'fixture controller crash after append'):
-                cloud_gate_run.import_record(folder, cloud_gate.read(folder / cloud_gate.RESULT_FILE))
+                _ = cloud_gate_run.import_record(folder, cloud_gate.read(folder / cloud_gate.RESULT_FILE))
         self.assertFalse(imported.exists())
         service = mock.Mock(side_effect=AssertionError('A completed gate needs no service'))
         destination = store.host_file('aws', 0)
