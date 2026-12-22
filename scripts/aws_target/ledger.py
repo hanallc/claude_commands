@@ -3846,9 +3846,6 @@ def _encode_gate_account(state: LedgerEvidence) -> dict[str, object]:
     return document
 
 
-_BOX_HOURS_END = "coalesce(json_extract(reservation, '$.termination_observed_at'), usage_end)"
-
-
 @dataclass
 class _SpendingHistory:
     """Keep one account revision and the last selection of ended bookings."""
@@ -3977,7 +3974,6 @@ class _GateBookingHistory:
                 )''').close()
                 db.execute('CREATE INDEX IF NOT EXISTS booking_claim ON bookings (epoch, placement_claim)').close()
                 db.execute('CREATE INDEX IF NOT EXISTS booking_usage_end ON bookings (epoch, usage_end)').close()
-                self._index_box_hours(db)
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_trial ON bookings
                     (epoch, json_extract(reservation, '$.trial.trial_id'), booking_number)''').close()
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_mode ON bookings
@@ -4000,11 +3996,6 @@ class _GateBookingHistory:
             sync_folder(self.path.parent)
         except (OSError, sqlite3.Error) as error:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
-
-    @staticmethod
-    def _index_box_hours(db: sqlite3.Connection) -> None:
-        db.execute(f'CREATE INDEX IF NOT EXISTS booking_box_hours_end ON bookings (epoch, {_BOX_HOURS_END}) '
-                   + "WHERE outcome = 'terminated'").close()
 
     @contextmanager
     def _reader(self) -> Generator[sqlite3.Connection]:
@@ -4110,7 +4101,6 @@ class _GateBookingHistory:
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=rw', uri=True)) as db, db:
                 db.execute('PRAGMA synchronous=FULL').close()
-                self._index_box_hours(db)
                 db.execute('''CREATE TABLE IF NOT EXISTS account_revisions (
                     epoch TEXT NOT NULL, revision TEXT NOT NULL, evidence TEXT NOT NULL,
                     PRIMARY KEY (epoch, revision)
@@ -4247,10 +4237,7 @@ class _GateBookingHistory:
         found = {} if report is None or page is None else page.ended.copy()
         with self._reader() as db:
             found.update(self._spending_bookings(db, record, open_numbers,
-                f"outcome = 'terminated' AND {_BOX_HOURS_END} > ? AND "
-                + "CASE WHEN json_extract(reservation, '$.termination_observed_at') IS NULL THEN usage_start "
-                + "ELSE coalesce(json_extract(reservation, '$.running_started_at'), "
-                + "json_extract(reservation, '$.guest_boot_at')) END < ?"
+                "outcome = 'terminated' AND usage_end > ? AND usage_start < ?"
                 + ('' if report is None else ' AND usage_end < ?'),
                 (since, before) if report is None else (since, before, report)))
         return tuple(found.values())
