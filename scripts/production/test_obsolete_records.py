@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from scripts.lib import atomic_file
 from scripts.message import session_send
-from scripts.production import change_review, investigation, list_records, obsolete_records as archive, record_store, staff, the_list
+from scripts.production import change_move, change_review, investigation, list_records, obsolete_records as archive, record_store, staff, the_list
 from scripts.production.list_destination import ListDestination
 from scripts.production.staff_rows_test_support import OTHER
 from scripts.review_links import change_page, list_page, settings_page
@@ -488,7 +488,10 @@ class ObsoleteRecordsTests(unittest.TestCase):
                 + "| C91 | Use the cell | withdrawn | 2026-11-13 | | L1 |\n"
                 + f"| C92 | Use the link | withdrawn | 2026-11-13 | 2026-11-12 · {merge} | |\n"
                 + f"| C93 | Use the merge | withdrawn | 2026-11-13 | 2026-11-12 · {merge} | |\n"
-                + "| C94 | Keep the row | withdrawn | 2026-11-13 | | |\n")
+                + "| C94 | Keep the row | withdrawn | 2026-11-13 | | |\n"
+                + "| C95 | Cannot read the merge | withdrawn | 2026-11-13 | 2026-11-12 · deadbeef | |\n"
+                + "| C96 | Cannot find the item | withdrawn | 2026-11-13 | | L999 |\n")
+        with patch.dict(os.environ, environment, clear=True), patch.object(change_move, "commands_repo", return_value=repo):
             records = archive.old_records()
         for key, expected in (("linus/C91", "L1"), ("linus/C92", linked.id), ("linus/C93", "L1")):
             with self.subTest(key=key):
@@ -496,6 +499,10 @@ class ObsoleteRecordsTests(unittest.TestCase):
                 self.assertFalse(records.sources[key].stored)
         self.assertTrue(records.sources["linus/C94"].stored)
         self.assertNotIn("linus/C94", records.targets)
+        for key in ("linus/C95", "linus/C96"):
+            with self.subTest(key=key):
+                self.assertFalse(records.sources[key].stored)
+                self.assertNotIn(key, records.targets)
 
     def test_import_shows_hana_a_and_d_changes(self) -> None:
         path = self.table.with_name("change-review - hana.md")

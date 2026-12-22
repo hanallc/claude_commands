@@ -15,6 +15,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
@@ -26,10 +27,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.for_you.action import ActionListItem
-from scripts.list_copy.box import BOX_ADDRESS, SEALED
+from scripts.list_copy.box import BOX_ADDRESS, OUTBOX, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
+from scripts.production import change_move, change_review
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
@@ -44,6 +46,10 @@ def content(family: Family) -> dict[str, backup.Entries]:
     for path in (family_move.plan_path(family), family_move.inventory_path(family), family_move.report_path(family)):
         if path.exists():
             saved[str(path)] = {"": backup.entry(path)}
+    if family is Family.CHANGES:
+        seen = change_move.seen_path()
+        if seen.exists():
+            saved[str(seen)] = {"": backup.entry(seen)}
     return saved
 
 
@@ -118,7 +124,7 @@ def faults(family: Family, proof: Proof) -> None:
     saved_plan = family_move.plan_path(family)
     steps = family_move.FAMILY_MOVES[family]
     members = staff.snapshot()
-    for row in plan.moved():
+    for row in (() if family is Family.CHANGES else plan.moved()):
         current = list_records.load(plan.keeper, row["item"])
         link = steps.inspect(plan, row, current, members, current).link
         if isinstance(link, Path):
@@ -142,6 +148,15 @@ def faults(family: Family, proof: Proof) -> None:
              lambda: list_settings.write_routes(routes.parent, {family: Route.SOURCE})),
             ("an old link to a wrong item", "route check", saved_plan, change_destination)):
         proof.timed(f"the check finds {label}", lambda n=name, f=file, c=change: fails(family, n, f, c))
+
+    if family is Family.CHANGES:
+        def wrong_detail() -> None:
+            headers, body = store.read(item.id)
+            details = cast(dict[str, dict[str, object]], json.loads(headers["record_details"]))
+            details[moved["key"]]["check"] = "Wrong check for the proof."
+            store.write(item.id, {**headers, "record_details": json.dumps(details)}, body)
+
+        proof.timed("the check finds a wrong detail", lambda: fails(family, "history check", path, wrong_detail))
 
 
 def question_place(keeper: staff.StaffId) -> tuple[str, str, tuple[str, ...]]:
@@ -392,6 +407,59 @@ def old_forms(proof: Proof) -> None:
         cache.close()
 
 
+def _seen() -> frozenset[str]:
+    path = change_move.seen_path()
+    if not path.exists():
+        return frozenset()
+    scopes = cast(dict[str, list[str]], json.loads(path.read_bytes()))
+    return frozenset(scopes.get(list_page.DELIVERED_NEWS_SCOPE, ()))
+
+
+def _outbox() -> bytes:
+    return OUTBOX.read_bytes() if OUTBOX.exists() else b""
+
+
+@list_records.held_list_items()
+def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str], seen: frozenset[str]) -> None:
+    expected = {4129: 5685, 4130: 5698, 4131: 643, 4132: 5799, 4133: 3153, 4134: 643,
+                4135: 5821, 4136: 5698, 1872: 106}
+    for number, destination in expected.items():
+        key = f"linus/C{number}"
+        target = moved_saves.destination(key)
+        proof.check(f"{key} opens L{destination}", isinstance(target, list_records.ScannedListRow)
+                    and target.keeper == plan.keeper and target.item.number == destination, 0)
+
+    items = {identity: list_records.load(plan.keeper, identity) for identity in {row["item"] for row in plan.moved()}}
+    stored = {row["key"] for row in plan.records if row["item"] == family_move.STORED}
+    saved: dict[str, str] = {}
+    withdrawn = {key for key, verdict in verdicts.items() if verdict == change_review.WITHDRAWN}
+    for row in plan.moved():
+        key = row["key"]
+        details = items[row["item"]].record_details[key]
+        verdict = cast(dict[str, str], details.get("verdict", {}))
+        saved[key] = verdict.get("words", "")
+    proof.check(f"{len(withdrawn)} withdrawn changes and {len(stored)} stored rows",
+                stored <= withdrawn and {key for key, words in saved.items()
+                                         if words == change_review.WITHDRAWN} == withdrawn - stored, 0)
+    proof.check("the same changes need a check",
+                {key for key, words in verdicts.items() if not words} == {key for key, words in saved.items() if not words}, 0)
+    proof.check("the move adds no verdict", saved == {k: v for k, v in verdicts.items() if k not in stored}, 0)
+    original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
+    pending = {row["item"] for row in plan.moved() if not verdicts[row["key"]]}
+    expected_deliveries = {key for key in pending if original[key]["state"] == list_records.ItemState.NEW
+                           and list_records.item_type(items[key]) is list_records.ItemType.TASK}
+    proof.check(f"all {len(expected_deliveries)} Tasks in the exception reach Delivered",
+                expected_deliveries == set(plan.delivered)
+                and all(items[key].state is list_records.ItemState.DELIVERED for key in expected_deliveries), 0)
+    keys = {list_page.ListRecord(plan.keeper, items[key]).delivery_key for key in plan.delivered}
+    proof.check("release adds only the deliveries in the plan", "" not in keys and _seen() == seen | keys, 0)
+    reports = [r.kind for r in list_records.item_reports(items["L2014"]) if r.evidence_key == "linus/C2045"]
+    proof.check("L2014 keeps both reports", reports == [list_records.ReportKind.VALIDATION, list_records.ReportKind.CHANGE], 0)
+    questions = (769, 840, 1195, 2562, 2604, 2699, 2701, 2711, 2913, 3113)
+    proof.check("the ten Questions keep their type",
+                all(list_records.item_type(items[f"L{n}"]) is list_records.ItemType.QUESTION for n in questions), 0)
+
+
 def main() -> int:
     if not SEALED.is_dir():
         print("family_move_proof: run this file on a sealed copy (list_copy.py run)", file=sys.stderr)
@@ -410,6 +478,9 @@ def main() -> int:
     proof = Proof()
     before = content(family)
     plan = family_move.make_plan(family)
+    verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
+    seen: frozenset[str] = _seen() if family is Family.CHANGES else frozenset()
+    outbox = _outbox() if family is Family.CHANGES else b""
     states: dict[str, list_records.ItemState] = {}
     place: tuple[str, str, tuple[str, ...]] = ("", "", ())
     if family is Family.QUESTIONS:
@@ -426,6 +497,14 @@ def main() -> int:
         proof.check(f"SIGKILL at {point} leaves the expected stop and route",
                     process.returncode == -signal.SIGKILL and record is not None and record.state is expected
                     and list_settings.is_moved(family) == late, 0)
+        if point == "release" and family is Family.CHANGES and plan.delivered:
+            keys = {list_page.ListRecord(plan.keeper, list_records.load(plan.keeper, identity)).delivery_key
+                    for identity in plan.delivered}
+            seen = seen | keys
+            proof.check("the interrupted release adds only the planned delivery keys", "" not in keys and _seen() == seen, 0)
+            path = change_move.seen_path()
+            if path.exists():
+                before[str(path)] = {"": backup.entry(path)}
         proof.timed(f"recovery at {point}", lambda: list_stop.main(["recover"]) == 0)
         proof.timed(f"the data and route after {point} match the backup",
                     lambda: content(family) == before and not list_settings.is_moved(family))
@@ -438,15 +517,29 @@ def main() -> int:
 
     if not family_move.move(family, APPROVED):
         return 1
+    if family is Family.CHANGES:
+        identity = plan.writes[0]
+        store = list_records.item_store(plan.keeper)
+
+        def add_event() -> None:
+            headers, body = store.read(identity)
+            extra = the_list.moved_log_lines((list_records.ItemChange(the_list.now(), "Extra event", "proof"),))
+            store.write(identity, headers, body + "\n" + extra)
+
+        proof.timed("the inventory finds a log entry outside the plan",
+                    lambda: fails(family, "inventory check", store.path(identity), add_event))
     with patch.object(family_move, "route_matches", fail_route):
         proof.timed("the inline check fails and keeps the stop", lambda: not family_move.release(family) and admission.is_stopped())
     proof.timed("recover after the failed check", lambda: list_stop.main(["recover"]) == 0)
     proof.timed("recovery restores and releases the List",
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
+    started = time.monotonic()
     proof.timed("the full move with its check", lambda: family_move.move(family, APPROVED))
     proof.check("the List stays stopped on the source route", admission.is_stopped() and not list_settings.is_moved(family), 0)
     if not proof.passed:
         return 1
+    if family is Family.CHANGES:
+        proof.check("the move keeps seen entries until release", _seen() == seen, 0)
     proof.timed("the inventory and all checks pass during the stop", lambda: family_move.show_check(family))
     if not proof.passed:
         return 1
@@ -456,6 +549,10 @@ def main() -> int:
         proof.timed("release", lambda: family_move.release(family))
     if not proof.passed:
         return 1
+    if family is Family.CHANGES:
+        print(f"Full stop through release: {time.monotonic() - started:.2f} s", flush=True)
+        proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
+        _check_changes(plan, proof, verdicts, seen)
     if family is not Family.QUESTIONS:
         check_released(family, proof)
     faults(family, proof)

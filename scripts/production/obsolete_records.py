@@ -626,7 +626,10 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
         if destination == "stored":
             sources[key] = OldSource("change", path, stored=True)
         elif destination:
-            targets[key] = rows[destination]
+            if destination in rows:
+                targets[key] = rows[destination]
+            else:
+                _ = targets.pop(key, None)
     return OldRecords(sources, rows, targets)
 
 

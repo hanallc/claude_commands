@@ -44,7 +44,7 @@ from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.production import list_design, list_questions, list_settings, list_workflows, step_events
 from scripts.production import list_destination
-from scripts.production import list_records, new_records, step_events
+from scripts.production import list_records, new_records
 from scripts.production.list_records import (
     ActionChanged as ActionChanged,
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
@@ -4542,6 +4542,11 @@ def _moved_text(stored: record_store.RecordText, encoded: dict[str, str], names:
     return stored
 
 
+def moved_log_lines(entries: Iterable[ItemChange]) -> str:
+    """Encode the log additions for the approved map and the item save."""
+    return "\n".join(map(_stored_log_line, entries))
+
+
 def save_moved_item(keeper: staff.StaffId, identity: str, transform: Callable[[ListItem], ListItem],
                     fields: frozenset[str]) -> None:
     """Keep the original text of each field and log entry outside the move."""
@@ -4561,7 +4566,7 @@ def save_moved_item(keeper: staff.StaffId, identity: str, transform: Callable[[L
             body = body[:start] + changed.next_step + body[start + len(item.next_step):]
         extra = changed.log[len(item.log):]
         if extra:
-            body += ("\n" if item.log and not body.endswith("\n") else "") + "\n".join(map(_stored_log_line, extra))
+            body += ("\n" if item.log and not body.endswith("\n") else "") + moved_log_lines(extra)
         # The folder stamp makes the next handoff reader rebuild the index once for the whole move.
         _publish_item(store, changed, record_store.RecordText(stored.fields, body))
 

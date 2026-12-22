@@ -18,7 +18,7 @@ from scripts.lib import conf
 from scripts.production import change_review as tables, change_routing, list_exchange as ex, list_records as lr
 from scripts.production import new_records, staff, the_list
 from scripts.production.list_records import ListError, ListItem
-from scripts.review_links import answer_sources, console, list_page, review_events, review_items
+from scripts.review_links import answer_sources, change_page, console, list_page, review_events, review_items
 
 MOVED_FIELDS = frozenset(("reviews", "report", "later_reports", "later_report_review_keys", "item_type",
                           "record_details", "conversation", "filed_exchanges", "state", "eta", "eta_kind",
@@ -83,9 +83,33 @@ def digest(key: str, path: Path) -> str:
     return _row(key, path).checksum
 
 
+def source_verdicts() -> dict[str, str]:
+    """Read the original verdict cells for the proof before the move."""
+    return {key: _row(key, path).cells.get("Verdict", "") for key, path, _ in records()}
+
+
 def _merge(text: str) -> str:
     match = re.search(r"(?:^|·\s*)([0-9a-f]{7,40})\b", text)
     return match[1] if match else ""
+
+
+def commands_repo() -> Path:
+    return Path.home() / ".claude"
+
+
+@lru_cache(maxsize=None)
+def _parent_item(repo: Path, merge: str) -> str:
+    try:
+        result = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%B", merge + "^2"],
+                                capture_output=True, text=True)
+    except OSError:
+        return ""
+    if result.returncode:
+        return ""
+    items = {match[1] for match in re.finditer(r"(?m)^Change-Review-Item:[ \t]*(L\d+)[ \t]*$", result.stdout)}
+    if len(items) > 1:
+        return ""
+    return items.pop() if items else "stored"
 
 
 def withdrawn_item(key: str, path: Path, linked: bool) -> str:
@@ -96,11 +120,7 @@ def withdrawn_item(key: str, path: Path, linked: bool) -> str:
     if number := cells.get("Item"):
         return "L" + number.removeprefix("L")
     if not linked and (merge := _merge(cells.get("Merged", ""))):
-        result = subprocess.run(["git", "show", "-s", "--format=%B", merge + "^2"],
-                                capture_output=True, text=True)
-        items = {match[1] for match in re.finditer(r"(?m)^Change-Review-Item:[ \t]*(L\d+)[ \t]*$", result.stdout)}
-        if len(items) == 1:
-            return items.pop()
+        return _parent_item(commands_repo(), merge)
     return "" if linked else "stored"
 
 
@@ -343,13 +363,14 @@ def save(keeper: staff.StaffId, identity: str, history: ChangeHistory, moment: d
     the_list.save_moved_item(keeper, identity, lambda item: apply(item, history, moment), MOVED_FIELDS)
 
 
+def seen_path() -> Path:
+    return change_routing.review_root() / change_page.CONSOLE_FOLDER / console.SEEN_NAME
+
+
 def mark_seen(keeper: staff.StaffId, identities: Iterable[str]) -> None:
-    root = change_routing.review_root()
     shown = frozenset(list_page.ListRecord(keeper, lr.load(keeper, identity)).delivery_key for identity in identities)
     if shown:
-        previous = console.seen_items(root, list_page.DELIVERED_NEWS_SCOPE, frozenset)
-        list_page.mark_delivered_seen(root, shown)
-        console.update_seen_items(root, list_page.DELIVERED_NEWS_SCOPE, lambda current: current | previous | shown)
+        console.update_seen_items(change_routing.review_root(), list_page.DELIVERED_NEWS_SCOPE, lambda current: current | shown)
 
 
 def _check_original(item: ListItem, original: ListItem) -> None:
@@ -512,3 +533,56 @@ def verify(key: str, path: Path, item: ListItem, original: ListItem, members: st
             raise ListError(f"{key}: wrong review event.")
     _check_messages(key, item, original, slots, events, members, _logged_pairs(key, path, row, events, original, members))
     _check_state(item, original)
+
+
+def body_matches(old: dict[str, str], new: dict[str, str], delivered: bool, count: int, digest: str) -> bool:
+    """Compare the original body and the exact bytes of the planned log lines."""
+    before, after = old["$body"], new["$body"]
+    if delivered:
+        start = len(lr.NEXT_STEP_SECTION)
+        if not after.startswith(lr.NEXT_STEP_SECTION):
+            return False
+        before = before[start + int(old["next_step_length"]):]
+        after = after[start + int(new["next_step_length"]):]
+    if not after.startswith(before):
+        return False
+    tail = after[len(before):]
+    if count == 0 and not delivered:
+        return not tail and digest == sha256().hexdigest()
+    if tail and not before.endswith("\n"):
+        if not tail.startswith("\n"):
+            return False
+        tail = tail[1:]
+    lines = tail.split("\n") if tail else []
+    if len(lines) != count + int(delivered):
+        return False
+    if delivered:
+        line = lines.pop()
+        try:
+            raw = cast(dict[str, str], json.loads(line[2:]))
+            moment = lr.required_time(raw["time"])
+        except (ValueError, KeyError, TypeError):
+            return False
+        entry = lr.ItemChange(moment, lr.FieldChange("Updated", {"state": lr.ItemState.DELIVERED}), "change move")
+        if line != the_list.moved_log_lines((entry,)):
+            return False
+    return sha256("\n".join(lines).encode()).hexdigest() == digest
+
+
+def change_source(path: Path, key: str) -> None:
+    """Change one row for the fault check in the sealed copy."""
+    number = key.partition("/")[2].encode()
+    lines = path.read_bytes().splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith(b"|") and line.split(b"|", 2)[1].strip() == number:
+            lines[index] = line.replace(b"|", b"| ", 1)
+            _ = path.write_bytes(b"".join(lines))
+            return
+    raise ListError(f"{key}: no row for the proof.")
+
+
+def change_history(keeper: staff.StaffId, identity: str) -> None:
+    """Remove the change details for the fault check in the sealed copy."""
+    store = lr.item_store(keeper)
+    headers, body = store.read(identity)
+    store.write(identity, {**headers, "record_details": "{}"}, body)

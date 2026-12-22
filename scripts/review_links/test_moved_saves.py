@@ -16,13 +16,44 @@ from scripts.production.list_destination import ListDestination
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, new_item_dialog
+from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, moved_saves, new_item_dialog
 from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_submissions, save_receipts, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.test_review_submissions import PNG
 
 
 class MovedSaveTests(ReviewLinksServerFixture):
+    def test_old_change_form_follows_the_current_link(self) -> None:
+        case, _, original = self.filed_studio_team_question()
+        keeper = original.keeper
+        keys = ("hana/A1", "hana/D1", "hana/C1")
+        family = Family.CHANGES
+        list_settings.write_routes(list_records.folder(keeper), {family: Route.MOVED})
+        records = tuple(family_move.PlannedRecord(key=key, path="hana.md", digest="", item=original.item.id,
+                                                  open=True, group="history") for key in keys)
+        stored = family_move.PlannedRecord(key="hana/C2", path="hana.md", digest="", item=family_move.STORED,
+                                           open=False, group="stored")
+        family_move.write_plan(family_move.Plan(family, keeper, (stored,)))
+        self.assertIs(moved_saves.destination(stored["key"]), moved_saves.StoredRecord.WITHOUT_ITEM)
+        for key in keys[:2]:
+            self.assertFalse(moved_saves.is_moved(key))
+        family_move.write_plan(family_move.Plan(family, keeper, records))
+        target = the_list.add(keeper, "Check the new layout", owner=case.fixture.unit.id, source="test", changes={})
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertTrue(moved_saves.is_moved(key))
+                planned = moved_saves.destination(key)
+                assert isinstance(planned, list_records.ScannedListRow)
+                self.assertEqual(planned.item.id, original.item.id)
+                _ = the_list.link(keeper, target.id, (key,), source="test")
+                request = send_hold.new_hold_id()
+                url = moved_saves.save_message(case.status, key, request, "Feedback", "Use blue.", deliver=lambda notice: None)
+                self.assertIn(target.id, url)
+                notice = the_list.feedback_requests(list_records.load(keeper, target.id))[request]
+                self.assertIn("Use blue.", notice.words)
+                self.assertIn(review_page.card_url(key), notice.words)
+                self.assertNotIn(request, the_list.feedback_requests(list_records.load(keeper, original.item.id)))
+
     def test_new_questions_after_move_use_list_paths(self) -> None:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()

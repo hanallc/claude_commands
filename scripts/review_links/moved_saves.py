@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
@@ -40,11 +42,43 @@ def is_moved(key: str) -> bool:
     return family_routes.is_moved(key.removeprefix(new_item_dialog.KEY_PREFIX))
 
 
+type ChangeTargets = dict[str, list_records.ScannedListRow]
+_request_targets = ContextVar[ChangeTargets]("change_targets")
+
+
+@contextmanager
+def shared_change_targets() -> Generator[None]:
+    """Use the same item for the receipt check and the save of one form."""
+    token = _request_targets.set({})
+    try:
+        yield
+    finally:
+        _request_targets.reset(token)
+
+
+def _change_target(key: str) -> list_records.ScannedListRow | StoredRecord:
+    from scripts.production import family_move
+
+    targets = _request_targets.get({})
+    if key in targets:
+        return targets[key]
+    planned = family_routes.change_items().get(key)
+    if not planned or planned[1] == family_move.STORED:
+        return StoredRecord.WITHOUT_ITEM
+    keeper = staff.StaffId(planned[0])
+    holders = [row for row in list_records.scan_list_records(require_root=True) if key in row.item.reviews]
+    targets[key] = (item_links.select_old_item(frozenset({key}), holders) if holders else
+                    list_records.ScannedListRow(keeper, list_records.load(keeper, planned[1])))
+    return targets[key]
+
+
 def destination(key: str) -> list_records.ScannedListRow | StoredRecord:
     """Use the map from the stop even when the Review snapshot still shows the old card."""
-    from scripts.production import family_move, obsolete_records
+    from scripts.production import family_move, list_settings, obsolete_records
 
     family = family_routes.family_of(key.removeprefix(new_item_dialog.KEY_PREFIX))
+    if family is list_settings.Family.CHANGES:
+        return _change_target(key)
     if family is not None and family_move.plan_path(family).is_file():
         plan = family_move.read_plan(family)
         for row in plan.records:

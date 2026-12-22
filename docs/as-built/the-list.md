@@ -835,7 +835,10 @@ The reader uses the resolved table path and row number to find the delivery file
 `obsolete_records.py` ranks the links to each item.
 For a withdrawn change, the Item cell takes priority.
 With no cell or link, the reader checks the second parent of the merge for `Change-Review-Item`.
-A withdrawn change without a destination stays in the table for reading only.
+A withdrawn change without an item or a recorded merge stays in the table for reading only.
+The same rule applies when the second parent has no item.
+The reader uses the commands checkout at `~/.claude`.
+An unreadable merge or a missing item leaves the key unresolved. The plan reports the key and stops.
 
 Each change keeps its own report, submission scope, review link and entry in `record_details`.
 A Validation report can keep the same key as a Change report.
@@ -852,6 +855,41 @@ The writer sets the ETA to Delivered and records the state change.
 The next step gives the newest pending check on one line.
 The save sends no message. The release can mark these deliveries as seen in Studio.
 The comparison checks the original item and the evidence for each change separately.
+
+### Move the changes
+
+Use a private map file outside the stores.
+Start a live stop only with nate present and permission from workqueue.
+Use the family release command for this move.
+
+1. Run `scripts/lib/py scripts/production/family_move.py plan changes` to read the counts without a write.
+2. Run `scripts/lib/py scripts/production/family_move.py map changes --out "$MAP"`.
+3. Give simone the map and the list of Tasks that go to Delivered for approval.
+4. Run `scripts/lib/py scripts/production/family_move.py move changes --map "$MAP"`.
+5. Run `scripts/lib/py scripts/production/family_move.py check changes` during the stop.
+6. Give simone the private report for the release or restore decision.
+7. For release, run `scripts/lib/py scripts/production/family_move.py release changes`.
+8. For a restore before release, run `scripts/lib/py scripts/list_stop/list_stop.py recover`.
+
+The map gives the keeper, each row key, path, checksum, review state, destination and group.
+It lists the writes and the items that go to Delivered.
+For each write, it gives the count and SHA-256 checksum of the added log lines in order.
+The checksum excludes the final Delivered entry. The writer records its time during the move.
+The tool compares the map again under the stop before the first item write.
+
+The tool saves the plan, inventory and report under `family-moves` in the showrunner state folder.
+The check compares each original body byte for byte and verifies the added log lines.
+Only a Task on the delivery list can change its next step, state and ETA.
+Its last log entry must record the delivery.
+Each other item outside the writes keeps its entire body.
+
+The release checks the items again, sets the route to `moved` and checks the route.
+It adds the new delivery keys to the Studio seen file before it releases the stop.
+A repeat keeps all previous keys. Recovery leaves the seen file intact, including items that nate opens during the stop.
+If release fails after `mark_seen`, the new keys stay. Each key includes the delivery time and affects only that delivery.
+
+Run `scripts/production/family_move_proof.py changes` only inside a fresh sealed copy.
+The copy needs the change tables. For each merge that proves a destination, include the commit objects for the merge and its second parent.
 
 ## Move old questions to List items
 

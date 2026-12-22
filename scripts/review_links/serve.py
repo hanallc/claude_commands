@@ -1881,13 +1881,17 @@ def sweep_snapshots(root: Path, now: float) -> int:
 
 
 def sweep_change_images(root: Path, now: float) -> int:
-    """Remove old images with no pending row or List-linked reviewed row."""
+    """Keep pictures that a pending row, a linked reviewed row or a List item names."""
     folder = root / image_store.CHANGE_FOLDER
     if folder.is_symlink() or not folder.is_dir():
         return 0
     retention = conf.read("review_links").number("change_image_unclaimed_days") * 86400
     try:
         claimed: set[str] = set()
+        for record in list_records.scan_list_records(require_root=True):
+            for details in record.item.record_details.values():
+                if isinstance(image := details.get("image"), str):
+                    claimed.add(image)
         for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md"):
             snapshot = change_review.review_snapshot(path)
             claimed.update(row.get(change_review.IMAGE, "") for row in snapshot.pending)
@@ -4758,6 +4762,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return self.direct_save.hold
         return self.hold_request_id() or self.review_save_attempt() or hashlib.sha256(body.encode()).hexdigest()
 
+    @moved_saves.shared_change_targets()
     def moved_action(self, key: str, fields: dict[str, list[str]], request: str, attempt: str = "") -> bool:
         """Return False only when the ordinary handler must run."""
         server = cast(ReviewLinksServer, self.server)

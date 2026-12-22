@@ -5461,7 +5461,13 @@ The server keeps the old question file intact.
 New staff questions, refusals and page questions use List paths.
 The outstanding list reserves a source name before it allocates the List path.
 
-An old address of a withdrawn change opens the item in the Item column of its row. With no item, it shows the stored change.
+After the move, the plan identifies each old change, including hana/A1 through A9 and hana/D1 through D4.
+An old form follows the current `reviews` link.
+If several items hold the link, the server prefers an item outside Closed, then the latest opening, then the highest number.
+Without a current link, the server uses the item in the plan.
+A withdrawn row without a planned item stays in the table for reading only.
+An old form for that row files a Question with the words, button and link.
+
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
 It still checks the current item state and action requirements.
@@ -5474,6 +5480,11 @@ An undo needs the console host and origin, as other POST requests do.
 `sweep_snapshots(root: Path, now: float) -> int` deletes expired snapshot folders and returns the number deleted.
 The server runs it before the bind and after each `snapshot_sweep_seconds` interval.
 That interval starts at one hour.
+
+On both routes, `sweep_change_images` keeps pictures from pending rows and reviewed rows with an Item.
+It also keeps each picture that a List item names in `record_details[key]["image"]`.
+If the sweep cannot read the List root or any item, it logs the error and deletes no change picture.
+It removes other change pictures after `change_image_unclaimed_days`.
 
 - `snapshot_retention_seconds` sets the expiration age and starts at seven days.
   Each publish resets the folder modification time.
