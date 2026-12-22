@@ -579,8 +579,11 @@ class MergeGateFixture(unittest.TestCase):
                 sampled.add(pid)
             return result
 
-        with mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
-                mock.patch.object(gate, "process_memory_mib", side_effect=sample):
+        # The held modules share readiness files with the test outside the checkout.
+        with mock.patch.object(gate, "_on_local_gate_host", return_value=False), \
+                mock.patch.object(gate, "start_gate_job", side_effect=start_held), \
+                mock.patch.object(gate, "process_memory_mib", side_effect=sample), \
+                mock.patch.object(gate, "process_pss_mib", side_effect=readings.__getitem__):
             yield started
 
     def bind_fixture(self, root: Path) -> None:

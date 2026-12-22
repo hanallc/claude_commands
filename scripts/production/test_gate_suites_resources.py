@@ -61,6 +61,39 @@ from scripts.message.process_test_support import OwnedTestProcesses
 
 @final
 class MergeGateResourcesTests(GateSuitesFixture):
+    @gate_suites("hooks")
+    def test_shared_pages_do_not_stop_a_module_below_the_pss_limit(self) -> None:
+        self.configure_gate("gate_memory_limit_gib=2")
+        with (mock.patch.dict(os.environ, self.environment),
+              self.sampling_module_memory({"hooks/test_first.py": (3072.0,)}) as started,
+              mock.patch.object(gate, "process_pss_mib", return_value=1536.0) as pss,
+              redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout)
+        self.assertTrue(run.passed, output.getvalue())
+        job, = started
+        pss.assert_called_with(job.process.pid)
+        self.assertFalse(job.memory_stopped)
+        self.assertEqual(run.executions[0].peak_mib, 3072.0)
+        self.assertEqual(read_measures(self.state / "runner/module_peak_mib.json")["hooks/test_first.py"], 3072.0)
+
+    @gate_suites("hooks")
+    def test_memory_stop_and_alert_name_the_pss_and_keep_the_resident_peak(self) -> None:
+        self.configure_gate("gate_memory_limit_gib=2")
+        with (mock.patch.dict(os.environ, self.environment),
+              self.sampling_module_memory({"hooks/test_first.py": (3072.0, 64.0)}) as started,
+              mock.patch.object(gate, "process_pss_mib", return_value=2560.0) as pss,
+              redirect_stdout(io.StringIO()) as output):
+            run = gate.run_suites(self.checkout)
+        self.assertTrue(run.passed, output.getvalue())
+        stopped, retry = run.executions
+        pss.assert_called_once_with(started[0].process.pid)
+        self.assertTrue(stopped.memory_stopped)
+        self.assertIn("2.500 GiB exceeds the memory limit of 2 GiB (PSS)", stopped.killed_for)
+        self.assertEqual(stopped.peak_mib, 3072.0)
+        self.assertEqual(retry.peak_mib, 64.0)
+        message, = [call for call in self.calls() if call["tool"] == "send.py"]
+        self.assertIn("2.500 GiB (PSS)", message["args"][-1])
+
     @gate_suites("lib", "hooks")
     def test_memory_limit_stops_only_the_over_limit_module_beside_others(self) -> None:
         self.configure_gate("gate_memory_limit_gib=2")
