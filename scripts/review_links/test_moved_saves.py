@@ -166,6 +166,58 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIs(list_records.load(row.keeper, row.item.id).state, list_records.ItemState.CLOSED)
         self.assertEqual(path.read_bytes(), original)
 
+    def check_stopped_verdict(self, *, moved: bool) -> None:
+        """Recovery drops a verdict that stopped before its write. The same request then saves its words once."""
+        case, _, row = self.filed_studio_team_question(changes=1)
+        key, path, words = "page-owner/C1", case.fixture.review_list, "The page opens the wrong item."
+        change_review.save_item_link(path, "C1", row.item.id, case.fixture.production)
+        _ = the_list.link(row.keeper, row.item.id, (key,), source="test")
+        identity = f"{row.keeper}/{row.item.id}"
+
+        def card() -> str:
+            change = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key]
+            target = review_actions.read_linked_change_target(identity, change)
+            fields = review_page.linked_change_fields(change, target, self.server.review_cache.get().browser)
+            return urlencode({**fields, "outcome": "not works", "feedback": words})
+
+        form = card()
+        cleanup = change_review.PendingVerdictCleanup.for_row(case.status.root, path, "C1")
+        headers = {review_page.SAVE_ATTEMPT_HEADER: "1" * 32, send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+        with patch.object(change_review, "prepared_replacement", side_effect=RuntimeError("The write stopped.")):
+            status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertNotEqual(status, 200, body)
+        self.assertTrue(cleanup.intent.exists(), body)
+        if moved:
+            self.move_change(case, row)
+
+        def verdict() -> str:
+            return change_review.current_verdict(change_review.review_rows(path)[0]).words
+
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            change_page.recover_pending(change_page.DeliveryStatus(case.root))
+            self.assertFalse(cleanup.intent.exists())
+            self.assertEqual(verdict(), "")
+            sent.assert_not_called()
+            for _ in range(2):
+                status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
+                self.assertIn(status, (200, 202), body)
+                if status == 202:
+                    hold = cast(dict[str, str], json.loads(body))["hold"]
+                    _ = self.server.send_holds.send_now(hold)
+                    status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                    self.assertEqual(status, 200, result)
+        if moved:
+            notice, = the_list.feedback_requests(list_records.load(row.keeper, row.item.id)).values()
+            self.assertIn(words, notice.words)
+        else:
+            self.assertEqual(verdict(), "not works: " + words)
+
+    def test_stopped_verdict_before_the_move(self) -> None:
+        self.check_stopped_verdict(moved=False)
+
+    def test_stopped_verdict_after_the_move(self) -> None:
+        self.check_stopped_verdict(moved=True)
+
     def test_undo_keeps_a_change_cancelled_after_release(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)
         path = case.fixture.review_list

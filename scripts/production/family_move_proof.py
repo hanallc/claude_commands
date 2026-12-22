@@ -329,10 +329,9 @@ def recover_verdict(keeper: staff.StaffId, saved: StoppedVerdict, proof: Proof) 
                 change_page.recover_pending(change_page.DeliveryStatus(root))
 
     recover()
-    item = list_records.load(keeper, saved.identity)
-    words, events = verdict_words(item, saved.key)
-    proof.check(f"startup recovery saves one verdict for {saved.key} on {saved.identity}",
-                words in ("", VERDICT) and events == (VERDICT,) and not saved.path.exists()
+    # The verdict stopped before its write. Its words stay in the send hold, which this program does not use.
+    proof.check(f"startup recovery removes the unfinished verdict for {saved.key} and saves no part of it on {saved.identity}",
+                verdict_words(list_records.load(keeper, saved.identity), saved.key) == ("", ()) and not saved.path.exists()
                 and saved.table.read_bytes() == saved.table_bytes, 0)
     cache: Checksums = {}
     before = snapshot(cache)
