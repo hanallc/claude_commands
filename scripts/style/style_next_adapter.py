@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from scripts.production.issues import Issue, frontmatter
 from scripts.production.proposal_issue import Refusal, require_generated_body
 from scripts.style import declarations, rules, style_config, style_ledger, style_proposals, style_stage_times
 from scripts.style.refill_findings import encode_proof
-from scripts.style.style_ledger import _decision, _inventory_writer
+from scripts.style.style_reader import TicketWriter
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
 
@@ -219,8 +220,24 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
                        pins, NoLedgerRevision() if revision is None else _revision_number(revision))
 
 
+@cache
+def _selection_writer() -> TicketWriter:
+    """Check selection values without a ledger or a reader process."""
+    connection = sqlite3.connect(":memory:", check_same_thread=False)
+    try:
+        return TicketWriter(connection)
+    except BaseException:
+        connection.close()
+        raise
+
+
 def _selection_check(action: str, *inputs: object) -> dict[str, object]:
-    reply = json_object(_decision(_inventory_writer(), "follow-" + action, *inputs))
+    row = cast(tuple[str], _selection_writer().connection.execute(
+        "SELECT style_ticket_write(?,?)", ("decide-follow-" + action, json.dumps(inputs))).fetchone())
+    result = json_object(cast(object, json.loads(row[0])))
+    if "refused" in result:
+        raise style_ledger.LedgerError(json_text(result["refused"]))
+    reply = json_object(result["result"])
     if "stale" in reply:
         raise StaleSelection("stale selection: " + json_text(reply["stale"]))
     return reply
