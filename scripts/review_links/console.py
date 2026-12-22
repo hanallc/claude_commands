@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from hashlib import sha256
+import hashlib
 import html
 import importlib
 import json
@@ -37,6 +38,7 @@ PHONE_QUERY = "(max-width:680px)"
 PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
+MENU_VERSION = "__MENU_VERSION__"
 REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
@@ -934,7 +936,30 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
 
 
 def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
-    """Render the navigation entries and page frames."""
+    """Render the navigation entries and page frames, with the version of the menu."""
+    menu = _menu_document(pages, rebuilds)
+    content = menu.replace(MENU_VERSION, _document_version(menu), 1)
+    unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
+    if isinstance(rebuilds, UnavailablePage):
+        unavailable += ("rebuilds",)
+    controls = _unavailable_owner_controls(unavailable)
+    content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
+    if controls:
+        content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
+    return content.encode("utf-8")
+
+
+def menu_version(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
+    """Name the menu that the server shows now. An open console with another version loads again."""
+    return _document_version(_menu_document(pages, rebuilds))
+
+
+def _document_version(menu: str) -> str:
+    return hashlib.sha256(menu.encode("utf-8")).hexdigest()[:16]
+
+
+def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
+    """Render the menu without the owner names, which can change while the menu stays the same."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
     for page in pages:
@@ -965,7 +990,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace("<!-- REBUILDS -->", f'data-url="{html.escape(rebuilds_path, quote=True)}"')
     content = content.replace("<!-- SHELL -->", f'data-refresh-seconds="{settings.number("page_refresh_seconds")}" '
                               + f'data-frame-retry-seconds="{settings.number("frame_retry_seconds")}" '
-                              + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}"')
+                              + f'data-news="/{change_page.CONSOLE_FOLDER}/{NEWS_NAME}" data-menu-version="{MENU_VERSION}"')
     content = content.replace("<!-- REBUILD -->", icon_svg("refresh-cw"))
     content = content.replace("<!-- NEEDS ME -->", html.escape(FOR_YOU_QUERY, quote=True))
     content = content.replace("<!-- SETTINGS -->", '<a class="nav-entry" href="?page=settings" data-page="settings" '
@@ -986,14 +1011,7 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
-    unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
-    if isinstance(rebuilds, UnavailablePage):
-        unavailable += ("rebuilds",)
-    controls = _unavailable_owner_controls(unavailable)
-    content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
-    if controls:
-        content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
-    return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
+    return content.replace("/* Phone query */", PHONE_QUERY)
 
 
 NAV_BADGES_SCRIPT = r'''
@@ -1438,6 +1456,72 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     menuNew.hidden = !marked.some(entry => !entry.querySelector('.new-mark').hidden);
     showNavLabel();
   }
+  // A new menu loads when no page holds typed words, an open dialog or a send without a result.
+  // The address keeps the open page and its place.
+  const pageWork = new WeakMap();
+  function watchWork(view) {
+    const doc = view.document;
+    if (pageWork.has(doc)) return;
+    const work = {sends: 0, typed: new Set()};
+    pageWork.set(doc, work);
+    const send = view.fetch;
+    const countedSend = async request => {
+      work.sends++;
+      try { return await send.apply(view, request); }
+      finally { work.sends--; }
+    };
+    view.fetch = (...request) => {
+      const method = String(request[1]?.method ?? request[0]?.method ?? 'GET').toUpperCase();
+      return method === 'GET' || method === 'HEAD' ? send.apply(view, request) : countedSend(request);
+    };
+    doc.addEventListener('input', event => work.typed.add(event.target), true);
+    doc.addEventListener('load', event => { if (event.target.tagName === 'IFRAME') watchFrame(event.target); }, true);
+    doc.querySelectorAll('iframe').forEach(watchFrame);
+  }
+  function watchFrame(frame) {
+    try { if (frame.contentDocument) watchWork(frame.contentWindow); } catch (_) {}
+  }
+  function hasWords(field) {
+    if (!field.isConnected) return false;
+    if (field.isContentEditable) return field.textContent.trim() !== '';
+    if (!field.matches('textarea, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=range])')) return false;
+    // The address restores a [data-reload-safe] field, so its text is a draft only while it has focus.
+    if (field.hasAttribute('data-reload-safe') && field !== field.ownerDocument.activeElement) return false;
+    return field.value !== '' && field.value !== field.defaultValue;
+  }
+  function holdsWork(view) {
+    const doc = view.document, work = pageWork.get(doc);
+    if (work?.sends || [...work?.typed ?? []].some(hasWords)) return true;
+    if (doc.sendActive?.() || doc.hasUnresolvedImagePaste?.() || view.pageHoldsInput?.()) return true;
+    return [...doc.querySelectorAll('iframe')].some(frame => {
+      try { return Boolean(frame.contentDocument) && holdsWork(frame.contentWindow); } catch (_) { return false; }
+    });
+  }
+  watchWork(window);
+  const menuKey = 'console.menu-load';
+  let newMenu = '', menuTimer;
+  function checkMenu(version) {
+    let loaded = '';
+    try {
+      if (sessionStorage.getItem(menuKey) === shell.dataset.menuVersion) sessionStorage.removeItem(menuKey);
+      loaded = sessionStorage.getItem(menuKey);
+    } catch (_) {}
+    // A load that did not give the new menu does not repeat.
+    newMenu = version && version !== shell.dataset.menuVersion && version !== loaded ? version : '';
+    clearInterval(menuTimer);
+    if (!newMenu) return;
+    menuTimer = setInterval(loadMenu, 1000);
+    loadMenu();
+  }
+  function loadMenu() {
+    const current = pages.find(entry => entry.hasAttribute('aria-current'));
+    const frame = frames.get(current?.dataset.page);
+    if (frame && !frameNavigation.get(frame).canRecord() || holdsWork(window)) return;
+    clearInterval(menuTimer);
+    if (frame) record(current);
+    try { sessionStorage.setItem(menuKey, newMenu); } catch (_) { return; }
+    location.reload();
+  }
   async function loadNews() {
     const current = pages.find(entry => entry.hasAttribute('aria-current'));
     if (!current?.dataset.url || document.visibilityState !== 'visible') return;
@@ -1449,7 +1533,9 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       const response = await fetch(shell.dataset.news, {method: 'POST', cache: 'no-store',
         body: new URLSearchParams({open: opened})});
       if (!response.ok) throw new Error('HTTP ' + response.status);
-      fresh = new Set((await response.json()).new);
+      const news = await response.json();
+      fresh = new Set(news.new);
+      checkMenu(news.menu);
       unsaved = '';
     } catch (_) {
       unsaved = opened;

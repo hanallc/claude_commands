@@ -12690,7 +12690,10 @@ function openStoredQuestion(key){
  const query=new URLSearchParams({'stored-question':key});
  openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
 }
+// The Go entry of an old console tab opens this place (List 5904).
+const goPlace=/#go-requests$/,needsMePlace='#show=needs-me';
 function expandStudioNumber(){
+ if(goPlace.test(location.hash)) history.replaceState(null,'',needsMePlace);
  const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
  if(!number) return;
  const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
@@ -12738,7 +12741,7 @@ addEventListener('popstate',event=>{
 });
 addEventListener('hashchange',event=>{expandStudioNumber();tableView.restorePlace(event);});
 window.consoleNavigate=place=>{
- const target=new URL(place,location.href);
+ const target=new URL(place.replace(goPlace,needsMePlace),location.href);
  const params=recordPlaceParams({},target);
  const question=params.get('stored-question');
  if(question){
