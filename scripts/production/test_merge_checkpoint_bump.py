@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Literal, cast, final
 from unittest import mock
 
+from scripts.direct.wait_for_test_state import wait_until
 from scripts.production import merge_checkpoint
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.checkpoint_run_test_support import forked_bump_gate, use_forked_publisher
+from scripts.production.checkpoint_run_test_support import fork_bump_gate, forked_bump_gate, use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import (
     BumpGateObservation, MergeCheckpointFixture, STUB, configure_test_environment,
 )
@@ -213,10 +214,25 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         self.assertEqual(len(self.bump_notices()), 1)
         self.assertEqual(self.notice_recipient(self.bump_notices()[0]), "showrunner")
 
+    def resume_bump_gate(self, tip: str) -> None:
+        record = merge_checkpoint.checkpoint_step_record(self.checkout, tip, "bump-gate")
+        log = self.state / "competing-gate.log"
+        with log.open("w") as output:
+            gate = fork_bump_gate(record, self.env, self.checkout, output)
+        try:
+            wait_until(lambda: gate.poll() is not None or len(self.bump_gate_runs()) > 1,
+                       self.state / "gate-runs", processes=(gate,))
+        except BaseException:
+            gate.close()
+            raise
+        if gate.returncode is not None:
+            self.fail(f"Resumed gate exited with status {gate.returncode} before its tests started. {log.read_text()}")
+
     def test_a_pending_gate_runs_after_its_production_is_renamed(self) -> None:
         self.prepare_bump_gate()
         checkpoint = self.checkpoint()
-        result = self.run_checkpoint(checkpoint, "--bump")
+        with forked_bump_gate():
+            result = self.run_checkpoint(checkpoint, "--bump")
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         original, = self.wait_bump_gate_runs(1)
         self.stop_bump_gate(original)
@@ -226,8 +242,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         self.assertEqual(record["owner_id"], str(owner.id))
         _ = staff.rename(owner.id, "renamed-production")
         self.move_bump_recipients()
-        resumed = self.launch_competing_bump_gate(original.head)
-        self.wait_competing_bump_gate(resumed)
+        self.resume_bump_gate(original.head)
         runs = self.wait_bump_gate_runs(2)
         current = next(run for run in runs if run != original)
         self.assertEqual(current.head, original.head)
@@ -241,7 +256,8 @@ class CheckpointBumpTests(MergeCheckpointFixture):
     def assert_resumed_gate_delivery(self, renamed: Literal["unit", "showrunner"], *, red: bool) -> None:
         self.prepare_bump_gate(red=red)
         checkpoint = self.checkpoint()
-        result = self.run_checkpoint(checkpoint, "--bump")
+        with forked_bump_gate():
+            result = self.run_checkpoint(checkpoint, "--bump")
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         original, = self.wait_bump_gate_runs(1)
         self.stop_bump_gate(original)
@@ -255,8 +271,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         row = unit if renamed == "unit" else owner
         _ = staff.rename(row.id, "renamed-" + ("alpha" if renamed == "unit" else renamed))
         self.move_bump_recipients()
-        resumed = self.launch_competing_bump_gate(original.head)
-        self.wait_competing_bump_gate(resumed)
+        self.resume_bump_gate(original.head)
         current = next(run for run in self.wait_bump_gate_runs(2) if run != original)
         self.finish_gate(current)
         self.assertEqual(self.bump_gate_record(original.head)["result"], "red" if red else "green")
@@ -280,7 +295,8 @@ class CheckpointBumpTests(MergeCheckpointFixture):
     def test_a_pending_gate_runs_after_its_production_document_moves(self) -> None:
         self.prepare_bump_gate()
         checkpoint = self.checkpoint()
-        result = self.run_checkpoint(checkpoint, "--bump")
+        with forked_bump_gate():
+            result = self.run_checkpoint(checkpoint, "--bump")
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         original, = self.wait_bump_gate_runs(1)
         self.stop_bump_gate(original)
@@ -291,8 +307,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         moved = self.doc.with_name("moved-production.md")
         _ = self.doc.rename(moved)
         _ = staff.set_doc(owner.id, staff.LiveDoc("natedev", moved))
-        resumed = self.launch_competing_bump_gate(original.head)
-        self.wait_competing_bump_gate(resumed)
+        self.resume_bump_gate(original.head)
         runs = self.wait_bump_gate_runs(2)
         current = next(run for run in runs if run != original)
         self.assertEqual(current.head, original.head)
