@@ -449,7 +449,11 @@ After a failure, the rows stay in the queue for the next attempt or `send.py pen
 The process sets the mark again for the next unlock.
 Send sets `kept_notice_at` in each new kept row to the send time plus `session_batch_minutes`.
 A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
-The worker delivers older rows without `kept_notice_at` but sends no late notices for them.
+The worker restores a deadline for older session rows that report no live session.
+It sends one late notice to each author if delivery takes too long.
+After the worker confirms absence, it saves the reason and stops retries.
+The session can collect the saved messages when it returns.
+The worker delivers other older rows without `kept_notice_at` without a late notice.
 The worker checks the notice deadline even if the conversation lock stays busy.
 At each saved deadline, the worker attempts one notice to the sender if the row is still late.
 The same rule for late group messages prevents repeated attempts.
@@ -539,8 +543,9 @@ The companion `.identity` file records the native sender address, publication ti
 Claude keeps the launcher PID and owns `cc-socks/<pid>.sock`.
 The sender removes the identity file when the relay exits and retains the name.
 
-An exact current session ID, a live session ID or a registered socket selects one conversation.
-Otherwise, `session:<id>` selects a local member by staff ID or a unique staff or current session ID prefix of at least eight characters.
+An exact current session ID, a live session ID on this machine or a registered socket selects one conversation.
+Otherwise, `session:<id>` selects a member on either machine by staff ID.
+A unique prefix of a staff ID or current session ID must have at least eight characters.
 A staff name or `staff:<id>` selects a staff member.
 For an ambiguous name, `send.py` exits with code 2. It sends and saves no message.
 For each matching staff row, it shows the path and `--to staff:<id>`.
