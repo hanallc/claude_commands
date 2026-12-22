@@ -215,7 +215,8 @@ class RecordComparisons(LedgerTestCase):
             return copy.pending_publication(branch), str(duplicate.exception), str(pending.exception)
 
         self.compare_ticket_writers(seed, ("prepare-publication", "checkpoint"), publish,
-                                    proves=("decide-checkpoint/base", "decide-reservation-publication"))
+                                    proves=("decide-checkpoint/base", "decide-reservation-publication",
+                                            "decide-reservation-plan/update"))
 
     def test_checkpoint_and_merge(self) -> None:
         seed, rule, base = self.removed_ticket()
@@ -406,7 +407,8 @@ class PlanComparisons(StylePlanFixture, WriterComparisonCase):
         def compare(calls: int = 2) -> None:
             if warm:
                 _ = tuple(seed.cells())
-            self.compare_ticket_writers(seed, ("decide-plan",) * calls, split, read_only=True,
+            # Python saves coverage cells that a later read can compute again.
+            self.compare_ticket_writers(seed, ("decide-plan",) * calls, split, read_only=True, coverage=not warm,
                                         proves=("decide-plan/population", "decide-plan/classify"))
 
         compare()

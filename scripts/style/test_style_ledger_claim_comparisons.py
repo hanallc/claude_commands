@@ -2,7 +2,6 @@
 
 import sqlite3
 import subprocess
-from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -23,10 +22,7 @@ OTHER = "01900000-0000-7000-8000-000000000002"
 
 @final
 class ClaimComparisons(LedgerTestCase):
-    def refused(self, operation: Callable[[], object]) -> str:
-        with self.assertRaises((LedgerError, ValueError)) as error:
-            _ = operation()
-        return str(error.exception)
+    refusal_errors = (LedgerError, ValueError)
 
     def queued(self) -> Ledger:
         seed = self.ledger()
@@ -43,14 +39,14 @@ class ClaimComparisons(LedgerTestCase):
             copy.ticket_assign("1", "main")
             owner = staff.StaffId(ticket_owner_id("read"))
             peer = staff.StaffId(ticket_owner_id("modules"))
-            wrong = self.refused(lambda: copy.record_berth_claim("1", CLAIM, self.repo, owner=peer))
-            malformed = self.refused(lambda: copy.record_berth_claim("1", CLAIM[:-1], self.repo))
+            wrong = self.refusal(lambda: copy.record_berth_claim("1", CLAIM, self.repo, owner=peer))
+            malformed = self.refusal(lambda: copy.record_berth_claim("1", CLAIM[:-1], self.repo))
             with mock.patch.object(copy, "git_common_directory", side_effect=[self.root, self.repo]):
-                foreign = self.refused(lambda: copy.record_berth_claim("1", CLAIM, self.repo))
+                foreign = self.refusal(lambda: copy.record_berth_claim("1", CLAIM, self.repo))
             with mock.patch.object(phase_reservation, "read_phase_work_name", return_value="seven"):
                 for _ in range(2):
                     copy.record_berth_claim("1", CLAIM, self.repo, phase_directory=folder, owner=owner)
-                conflict = self.refused(lambda: copy.record_berth_claim("1", CLAIM, self.repo, phase_directory=folder.parent / "8"))
+                conflict = self.refusal(lambda: copy.record_berth_claim("1", CLAIM, self.repo, phase_directory=folder.parent / "8"))
             with closing(sqlite3.connect(copy.database)) as db:
                 index = db.execute("SELECT sql FROM sqlite_schema WHERE name='pending_ticket_berth_claims'").fetchall()
                 self.assertTrue(index)
@@ -73,11 +69,11 @@ class ClaimComparisons(LedgerTestCase):
         def exercise(copy: Ledger) -> object:
             copy.ticket_drop("2", queued_only=True)
             copy.ticket_drop_batch("999", owner)
-            wrong = self.refused(lambda: copy.ticket_drop_batch("1", style_ledger.BatchOwner("other")))
-            queued = self.refused(lambda: copy.ticket_base("1"))
-            premature = self.refused(lambda: copy.ticket_merge("1"))
+            wrong = self.refusal(lambda: copy.ticket_drop_batch("1", style_ledger.BatchOwner("other")))
+            queued = self.refusal(lambda: copy.ticket_base("1"))
+            premature = self.refusal(lambda: copy.ticket_merge("1"))
             copy.ticket_assign("1", "main")
-            assigned = self.refused(lambda: copy.ticket_drop("1", queued_only=True))
+            assigned = self.refusal(lambda: copy.ticket_drop("1", queued_only=True))
             base = copy.ticket_base("1")
             saved = copy.ticket_base("1")
             copy.ticket_drop_batch("1", owner)
@@ -97,9 +93,9 @@ class ClaimComparisons(LedgerTestCase):
         seed.set_tip(tip, "main")
 
         def exercise(copy: Ledger) -> object:
-            unknown = self.refused(lambda: copy.handoff_merged(tip))
+            unknown = self.refusal(lambda: copy.handoff_merged(tip))
             copy.handoff_add(tip)
-            missing = self.refused(lambda: copy.handoff_merged(tip))
+            missing = self.refusal(lambda: copy.handoff_merged(tip))
             changes = copy.reconcile("main", "main")
             again = copy.reconcile("main", "main")
             return unknown, missing, changes, again
@@ -177,7 +173,7 @@ class ClaimComparisons(LedgerTestCase):
         _ = self.git("branch", "-f", "style/main", "main")
 
         def exercise(copy: Ledger) -> object:
-            waiting = self.refused(lambda: copy.ticket_merge("2"))
+            waiting = self.refusal(lambda: copy.ticket_merge("2"))
             changes = copy.reconcile("main", "style/main")
             self.assertEqual(changes, ("ticket 10: checkpointed -> merged", "ticket 2: checkpointed -> merged"))
             return waiting, changes, copy.ticket_merge("2"), copy.reconcile("main", "style/main")
@@ -201,7 +197,7 @@ class ClaimComparisons(LedgerTestCase):
             _ = db.execute("UPDATE ticket_reservations SET plan=(SELECT plan FROM ticket_reservations WHERE ticket='1') WHERE ticket='2'")
 
         def exercise(copy: Ledger) -> object:
-            return self.refused(lambda: copy.check_ticket_pipeline("2")), self.refused(lambda: copy.check_ticket_pipeline("99"))
+            return self.refusal(lambda: copy.check_ticket_pipeline("2")), self.refusal(lambda: copy.check_ticket_pipeline("99"))
 
         self.compare_ticket_writers(seed, (), exercise, read_only=True, proves=("decide-pipeline-pairs",))
 
@@ -215,28 +211,28 @@ class ClaimComparisons(LedgerTestCase):
         def exercise(copy: Ledger) -> object:
             owner = copy.bulk_holder().id
             with mock.patch.object(copy, "git_common_directory", side_effect=[self.repo, self.root]):
-                missing = self.refused(copy.bulk_holder)
+                missing = self.refusal(copy.bulk_holder)
             resolver = type(copy.staff_resolver())
             with (mock.patch.object(resolver, "unit_worktree", return_value=staff.PresentWorktree("remote", self.repo)),
                   mock.patch.object(resolver, "unit_config", return_value=None)):
-                remote = self.refused(copy.migrate_staff_ids)
+                remote = self.refusal(copy.migrate_staff_ids)
             folder = copy.database.parent / "bulk_review"
             folder.mkdir(exist_ok=True)
             reference = folder / "old-unit-1.json"
             target = folder / "9.json"
             _ = reference.write_text('["old-unit-1", "old-unit-1-more"]')
             _ = target.write_text("conflict")
-            conflict = self.refused(lambda: copy.migrate_staff_ids(references=(reference,)))
+            conflict = self.refusal(lambda: copy.migrate_staff_ids(references=(reference,)))
             target.unlink()
             with mock.patch.object(copy, "_migration_owners", side_effect=[{"read": ticket_owner_id("read")}, {}]):
-                changed_owner = self.refused(lambda: copy.migrate_staff_ids(references=(reference,)))
+                changed_owner = self.refusal(lambda: copy.migrate_staff_ids(references=(reference,)))
 
             def change_ticket(_owners: object) -> None:
                 db = cast(sqlite3.Connection, getattr(copy, "_connection"))
                 _ = db.execute("UPDATE tickets SET unit='changed'")
 
             with mock.patch.object(copy, "_check_migration_owners", side_effect=change_ticket):
-                changed_ticket = self.refused(lambda: copy.migrate_staff_ids(references=(reference,)))
+                changed_ticket = self.refusal(lambda: copy.migrate_staff_ids(references=(reference,)))
             _ = reference.write_text(target.read_text().replace('"9"', '"old-unit-1"'))
             changes = copy.migrate_staff_ids(references=(reference,))
             self.assertEqual(changes, (str(reference), str(copy.database)))
@@ -322,14 +318,14 @@ class ClaimComparisons(LedgerTestCase):
                   mock.patch.object(copy, "_release_berth_claim", side_effect=[
                       style_ledger.HeldReservationRelease("busy", True), style_ledger.HeldReservationRelease("released", False)]),
                   closing(sqlite3.connect(copy.database)) as db):
-                failed = self.refused(lambda: copy.ticket_drop("1"))
+                failed = self.refusal(lambda: copy.ticket_drop("1"))
                 pending = db.execute("SELECT * FROM pending_ticket_drops").fetchall()
                 phases.clear()
-                opened = self.refused(lambda: copy.ticket_drop("1"))
+                opened = self.refusal(lambda: copy.ticket_drop("1"))
                 finished = db.execute("SELECT * FROM pending_ticket_drops").fetchall()
                 self.assertEqual(pending, [("1", "", str(self.root), "7")])
                 self.assertEqual(finished, [("1", "", "", "")])
-                busy = self.refused(lambda: copy.ticket_drop("1"))
+                busy = self.refusal(lambda: copy.ticket_drop("1"))
                 copy.ticket_drop("1")
                 return failed, pending, opened, finished, busy, copy.ticket_get("1")
 
@@ -393,8 +389,8 @@ class ClaimComparisons(LedgerTestCase):
                   mock.patch.object(recorder_state, "read_open_phase_ids", return_value=[]),
                   mock.patch.object(phase_reservation, "clear", return_value=True),
                   mock.patch.object(phase_reservation, "release_claim", return_value="released")):
-                wrong = self.refused(lambda: copy.ticket_drop("1"))
-                missing = self.refused(lambda: copy.ticket_drop("1"))
+                wrong = self.refusal(lambda: copy.ticket_drop("1"))
+                missing = self.refusal(lambda: copy.ticket_drop("1"))
                 copy.ticket_drop("1")
                 return wrong, missing, copy.ticket_get("1")
 

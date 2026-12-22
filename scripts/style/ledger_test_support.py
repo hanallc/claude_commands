@@ -400,6 +400,13 @@ class WriterComparisonCase(unittest.TestCase):
     repo: Path = Path()
     ticket_sql: list[str] | None = None
 
+    refusal_errors: ClassVar[tuple[type[Exception], ...]] = (style_ledger.LedgerError,)
+
+    def refusal(self, operation: Callable[[], object]) -> str:
+        with self.assertRaises(self.refusal_errors) as error:
+            _ = operation()
+        return str(error.exception)
+
     def observe_ticket_sql(self, sql: str) -> None:
         if self.ticket_sql is not None:
             self.ticket_sql.append(sql)

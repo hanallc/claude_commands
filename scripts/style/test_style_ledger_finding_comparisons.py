@@ -13,11 +13,6 @@ from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT
 
 
 class FindingComparisons(LedgerTestCase):
-    def refusal(self, operation: Callable[[], object]) -> str:
-        with self.assertRaises(ledger.LedgerError) as error:
-            _ = operation()
-        return str(error.exception)
-
     def test_build(self) -> None:
         seed, issue = self.widen_ticket()
 
