@@ -57,7 +57,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_an_unreadable_key_or_file_shows_a_dash(self) -> None:
         configs = registry.Configs()
-        self.assertEqual(registry.setting_text(registry.Setting("holds", "absent_key", registry.Unit.COUNT), configs), "—")
+        self.assertEqual(registry.setting_text(registry.Setting("lint", "absent_key", registry.Unit.COUNT), configs), "—")
         self.assertEqual(registry.setting_text(registry.Setting("absent_file", "key", registry.Unit.COUNT), configs), "—")
 
     def test_cost_read_rows_show_their_threshold_and_repeat(self) -> None:
