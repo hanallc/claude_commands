@@ -4413,6 +4413,54 @@ def recover_change_slots(status: DeliveryStatus, listing: Path, row: str, fields
     return current
 
 
+@dataclass(frozen=True)
+class ChangeRecovery:
+    """The change lists of one recovery, and the delivery files that can hold unfinished work."""
+
+    snapshots: dict[Path, change_review.ReviewListSnapshot]
+    unfinished: frozenset[Path]
+
+
+@item_changes.session
+def read_change_recovery(status: DeliveryStatus, only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup,
+                         unreadable: set[Path], *, stopping: Callable[[], bool]) -> ChangeRecovery:
+    """Read the List once for all changes. The caller reads each unfinished change again under its lock."""
+    snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
+    unfinished: set[Path] = set()
+    if isinstance(only, change_review.PendingVerdictCleanup):
+        paths = frozenset({change_routing.delivery_path(status.root, only.path, only.row)})
+        listings: Iterable[Path] = (only.path,)
+    else:
+        paths = status.read_view().paths
+        if not paths:
+            return ChangeRecovery(snapshots, frozenset())
+        folder = change_review.lists_directory().resolve()
+        listings = dict.fromkeys([*folder.glob(change_review.PREFIX+"*.md"), *item_changes.paths(folder)])
+    for listing in listings:
+        if stopping():
+            break
+        if listing in unreadable:
+            continue
+        try:
+            snapshot = snapshots[listing] = change_review.review_snapshot(listing)
+        except (OSError, ValueError, change_review.ChangeReviewError) as error:
+            print(f"review-links recovery {listing}: {error}", file=sys.stderr)
+            continue
+        for row in (*snapshot.pending, *snapshot.reviewed):
+            path = change_routing.delivery_path(status.root, listing, row["#"])
+            if path not in paths or path.is_symlink():
+                continue
+            try:
+                fields = cast(StoredDeliverySlots, json.loads(path.read_text(encoding="utf-8")))
+                if (decode_change_delivery(fields).intents()
+                        or decode_change_delivery(change_history_fields(listing, row["#"], fields)).intents()):
+                    unfinished.add(path)
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                # The read under the lock reports the fault.
+                unfinished.add(path)
+    return ChangeRecovery(snapshots, frozenset(unfinished))
+
+
 def recover_pending(status: DeliveryStatus, *,
                     only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup = change_review.NO_VERDICT_CLEANUP,
                     stopping: Callable[[], bool] = lambda: False) -> None:
@@ -4434,25 +4482,8 @@ def recover_pending(status: DeliveryStatus, *,
         recover_review_messages(status, stopping=stopping)
     if stopping():
         return
-    if targeted:
-        paths = frozenset({change_routing.delivery_path(status.root, only.path, only.row)})
-        listings: Iterable[Path] = (only.path,)
-    else:
-        paths = status.read_view().paths
-        folder = change_review.lists_directory().resolve()
-        listings = dict.fromkeys([*folder.glob(change_review.PREFIX+"*.md"), *item_changes.paths(folder)])
-    if not paths:
-        return
-    snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
-    for listing in listings:
-        if stopping():
-            return
-        if listing in unreadable:
-            continue
-        try:
-            snapshots[listing] = change_review.review_snapshot(listing)
-        except (OSError, ValueError, change_review.ChangeReviewError) as error:
-            print(f"review-links recovery {listing}: {error}", file=sys.stderr)
+    work = read_change_recovery(status, only, unreadable, stopping=stopping)
+    snapshots = work.snapshots
     routing: change_routing.StaffRouting | None = None
     for listing, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
@@ -4461,7 +4492,7 @@ def recover_pending(status: DeliveryStatus, *,
             if targeted and row["#"] != only.row:
                 continue
             path = change_routing.delivery_path(status.root, listing, row["#"])
-            if path not in paths or path in unready or path.is_symlink():
+            if path not in work.unfinished or path in unready or path.is_symlink():
                 continue
             recovered_attempts: tuple[str, ...] = ()
             try:

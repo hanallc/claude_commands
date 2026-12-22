@@ -159,7 +159,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
             sent.reset_mock()
             status = change_page.DeliveryStatus(case.root)
             self.assertTrue(status.answer_question(delivery.page, "C1", question.question_id, "Blue and green."))
-            change_page.recover_pending(status)
+            with patch.object(item_changes, "Index", wraps=item_changes.Index) as reads:
+                change_page.recover_pending(status)
+            self.assertEqual(reads.call_count, 1, "Finished changes share one read of the List.")
             sent.assert_not_called()
         self.assertIs(list_records.load(row.keeper, row.item.id).state, list_records.ItemState.CLOSED)
         self.assertEqual(path.read_bytes(), original)
