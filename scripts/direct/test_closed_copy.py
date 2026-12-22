@@ -3,15 +3,31 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from scripts.direct import closed_copy
+from scripts.herdr import pane_reader
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+# The program enters each folder first, because a socket address has a short length limit.
+REACH = """
+import os, socket, sys
+for folder in sys.argv[1:]:
+    try:
+        os.chdir(folder)
+        socket.socket(socket.AF_UNIX).connect("live.sock")
+    except OSError:
+        print("closed")
+    else:
+        print("reached")
+"""
 
 
 @unittest.skipUnless(shutil.which("bwrap"), "this machine has no bwrap")
@@ -35,6 +51,31 @@ class ClosedCopyTests(unittest.TestCase):
             self.assertNotEqual(subprocess.run(command, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS).returncode, 0)
         for path in (*files, root / "outside"):
             self.assertEqual(path.read_text(), "old\n")
+
+    def test_a_program_reaches_no_live_socket(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repository, session = root / "repo", root / "run"
+        _ = subprocess.run(["git", "init", "-q", str(repository)], check=True, env=fixture_git_environment(root),
+                           timeout=TEST_HANG_GUARD_SECS)
+        session.mkdir()
+        (root / closed_copy.STATE).mkdir(parents=True)
+        with mock.patch.dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / ".config")):
+            folders = [pane_reader.session_socket("default").parent, pane_reader.session_socket("one").parent,
+                       *(root / place for place in closed_copy.APP_SOCKETS)]
+            for folder in folders:
+                folder.mkdir(parents=True)
+                opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, opened)
+                live = self.enterContext(socket.socket(socket.AF_UNIX))
+                live.bind(f"/proc/self/fd/{opened}/live.sock")
+                live.listen()
+            program = [sys.executable, "-c", REACH, *map(str, folders)]
+            for command, answer in ((program, "reached"), (closed_copy.command(session, repository, program), "closed")):
+                result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.stdout.split(), [answer] * len(folders), result.stderr)
+            command = closed_copy.command(session, repository, ["/bin/sh", "-c", "ls /run"])
+            result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+            self.assertIn(result.stdout.split(), ([], [closed_copy.SYSTEM.name]), result.stderr)
 
 
 if __name__ == "__main__":

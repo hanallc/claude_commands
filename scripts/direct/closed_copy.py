@@ -2,7 +2,9 @@
 
 `closed_copy.py --session-dir <run> --repo <repository> -- <program> [argument ...]` gives the program each real path,
 but a write to the run folder, the shared Git folder or the state folder goes to a layer that ends with the program.
-Each other place is read only, except an empty /tmp. The program has no network and no socket of the user session.
+Each other place is read only, except an empty /tmp. The program has no network.
+It reaches no socket of /run, /tmp, the pane sessions, the Claude and Codex apps or the Nix daemon: these folders are empty.
+A socket in a different folder stays reachable, because a read-only file system does not close it.
 A probe of phase or berth state runs only through this command, so it cannot change a live run (List 6018).
 `list_copy.py` holds only the List stores, and it copies them. The Git folder of a large repository is too large for a copy.
 """
@@ -16,9 +18,20 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+from scripts.herdr import pane_reader
 from scripts.lib import git_files
 
 STATE = Path(".local/state")
+SYSTEM = Path("/run/current-system")
+# These programs select the folders of their sockets themselves. The folders of the apps are in the home folder.
+APP_SOCKETS = (Path(".claude/remote/run"), Path(".chatgpt-app/codex/ipc"))
+NIX_SOCKETS = Path("/nix/var/nix/daemon-socket")
+
+
+def socket_folders() -> list[Path]:
+    """Give the folders outside /run and /tmp that hold a live socket. The program sees each one empty."""
+    folders = (pane_reader.session_socket("default").parent, *(Path.home() / place for place in APP_SOCKETS), NIX_SOCKETS)
+    return [folder.resolve() for folder in folders if folder.is_dir()]
 
 
 def command(session: Path, repository: Path, program: Sequence[str]) -> list[str]:
@@ -26,10 +39,14 @@ def command(session: Path, repository: Path, program: Sequence[str]) -> list[str
     layers = [session.resolve(strict=True), git_files.at(repository).common_dir.resolve(strict=True),
               (Path.home() / STATE).resolve(strict=True)]
     binds = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/dev/shm", "--tmpfs", "/tmp",
-             "--tmpfs", "/run/user"]
+             "--tmpfs", "/run"]
+    if SYSTEM.is_symlink():
+        binds.extend(("--symlink", os.readlink(SYSTEM), str(SYSTEM)))
     for folder in layers:
         binds.extend(("--overlay-src", str(folder), "--tmp-overlay", str(folder)))
-    return ["bwrap", *binds, "--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", os.getcwd(), "--", *program]
+    for folder in socket_folders():
+        binds.extend(("--tmpfs", str(folder)))
+    return ["bwrap", *binds, "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session", "--chdir", os.getcwd(), "--", *program]
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
