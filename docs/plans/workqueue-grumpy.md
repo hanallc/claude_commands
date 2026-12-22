@@ -61,25 +61,12 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/grumpy.md and do its st
 
 ### Phase 1 — The sealed copy holds the workqueue production document  · status: done
 
-**Depends on:** nothing
+#### As-built
 
-#### Work Order
-
-**Goal:** A sealed copy contains the production document of workqueue.
-
-**Spec:** Add the row `store.document_workqueue=~/.claude/docs/plans/workqueue-production-live.md` to `config/list_copy.conf`. Put it with the other `store.document_` rows (lines 65 to 72), in name order, after `store.document_studio`. Change nothing else.
+`config/list_copy.conf` has the row `store.document_workqueue=~/.claude/docs/plans/workqueue-production-live.md` after `store.document_studio`. A sealed copy holds the production document of workqueue at its path.
 
 **Files:**
-- `config/list_copy.conf` — the new row
-
-**Workers:** 1 writer. Nothing splits.
-- `impl` — `config/list_copy.conf`
-
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `--module scripts.list_copy.test_list_copy` passes. A fresh sealed copy (`scripts/list_copy/list_copy.py run`) lists the document at its path.
+- `config/list_copy.conf` — the document row
 
 ### Phase 2 — The page server gives its loaded revision  · status: done
 
@@ -128,7 +115,7 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 3. Use a receipt that exists. Examples: `PageFeedback.request`, the Go ledger, `ReviewSaveAttempts`, the New item request.
 4. Queue moves have no receipt today: `org_chart.save` (`org_chart.py:341`) for `queue-move`, `queue-top` and `queue-bottom`. Save the request id in the same List write transaction as the move, with the receipt form of the List store ("List request receipt: ", `list_records.py`). Do not add a record field. If a field is necessary, stop and tell workqueue.
 5. `queue-start` changes the item first and saves the feedback second. A repeat after the first write must complete the feedback and must not start the item again.
-6. The save of an item and its owner message are two steps (steps 19 and 20 of sdlc, already on main). If the program stops between them, the message is lost today. Give `Partly` for this state of each action that sends an owner message. Phase 4 completes the message.
+6. The save of an item and its owner message are two steps (steps 19 and 20 of sdlc). If the program stops between them, the message is lost today. Give `Partly` for this state of each action that sends an owner message. Phase 4 completes the message.
 
 **Files:**
 - `scripts/review_links/save_receipts.py` — new: the receipt check
@@ -172,8 +159,16 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 8. A request during a server restart (`HoldsStopped`) is stored, and the new process applies it. The answer "The console is restarting. Send again." is not used.
 9. Write one line for each request to a record file in the server store folder: time with zone, request id, item, action, state (stored, applied, kept by rule 3, undone), and delay in seconds. Do not write the words or the page token.
 10. A failed write of the request file gives status 503 with the code `console_down`. Phase 9 uses this code.
+11. Three commands save an item and then send its owner messages, so a stop between the two loses the messages. The facts are gaps B, C and D of `/home/natepiano/rust/hanadocs/showrunners/workqueue/lost-owner-messages.md`. Gap A belongs to sneezy.
+    - B: `the_list.py add` loses "You are the producer of item N", the producer name to the item owner, and "Start L<n>". The message "Start L<n>" comes with step 20 of sdlc (`17e9ce2c35`), which is not on main on Dec 22. Include it when step 20 is on main.
+    - C: `the_list.py update` with a new producer loses the first two messages of B. A repeat finds no change and sends nothing.
+    - D: `new_item.py` loses the assignment messages of a Scheduled item (`_save_scheduled`). The page form is safe.
+12. For each of the three, use the pattern of `deliver_start_notice`: save each message as `PageFeedback` in the same write as the item, send it with its request as the key, then mark it sent. `list_page.recover_pending` sends each unsent message again at the server start. Keep the words, the recipients and the urgent mark of today. Add only new values of `PageFeedback.action`, and no record field. Show no entry for these messages to nate that he does not see today.
 
 **Files:**
+- `scripts/production/the_list.py`, `scripts/production/list_records.py`, `scripts/review_links/new_item.py` — the saved messages of `add`, `update` and a Scheduled item
+- `scripts/review_links/list_page.py` — `recover_pending` sends them again
+- `scripts/production/test_assignment_messages.py` — new: tests of gaps B, C and D
 - `scripts/review_links/send_hold.py` — states, store, recovery, result time
 - `scripts/review_links/save_log.py` — new: the record of each request
 - `scripts/review_links/serve.py` — `hold_post`, `save_for_list_release`, `hold_admission_refusal`, `hold_result`, `held_response`, start recovery
@@ -181,15 +176,16 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 - `scripts/review_links/test_send_hold.py`, `scripts/review_links/test_serve_actions.py` — tests
 - `docs/as-built/review-links.md` — the states of a stored request
 
-**Workers:** 2 writers
+**Workers:** 3 writers
 - `impl` — `send_hold.py`, `save_log.py`, `test_send_hold.py`, config and its test; hub: `send_hold.py`
 - `test` — opens as impl: `serve.py`, `test_serve_actions.py`, the as-built text
+- `impl2` — points 11 and 12: `the_list.py`, `list_records.py`, `new_item.py`, `list_page.py`, `test_assignment_messages.py`
 
-**State:** request files, result files and the save record
+**State:** request files, result files, the save record, and the assignment messages in the List records
 
 **Constraints from prior phases:** `save_receipts` gives `Done`, `NotDone` or `Partly` for each action.
 
-**Acceptance gate:** A test ends the server with SIGKILL at each step: after the store, in `applying`, after the List write, before the message, and before the result write. After each restart, each set of words is present once and each action is done once. Tests cover ways 1, 2, 4, 9 and 10, an old guard file, and an Undo before the action. The changed test files pass.
+**Acceptance gate:** A test ends the server with SIGKILL at each step: after the store, in `applying`, after the List write, before the message, and before the result write. After each restart, each set of words is present once and each action is done once. Tests cover ways 1, 2, 4, 9 and 10, an old guard file, and an Undo before the action. For each of gaps B, C and D, a test stops the command after the save, runs the start recovery two times, and finds each message sent one time. The changed test files pass.
 
 ### Phase 5 — An action that no longer fits keeps its words  · status: todo
 
