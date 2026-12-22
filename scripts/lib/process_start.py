@@ -201,16 +201,23 @@ class _DarwinProcessRow(NamedTuple):
     start_and_state: str
 
 
-def _darwin_ancestor_starts(pid: int) -> dict[int, str]:
+def _darwin_ancestor_starts(pid: int, strict: bool, budget: ProcessReadBudget) -> dict[int, str]:
+    timeout = ps_read_timeout(budget)
+    if timeout <= 0:
+        raise TimeoutError("ancestor read reached its deadline")
     try:
         rows = subprocess.check_output(
             ["ps", "-axo", "pid=,ppid=,lstart=,stat="], text=True,
-            timeout=ps_read_timeout(STANDARD_PROCESS_READ_BUDGET),
+            timeout=timeout,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
     except (OSError, UnicodeError, subprocess.SubprocessError):
+        if strict:
+            raise
         return {}
     processes: dict[int, _DarwinProcessRow] = {}
     for row in rows.splitlines():
+        if ps_read_timeout(budget) <= 0:
+            raise TimeoutError("ancestor read reached its deadline")
         fields = row.split(None, 2)
         if len(fields) == 3 and fields[0].isascii() and fields[0].isdigit() and fields[1].isascii() and fields[1].isdigit():
             processes[int(fields[0])] = _DarwinProcessRow(int(fields[1]), fields[2])
@@ -222,25 +229,34 @@ def _darwin_ancestor_starts(pid: int) -> dict[int, str]:
             break
         starts[pid] = identity.start
         pid = process.parent
+    if strict and pid:
+        raise ValueError(f"incomplete ancestor chain at process {pid}")
     return starts
 
 
-def running_ancestor_starts() -> dict[int, str]:
+def running_ancestor_starts(*, strict: bool = False,
+                            budget: ProcessReadBudget = STANDARD_PROCESS_READ_BUDGET) -> dict[int, str]:
     """Return start identities for this process and its verified live ancestors."""
     pid = os.getpid()
     if os.uname().sysname == "Darwin":
-        return _darwin_ancestor_starts(pid)
+        return _darwin_ancestor_starts(pid, strict, budget)
 
     starts: dict[int, str] = {}
     child_ticks = 0
     while pid > 0 and pid not in starts:
+        if ps_read_timeout(budget) <= 0:
+            raise TimeoutError("ancestor read reached its deadline")
         try:
             process = read_process_parent(pid)
         except (OSError, ValueError):
+            if strict:
+                raise
             break
         if starts and process.start_ticks > child_ticks:
             break
         child_ticks = process.start_ticks
         starts[pid] = str(process.start_ticks)
         pid = process.parent
+    if strict and pid:
+        raise ValueError(f"incomplete ancestor chain at process {pid}")
     return starts

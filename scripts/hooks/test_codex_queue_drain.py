@@ -8,6 +8,7 @@ import os
 import runpy
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
@@ -49,6 +50,100 @@ class CodexQueueDrainTests(StaffTestCase):
     def attach(self) -> None:
         fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", THREAD],
                                {"CODEX_HOME": os.environ["CODEX_HOME"]})
+
+    def assert_hook_fallback(self, event: str, reason: str, *, before_read: Callable[[], None] = lambda: None) -> None:
+        text = "Read despite an incomplete client scan."
+        queue = self.keep(THREAD, text)
+        payload = json.dumps({"hook_event_name": event, "session_id": THREAD})
+        output = io.StringIO()
+        at_flush: list[str] = []
+        stream = io.StringIO(payload)
+
+        def read_payload() -> str:
+            before_read()
+            return payload
+
+        def check_queue() -> None:
+            self.assertIn(text, queue.read_text())
+            at_flush.append(output.getvalue())
+
+        with (mock.patch.object(sys, "stdin", stream), mock.patch.object(stream, "read", side_effect=read_payload),
+              redirect_stdout(output),
+              mock.patch.object(output, "flush", side_effect=check_queue),
+              redirect_stderr(io.StringIO()) as warnings):
+            self.assertEqual(HOOK_MAIN(), 0)
+        self.assertEqual(len(at_flush), 1)
+        self.assertIn(text, at_flush[0])
+        self.assertIn(reason, warnings.getvalue())
+        self.assertEqual(send.read_queue(queue), [])
+        self.assertEqual(self.invoke(event), "")
+
+    def test_fresh_standalone_ancestor_timeout_warns_and_delivers(self) -> None:
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "--no-daemon"],
+                               {"CODEX_HOME": os.environ["CODEX_HOME"]})
+        for event in ("SessionStart", "PostToolUse"):
+            for failure in ("timed out", "incomplete"):
+                with (self.subTest(event=event, failure=failure),
+                      mock.patch.object(os, "uname", return_value=os.uname_result(("Darwin", "", "", "", ""))),
+                      mock.patch.object(subprocess, "check_output", return_value=
+                                        f"{os.getpid()} 999 Tue Nov  3 23:00:00 2026 S\n",
+                                        side_effect=subprocess.TimeoutExpired("ps", 1) if failure == "timed out" else None)):
+                    self.assert_hook_fallback(event, failure)
+
+    def test_hook_scan_budget_preserves_fallback_delivery(self) -> None:
+        for event in ("SessionStart", "PostToolUse"):
+            elapsed = 0.0
+            probes: list[float] = []
+
+            def read_delay() -> None:
+                nonlocal elapsed
+                elapsed += 0.25
+
+            def probe(argv: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+                nonlocal elapsed
+                probes.append(timeout)
+                if len(probes) == 1:
+                    elapsed += 0.5
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                elapsed += timeout
+                raise subprocess.TimeoutExpired(argv, timeout)
+
+            with (self.subTest(event=event), mock.patch.dict(os.environ, {"HERDR_PLATFORM": "darwin"}),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  mock.patch.object(subprocess, "run", side_effect=probe)):
+                self.assert_hook_fallback(event, "timed out", before_read=read_delay)
+                self.assertEqual(len(probes), 2)
+                self.assertLessEqual(probes[0], 1.75)
+                self.assertLessEqual(elapsed, 2.0)
+                probes.clear()
+                elapsed = 0.0
+
+                def slow_read() -> None:
+                    nonlocal elapsed
+                    elapsed += 2.5
+
+                self.assert_hook_fallback(event, "deadline", before_read=slow_read)
+                self.assertEqual(probes, [])
+
+    def test_missing_client_account_warns_and_delivers(self) -> None:
+        for arguments in (["codex", "resume", THREAD], ["codex", "--no-daemon", "resume", THREAD]):
+            fake_unit_host.process(os.environ, 1234, 1, arguments, {})
+            for event in ("SessionStart", "PostToolUse"):
+                with self.subTest(event=event, arguments=arguments):
+                    self.assert_hook_fallback(event, "account")
+
+    def test_complete_darwin_scan_reports_missing_command_timeout(self) -> None:
+        def ps(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[-2:] == ["-p", "42"]:
+                raise subprocess.TimeoutExpired(argv, 1)
+            listing = f"42 1 {os.getuid()} codex\n" if "comm=" in argv[-1] else ""
+            return subprocess.CompletedProcess(argv, 0, listing, "")
+
+        with (mock.patch.dict(os.environ, {"HERDR_PLATFORM": "darwin"}),
+              mock.patch.object(pane_reader, "run_program", side_effect=ps)):
+            for event in ("SessionStart", "PostToolUse"):
+                with self.subTest(event=event):
+                    self.assert_hook_fallback(event, "timed out")
 
     def test_live_standalone_client_reads_its_messages(self) -> None:
         home = os.environ["CODEX_HOME"]

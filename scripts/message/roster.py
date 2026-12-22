@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.direct import phase_paths  # noqa: E402
-from scripts.lib import peer_reach, ssh_text, unit_runs  # noqa: E402
+from scripts.lib import operation_deadline, peer_reach, ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
@@ -1542,7 +1542,13 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
 
     @cache
     def client_claims() -> tuple[dict[Path, dict[int, str]], list[str]]:
-        return pane_reader.codex_process_scan().client_claims
+        try:
+            with operation_deadline.within(codex_daemon.client_proof_deadline()):
+                claims = pane_reader.codex_process_scan().client_claims
+                operation_deadline.check()
+                return claims
+        except TimeoutError as error:
+            return {}, [str(error)]
 
     def warn_client(reason: str) -> None:
         warnings.append(CodexClientWarning(reason))

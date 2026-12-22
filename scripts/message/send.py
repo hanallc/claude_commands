@@ -5248,6 +5248,7 @@ class CodexQueueOwner:
 @dataclass(frozen=True)
 class CodexHookContext:
     event: Literal["SessionStart", "PostToolUse"]
+    started: float
 
 
 class PendingTextFormat(Enum):
@@ -5514,7 +5515,8 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
         if rewrites and isinstance(output, CodexHookContext):
             home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
             daemon = codex_daemon.CodexDaemon(home, home / "app-server-control/app-server-control.sock")
-            if not codex_daemon.client_attached(daemon, own, hook=True):
+            if not codex_daemon.client_attached(daemon, own, hook=True,
+                                                deadline=output.started + codex_daemon.CLIENT_PROOF_SECONDS):
                 return ""
         if isinstance(hold, review_hold.DirectorPauseHold):
             held: list[review_hold.PauseHeldMessage] = []
@@ -7555,7 +7557,8 @@ def deliver_codex(
     if isinstance(recipient, CodexPaneRecipient):
         return _deliver_codex_pane(message, recipient, text, timeout, repeat=pane_repeat,
                                    logical_recipient=review_recipient, aliases=pane_aliases)
-    if not codex_daemon.client_attached(recipient.daemon, recipient.thread_id):
+    if not codex_daemon.client_attached(recipient.daemon, recipient.thread_id,
+                                        deadline=time.monotonic() + timeout / 2):
         return RelayNotStarted("failed", f"{recipient.address} waits for a Codex client")
     if message.review_batch and message.key is not None:
         key = message.key
@@ -7615,7 +7618,8 @@ def _queue_codex_batch(message: Message, recipient: CodexSessionRecipient, key: 
         if receipt is codex_daemon.BatchReceipt.RECEIVED:
             return codex_daemon.Queued()
         if receipt is codex_daemon.BatchReceipt.ABSENT:
-            if not codex_daemon.client_attached(recipient.daemon, recipient.thread_id):
+            if not codex_daemon.client_attached(recipient.daemon, recipient.thread_id,
+                                                deadline=time.monotonic() + timeout / 2):
                 return codex_daemon.QueueDisconnected(f"{recipient.address} waits for a Codex client")
             queued = submit()
     return queued

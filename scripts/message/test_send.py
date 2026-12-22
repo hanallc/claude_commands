@@ -5959,6 +5959,68 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
+    def test_client_change_during_scan_invalidates_old_claim(self) -> None:
+        self.assert_client_change(target_first=True)
+
+    def test_client_change_during_scan_cannot_prove_absence(self) -> None:
+        self.assert_client_change(target_first=False)
+
+    def assert_client_change(self, *, target_first: bool) -> None:
+        thread = fixture_runtime_id("target")
+        other = fixture_runtime_id("other")
+        owner = self.daemon_owner()
+        owner.socket.parent.mkdir(parents=True, exist_ok=True)
+        self.staff_member(thread, thread)
+        environment = {**fake_unit_host.environment(self.root), "ROSTER_CODEX_SOCKET": str(owner.socket),
+                       "ROSTER_RUN_ROOT": str(self.root / "runs")}
+        session = codex_daemon.DaemonSession(thread, str(self.root), "idle", user_thread=True)
+        read_environment = pane_reader.process_environment
+
+        def accept(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            request = receive_frame(connection)
+            self.assertEqual(request["method"], "thread/queue/add")
+            reply(connection, request, {})
+
+        for change in ("PID reuse", "exec"):
+            first = thread if target_first or change == "PID reuse" else other
+            last = other if target_first and change == "exec" else thread
+            old_home = owner.home if target_first or change == "exec" else self.root / "other"
+            new_home = self.root / "other" if target_first and change == "PID reuse" else owner.home
+
+            def reset_client() -> None:
+                fake_unit_host.process(environment, 1234, 1, ["codex", "resume", first],
+                                       {"CODEX_HOME": str(old_home)})
+
+            def change_client(pid: int) -> dict[str, str]:
+                fake_unit_host.process(environment, pid, 1, ["codex", "resume", last],
+                                       {"CODEX_HOME": str(new_home)}, started="2" if change == "PID reuse" else "1")
+                return read_environment(pid)
+
+            owner.socket.unlink(missing_ok=True)
+            with (self.subTest(change=change), mock.patch.dict(os.environ, environment),
+                  mock.patch.object(codex_daemon, "client_attached", client_attached),
+                  mock.patch.object(pane_reader, "process_environment", side_effect=change_client),
+                  mock.patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
+                reset_client()
+                homes, errors = pane_reader.codex_process_scan().client_claims
+                warnings: list[str] = []
+                clients = pane_reader.account_clients(owner.home, homes.get(owner.home, {}), errors, warnings.append)
+                self.assertEqual(clients.attachment(thread), pane_reader.CodexAttachment.UNKNOWN)
+                self.assertNotIn(thread, clients.claims)
+                self.assertIn("changed", " ".join(warnings))
+                reset_client()
+                observed = read_roster(os.environ, roster.ThisMachine())
+                row = next(row for row in observed.entries if row.thread == roster.CodexThread(thread))
+                self.assertEqual(row.reach, roster.Messageable(f"codex:{thread}"))
+                self.assertTrue(any("changed" in warning for warning in observed.warnings))
+                reset_client()
+                with FakeDaemon(owner.socket, accept), redirect_stderr(io.StringIO()) as stderr:
+                    result = codex_daemon.queue(owner, thread, "Report.", message_id="fixture")
+                self.assertIsInstance(result, codex_daemon.Queued)
+                self.assertIn("changed", stderr.getvalue())
+
     def test_client_exits_during_daemon_initialization(self) -> None:
         thread = fixture_runtime_id("exit-at-initialize")
         address = f"codex:{thread}"

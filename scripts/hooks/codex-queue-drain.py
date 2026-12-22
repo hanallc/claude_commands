@@ -9,12 +9,14 @@ except FileNotFoundError:
 
 import json
 import sys
+import time
 from typing import cast
-
-from scripts.message import send
 
 
 def main() -> int:
+    started = time.monotonic()
+    from scripts.message import send
+
     payload = cast(object, json.loads(sys.stdin.read()))
     if not isinstance(payload, dict):
         return 0
@@ -24,7 +26,7 @@ def main() -> int:
     if event not in ("SessionStart", "PostToolUse") or not isinstance(identity, str) or not identity:
         return 0
     _ = send.pending(send.CodexQueueOwner(identity), emit=True,
-                     output=send.CodexHookContext(event))
+                     output=send.CodexHookContext(event, started))
     return 0
 
 

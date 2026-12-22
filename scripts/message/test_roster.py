@@ -330,6 +330,11 @@ class RosterTests(unittest.TestCase):
                 else:
                     pane = f"w1:p{len(self.pane_world.locations) + 10}"
                     self.pane_world.add(child, pane, family="codex")
+                pid, _, argv = self.pane_world.foreground[pane]
+                fake_herdr.write_argv(self.pane_world.process_root, pid, argv)
+                account_home = codex_home or self.root / "codex-home"
+                _ = (self.pane_world.process_root / str(pid) / "environ").write_bytes(
+                    os.fsencode(f"CODEX_HOME={account_home}"))
                 self.pane_world.locations[pane]["agent_status"] = "working" if entry.get("status") == "running" else "idle"
             role = entry.get("role")
             if role in staff.WORKER_ROLES:

@@ -787,10 +787,15 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   Send keeps the message in the existing queue. The next release after a client attaches sends the message.
 - A resume claim identifies only its own thread. A shared working folder does not identify a thread.
   Only a complete scan can prove that no client holds the thread.
-  A fresh client or `codex resume --last` can omit the thread ID. A timeout can interrupt the scan.
-  In either case, the roster, sender and hooks report the uncertainty and allow delivery.
+  The scan compares process generations and arguments before and after it reads the client accounts.
+  It checks excluded processes too. The hook checks the generation of a standalone ancestor against the same scan.
+  A changed process, an incomplete read or an unknown account prevents proof of absence.
+  A fresh client or `codex resume --last` can omit the thread ID.
+  The roster, sender and hooks warn about uncertain attachment and allow delivery.
 - Send checks the client again after daemon initialization, before the queue write.
   The Codex hook checks after it reads the queue. A live `--no-daemon` client can receive messages through its hook.
+  Both hooks limit client checks to the first two seconds of the ten-second hook limit.
+  The final daemon check uses at most two seconds and reserves at least half the remaining time for transport.
   After a disconnect, the message stays in the queue until a client returns.
 - Send uses `thread/queue/add` on the selected daemon. It reports `SENT` after the daemon accepts the message.
 

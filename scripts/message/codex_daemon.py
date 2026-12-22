@@ -9,6 +9,7 @@ except FileNotFoundError:
 
 import base64
 import json
+import math
 import os
 import socket
 import struct
@@ -22,9 +23,10 @@ from enum import Enum
 from pathlib import Path
 from typing import cast, final
 
-from scripts.lib import conf
+from scripts.lib import conf, operation_deadline
 
 _clock = time.monotonic
+CLIENT_PROOF_SECONDS = 2.0
 
 
 def timeout_seconds() -> float:
@@ -451,9 +453,10 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
         }
 
         def before_write() -> None:
-            _ = deadline.remaining_seconds()
+            remaining = deadline.remaining_seconds()
             if before_request is not None:
-                before_request()
+                with operation_deadline.within(time.monotonic() + remaining):
+                    before_request()
 
         _ = client.call("thread/queue/add", request, before_write=None if before_request is None else before_write)
         _ = deadline.remaining_seconds()
@@ -481,7 +484,13 @@ class ConfiguredQueueTimeout(Enum):
     CURRENT = "current"
 
 
-def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False) -> bool:
+def client_proof_deadline() -> float:
+    """Reserve at least half the remaining operation time for delivery."""
+    return time.monotonic() + min(CLIENT_PROOF_SECONDS, operation_deadline.remaining() / 2)
+
+
+def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False,
+                    deadline: float = math.inf) -> bool:
     """Check the account again before a daemon write or a hook drain."""
     from scripts.herdr import pane_reader
     from scripts.herdr.herdr_types import HerdrFailure
@@ -489,15 +498,19 @@ def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False) -> 
     def warn(reason: str) -> None:
         print(reason, file=sys.stderr)
 
-    scan = pane_reader.codex_process_scan()
-    if hook:
-        try:
-            if pane_reader.standalone_hook_client(scan, daemon.home, thread):
-                return True
-        except (OSError, ValueError, HerdrFailure, subprocess.TimeoutExpired) as error:
-            warn(f"Cannot check Codex clients: {error}")
-            return True
-    by_home, errors = scan.client_claims
+    try:
+        with operation_deadline.within(min(deadline, client_proof_deadline())):
+            operation_deadline.check()
+            scan = pane_reader.codex_process_scan()
+            standalone = hook and pane_reader.standalone_hook_client(scan, daemon.home, thread)
+            by_home, errors = scan.client_claims
+            if not errors:
+                operation_deadline.check()
+    except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
+        warn(f"Cannot check Codex clients: {error}")
+        return True
+    if standalone:
+        return True
     clients = pane_reader.account_clients(daemon.home, by_home.get(daemon.home, {}), errors, warn)
     return clients.attachment(thread) is not pane_reader.CodexAttachment.ABSENT
 
