@@ -13013,9 +13013,9 @@ class Ledger:
         source = (_decision(self._ticket_writer, "search-follow", ids)
                   if locked and self._ticket_writer is not None else None)
 
-        def follow(rules: Path, approvals: Path) -> dict[str, object]:
+        def follow(rules: Path, approvals: Path, pending: Sequence[str]) -> dict[str, object]:
             request: dict[str, object] = {
-                "operation": "follow", "ids": ids, "tip": at, "rules": str(rules),
+                "operation": "follow", "ids": pending, "tip": at, "rules": str(rules),
                 "approvals": str(approvals), "outcomes_only": self._follow_outcomes_only, "revalidate": locked,
             }
             if endpoints is not None:
@@ -13038,7 +13038,9 @@ class Ledger:
 
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None)
+                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None,
+                                                scope="batch" if endpoints is not None or changes is not None else "rows",
+                                                changed=ChangedBeforeLock)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
