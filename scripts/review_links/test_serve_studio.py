@@ -817,11 +817,12 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
   form.querySelector('[value="tell"]:enabled').click();
   const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
   await until(undo,'Tell did not show Undo.');
-  check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
+  const pill=()=>row(page).querySelector('[data-label="State"] .list-state').textContent;
+  check(row(page).getClientRects().length && pill()==='Answering','The Studio row shows Answering in its place during Undo.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
-  check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
+  check(row(page).getClientRects().length,'The Studio row stays in its place during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();

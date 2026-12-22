@@ -3285,9 +3285,12 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
+- Tell, Ask and a follow-up hide the submitted words and show Answering at once.
+  The item stays in its place unless the selected filter excludes Answering. The priority button stays available.
+  Undo or a refused send restores the previous state and the words (List 5921).
+- Words for an item in Needs me hide the item.
 - Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
-- Ask, follow-up, Works, Unpause and conversion to a work item hide the item.
+- Works, Unpause and conversion to a work item hide the item.
 - Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
 - A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
   Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
@@ -5114,7 +5117,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row hides when the Tell Undo toast appears.
+A Studio row stays in its place during the Tell Undo time.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.

@@ -260,6 +260,40 @@ class ListPageTests(ListPageFixture):
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_words_for_the_producer_keep_the_item_in_its_place(self) -> None:
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ show('all');
+ const words=form.elements.words,pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ const before=pill();
+ for(const action of ['question','tell']){
+  words.value='Which check passed?';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit(action);
+  check(row.getClientRects().length && pill()==='Answering',action+' shows Answering in its place before the reply.');
+  check(!words.getClientRects().length,action+' hides the submitted words.');
+  finishPost({reason:action+' failed.'});
+  await changed(()=>row.textContent.includes(action+' failed.') && !form.dataset.sending);
+  check(row.getClientRects().length && pill()===before,action+' restores the state after a refusal.');
+  check(words.getClientRects().length && words.value==='Which check passed?',action+' keeps the draft.');
+ }
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_words_for_a_needs_me_item_leave_the_list_at_the_press(self) -> None:
+        _ = the_list.add(MORTY.id, "Choose the menu", owner=OWNER.id, source="nate",
+                         changes={"state": list_records.ItemState.WORKING,
+                                  "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ const words=form.elements.words;
+ words.value='Use the short menu.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('question');
+ check(!row.getClientRects().length,'The item leaves Needs me before the reply.');
+ finishPost({reason:'Disk full.'});
+ await changed(()=>row.getClientRects().length && row.textContent.includes('Disk full.'));
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_failed_reads_hide_the_notice_until_the_retry_fails(self) -> None:
         _ = self.add("Check the sources", number=1)
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
@@ -923,7 +957,7 @@ class ListPageTests(ListPageFixture):
   },HANG_GUARD_MS);
   ready();
  });
- const before={state:row.dataset.state,unread:row.dataset.unread};
+ const before={state:row.dataset.state,unread:row.dataset.unread,chip:row.dataset.replyChip};
  const listFetch=window.fetch;let undos=0;
  window.fetch=async(path,options={})=>{
   if(String(path).endsWith('/undo')){undos++;return Response.json({outcome:'undone'});}
@@ -939,12 +973,13 @@ class ListPageTests(ListPageFixture):
  await until(()=>document.querySelector('[data-send-undo] button'),'The Undo toast did not show.');
  check(document.querySelector('[data-send-undo] span').textContent==='Sent to morty.',
   'The toast names the record keeper.');
- check(!row.getClientRects().length,'The List item leaves when the Undo toast shows.');
+ const pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ check(row.getClientRects().length && pill()==='Answering','The List item stays in its place and shows Answering during Undo.');
  document.querySelector('[data-send-undo] button').click();
  await until(()=>notice.textContent==='Undone. Edit and send again.','The row did not say that the send was undone.');
  check(words.value==='Tell morty after Undo.','After Undo the Tell keeps its words.');
  await until(()=>row.getClientRects().length && document.activeElement===words,'Undo did not show the row and focus the draft.');
- check(row.dataset.state===before.state && row.dataset.unread===before.unread,
+ check(row.dataset.state===before.state && row.dataset.unread===before.unread && row.dataset.replyChip===before.chip && pill()!=='Answering',
   'After Undo the row keeps its state and its unread mark, so it is not marked sent.');
  check(undos===1 && requests.length===1,'Undo posts once and nothing else is sent.');
 '''.replace('HANG_GUARD_MS', str(TEST_HANG_GUARD_SECS * 1000)))
