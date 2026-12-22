@@ -57,7 +57,9 @@ class CullReportTests(ListPageFixture):
         os.utime(plan, (saved, saved))
         asked = self.root / "asked.txt"
         _ = asked.write_text("L8 You asked for a proposal.\n")
-        original = self.report("cull", "--next", str(folder), "--asked", str(asked))
+        words = self.root / "words.txt"
+        _ = words.write_text("L7 A | B.\n")
+        original = self.report("cull", "--next", str(folder), "--asked", str(asked), "--words", str(words))
         self.assertIn("Dec 5: 216. Now: 5.", original)
         self.assertIn("Dec 5: 165. Now: 3.", original)
         self.assertIn("Dec 5: 108. Now: 1.", original)
@@ -66,7 +68,7 @@ class CullReportTests(ListPageFixture):
         self.assertIn("| L1 | Fix A &#124; B | sdlc | sdlc | 0 |  |  |", original)
         self.assertIn("| L3 | Reduce the wait", original)
         self.assertIn("| L6 | From moved from Review | requester not known |", original)
-        self.assertIn("| L7 | From efficiency ledger | requester not known |", original)
+        self.assertIn("| L7 | From efficiency ledger | requester not known. Words of nate: A &#124; B. | sdlc | 0 |  |  |", original)
         self.assertIn("builder-next.md:2 | Read the notes | requester not known | builder | 3 |  |  |", original)
         self.assertIn("- L8, From moved from Review: You asked for a proposal.", original)
         self.assertNotIn("| L8 |", original)

@@ -60,15 +60,15 @@ def requester(item: ListItem, members: staff.StaffSnapshot) -> str:
     return REQUESTER_NOT_KNOWN if item.log and item.log[0].source in MOVE_SOURCES else "nate"
 
 
-def read_asked(path: Path) -> dict[str, str]:
-    """Read the items that nate asked for in the original record, with the words that prove it."""
-    asked: dict[str, str] = {}
+def read_quotes(path: Path) -> dict[str, str]:
+    """Read item numbers, each with words of its original record."""
+    quotes: dict[str, str] = {}
     for line in filter(str.strip, path.read_text(encoding="utf-8").splitlines()):
-        identity, _, proof = line.partition(" ")
-        if not re.fullmatch(r"L\d+", identity) or not proof.strip():
+        identity, _, quote = line.partition(" ")
+        if not re.fullmatch(r"L\d+", identity) or not quote.strip():
             raise ValueError(f"{path}: expected an item number and the words of the record: {line}")
-        asked[identity] = proof.strip()
-    return asked
+        quotes[identity] = quote.strip()
+    return quotes
 
 
 def line_dates(path: Path, lines: list[str]) -> list[datetime]:
@@ -111,7 +111,7 @@ def next_rows(folders: Sequence[Path], now: datetime) -> list[CullRow]:
 
 
 def cull(items: Iterable[ListItem], members: staff.StaffSnapshot, now: datetime, folders: Sequence[Path],
-         asked: Mapping[str, str]) -> str:
+         asked: Mapping[str, str], words: Mapping[str, str]) -> str:
     proposals: list[CullRow] = []
     efficiency: list[CullRow] = []
     proofs: list[str] = []
@@ -131,6 +131,8 @@ def cull(items: Iterable[ListItem], members: staff.StaffSnapshot, now: datetime,
             if who != "nate":
                 proofs.append(f"- {item.id}, {cell(item.title)}: {cell(asked[item.id])}")
             continue
+        if item.id in words:
+            who = f"{who}. Words of nate: {words[item.id]}"
         group = proposals if proposal else efficiency
         owner = cell(owner_name(members, item.owner))
         group.append(CullRow(item.id, cell(item.title), cell(who), owner, age(now, item.opened)))
@@ -213,6 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = commands.add_parser("cull")
     _ = report.add_argument("--next", type=Path, action="append", required=True)
     _ = report.add_argument("--asked", type=Path, help="one item number and the words of its original record on each line")
+    _ = report.add_argument("--words", type=Path, help="one item number and the words of nate for its row on each line")
     for command in (report, commands.add_parser("new")):
         _ = command.add_argument("--out", type=Path, required=True)
     _ = commands.add_parser("check").add_argument("file", type=Path)
@@ -227,8 +230,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if members.completeness is staff.StaffCompleteness.INCOMPLETE:
             raise ValueError("The staff record is not complete.")
         if verb == "cull":
-            proof = cast(Path | None, args.asked)
-            text = cull(items, members, now, cast(list[Path], args.next), read_asked(proof) if proof else {})
+            asked, words = (read_quotes(path) if path else {} for path in cast(tuple[Path | None, ...], (args.asked, args.words)))
+            text = cull(items, members, now, cast(list[Path], args.next), asked, words)
         else:
             text = new_items(items, members, now)
         write_text_atomic(cast(Path, args.out), text)
