@@ -76,41 +76,26 @@ Behavior to keep:
 
 ### Phase 2 — The reader of a sequenced plan, with the owner (step 26A)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`scripts/direct/plan_sequence.py` is a pure module that reads a plan document as a sequence of List items.
 
-**Goal:** one pure module reads a plan document that is a sequence of List items, and gives the owner of each line.
-
-**Spec:**
-Take `scripts/direct/plan_sequence.py` from commit `a897fe2e50`. Take no other file of that commit. Then add the owner:
-
-1. A line can have one line `**Owner:** <staff name>` below its heading, for example `**Owner:** sleepy`. It is the current staff name of the role that does the work.
-2. `PlanLine` gets the field `owner: str | None`. The value is the name as written, without spaces at its ends.
-3. A line with no `**Owner:**` line, and a line with `**Owner:** none`, give `None`. Both are valid.
-4. The reader does not look for the name in the staff records. The approval does that.
-5. An `**Owner:**` line inside a code fence is not read, as for `**After:**`. A result with two `**Owner:**` lines goes to `unread_lines`, because the owner is not clear.
-6. `with_numbers` does not change the owner line.
-7. One bad line does not stop the reader. `read` raises no error. A line that does not follow the form goes to `SequencedPlan.unread_lines: tuple[UnreadLine, ...]`, in the order of the document. `UnreadLine` has `text` (the heading and the body, as in the document) and `reason` (one sentence that names the correct form). The good lines before and after it stay in `lines`.
-8. `order_problems(plan) -> tuple[OrderProblem, ...]` replaces `check_order`. `OrderProblem` has `title` and `reason`. It lists each repeated number, each After title that does not name exactly one good line, and each line that comes before the work that it waits for. It raises no error. It lists all problems, not only the first.
-9. `with_numbers` keeps the text of a bad line. It also keeps an After title that does not name exactly one good line, with its quotes.
-10. Remove `PlanError`, because nothing raises it.
-
-The rest of the module stays. simone ruled on 2026-12-22 that a bad line is listed for the producer and not refused. `read` keeps this form: `read(text)` gives a `SequencedPlan` with `revision` (the SHA-256 of the text), `lines`, `numbers`, `without_number` and `repeated_numbers`.
+- `read(text) -> SequencedPlan` raises no error. The result has `text`, `lines`, `unread_lines`, `revision` (the SHA-256 of the text), `numbers`, `without_number` and `repeated_numbers`.
+- `PlanLine` has `number: int | None`, `title`, `after: tuple[int | LineTitle, ...]`, `owner: str | None` and `body`.
+- A line starts with `### Item — <title>` or `### Item <number> — <title>`. It has exactly one `**After:**` line. It can have one `**Owner:** <staff name>` line. No owner line and `**Owner:** none` both give `None`.
+- `unread_lines` holds each line that does not follow the form, as `UnreadLine(text, reason)`, in document order. Two owner lines, or an empty owner, make a line unread. The good lines stay in `lines`.
+- `order_problems(plan) -> tuple[OrderProblem, ...]` lists each repeated number, each After title that does not name exactly one good line, and each line that comes before the work that it waits for. `OrderProblem` has `title` and `reason`.
+- `SequencedPlan.with_numbers(numbers) -> str` gives the new numbers in line order and changes After titles to item numbers. It keeps the text of an unread line, the owner line, and a title that names no single good line.
 
 **Files:**
-- `scripts/direct/plan_sequence.py` — new module
-- `scripts/direct/test_plan_sequence.py` — tests: an owner, no owner, `none`, an owner in a fence, two owners, a bad line between two good lines, each order problem, and the numbers and After entries
+- `scripts/direct/plan_sequence.py` — the reader
+- `scripts/direct/test_plan_sequence.py` — its tests
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/direct/plan_sequence.py`
-- `test` — `scripts/direct/test_plan_sequence.py`, from the Spec alone
+**Binds later work:** `plan_tool.py save` prints `unread_lines` and `order_problems` for the producer. It does not refuse them. The reader does not look for an owner name in the staff records; the approval does that.
 
-**State:** none
+**Gotchas:** Text in a code fence is not read. An After list must match the form as a whole. If it does not, the line is unread, so `with_numbers` cannot change it.
 
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `direct/test_plan_sequence.py` passes, and the affected gate of the Delegation Context passes. A search finds no import of `plan_sequence` outside its test.
+**Ruled out:** A refusal of a bad line (`PlanError`, `check_order`): simone ruled that a bad line is listed and not refused.
 
 ### Phase 3 — The unit queue commands act on the List (step 26A)  · status: todo
 
@@ -146,7 +131,7 @@ Take the change of commit `ee42a7a875`. Do not take the draft commit `ff8cbbc762
 
 **State:** the queue map file, List records, queue order files, and the item number reservation.
 
-**Constraints from prior phases:** Phase 1 gives `reserve_numbers`, `ReservedNumber`, `wait_after`, `end_queue_row` and `queue_row_ended`. A start does not change `working_count`.
+**Constraints from prior phases:** Phase 1 gives `reserve_numbers`, `ReservedNumber`, `wait_after`, `end_queue_row` and `queue_row_ended`. A start does not change `working_count`. `wait_after` sets the Blocked mark for words, also on a Queued item with a link. A link alone sets no mark on a Queued item. `_make_item` of `unit_queue_list.py` already makes its items this way.
 
 **Acceptance gate:** `production/test_unit_queue_list.py`, `production/test_unit_queue.py` and `list_stop/test_list_stop.py` pass, and the affected gate of the Delegation Context passes. With no map file, each command writes the same file as on main.
 
