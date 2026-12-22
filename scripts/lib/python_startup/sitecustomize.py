@@ -32,6 +32,10 @@ if not _proof_package:
     sys.dont_write_bytecode = True
 try:
     from . import runtime_test_proof
+    checkout_root = runtime_test_proof.checkout_root
+    gate_parent = runtime_test_proof.gate_parent
+    UnverifiedGateParent = runtime_test_proof.UnverifiedGateParent
+    GATE_PARENT_SOURCE_FD = runtime_test_proof.GATE_PARENT_SOURCE_FD
 except Exception as error:
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
         raise SystemExit(f"Test startup failed: {error}") from error
@@ -39,11 +43,6 @@ except Exception as error:
 finally:
     __package__, __spec__ = _proof_package, _proof_spec
     sys.dont_write_bytecode = _proof_bytecode
-
-checkout_root = runtime_test_proof.checkout_root
-gate_parent = runtime_test_proof.gate_parent
-UnverifiedGateParent = runtime_test_proof.UnverifiedGateParent
-GATE_PARENT_SOURCE_FD = runtime_test_proof.GATE_PARENT_SOURCE_FD
 
 # Keep typing out of interpreter startup.
 TYPE_CHECKING = False
@@ -71,8 +70,9 @@ if TYPE_CHECKING:
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py",
                  "scripts/lib/python_startup/sitecustomize.py", "scripts/lib/python_startup/runtime_test_proof.py",
-                 "scripts/lib/python_startup/message_paths.py", "scripts/lib/python_startup/message_guard_test_support.py")
-TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
+                 "scripts/lib/python_startup/message_paths.py")
+TEST_STARTUP_FILES = (*STARTUP_FILES, "scripts/lib/python_startup/message_guard_test_support.py")
+TEST_RUNNER_FILES = (*TEST_STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
                      "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
                      "scripts/lib/testing_marker.py", "scripts/lib/folder_publication.py",
                      "scripts/lib/build_folder_names.py",

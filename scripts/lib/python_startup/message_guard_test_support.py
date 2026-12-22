@@ -354,7 +354,7 @@ class _SubprocessBoundary:
 
 # The interpreter runs this target even when it ignores site hooks and the environment.
 _BOOTSTRAP = """# devtools guarded child
-def _start_guard(path, roots, journal, identity):
+def _start_guard(path, paths, journal, identity):
     import sys
     try:
         entry = vars(sys).get("_devtools_guard_entry")
@@ -365,14 +365,15 @@ def _start_guard(path, roots, journal, identity):
             sys.modules[spec.name] = module
             spec.loader.exec_module(module)
             entry = module._adopt
-        entry(roots, journal, identity)
+        entry(paths, journal, identity)
     except Exception as error:
         raise SystemExit(f"Test guard startup failed: {error}") from error
 """
 
 
-def _adopt(roots: tuple[str, ...], journal: str, identity: tuple[int, int]) -> None:
-    global _live, _report, _identity
+def _adopt(paths: tuple[tuple[str, ...], str, str], journal: str, identity: tuple[int, int]) -> None:
+    global _configured_state, _configured_pause, _live, _report, _identity
+    roots, _configured_state, _configured_pause = paths
     _report, _identity = journal, identity
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
         if extra := os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"):
@@ -501,7 +502,7 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         share_report()
     if all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
         return command
-    context = (_guard_path, _live, _report, _identity)
+    context = (_guard_path, (_live, _configured_state, _configured_pause), _report, _identity)
     original = words[1:index]
     if mode == "command" and original[-1] == target:
         original[-1] = ""
@@ -521,14 +522,14 @@ _inside_popen = ContextVar("inside_popen", default=False)
 def _guard_replacements() -> None:
     def wrap(operation: Callable[..., object]) -> None:
         @wraps(operation)
-        def launch(executable: object, arguments: object, *args: object, **kwargs: object) -> object:
+        def launch(path: object, argv: object, *args: object, **kwargs: object) -> object:
             from typing import cast
 
             if _inside_popen.get() and operation.__name__ in ("posix_spawn", "posix_spawnp"):
-                return operation(executable, arguments, *args, **kwargs)
+                return operation(path, argv, *args, **kwargs)
             supplied = args[0] if args else kwargs.get("env")
             environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
-            return operation(executable, _python_command(arguments, executable, environment), *args, **kwargs)
+            return operation(path, _python_command(argv, path, environment), *args, **kwargs)
 
         setattr(os, operation.__name__, launch)
 

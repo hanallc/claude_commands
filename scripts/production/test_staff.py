@@ -80,10 +80,11 @@ class UnreadRequestIsolationTests(unittest.TestCase):
 
     def test_staff_keeps_messages_private_without_a_report(self) -> None:
         environment = {"HOME": str(self.outside)}
+        path = self.private / "staff.json"
         with (private_report(str(self.outside)), mock.patch.dict(os.environ),
               mock.patch.object(tempfile, "tempdir", str(self.outside))):
             del os.environ["DEVTOOLS_TEST_MESSAGE_REPORT"]
-            with isolated_staff_file(self.private / "staff.json", environment):
+            with isolated_staff_file(path, environment):
                 self.assertEqual(Path(environment["HOME"]), self.private.resolve())
                 self.assertTrue(review_hold.message_state_directory().is_relative_to(self.private.resolve()))
 
