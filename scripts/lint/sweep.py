@@ -6664,7 +6664,7 @@ class RetiredBuildSweep:
                     try:
                         self.assess_unit(unit, guard)
                     except (OSError, ValueError, removal_guard.Refused) as error:
-                        print(f"kept {str(unit)!r}: {removal_guard.single_line(error)}")
+                        self.keep(unit, error)
             except OSError as error:
                 print(f"kept {str(repo)!r}: {removal_guard.single_line(error)}")
         for path in tuple(self.rows):
@@ -6686,6 +6686,16 @@ class RetiredBuildSweep:
             print(f"{RETIRED_BUILD_KIND.words}: report only. {fault}.")
         else:
             self.approved = True
+
+    def keep(self, path: Path, error: Exception) -> None:
+        """Print the reason. A guard refusal in two runs in a row needs a person."""
+        from scripts.lib import build_copies
+
+        reason = removal_guard.single_line(error)
+        print(f"kept {str(path)!r}: {reason}")
+        if isinstance(error, (removal_guard.Refused, build_copies.BuildFolderGuardRefusal)):
+            self.notices.record_failure(path, finished_output.SweepFailure(
+                finished_output.SweepFailureKind.GUARD_REFUSAL, reason))
 
     def assess_unit(self, unit: Path, guard: removal_guard.RemovalGuard) -> None:
         if (unit.name.casefold() in guard.names.fixed_machines or build_folders.is_temporary_build_folder(unit)
@@ -6715,7 +6725,7 @@ class RetiredBuildSweep:
                 else:
                     self.rows[path] = RetiredBuildStep.PAIR
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, removal_guard.Refused) as error:
-                print(f"kept {str(entry)!r}: {removal_guard.single_line(error)}")
+                self.keep(entry, error)
                 complete = False
         if complete:
             self.rows[unit] = RetiredBuildStep.UNIT
@@ -6755,7 +6765,7 @@ class RetiredBuildSweep:
             try:
                 status |= self.remove_one(path, step, self.guard())
             except (OSError, RuntimeError, ValueError, removal_guard.Refused, staff.StaffRefused) as error:
-                print(f"kept {str(path)!r}: {removal_guard.single_line(error)}")
+                self.keep(path, error)
         if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
             prune_retirement_records(self.root, self.names)
         return status
@@ -6777,14 +6787,15 @@ class RetiredBuildSweep:
         if step is RetiredBuildStep.OUTPUT:
             row = self.outputs.rows[path]
             result = finished_output.remove_listed_output(
-                row, guard, check_use=retired_output_use, before_stage=lambda tree: check_pair(path))
+                row, guard, check_use=retired_output_use, before_stage=lambda tree: check_pair(path),
+                on_failure=self.notices.record_failure)
             removal_guard.print_row(row, result)
             return 0
         if step is RetiredBuildStep.COPY:
             _ = guard.match_planned_path(path)
             return finished_output.remove_finished_numbered_copy(
                 finished_output.FinishedNumberedCopy(path), cutoff="any age", on_kept=self.notices.kept_checkouts.__setitem__,
-                require_retirement=lambda: check_pair(path))
+                on_failure=self.notices.record_failure, require_retirement=lambda: check_pair(path))
         if step is RetiredBuildStep.UNIT:
             build_folders.prune_build_unit(build_folders.BuildUnitParent(path, path.name), record_prune=check_empty)
         else:

@@ -40,7 +40,7 @@ from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
-from scripts.production import staff
+from scripts.production import retired_units, staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.worktree import finished_worktrees, worktrees
 
@@ -1311,6 +1311,23 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual((path / "source.txt").read_bytes(), before[0])
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
+
+    def test_a_repeated_guard_refusal_of_a_retired_copy_sends_one_notice(self) -> None:
+        path = self.idle_copy(1)
+        os.utime(path / build_folders.COPY_USE_STAMP)
+        retired = retired_units.CleanupNames(frozenset({"unit"}), ())
+        refusal = removal_guard.Refused(removal_guard.RefusalReason.MOUNT, "fixture")
+        guard = mock.Mock(spec=removal_guard.RemovalGuard, names=mock.Mock(fixed_machines=frozenset[str]()),
+                          match_planned_path=mock.Mock(return_value=removal_guard.Form.EMPTY_UNIT),
+                          check=mock.Mock(side_effect=refusal))
+        with (mock.patch.object(retired_units, "free_names", return_value=retired),
+              mock.patch.object(sweep.RetiredBuildSweep, "guard", return_value=guard),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                status, printed = self.run_sweep("report")
+                self.assertEqual(status, 0, printed)
+                self.assertEqual(send.call_count, expected, printed)
+        send.assert_called_once_with(((path, str(refusal)),), mock.ANY)
 
     def test_remove_mode_gives_a_removed_copy_no_kept_verdict_and_no_manual_row(self) -> None:
         path = self.idle_copy(1)
