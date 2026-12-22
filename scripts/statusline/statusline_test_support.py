@@ -124,7 +124,7 @@ def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None
 
 def status_lines(*inputs: object, labels: Path | None = None, account: str = "claude1",
                  colors: Path | str = "",
-                 rebuild: str = "", adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
+                 adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
     """Run statusline.jq once over every input and return its output lines.
 
     `colors` is a file path or temporary config text; empty text omits the argument.
@@ -135,7 +135,7 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
     stdin = "\n".join(json.dumps(each) for each in inputs)
     stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
     parent = ["--arg", "assignment", label, "--arg", "role", role,
-              "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc, "--arg", "branch", branch,
+              "--arg", "adhoc", adhoc, "--arg", "branch", branch,
               "--arg", "for_you", marks.pop("for_you", "")]
     with tempfile.TemporaryDirectory() as directory:
         configured: list[str] = []

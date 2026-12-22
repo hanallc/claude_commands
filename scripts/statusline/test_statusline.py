@@ -255,9 +255,7 @@ class ForYouStatusTests(unittest.TestCase):
 
     def test_mac_shell_reads_the_console_count_without_local_actions(self) -> None:
         requests: list[str] = []
-        payload: dict[str, object] = {"available": True, "count": 3, "other_count": 2,
-                                      "rebuild_machines": ["mac"],
-                                      "rebuild_reasons": {"mac": "Update the editor +2"}}
+        payload: dict[str, object] = {"available": True, "count": 3, "other_count": 2}
 
         class ConsoleHost(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -298,7 +296,7 @@ class ForYouStatusTests(unittest.TestCase):
                 try:
                     result = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
                                             text=True, check=True, env=env, cwd=home)
-                    del payload["rebuild_reasons"]
+                    payload.update(rebuild_machines=["mac"], rebuild_reasons={"mac": "Update the editor +2"})
                     legacy = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
                                             text=True, check=True, env=env, cwd=home)
                 finally:
@@ -307,9 +305,9 @@ class ForYouStatusTests(unittest.TestCase):
             unavailable = subprocess.run(["/bin/sh", "-c", command], input="{}", capture_output=True,
                                          text=True, check=True, env=env, cwd=home)
             self.assertEqual(ANSI.sub("", result.stdout).splitlines()[-1],
-                             "For you: rebuild mac: Update the editor +2, 2 actions", result.stderr)
+                             "For you: 2 actions", result.stderr)
             self.assertEqual(ANSI.sub("", legacy.stdout).splitlines()[-1],
-                             "For you: rebuild mac: reason not read, 2 actions", legacy.stderr)
+                             "For you: 2 actions", legacy.stderr)
             self.assertEqual(requests, ["/console/for-you.json?view=count"] * 2)
             self.assertEqual(unavailable.stdout.splitlines()[-1], "For you: Unavailable")
             self.assertFalse((home / ".local/state/for-you").exists())
@@ -410,8 +408,7 @@ class ForYouStatusTests(unittest.TestCase):
                 damaged = folder / "bad.json"
                 _ = damaged.write_text("{", encoding="utf-8")
                 partial = assignment.read_actions(remote=False)
-                self.assertEqual((partial.value.other_count, partial.value.waiting_rebuilds),
-                                 ("1+", "rebuild mac: Fixture need"))
+                self.assertEqual(partial.value.other_count, "1+")
                 self.assertFalse(partial.sources.complete)
                 damaged.unlink()
                 _ = store.mark_done(action.key, evidence="Login restored.")
@@ -481,10 +478,9 @@ class ForYouStatusTests(unittest.TestCase):
                   patch.object(time, "time", return_value=0) as clock,
                   patch.object(subprocess, "Popen") as refresh,
                   patch.object(os, "execvp") as render):
-                def read_actions(path: Path, *, include_reasons: bool = False,
-                                 watch: need.SourceWatch | None = None) -> for_you.ForYouSnapshot:
+                def read_actions(path: Path, *, watch: need.SourceWatch | None = None) -> for_you.ForYouSnapshot:
                     self.assertIsNotNone(watch)
-                    snapshot = read(path, include_reasons=include_reasons, watch=watch)
+                    snapshot = read(path, watch=watch)
                     self.assertFalse(snapshot.comparison_refresh_due)
                     clock.return_value = 9999999999
                     return snapshot
@@ -584,7 +580,7 @@ class ForYouStatusTests(unittest.TestCase):
             self.assertEqual(arguments[arguments.index("for_you") + 1], "0")
             self.assertEqual(old.read_text(encoding="utf-8"), '{"other_actions":"9"}\n9999999999\n')
 
-    def render_for_you_fixture(self, home: Path, config: Path, record: Path) -> tuple[str, str]:
+    def render_for_you_fixture(self, home: Path, config: Path, record: Path) -> str:
         with (patch.dict(os.environ, {"HOME": str(home), "STAFF_FILE": str(record),
                                      "STATUSLINE_RENDER_KEY": "fixture"}, clear=True),
               patch.object(sys, "argv", ["assignment.py", "-r"]),
@@ -593,7 +589,8 @@ class ForYouStatusTests(unittest.TestCase):
               patch.object(os, "execvp") as render):
             assignment.render_status(mode=assignment.FooterMode.LOCAL_REFRESH)
         arguments = cast(list[str], render.call_args.args[1])
-        return arguments[arguments.index("for_you") + 1], arguments[arguments.index("rebuild") + 1]
+        self.assertNotIn("rebuild", arguments)
+        return arguments[arguments.index("for_you") + 1]
 
     def test_linux_only_caches_recorder_absence_that_the_watcher_saw(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -606,7 +603,7 @@ class ForYouStatusTests(unittest.TestCase):
             seed_rebuild_cache(home, config)
             with patch.dict(os.environ, {"HOME": directory}, clear=True):
                 need.add_need("mac", "a" * 40, "Rebuild", OWNER.id)
-            self.assertEqual(self.render_for_you_fixture(home, config, record), ("0", "rebuild mac: Rebuild"))
+            self.assertEqual(self.render_for_you_fixture(home, config, record), "0")
             cache.unlink()
             _ = state.write_text('{"open_phases":[]}', encoding="utf-8")
             stamp = assignment.file_stamp(state)
@@ -618,11 +615,11 @@ class ForYouStatusTests(unittest.TestCase):
                 return read_text(path, *args, **kwargs)
 
             with patch.object(Path, "read_text", autospec=True, side_effect=missing_state):
-                self.assertEqual(self.render_for_you_fixture(home, config, record), ("unavailable", "rebuild mac: Rebuild"))
+                self.assertEqual(self.render_for_you_fixture(home, config, record), "unavailable")
             self.assertEqual(assignment.file_stamp(state), stamp)
             self.assertFalse(cache.exists())
 
-    def test_linux_keeps_other_rebuilds_and_actions_when_a_pending_need_moves(self) -> None:
+    def test_linux_keeps_actions_when_a_pending_need_moves(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             config, record = home / "statusline.conf", home / "staff.json"
@@ -644,8 +641,7 @@ class ForYouStatusTests(unittest.TestCase):
                 return read_text(path, *args, **kwargs)
 
             with patch.object(Path, "read_text", autospec=True, side_effect=moved_need):
-                self.assertEqual(self.render_for_you_fixture(home, config, record),
-                                 ("1", "rebuild natedev: Rebuild, rebuild mac: " + rebuild_row.CHANGES_NOT_READ))
+                self.assertEqual(self.render_for_you_fixture(home, config, record), "1")
             cache = home / ".local/state/showrunner/counts/statusline-render-v2/s-"
             self.assertFalse(cache.exists())
 
@@ -672,18 +668,20 @@ class ForYouStatusTests(unittest.TestCase):
             self.assertEqual(args[args.index("assignment") + 1], "show showrunner")
             self.assertEqual(args[args.index("for_you") + 1], "unavailable")
 
-    def test_review_and_for_you_show_separate_rows_with_both_rebuilds(self) -> None:
-        rebuilds = rebuild_row.rebuild_names(("natedev", "mac", "natedev"))
-        lines = status_lines({"session_id": "sid"}, adhoc="3 adhoc items", for_you="0", rebuild=rebuilds)
-        plain = [ANSI.sub("", line) for line in lines]
-        self.assertIn("Review: 3 adhoc items", plain)
-        self.assertIn("For you: rebuild natedev, rebuild mac", plain)
+    def test_saved_rebuild_text_does_not_create_a_row_or_change_the_count(self) -> None:
+        fields = {"assignment": "", "role": "", "branch": "", "adhoc": "3 adhoc items",
+                  "rebuild": "rebuild natedev, rebuild mac"}
+        for count, expected in (("0", []), ("2", ["For you: \x1b[1m2\x1b[22m actions"])):
+            with self.subTest(count=count):
+                result = subprocess.run(["jq", "-r", "--arg", "pwd", "/fixture", "--argjson", "render",
+                                         json.dumps(dict(fields, for_you=count)), "-f", str(PROGRAM)],
+                                        input="{}", capture_output=True, text=True, check=True)
+                lines = result.stdout.splitlines()
+                self.assertEqual(lines[1:-1], expected)
+                self.assertEqual(ANSI.sub("", lines[-1]), "Review: 3 adhoc items")
 
-    def test_rebuild_and_other_action_share_the_for_you_row(self) -> None:
-        lines = status_lines({}, for_you="1", rebuild="rebuild natedev")
-        self.assertIn("For you: rebuild natedev, \x1b[1m1\x1b[22m action", lines)
-        partial = status_lines({}, for_you="1+", rebuild="rebuild natedev")
-        self.assertIn("For you: rebuild natedev, \x1b[1m1+\x1b[22m actions", partial)
+    def test_partial_action_count_keeps_the_plus_sign(self) -> None:
+        self.assertIn("For you: \x1b[1m1+\x1b[22m actions", status_lines({}, for_you="1+"))
 
     def test_global_actions_do_not_depend_on_the_session(self) -> None:
         for identity in ("", "sid", "another-session"):
@@ -921,6 +919,9 @@ class RoleTests(RoleFixture):
         config.mkdir()
         _ = (config / "account-label").write_text("codex1\n", encoding="utf-8")
         reset = int(datetime(2026, 12, 4, 23, 0, tzinfo=timezone.utc).timestamp())
+        with patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
+            for machine in rebuild_row.MACHINES:
+                need.add_need(machine, "a" * 40, "Fixture need", "Fixture")
         claude = self.command_lines({
             "session_id": UNIT.current_session, "cwd": str(self.home),
             "model": {"display_name": "Example"}, "effort": {"level": "high"},
@@ -1154,8 +1155,7 @@ class RoleTests(RoleFixture):
                 ((UNIT.id, "cached-branch"), (WORKER.id, "adhoc items"), (OWNER.id, "show showrunner")), 1):
             expected = render(session, "/bin/sh")
             self.assertIn(hint, ANSI.sub("", expected))
-            self.assertIn("For you: rebuild natedev: Fixture need, rebuild mac: " + rebuild_row.CHANGES_NOT_READ,
-                          ANSI.sub("", expected))
+            self.assertNotIn("For you:", expected)
             for shell in SHELLS:
                 with self.subTest(session=session, shell=shell):
                     self.assertEqual(render(session, shell), expected)
@@ -1419,13 +1419,6 @@ class RebuildRowTests(unittest.TestCase):
         for invalid in ("", "error", "/run/current-system", "/nix/store/a\n/nix/store/b"):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.answer("/nix/store/old", "/nix/store/old", invalid), "")
-
-    def test_rebuild_signals_do_not_enter_the_review_row(self) -> None:
-        line = status_lines({"session_id": "sid"}, adhoc="1 adhoc item", rebuild="rebuild natedev, rebuild mac")[-1]
-        self.assertEqual(ANSI.sub("", line), "Review: 1 adhoc item")
-
-    def test_rebuild_argument_does_not_create_an_action_count(self) -> None:
-        self.assertIn("For you: rebuild mac", status_lines({}, rebuild="rebuild mac"))
 
     def test_settings_read_values_at_use(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1793,8 +1786,6 @@ class RebuildRowTests(unittest.TestCase):
                 with self.subTest(need_error=type(error).__name__), patch.object(need, "read_needs", side_effect=error):
                     answer = rebuild_row.read(config)
                     self.assertEqual(answer.row(), "rebuild mac")
-                    self.assertIn("For you: rebuild mac, Unavailable",
-                                  status_lines({}, rebuild=answer.row(), for_you="unavailable"))
 
     def test_shell_reads_a_fresh_cache_without_running_the_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1830,11 +1821,8 @@ class RebuildRowTests(unittest.TestCase):
                                                                  "FOR_YOU_ACTIONS_DIR": str(actions),
                                                                  "PATH": os.environ["PATH"],
                                                                  "STAFF_FILE": str(staff_file)}, cwd=home)
-                        comparison = "For you: rebuild natedev: " + rebuild_row.CHANGES_NOT_READ
-                        expected = {"ready": comparison,
-                                    "actions": comparison + ", Unavailable",
-                                    "needs": comparison + ", rebuild mac: Apply settings., 1+ actions"}
-                        self.assertEqual(ANSI.sub("", result.stdout).splitlines()[-1], expected[source])
+                        expected = {"ready": [], "actions": ["For you: Unavailable"], "needs": ["For you: 1+ actions"]}
+                        self.assertEqual(ANSI.sub("", result.stdout).splitlines()[1:], expected[source])
                         self.assertEqual(result.stderr, "")
                         self.assertEqual(cache.stat().st_mtime_ns, built)
 

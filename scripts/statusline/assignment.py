@@ -205,7 +205,6 @@ def file_stamp(path: Path) -> str:
 @dataclass(frozen=True)
 class ActionFields:
     other_count: str
-    waiting_rebuilds: str
     refresh_due: bool
 
 
@@ -226,7 +225,7 @@ def _read_actions(mode: FooterMode, *, members: staff.StaffSnapshot | None = Non
 
     sources = RenderSources()
     config = conf.path("statusline")
-    actions_count, waiting_rebuilds = "unavailable", ""
+    actions_count = "unavailable"
     refresh_due, deadline = False, 0
     try:
         from scripts.review_links import for_you
@@ -236,16 +235,15 @@ def _read_actions(mode: FooterMode, *, members: staff.StaffSnapshot | None = Non
             sources.complete = isinstance(actions.other_count, int)
         else:
             if mode is FooterMode.LOCAL_READ_ONLY:
-                snapshot = for_you.read_for_status_line(config, include_reasons=True, members=members, read_only=True)
+                snapshot = for_you.read_for_status_line(config, members=members, read_only=True)
             else:
-                snapshot = for_you.read_for_status_line(config, include_reasons=True, watch=sources)
+                snapshot = for_you.read_for_status_line(config, watch=sources)
             actions = snapshot.status_line_actions()
             deadline = snapshot.comparison_deadline
             refresh_due = snapshot.comparison_refresh_due or 0 < deadline <= time.time()
             if mode is FooterMode.LOCAL_REFRESH:
                 sources.complete &= not snapshot.unavailable and deadline > 0
                 sources.deadline = deadline
-        waiting_rebuilds = actions.rebuild_text()
         actions_count = f"{actions.other_count}+" if actions.partial else str(actions.other_count)
     except Exception:
         sources.complete = False
@@ -257,11 +255,11 @@ def _read_actions(mode: FooterMode, *, members: staff.StaffSnapshot | None = Non
             interval = rebuild_row.RebuildSettings.read(config).interval
             if rebuild_row.start_refresh(config):
                 sources.deadline = int(time.time()) + interval
-                return RenderRead(ActionFields(actions_count, waiting_rebuilds, False), sources)
+                return RenderRead(ActionFields(actions_count, False), sources)
     if refresh_due and mode is not FooterMode.REMOTE_REFRESH:
         actions_count = "unavailable"
         sources.complete = False
-    return RenderRead(ActionFields(actions_count, waiting_rebuilds, refresh_due and mode is not FooterMode.LOCAL_READ_ONLY),
+    return RenderRead(ActionFields(actions_count, refresh_due and mode is not FooterMode.LOCAL_READ_ONLY),
                       sources)
 
 
@@ -334,7 +332,7 @@ def read_footer(payload: dict[str, object], pwd: str, file: Path, *, mode: Foote
     adhoc = read_adhoc(session_id, members.value)
     actions = _read_actions(mode, members=members.value)
     fields = dict(assignment=label, role=role, branch=branch.value, adhoc=adhoc.value,
-                  for_you=actions.value.other_count, rebuild=actions.value.waiting_rebuilds)
+                  for_you=actions.value.other_count)
     sources = members.sources
     for read_sources in (branch.sources, adhoc.sources, actions.sources):
         sources.merge(read_sources)

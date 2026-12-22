@@ -518,7 +518,7 @@ class ForYouTests(unittest.TestCase):
         for_you.clear_card(row.clear_id)
         snapshot = self.read()
         self.assertEqual(snapshot.rows, ())
-        self.assertEqual(snapshot.status_line_actions().rebuild_machines, ())
+        self.assertEqual(snapshot.status_line_actions().other_count, 0)
         self.assertEqual(for_you_count.global_action_count(self.config), "0")
         self.assertEqual(len(need.read_needs()), 1)
 
@@ -790,7 +790,7 @@ class ForYouTests(unittest.TestCase):
         issue, = snapshot.unavailable
         self.assertIn("Rebuild request bad.json", issue.reason)
         self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(2, (for_you.ForYouCountPart.REBUILD_REQUESTS,)))
-        self.assertEqual(snapshot.status_line_actions(), for_you.StatusLineActions(("mac",), 1, partial=True))
+        self.assertEqual(snapshot.status_line_actions(), for_you.StatusLineActions(1, partial=True))
         self.assertEqual(next(row for row in snapshot.rows if row.kind == "rebuild").requests[0].reason, "Apply settings.")
 
     def test_damaged_request_counts_the_readable_machine_in_the_same_payload(self) -> None:
@@ -825,10 +825,10 @@ class ForYouTests(unittest.TestCase):
         })
 
     def test_mac_status_line_reads_the_partial_count(self) -> None:
-        fields = {"available": False, "partial": True, "other_count": 1, "rebuild_machines": ["mac"]}
+        fields = {"available": False, "partial": True, "other_count": 1}
         with patch("scripts.review_links.for_you._console_count_payload", return_value=fields):
             self.assertEqual(for_you.console_status_line_actions(),
-                             for_you.StatusLineActions(("mac",), 1, partial=True))
+                             for_you.StatusLineActions(1, partial=True))
 
     def refresh_with_revision_history(self, listing: str, *, dirty: bool = False) -> None:
         self.cache.unlink()
@@ -1037,7 +1037,7 @@ class ForYouTests(unittest.TestCase):
                                  ("default", for_you.read_for_status_line)):
                 with self.subTest(source=source):
                     actions = load().status_line_actions()
-                    self.assertEqual(actions, for_you.StatusLineActions(("natedev", "mac"), 1))
+                    self.assertEqual(actions, for_you.StatusLineActions(1))
             self.assertEqual(for_you.global_action_count(), "3")
             self.assertEqual(for_you_count.global_action_count(self.config), "3")
         changes.assert_not_called()

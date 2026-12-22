@@ -339,10 +339,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Show a fixed number of changes in the rebuild row.",
     ),
     InternalLiteral(
-        "scripts/statusline/rebuild_row.py", "SHORT_REASON_LIMIT",
-        "Keep each short reason to a fixed width in the status line.",
-    ),
-    InternalLiteral(
         "scripts/style/style_footprint.py", "FILE_CHANGED_LINE_LIMIT",
         "Check 5 of docs/style_production.md fixes the size threshold.",
     ),

@@ -793,9 +793,10 @@ Review saves the delivery recipient with each pending follow-up.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
-The status line names waiting rebuilds and counts other open actions under `For you:`.
+The status line counts open actions under `For you:` and excludes rebuilds.
+A zero count hides the row.
 `assignment.py` reads both rows before it replaces itself with jq.
-The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
+The Mac requests `/console/for-you.json?view=count` for the counts without command text.
 The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
 `tailscale ip -4` returns the peer address.
 
@@ -4402,9 +4403,8 @@ The page uses WebGL and loads three.js from cdnjs.
 ### Rebuilds page
 
 `/console/rebuilds.html` lists machines that require a rebuild and shows commit details.
-The status line names each waiting rebuild in the `For you:` row.
-The same row shows the count of other open actions or `Unavailable` when the count fails.
-Each render checks whether the rebuild cache needs a refresh.
+The status line on natedev starts the comparison refresh for Studio and the Rebuilds page.
+The `For you:` row shows the count of other open actions or `Unavailable` when the count fails.
 When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
 Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
 The page combines the cached system comparison with open rebuild needs and completed requests.

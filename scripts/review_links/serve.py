@@ -2066,7 +2066,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 with server.staff_read_scope():
                     if route.query == "view=count":
-                        payload = console.for_you_count_view(for_you.read_for_status_line(include_reasons=True))
+                        payload = console.for_you_count_view(for_you.read_for_status_line())
                     else:
                         payload = console.for_you_payload(delivery_status=server.delivery_status)
             except (OSError, ValueError) as error:

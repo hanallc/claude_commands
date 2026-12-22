@@ -107,7 +107,7 @@ def usage($config; $label; $window; $fmt):
 | (if $ARGS.named | has("render") then $ARGS.named.render else $ARGS.named end) as $render
 | if ($ARGS.named | has("render")) and
      ($render | type != "object" or
-      any(.assignment, .role, .branch, .adhoc, .for_you, .rebuild;
+      any(.assignment, .role, .branch, .adhoc, .for_you;
           type != "string" or index("\u0000") != null) or
       (.for_you | test("\\A(unavailable|[0-9]+)\\z") | not))
   then error("Invalid session fields") else . end
@@ -160,11 +160,8 @@ def usage($config; $label; $window; $fmt):
                             "\u001b[1m\(.count)\u001b[22m \(.word)" | color($colors; "counts.adhoc_items")))
      end) as $review_row
 | ($render.for_you // "") as $actions
-| ([($render.rebuild // ""),
-    (if $actions == "unavailable" then "Unavailable"
-     elif ($actions | test("\\A([1-9][0-9]*|[0-9]+\\+)\\z")) then
-       "\u001b[1m" + $actions + "\u001b[22m" + (if $actions == "1" then " action" else " actions" end)
-     else "" end)]
-   | map(select(. != ""))
-   | if length == 0 then "" else "For you: " + join(", ") end) as $action_row
+| (if $actions == "unavailable" then "For you: Unavailable"
+   elif ($actions | test("\\A([1-9][0-9]*|[0-9]+\\+)\\z")) then
+     "For you: \u001b[1m" + $actions + "\u001b[22m" + (if $actions == "1" then " action" else " actions" end)
+   else "" end) as $action_row
 | [$first_line, $second_line, $action_row, $review_row] | map(select(. != "")) | join("\n")
