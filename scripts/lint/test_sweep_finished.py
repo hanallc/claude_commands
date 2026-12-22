@@ -109,6 +109,13 @@ class FinishedFolderTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(sweep, "mac_sweep_proved", return_value=True))
         _ = self.enterContext(mock.patch.object(removal_approval, "approval_fault", return_value=""))
 
+    def test_removal_log_reports_a_non_utf8_folder_without_stopping(self) -> None:
+        folder = os.fsdecode(b"/scratch/name-\xff")
+        with (mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.base / "log")}),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertFalse(finished_output.record_sweep_removal(folder, "ended session scratch", 42, "whole", time.time()))
+        self.assertIn(b"could not record removal of /scratch/name-\\udcff", errors.getvalue().encode())
+
     def assess(self, guard: removal_guard.RemovalGuard, path: Path,
                plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
                uses: Mapping[str, sweep.TargetUse] | None = None, *,

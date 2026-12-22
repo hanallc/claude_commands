@@ -14,6 +14,7 @@ import os
 from errno import EACCES, EIO
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ from functools import cached_property
 from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import ended_work, sweep, tmp_sweep
@@ -2404,6 +2406,13 @@ class EndedScratchTests(RunDataCase):
 
     def test_session_scratch_guards(self) -> None:
         self.now += 6 * DAY
+        self.session_root: Path = Path(self.enterContext(short_socket_directory()))
+        self.project: Path = self.session_root / "-p"
+        listening = self.project / fixture_runtime_id("socket")
+        listening.mkdir(parents=True)
+        server = self.enterContext(socket.socket(socket.AF_UNIX))
+        server.bind(str(listening / "s"))
+        server.listen()
         live = self.project / LIVE_SESSION
         current, worker, recent, busy, dirty, bare, kept, control = (
             self.project / fixture_runtime_id(label)
@@ -2411,7 +2420,7 @@ class EndedScratchTests(RunDataCase):
         other = self.project / "notes"
         for folder in (live, current, worker, recent, busy, dirty, bare, kept, control, other):
             _ = write(folder / "trace")
-        _ = fixture_member("showrunner", name="paused", runtime_id=current.name)
+        paused = fixture_member("showrunner", name="paused", runtime_id=current.name)
         run = self.unit / "active"
         _ = self.open_run(run, LIVE_SESSION)
         _ = write(run / "detached_runs/job.json", json.dumps({"status": "running", "cwd": str(worker)}))
@@ -2428,12 +2437,19 @@ class EndedScratchTests(RunDataCase):
             (worker, tmp_sweep.WORKER_USES), (recent, tmp_sweep.IDLE_AND_UNUSED),
             (busy, tmp_sweep.IN_USE), (dirty, tmp_sweep.UNSAVED_WORK),
             (bare, "a bare repository"), (kept, "KEEP: notes"), (other, tmp_sweep.IDLE_AND_UNUSED),
-            (control, tmp_sweep.NO_SESSIONS), (control, tmp_sweep.UNREADABLE),
+            (listening, "a live process binds a socket in it"),
+            (control, tmp_sweep.NO_SESSIONS), (control, "incomplete staff record"), (control, tmp_sweep.UNREADABLE),
         ):
             with self.subTest(folder=folder.name, reason=reason):
                 if reason == tmp_sweep.NO_SESSIONS:
                     self.unreadable_sessions()
                     result = self.sweep()
+                elif reason == "incomplete staff record":
+                    self.live = frozenset({LIVE_SESSION})
+                    unknown = {**paused.to_json(), "kind": "visitor", "current_session": control.name}
+                    write_text_atomic(self.tmp.parent / "staff.json", json.dumps({"schema": 2, "rows": [unknown]}))
+                    with redirect_stderr(io.StringIO()):
+                        result = self.sweep()
                 elif reason == tmp_sweep.UNREADABLE:
                     self.live = frozenset({LIVE_SESSION})
                     write_text_atomic(self.tmp.parent / "staff.json", "not json")
@@ -2460,7 +2476,8 @@ class EndedScratchTests(RunDataCase):
         self.assertIn("waits for nate's approval", tmp_sweep.summary(self.sweep()))
         self.assertEqual(payload.read_text(), "ended")
         _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
-        result = self.sweep()
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()):
+            result = self.sweep()
         self.assertFalse(folder.exists(), (result.kept, result.failed))
         self.assertEqual(live.read_text(), "live")
         lines = [line for log in Path(os.environ["BUILDLOG_DIR"]).glob("*/*.jsonl")
@@ -2472,16 +2489,78 @@ class EndedScratchTests(RunDataCase):
     def test_scratch_removal_in_bubblewrap(self) -> None:
         self.check_bubblewrap("test_scratch_removal_requires_proof_and_approval")
 
-    def test_session_starts_after_listing(self) -> None:
+    def approved_scratch(self, folder: Path) -> tmp_sweep.EndedScratch:
         self.now += 6 * DAY
-        payload = write(self.project / ENDED_SESSION / "trace", "needed")
-        self.check_proof(self.kind, payload.parent)
+        self.check_proof(self.kind, folder)
         _ = self.sweep()
         _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
-        entry = next(item for item in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
-                     if isinstance(item, tmp_sweep.EndedScratch))
+        return next(item for item in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
+                    if isinstance(item, tmp_sweep.EndedScratch))
+
+    def test_free_child_lease_does_not_hide_other_open_files(self) -> None:
+        folder = self.project / ENDED_SESSION
+        payload = write(folder / "child/trace")
+        _ = write(folder / "child.lock", "")
+        entry = self.approved_scratch(folder)
+        roots = self.roots()
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=roots):
+            with payload.open():
+                self.assertEqual(tmp_sweep.remove_run_data(entry, self.now, "/proc", roots), tmp_sweep.IN_USE)
+            self.assertEqual(tmp_sweep.remove_run_data(entry, self.now, "/proc", roots), "")
+        self.assertFalse(folder.exists())
+
+    def test_session_starts_at_rename(self) -> None:
+        payload = write(self.project / ENDED_SESSION / "trace", "needed")
+        entry = self.approved_scratch(payload.parent)
+        roots = self.roots()
+        rename = build_folders.rename_exclusive
+
+        def start(origin: int, source: str, target: int, destination: str) -> None:
+            rename(origin, source, target, destination)
+            if source == ENDED_SESSION:
+                self.live = frozenset({ENDED_SESSION})
+
+        with (mock.patch.object(tmp_sweep, "default_roots", return_value=roots),
+              mock.patch.object(build_folders, "rename_exclusive", start)):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
+        self.assertEqual(reason, tmp_sweep.SESSION_RUNS)
+        self.assertEqual(payload.read_text(), "needed")
+
+    def test_new_run_root_after_listing_keeps_worker_folder(self) -> None:
+        payload = write(self.project / ENDED_SESSION / "trace", "needed")
+        entry = self.approved_scratch(payload.parent)
+        roots = self.roots()
+        run = self.tmp / "new-root/run"
+        _ = self.open_run(run, LIVE_SESSION)
+        _ = write(run / "detached_runs/job.json", json.dumps({"status": "running", "cwd": str(payload.parent)}))
+        updated = replace(roots, runs=(*roots.runs, str(run.parent)))
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=updated):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
+        self.assertEqual(reason, tmp_sweep.WORKER_USES)
+        self.assertEqual(payload.read_text(), "needed")
+
+    def test_removed_scratch_with_a_leftover_lease_still_has_a_log_entry(self) -> None:
+        folder = write(self.project / ENDED_SESSION / "trace").parent
+        entry = self.approved_scratch(folder)
+        roots = self.roots()
+        with (mock.patch.object(tmp_sweep, "default_roots", return_value=roots),
+              mock.patch.object(build_folders.HeldFolderRemovalLease, "retire_removal_metadata", side_effect=OSError),
+              redirect_stdout(io.StringIO()) as output):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
+        self.assertEqual(reason, "")
+        self.assertFalse(folder.exists())
+        lease, = folder.parent.glob(".removing-*.lease.json")
+        self.assertIn(str(lease), output.getvalue())
+        log, = Path(os.environ["BUILDLOG_DIR"]).glob("*/*.jsonl")
+        self.assertEqual(log.read_text().count("ended session scratch"), 1)
+
+    def test_session_starts_after_listing(self) -> None:
+        payload = write(self.project / ENDED_SESSION / "trace", "needed")
+        entry = self.approved_scratch(payload.parent)
         self.live = frozenset({ENDED_SESSION})
-        reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), self.roots())
+        roots = self.roots()
+        with mock.patch.object(tmp_sweep, "default_roots", return_value=roots):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
         self.assertEqual(reason, tmp_sweep.SESSION_RUNS)
         self.assertEqual(payload.read_text(), "needed")
 

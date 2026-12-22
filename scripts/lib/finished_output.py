@@ -687,8 +687,9 @@ def record_sweep_removal(target: str,
 
     try:
         record.sweep_trim(os.path.abspath(target), bytes_freed, extent, cause, at)
-    except OSError as error:
-        print(f"lint sweep: could not record removal of {target}: {error}", file=sys.stderr)
+    except (OSError, UnicodeEncodeError) as error:
+        message = f"lint sweep: could not record removal of {target}: {error}"
+        print(message.encode(errors="backslashreplace").decode(), file=sys.stderr)
         return False
     return True
 

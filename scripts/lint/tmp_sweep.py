@@ -1168,17 +1168,18 @@ def removal_process_paths(prefix: str, *, ignored_self_fds: frozenset[int] = NO_
                          classify_fd_access=False, read_runner_uses=read_runner_uses)
 
 
-def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...]) -> ProcessUsesKnown | ProcessUsesUnavailable:
+def process_uses_with_lsof(proc: str, prefix: str | tuple[str, ...], *,
+                           ignored_self_fds: frozenset[int] = NO_IGNORED_FDS) -> ProcessUsesKnown | ProcessUsesUnavailable:
     """Read this user's processes. Use lsof only when the proc table is absent.
 
     The proc table hides the paths of system processes, so a scan of all users is never complete.
     A process that ends during the scan can refuse a read, so an incomplete scan repeats once.
     """
-    uses = process_paths(proc, prefix, user_processes_only=True)
+    uses = process_paths(proc, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds)
     if isinstance(uses, ProcessUsesKnown) and process_scan_failure(uses):
-        uses = process_paths(proc, prefix, user_processes_only=True)
+        uses = process_paths(proc, prefix, user_processes_only=True, ignored_self_fds=ignored_self_fds)
     if type(uses) is ProcessUsesUnavailable:
-        return lsof_paths(prefix, require_complete=True)
+        return lsof_paths(prefix, require_complete=True, ignored_self_fds=ignored_self_fds)
     return uses
 
 
@@ -1909,7 +1910,14 @@ def judge_work(works: Sequence[ended_work.WorkFolder], use: RunUse, now: float,
         yield entry
 
 
-# Both modules use the process and Git checks in this module.
+# These modules use the process and Git checks in this module.
+class SocketAudit(Protocol):
+    LIVE_SOCKET: str
+
+    def bound_sockets(self) -> frozenset[str] | None: ...
+    def live_socket(self, path: Path, bound: frozenset[str] | None) -> bool: ...
+
+
 class SessionGitCheck(Protocol):
     def ended_folder_contents(self, folder: Path, *, bare_only: bool) -> str | int: ...
 
@@ -1919,19 +1927,32 @@ class ScratchRemovalLog(Protocol):
                              extent: Literal["whole"], at: float) -> bool: ...
 
 
+def scratch_staff_guard(session: str, record: staff.StaffSnapshot) -> str:
+    from scripts.production import staff
+
+    if record.completeness is not staff.StaffCompleteness.COMPLETE:
+        return "incomplete staff record"
+    if any(row.current_session == session for row in record.all_rows):
+        return "a staff row names this session"
+    return ""
+
+
 def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | PaneRunsUnreadable,
                   workers: WorkerUse) -> KeptEntry | EndedScratch:
     """Check an idle session folder after the shared ownership and process checks."""
     if isinstance(panes, PaneRunsUnreadable) or workers.unreadable_records:
         return KeptEntry(str(path), UNREADABLE)
-    if any(row.current_session == path.name for row in panes.record.all_rows):
-        return KeptEntry(str(path), "a staff row names this session")
+    if reason := scratch_staff_guard(path.name, panes.record):
+        return KeptEntry(str(path), reason)
     try:
         identity = path.lstat()
         if not stat.S_ISDIR(identity.st_mode) or path.resolve(strict=True) != path:
             return KeptEntry(str(path), UNREADABLE)
         if reason := keep_marker(path, "KEEP"):
             return KeptEntry(str(path), reason)
+        audit = cast(SocketAudit, cast(object, import_module("scripts.lint.folder_audit")))
+        if audit.live_socket(path, audit.bound_sockets()):
+            return KeptEntry(str(path), audit.LIVE_SOCKET)
     except (OSError, ValueError):
         return KeptEntry(str(path), UNREADABLE)
     git = git_work(path)
@@ -1951,6 +1972,7 @@ class SweepScope(Enum):
 
 def judge_entries(roots: Roots, now: float, proc: str, *,
     scope: SweepScope | EndedScratch = SweepScope.ALL,
+    ignored_self_fds: frozenset[int] = NO_IGNORED_FDS,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     pane_use: PaneRunUse | PaneRunsUnreadable | ReadPaneRuns = ReadPaneRuns.CURRENT,
@@ -1968,7 +1990,7 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
         return
     # The scan keeps only paths under the roots' common folder (/tmp), which entry_uses then sorts.
     prefix = os.path.join(os.path.commonpath((*roots.all(), *(os.path.dirname(unit) for unit in roots.units))), "")
-    paths = process_uses_with_lsof(proc, prefix)
+    paths = process_uses_with_lsof(proc, prefix, ignored_self_fds=ignored_self_fds)
     if failure := process_scan_failure(paths):
         for root in roots.all():
             for entry in roots.entries(root, unreadable_copies=unreadable_copies):
@@ -2234,10 +2256,12 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
 
     current_size = entry.size
 
-    def recheck(_tree: build_folders.CheckedRemovalTree) -> None:
+    def recheck(tree: build_folders.CheckedRemovalTree) -> None:
         nonlocal current_size
         if isinstance(entry, EndedScratch):
-            current = next(judge_entries(roots, now, proc, scope=entry), KeptEntry(entry.path, UNREADABLE))
+            entries = judge_entries(default_roots(), now, proc, scope=entry,
+                                    ignored_self_fds=frozenset(tree.child_lease_fds))
+            current = next(entries, KeptEntry(entry.path, UNREADABLE))
             if not isinstance(current, (KeptEntry, EndedScratch)):
                 raise ValueError("the session folder no longer qualifies")
         else:
@@ -2263,17 +2287,39 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
             if live is None or entry.session in live:
                 raise ValueError(NO_SESSIONS if live is None else SESSION_RUNS)
 
+    removed_stage = ""
+
+    def delete_scratch(tree: build_folders.CheckedRemovalTree) -> None:
+        from scripts.production import staff
+
+        nonlocal removed_stage
+        assert isinstance(entry, EndedScratch)
+        if reason := scratch_staff_guard(entry.session, staff.authority_snapshot()):
+            raise ValueError(reason)
+        live = running_session_ids()
+        if live is None or entry.session in live:
+            raise ValueError(NO_SESSIONS if live is None else SESSION_RUNS)
+        tree.remove(repair_access=False)
+        removed_stage = tree.path.name
+
     try:
         with build_folders.authorized_removal_parent(path, root=run.parent) as parent:
             if not build_folders.remove_build_folder(path, parent=parent, expected=entry.identity, wait=False,
-                                                     temporary=False, transient_lock=True, before_stage=recheck):
-                return f"the {entry.reason} folder changed or is busy"
+                                                     temporary=False, transient_lock=True, before_stage=recheck,
+                                                     delete=delete_scratch if isinstance(entry, EndedScratch) else None):
+                if not removed_stage or parent.contains(path.name) or parent.contains(removed_stage):
+                    return f"the {entry.reason} folder changed or is busy"
+                # The tree is gone even if the stage lease cleanup failed.
+                for suffix in (".lease.json", ".lock"):
+                    if parent.contains(removed_stage + suffix):
+                        message = f"tmp sweep: lease remains at {path.parent / (removed_stage + suffix)}"
+                        print(message.encode(errors="backslashreplace").decode())
     except (OSError, ValueError) as error:
         return removal_guard.single_line(error)
     if isinstance(entry, EndedScratch):
         finished_output = cast(ScratchRemovalLog, cast(object, import_module("scripts.lib.finished_output")))
         _ = finished_output.record_sweep_removal(entry.path, "ended session scratch", current_size, "whole", time.time())
-    print(f"tmp sweep: removed {path} ({entry.reason})")
+    print(f"tmp sweep: removed {path} ({entry.reason})".encode(errors="backslashreplace").decode())
     return ""
 
 

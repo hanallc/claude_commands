@@ -729,7 +729,9 @@ The sweep finds the folder by its `work.json` (`scripts/direct/work_record.py`) 
 4. The folder has no `KEEP` file and no `bulk/KEEP` file.
 5. Nothing in the folder changed in the last 4 hours, and its Git work is saved.
 A folder with an unreadable record, or with an item that the List cannot find or read, stays. The sweep names it.
-A folder with no `work.json` is outside this kind. A closed phase folder with no `work.json` in `<run>/phases/` gets a `scratch` row, unless it has a `KEEP` or `bulk/KEEP` file.
+A folder with no `work.json` is outside this kind.
+The sweep lists a closed phase folder without `work.json` in `<run>/phases/` with no removal kind.
+A `KEEP` or `bulk/KEEP` file keeps the folder off the list.
 A folder with a `work.json` gets no row from another rule. A retired run goes as one `retired-unit-run` row.
 `scripts/direct/record_old_work.py --dry-run` prints the record of each work folder that is older than work records. Without `--dry-run`, the command writes the records.
 It removes no file and replaces no record. It reads the phase history, the List item and the merge order of the folder (List 1103).
