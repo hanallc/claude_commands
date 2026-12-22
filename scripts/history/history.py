@@ -116,27 +116,6 @@ def _clean_label(label: str) -> str:
     return ACTIVITY_ALIASES.get(cleaned, cleaned)
 
 
-def _clean_task(task: str) -> str:
-    """A task name without its skill prefix, so it matches models.conf keys.
-
-    The ledger holds both `delegate.fix` and bare `fix` (21) for one task, and
-    only the bare name matches a config key.
-
-    Task and kind are the same four words -- impl, test, fix, review -- and the
-    stored logs say so directly. `models.conf` once carried five delegate keys
-    where two named the work and three named how hard an agent to send
-    (`architect`, `mechanical`, `escalation`), so one field answered two
-    questions and neither could be read off a name. On 2026-08-30 the tier axis
-    was removed from the config and the 6141 events carrying a retired name were
-    rewritten in place to the kind each had actually run under; the pre-migration
-    logs are at `~/.local/state/unit-history/backup-runs-2026-08-30-four-kinds`.
-    Nothing is mapped at read time, so a retired name appearing here again means
-    a writer was missed, not a log to translate.
-    """
-    prefix, _, rest = task.partition(".")
-    return rest if rest and prefix == "delegate" else task
-
-
 GROUP_KEYS: list[str] = [
     "skill",
     "stage",
@@ -397,7 +376,7 @@ def _normalize(
         seconds = _integer(event.get("pass_elapsed_seconds"))
         started = _number(event.get("pass_started_at"))
         agent = _agent_label(event, "called_agent")
-        task = _clean_task(_string(event.get("called_task")))
+        task = _string(event.get("called_task"))
         result = ""
         # The adopted early review is folded into the pass it became rather
         # than emitted as its own row: it is one round, and a second row would
@@ -416,7 +395,7 @@ def _normalize(
         # task; `main_agent` on them is the unit director that dispatched the
         # work, not whoever did it.
         agent = _agent_label(event, "called_agent") or _agent_label(event, "main_agent")
-        task = _clean_task(_string(event.get("called_task")))
+        task = _string(event.get("called_task"))
         result = _string(event.get("activity_result"))
     elif event_type == "stage_finished":
         # The spine's own event, for skills instrumented after /unit:direct. It
@@ -439,6 +418,8 @@ def _normalize(
         # 246 label-less dispatches carry no `*_started_at`, and the finish
         # stamp files each one a whole duration late in a `--since` window.
         started = _number(event.get("timestamp_epoch")) - float(seconds)
+    from scripts.lib.models_registry import recorded_role_name
+
     return StageRow(
         skill=_skill(event, store_skill),
         spine=_spine_of(event),
@@ -449,7 +430,7 @@ def _normalize(
         phase=_string(event.get("phase_id")),
         stage=stage,
         label=label,
-        task=task,
+        task=recorded_role_name(task),
         agent=agent,
         # Passes before 2026-08-31 have no slot.
         # A recorder outside assign.py can omit the slot; history groups it as "-".

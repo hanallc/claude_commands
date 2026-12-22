@@ -41,6 +41,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records, producer_map, unrouted_alert
+from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
@@ -216,10 +217,170 @@ class TheListTests(unittest.TestCase):
             result = the_list.main(list(args))
         return result, output.getvalue(), errors.getvalue()
 
-    def add(self, title: str = "Deliver the page", *, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
+    def add(self, title: str = "Deliver the page", *, number: int | the_list.NextNumber | the_list.ReservedNumber = the_list.NextNumber.AVAILABLE,
             changes: the_list.ItemChanges | None = None) -> list_records.ListItem:
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
+
+    def check_working(self, identity: str, count: int, step: WorkStep | NoStep) -> None:
+        saved = list_records.load(MORTY.id, identity)
+        self.assertEqual((saved.state, saved.working_count, shown_step(saved)), (ItemState.WORKING, count, step))
+        self.assertEqual(sum(isinstance(change.what, StepStarted) for change in saved.log), count)
+
+    def test_working_entries(self) -> None:
+        for model, count, code, study, task in (
+            (list_settings.Model.OLD, 0, NoStep.ABSENT, NoStep.ABSENT, NoStep.ABSENT),
+            (list_settings.Model.NEW, 1, WorkStep.WRITING, WorkStep.INVESTIGATING, WorkStep.TASK_WORKING),
+        ):
+            with self.subTest(model=model):
+                list_settings.write_model(list_records.folder(MORTY.id), model)
+                bug = self.add(changes={"item_type": ItemType.BUG})
+                _ = the_list.update(MORTY.id, bug.id, {"state": ItemState.WORKING}, source="runner")
+                self.check_working(bug.id, count, code)
+                _ = the_list.update(MORTY.id, bug.id, {"item_type": ItemType.INVESTIGATION}, source="runner")
+                self.check_working(bug.id, count * 2, study)
+
+                queued = self.add(changes={"item_type": ItemType.INVESTIGATION})
+                _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
+                with patch.object(the_list, "save_item", wraps=the_list.save_item) as save:
+                    _ = the_list.start_item(MORTY.id, queued.id, {"eta": list_records.EtaStatus.NO_ETA_YET}, source="runner")
+                self.assertEqual(save.call_count, 1)
+                self.check_working(queued.id, count, study)
+
+                immediate = self.add(changes={"item_type": ItemType.TASK, "state": ItemState.WORKING})
+                self.check_working(immediate.id, count, task)
+                closed = the_list.close(MORTY.id, immediate.id, "Complete.", source="runner")
+                self.assertEqual((closed.working_count, shown_step(closed)), (count, NoStep.ABSENT))
+                reopened = the_list.reopen(MORTY.id, immediate.id, source="runner")
+                if model is list_settings.Model.OLD:
+                    self.assertEqual((reopened.state, reopened.working_count, shown_step(reopened)),
+                                     (ItemState.NEW, 0, NoStep.ABSENT))
+                else:
+                    self.check_working(immediate.id, 2, task)
+
+                key = "sdlc/C7" if model is list_settings.Model.OLD else "sdlc/C8"
+                report = list_records.ListReport(list_records.ReportKind.CHANGE, key, "Check the scroll.")
+                destination = the_list.file_report(MORTY.id, report, "Check the scroll", owner=RUNNER.id,
+                                                   producer=MORTY.id, unit="", source="nate",
+                                                   state=ItemState.WORKING)
+                identity = f"L{destination.number}"
+                self.check_working(identity, count, code)
+                _ = the_list.update(MORTY.id, identity, {"state": ItemState.DELIVERED, "next_step": "Scroll the page."},
+                                    source="runner")
+                _ = the_list.not_fixed(MORTY.id, identity, "It stops.", "The page still fails.", source="morty")
+                self.check_working(identity, count * 2, code)
+
+                scheduled = self.add("Check the figures", changes={
+                    "item_type": ItemType.TASK, "state": ItemState.SCHEDULED,
+                    "schedule": list_records.ScheduledRun(START, "Check the figures."),
+                })
+                with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+                      accept_scheduled_sends(lambda identity, notice: None)):
+                    the_list.fire_scheduled(UPKEEP_INTERVAL)
+                self.check_working(scheduled.id, count, task)
+
+                picture = self.add(changes={"item_type": ItemType.BUG, "state": ItemState.DELIVERED})
+                _ = the_list.save_image_answer(MORTY.id, picture.id, "review:picture", "Move the link.",
+                                               image_id="000000000001", approved=False)
+                self.check_working(picture.id, count, code)
+
+                delivered, (ask,) = self.read_with_go_asks(ItemState.DELIVERED, OWNER.id)
+                feedback = list_records.PageFeedback("tell-link", "Move the link.")
+                with patch.object(the_list, "save_item", wraps=the_list.save_item) as save:
+                    _ = the_list.save_feedback(MORTY.id, delivered.id, feedback)
+                self.assertEqual(save.call_count, 1)
+                self.check_working(delivered.id, count, code)
+                told = list_records.load(MORTY.id, delivered.id)
+                entries = told.log[len(delivered.log):]
+                self.assertEqual((entries[0].what, entries[1].what), (list_records.WORKING_CHANGE, feedback))
+                given = the_list.give_go(MORTY.id, delivered.id, ask.ask_id, "0" * 32, source="nate").item
+                self.assertIs(given.unread_since, list_records.NoTimestamp.UNSET)
+
+                source_key = f"submission/question/width-{model.value}"
+                exchange = list_exchange.Exchange(
+                    list_exchange.Source.SCOPED_REPLY, source_key, "followup:1", list_exchange.Direction.ANSWER_TO_NATE,
+                    "Which width?", START - timedelta(minutes=2), list_exchange.Nate.USER, RUNNER.id,
+                    list_exchange.ExchangeAnswer("Use 800 pixels.", START - timedelta(minutes=1),
+                                                 list_exchange.AnswerRead.UNREAD),
+                    binding=list_exchange.ExchangeBinding(list_exchange.QuestionSlot("width"),
+                                                          list_exchange.ReplyWithoutEvent.SLOT))
+                with the_list.lock_exchange_source(source_key) as source:
+                    row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                                  linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id,
+                                                  members=staff.snapshot())
+                question_id = f"L{row.number}"
+                self.assertIs(list_records.load(row.keeper, question_id).state, ItemState.ANSWERED)
+                _ = the_list.save_message(row.keeper, question_id, sender=list_exchange.Nate.USER,
+                                          action=list_exchange.ConversationAction.ASK, words="Which height?",
+                                          request="height", recipient=RUNNER.id)
+                question = list_records.load(row.keeper, question_id)
+                self.assertEqual((question.state, question.working_count), (ItemState.WORKING, count))
+                self.assertFalse(any(isinstance(entry.what, StepStarted) for entry in question.log))
+
+    def test_move_change_accepts_only_the_initial_step(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        work = self.add("Original work")
+        key = "runner/C12"
+        separate = the_list.add_change_item("Check the page", owner=RUNNER.id, review_key=key, source="change review")
+        self.check_working(separate, 1, WorkStep.TASK_WORKING)
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            move = the_list.prepare_published_change_move(key, separate, work.id)
+        self.assertEqual(move.source_removals, (store.path(separate),))
+        self.assertNotIn(b"Step started", move.destination_writes[store.path(work.id)])
+        event = StepStarted("proof", 1, "tool", "worker", WorkStep.PROVING, START)
+        _ = the_list.record_step(MORTY.id, separate, event, source="runner")
+        with store.locked(), self.assertRaisesRegex(list_records.ListError, "saved activity"):
+            _ = the_list.prepare_published_change_move(key, separate, work.id)
+
+    def test_record_step_retry_after_reload(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add(changes={"state": ItemState.WORKING, "item_type": ItemType.BUG})
+        before = the_list.mark_read(MORTY.id, item.id, source="nate")
+        self.notices.clear()
+        event = StepStarted("review", 1, "tool", "worker", WorkStep.REVIEWING, START)
+        with patch.object(the_list, "save_item", wraps=the_list.save_item) as save:
+            result = the_list.record_step(MORTY.id, item.id, event, source="runner")
+            loaded = list_records.load(MORTY.id, item.id)
+            self.assertEqual(result, loaded)
+            self.assertEqual(loaded.log, (*before.log, list_records.ItemChange(START, event, "runner")))
+            self.assertEqual((loaded.unread_since, shown_step(loaded)), (list_records.NoTimestamp.UNSET, WorkStep.REVIEWING))
+            retry = the_list.record_step(MORTY.id, loaded.id, event, source="runner")
+            self.assertEqual(retry, loaded)
+            self.assertEqual(save.call_count, 1)
+        self.assertEqual(self.notices, [])
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
+        _ = the_list.record_step(MORTY.id, item.id, replace(event, event_id="next", step=WorkStep.TESTING), source="runner")
+        self.assertEqual(list_records.load(MORTY.id, item.id), loaded)
+
+    def test_found_work_returns(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        add = list_records.FoundWorkAnswer.ADD
+        for kind, current, found_kind, count, expected in (
+            (ItemType.BUG, WorkStep.TESTING, ItemType.BUG, 2, WorkStep.WRITING),
+            (ItemType.INVESTIGATION, WorkStep.REPORTING, ItemType.TASK, 2, WorkStep.INVESTIGATING),
+            (ItemType.TASK, WorkStep.REVIEWING, ItemType.BUG, 2, WorkStep.WRITING),
+            (ItemType.TASK, WorkStep.REPORTING, ItemType.TASK, 2, WorkStep.TASK_WORKING),
+            (ItemType.BUG, WorkStep.WRITING, ItemType.BUG, 1, WorkStep.WRITING),
+        ):
+            with self.subTest(kind=kind, current=current):
+                item = self.add(changes={"item_type": kind, "state": ItemState.WORKING})
+                key = MORTY.id, item.id
+                if shown_step(item) is not current:
+                    event = StepStarted("later", 1, "tool", "worker", current, START)
+                    _ = the_list.record_step(*key, event, source="runner")
+                found = list_records.FoundWork("Check the link", "The link fails.", "The link opens.",
+                                               found_kind, add, "The page needs it.")
+                question = the_list.found_work(*key, RUNNER, found, request="ask")
+                before = list_records.load(*key)
+                _ = the_list.answer_question(*key, question.question_id, add, "Include the link.", "answer")
+                saved = list_records.load(*key)
+                self.assertEqual((saved.working_count, shown_step(saved)), (count, expected))
+                changes = [change.what for change in saved.log[len(before.log):]]
+                self.assertEqual([change.question.subject for change in changes
+                                  if isinstance(change, list_records.AgentQuestionAnswered)], [found])
+                self.assertEqual([change.step for change in changes if isinstance(change, StepStarted)],
+                                 [] if count == 1 else [expected])
 
     def test_display_reads_only_the_selected_items(self) -> None:
         first = self.add("First item")
@@ -7278,6 +7439,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
         filed = list_records.load(MORTY.id, linked.id)
         self.assertEqual((filed.state, filed.eta), (state, list_records.EtaStatus.NO_ETA_YET))
 
+        legacy = self.old_record(changes={"state": state})
+        report = replace(report, evidence_key="sdlc/C3")
+        _ = the_list.link(MORTY.id, legacy.id, (report.evidence_key,), source="morty")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        filed_at = START + timedelta(hours=1)
+        with patch.object(the_list, "now", return_value=filed_at):
+            _ = the_list.file_report(MORTY.id, report, legacy.title, owner=RUNNER.id, producer=MORTY.id,
+                                     unit="", source="runner")
+        typed = list_records.load(MORTY.id, legacy.id)
+        self.assertEqual([(entry.time, entry.source, entry.what.started, entry.what.step)
+                          for entry in typed.log if isinstance(entry.what, StepStarted)],
+                         [(filed_at, "runner", filed_at, WorkStep.WRITING)])
+
     def test_a_working_report_item_follows_the_item_model(self) -> None:
         report = list_records.ListReport(list_records.ReportKind.CHANGE, "sdlc/C1", "Check the change.")
         destination = the_list.file_report(MORTY.id, report, "Check the change", owner=RUNNER.id, producer=MORTY.id,
@@ -8760,6 +8934,148 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def queue_rows(self, owner: staff.StaffId) -> list[tuple[list_records.ItemState, int | None, str, str | None]]:
         rows = the_list.owner_queue(owner, the_list.records(MORTY.id), staff.snapshot())
         return [(row.part, row.place, row.item.id, row.mark) for row in rows]
+
+    def test_reserved_numbers_survive_a_stop_before_add(self) -> None:
+        self.assertEqual(the_list.reserve_numbers(MORTY.id, 0), ())
+        first, second, unused = the_list.reserve_numbers(MORTY.id, 3)
+        self.assertEqual((first.number, second.number, unused.number), (1, 2, 3))
+        self.assertEqual(the_list.records(MORTY.id), [])
+        with self.assertRaisesRegex(list_records.ListError, "not reserved"):
+            _ = self.add(number=the_list.ReservedNumber(4))
+        with patch.object(record_store.NumberedRecords, "write", side_effect=OSError("stop")), self.assertRaises(OSError):
+            _ = self.add(number=second)
+        self.assertEqual(self.add(number=the_list.ReservedNumber(2)).number, 2)
+        with self.assertRaisesRegex(list_records.ListError, "already exists"):
+            _ = self.add(number=second)
+        self.assertEqual(self.add(number=first).number, 1)
+        self.assertEqual(self.add().number, 4)
+        self.assertEqual([item.number for item in the_list.records(MORTY.id)], [1, 2, 4])
+
+    def test_wait_after_saves_all_links_once(self) -> None:
+        words = "After unit/phase"
+        for state in (list_records.ItemState.QUEUED, list_records.ItemState.WORKING):
+            with self.subTest(state=state):
+                first, second = self.add(), self.add()
+                item = self.add(changes={"state": state, "next_step": "Check the plan."})
+                numbers = (first.number, second.number, first.number)
+                linked = the_list.wait_after(MORTY.id, item.id, numbers, "", source="runner")
+                self.assertEqual(the_list.after_numbers(linked), numbers[:2])
+                self.assertEqual(len(linked.log), len(item.log) + 1)
+                self.assertEqual(list_records.ItemMark.BLOCKED in linked.marks, state is list_records.ItemState.WORKING)
+                for target in (first, item):
+                    with self.assertRaisesRegex(list_records.ListError, "circle"):
+                        _ = the_list.wait_after(MORTY.id, target.id, (item.number,), "", source="runner")
+                updated = the_list.wait_after(MORTY.id, item.id, numbers, words, source="runner")
+                self.assertEqual(updated.next_step, "Check the plan.\n" + words)
+                event = updated.log[-1].what
+                assert isinstance(event, list_records.FieldChange)
+                self.assertEqual(event.fields.get("next_step"), updated.next_step)
+                self.assertIn(list_records.ItemMark.BLOCKED, updated.marks)
+                self.assertEqual(the_list.wait_after(MORTY.id, item.id, numbers, words, source="runner"), updated)
+        before, queued = self.add(), self.add(changes={"state": list_records.ItemState.QUEUED})
+        _ = the_list.wait_after(MORTY.id, queued.id, (before.number,), "", source="runner")
+        _ = the_list.close(MORTY.id, before.id, "Done.", source="runner")
+        self.assertIs(list_records.load(MORTY.id, queued.id).state, list_records.ItemState.QUEUED)
+        queued = self.add(changes={"state": list_records.ItemState.QUEUED})
+        held = the_list.wait_after(MORTY.id, queued.id, (), words, source="runner")
+        self.assertIn(list_records.ItemMark.BLOCKED, held.marks)
+
+    def test_queue_row_end_by_state_owner_and_origin(self) -> None:
+        state = list_records.ItemState
+        for end in the_list.QueueRowEnd:
+            for initial in state:
+                for owner in (RUNNER.id, OWNER.id):
+                    for made in (True, False):
+                        with self.subTest(end=end, initial=initial, owner=owner, made=made):
+                            changes: the_list.ItemChanges = {"state": initial}
+                            if initial is state.SCHEDULED:
+                                changes["schedule"] = list_records.ScheduledRun(START, "Check the plan.")
+                            if initial is state.ANSWERED:
+                                changes["item_type"] = list_records.ItemType.QUESTION
+                            if initial is state.CLOSED:
+                                changes["state"] = state.NEW
+                            item = self.add(changes=changes)
+                            if initial is state.CLOSED:
+                                item = the_list.close(MORTY.id, item.id, "Finished.", source="runner")
+                            if initial is state.QUEUED:
+                                item = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+                            row = f"{owner}/{item.number}"
+
+                            def finish() -> list_records.ListItem:
+                                return the_list.end_queue_row(MORTY.id, item.id, row, end, owner=owner,
+                                                              made=made, source="runner")
+
+                            ended = finish()
+                            self.assertEqual(ended.log[-1].what, list_records.QueueDone(row))
+                            self.assertEqual(finish(), ended)
+                            if owner == RUNNER.id and end is the_list.QueueRowEnd.OPENED and initial is state.QUEUED:
+                                self.assertEqual((ended.state, ended.eta, ended.working_count),
+                                                 (state.WORKING, list_records.EtaStatus.NO_ETA_YET, item.working_count))
+                            elif (owner == RUNNER.id and end is the_list.QueueRowEnd.REMOVED and made
+                                  and initial in (state.NEW, state.QUEUED)):
+                                self.assertEqual((ended.state, ended.closing_words, ended.closed_by),
+                                                 (state.CLOSED, "Removed with /unit:queue clear", "runner"))
+                            else:
+                                self.assertEqual(replace(ended, log=ended.log[:-1]), item)
+                            self.assertEqual(item.id in queue_order.read(RUNNER.id), ended.state is state.QUEUED)
+
+    def test_queue_row_start_keeps_the_eta_and_working_count(self) -> None:
+        item = replace(self.add(), working_count=3)
+        the_list.save_item(list_records.item_store(MORTY.id), item)
+        started = the_list.start_item(MORTY.id, item.id, {"eta": START}, source="runner")
+        self.assertEqual(started.working_count, item.working_count)
+        _ = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+        for _ in range(2):
+            opened = the_list.end_queue_row(MORTY.id, item.id, f"{RUNNER.id}/1", the_list.QueueRowEnd.OPENED,
+                                            owner=RUNNER.id, made=False, source="runner")
+            self.assertEqual((opened.eta, opened.working_count), (START, item.working_count))
+
+    def test_queue_row_end_of_a_task_in_the_new_model(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        state = list_records.ItemState
+        for end, after in ((the_list.QueueRowEnd.OPENED, state.WORKING), (the_list.QueueRowEnd.REMOVED, state.CLOSED)):
+            with self.subTest(end=end):
+                item = self.add(changes={"item_type": list_records.ItemType.TASK})
+                _ = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+                self.assertEqual(queue_order.read(RUNNER.id), (item.id,))
+                ended = the_list.end_queue_row(MORTY.id, item.id, f"{RUNNER.id}/{item.number}", end,
+                                               owner=RUNNER.id, made=True, source="runner")
+                self.assertIs(ended.state, after)
+                self.assertEqual(queue_order.read(RUNNER.id), ())
+
+    def test_queue_row_retry_repairs_the_order_once(self) -> None:
+        item = the_list.queue_item(MORTY.id, self.add().id, top=False, source="runner")
+        row = f"{RUNNER.id}/1"
+
+        def finish() -> list_records.ListItem:
+            return the_list.end_queue_row(MORTY.id, item.id, row, the_list.QueueRowEnd.OPENED,
+                                          owner=RUNNER.id, made=True, source="runner")
+
+        with patch.object(queue_order, "write", side_effect=OSError("stop")), self.assertRaises(OSError):
+            _ = finish()
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertTrue(the_list.queue_row_ended(saved, row))
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertEqual(finish(), saved)
+        self.assertEqual(queue_order.read(RUNNER.id), ())
+        queued = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+        self.assertEqual(finish(), queued)
+        self.assertEqual(queue_order.read(RUNNER.id), (item.id,))
+
+    def test_concurrent_queue_row_ends_write_one_entry(self) -> None:
+        for owner in (RUNNER.id, OWNER.id):
+            item = the_list.queue_item(MORTY.id, self.add().id, top=False, source="runner")
+            row = f"{owner}/1"
+
+            def finish() -> list_records.ListItem:
+                return the_list.end_queue_row(MORTY.id, item.id, row, the_list.QueueRowEnd.OPENED,
+                                              owner=owner, made=True, source="runner")
+
+            with ThreadPoolExecutor(max_workers=2) as writers:
+                first, second = writers.submit(finish), writers.submit(finish)
+                self.assertEqual(first.result(), second.result())
+            saved = list_records.load(MORTY.id, item.id)
+            self.assertEqual([entry.what for entry in saved.log].count(list_records.QueueDone(row)), 1)
 
     def test_queue_keeps_one_order_for_each_owner(self) -> None:
         first, second, third, fresh = (self.add(title) for title in ("First", "Second", "Third", "Fresh"))
