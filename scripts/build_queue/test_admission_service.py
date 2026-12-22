@@ -6743,6 +6743,7 @@ class ReplyPublicationTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             fixture.configure(running_pass_seconds=30, waiting_pass_seconds=4, min_pass_gap_seconds=0)
             server = fixture.server
+            server.writes_files_each_pass = False
             fixture.clock.advance(4)
 
             request = fixture.request(need=GIB)
@@ -6781,6 +6782,7 @@ class ReplyPublicationTests(unittest.TestCase):
     def test_a_stop_writes_the_last_state_before_the_interval_ends(self) -> None:
         with AdmissionFixture() as fixture:
             server = fixture.server
+            server.writes_files_each_pass = False
             fixture.clock.advance(60)
             _ = server.run_pass()
             request = fixture.request(need=GIB)
