@@ -422,7 +422,9 @@ The log records each question, answer and withdrawal.
 - The asker, owner or producer can use `the_list.py question-withdraw L42 --question W1 --reason "I found the page."`.
 - Closing the item withdraws all open questions.
 
-**Questions to me** includes work items with open questions.
+**Questions to me** shows questions to Nate and, with the new model, open work questions.
+The List and Studio can use `list_page.has_question_to_me` with the row chip, parking status and open ask status.
+The row chip accounts for unread replies to parked conversations.
 Each box says whether the work waits.
 Only an open waiting question adds **Waiting on question** to a New, Queued or Working item.
 The mark stays until the last such question ends or the item leaves those states.

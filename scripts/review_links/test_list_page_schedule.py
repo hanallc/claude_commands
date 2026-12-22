@@ -24,7 +24,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
-    list_destination, list_records, change_routing, delivery_state, investigation, list_exchange, record_store,
+    list_destination, list_records, list_settings, change_routing, delivery_state, investigation, list_exchange, record_store,
     repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
@@ -5590,6 +5590,65 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
    'The total counts the item once.');
  }
 """)
+
+        approval = list_records.load(MORTY.id, item.id)
+        ask = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                                    action=list_exchange.ConversationAction.ASK, request="size",
+                                    words="Will it fit?", recipient=DWIGHT.id)
+        assert ask is not None
+        reply = the_list.save_message(MORTY.id, item.id, sender=DWIGHT.id,
+                                      action=list_exchange.ConversationAction.REPLY, request="fit",
+                                      words="Yes.", reply_to=ask.message.id)
+        assert reply is not None
+        returned = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="nate")
+        self.assertTrue(list_records.unread_answer_ids(returned))
+        store = list_records.item_store(MORTY.id)
+        model = list_settings.Model
+        list_settings.write_model(store.folder(), model.NEW)
+        work = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, work.id, OWNER, "Which color?", waits=True, request="color")
+        work = list_records.load(MORTY.id, work.id)
+        native = replace(item, conversation=None)
+        conversation = the_list.message_conversation(item, MORTY.id)
+        assert conversation is not None
+        cases: tuple[tuple[str, list_settings.Model, list_records.ListItem, bool], ...] = (
+            ("work", model.NEW, work, True),
+            ("old work", model.OLD, work, False),
+            ("native", model.NEW, native, True),
+            ("parked native", model.NEW, replace(native, parked_until=returned.parked_until), False),
+            ("closed native", model.NEW, replace(native, state=list_records.ItemState.CLOSED, closed=NOW,
+                                                 closing_words="The team no longer needs a layout decision."), False),
+            ("parked approval", model.NEW, replace(approval, parked_until=returned.parked_until), True),
+            ("conversation", model.NEW, replace(item, conversation=conversation), True),
+            ("parked unread reply", model.NEW, returned, True),
+        )
+        for case, setting, record, expected in cases:
+            with self.subTest(case=case):
+                list_settings.write_model(store.folder(), setting)
+                with store.locked():
+                    the_list.save_item(store, record)
+                entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, record.id))
+                markup = list_page.render(root, include_counts=False, query="show=question").decode()
+                row = re.search(rf'<tbody data-list-item[^>]+data-number="{record.number}"[^>]*>', without_scripts(markup))
+                visible = row is not None and " hidden" not in row[0]
+                self.assertEqual(visible, expected)
+                attributes: dict[str, str] = {
+                    match[1]: match[2] for match in re.finditer(r'data-([\w-]+)="([^"]*)"', row[0] if row else "")
+                }
+                chip = list_page.ListChip(attributes.get("reply-chip", "closed") or attributes["state"].lower())
+                self.assertEqual(list_page.has_question_to_me(
+                    entry, parked=attributes.get("parked") == "true", chip=chip,
+                    open_ask=attributes.get("open-ask") == "true"), visible)
+                self.browser_actions(markup, "", """
+<script>
+document.querySelector('#filter-show-all').click();
+document.querySelector('#filter-show-question').click();
+const target=document.querySelector('[data-list-item][data-number="NUMBER"]');
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(Boolean(target && !target.hidden)===EXPECTED ? [] : ['Questions to me']);
+document.body.append(result);
+</script>""".replace("NUMBER", str(record.number)).replace("EXPECTED", json.dumps(visible)), reduced_motion=True)
 
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.

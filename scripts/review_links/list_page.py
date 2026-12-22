@@ -402,16 +402,16 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
                    open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
-    chips = (chip,)
+    question = has_question_to_me(entry, parked=parked, chip=chip, open_ask=open_ask)
     membership = conversation_membership(entry.item)
-    if membership is None and agent_question and entry.item.state is not list_records.ItemState.CLOSED:
-        if open_ask and chip is ListChip.NEEDS_ME:
-            chips = (chip, ListChip.QUESTION)
-        elif chip is ListChip.ANSWERED and (open_ask or not parked):
-            chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
+    chips = (chip,)
+    if question and membership is None and agent_question and chip is ListChip.ANSWERED and (open_ask or not parked):
+        chips = (ListChip.QUESTION, ListChip.NEEDS_ME) if open_ask else (ListChip.QUESTION,)
+    elif question and chip is ListChip.NEEDS_ME and open_ask and agent_question:
+        chips += (ListChip.QUESTION,)
     if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
-    if ListChip.QUESTION not in chips and has_work_question(entry):
+    if question and ListChip.QUESTION not in chips:
         chips += (ListChip.QUESTION,)
     if late:
         chips += (ListChip.LATE,)
@@ -436,6 +436,17 @@ def new_model(keeper: staff.StaffId) -> bool:
 
 def has_work_question(entry: ListRecord) -> bool:
     return bool(list_questions.open_questions(entry.item)) and new_model(entry.keeper)
+
+
+def has_question_to_me(entry: ListRecord, *, parked: bool, chip: ListChip, open_ask: bool) -> bool:
+    """Use the row chip after item_reply accounts for unread replies."""
+    if entry.item.state is list_records.ItemState.CLOSED:
+        return False
+    if chip is ListChip.QUESTION or has_work_question(entry):
+        return True
+    if conversation_membership(entry.item) is not None or not the_list.has_open_question_to_nate(entry.item):
+        return False
+    return (chip is ListChip.NEEDS_ME and open_ask) or (chip is ListChip.ANSWERED and (open_ask or not parked))
 
 
 def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool, questions_to_me: bool) -> list[record_table.Chip]:
