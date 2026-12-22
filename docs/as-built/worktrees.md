@@ -156,6 +156,15 @@ The following branches stay in the repository.
 - A branch of a unit in an unfinished merge group.
 - A branch whose local or origin tip matches a commit in an unfinished merge group.
 
+A worktree record holds the branch in any of these cases.
+
+- Something exists at the recorded path, including a broken symbolic link.
+- Git still registers the path in this repository, even on another branch or with a detached HEAD.
+- The record has the stage `MAKING`.
+
+An old record for a missing folder does not hold the branch if Git no longer registers the path and the stage is `DONE`.
+The command leaves the record unchanged.
+
 The command stops if it cannot check staff or the merge group.
 It refuses a shallow repository or a repository that uses an alternate object store.
 It fetches missing commits by ID. It saves each distinct tip in the main repository on this machine.

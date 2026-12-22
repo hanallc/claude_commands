@@ -5279,7 +5279,10 @@ def branch_only_identity(path: Path | None, repository: Path, ref: str) -> Delet
         for file in files:
             if file.suffix == ".json":
                 record = read_record(file)
-                if record.branch == branch and Path(record.repo).resolve() == repository:
+                if record.branch != branch or Path(record.repo).resolve() != repository:
+                    continue
+                if (record.stage is MakeStage.MAKING or os.path.lexists(record.path)
+                        or _is_registered_worktree(Path(record.path).resolve(), repository)):
                     raise Refused(1, f"{ref}: a worktree record holds this branch")
     if branch in worktree_branches(repository).values():
         raise Refused(1, f"{ref}: a registered worktree holds this branch")

@@ -2459,10 +2459,22 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
         _ = stores.write_text(f"{alternate}\n")
         self.check_named_refusal("alternate object store")
         stores.unlink()
+        folder = self.root / "recorded"
+        record = worktrees.new_record(folder, "old", self.repository, self.base, "fixture-unit", "main")
         with patch.dict(os.environ, self.environment, clear=True):
-            worktrees.write_record(worktrees.new_record(self.root / "gone", "old", self.repository,
-                                                        self.base, "fixture-unit", "main"))
-        self.check_named_refusal("worktree record")
+            worktrees.write_record(record)
+            with self.subTest(condition="existing folder"):
+                folder.mkdir()
+                self.check_named_refusal("worktree record")
+                folder.rmdir()
+            with self.subTest(condition="MAKING without a folder"):
+                worktrees.write_record(replace(record, stage=worktrees.MakeStage.MAKING))
+                self.check_named_refusal("worktree record")
+            with self.subTest(condition="Git still registers the missing detached worktree"):
+                worktrees.write_record(record)
+                _ = self.git(self.repository, "worktree", "add", "--detach", str(folder), self.base)
+                shutil.rmtree(folder)
+                self.check_named_refusal("worktree record")
 
     def test_named_discard_protects_staff_and_production_branches(self) -> None:
         path = Path(self.environment["STAFF_FILE"])
@@ -2562,9 +2574,15 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
                     _ = self.git(repo, "update-ref", "-d", "refs/heads/unrelated", self.base)
 
     def test_named_discard_saves_each_tip_before_logging_and_removal(self) -> None:
-        for case in ("local", "origin", "same", "different"):
+        for case in ("local", "origin", "same", "different", "old record"):
             with self.subTest(case=case):
                 self.setUp()
+                folder = self.root / "gone"
+                if case == "old record":
+                    with patch.dict(os.environ, self.environment, clear=True):
+                        worktrees.write_record(worktrees.new_record(folder, "old", self.repository,
+                                                                    self.base, "fixture-unit", "main"))
+                records = self.repository_state().records
                 remote = self.base
                 if case in ("different", "origin"):
                     remote = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Remote only")
@@ -2591,6 +2609,7 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
                 receive.chmod(0o755)
                 result = self.named_discard(*tips)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.repository_state().records, records)
                 self.check_tips("", "")
                 self.assertIn(line, self.log.read_text())
                 self.assertEqual(self.command(self.repository, ["git", "config", "--get", "branch.old.remote"]).returncode, 1)
@@ -2806,8 +2825,10 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
 
     def test_discard_refuses_record_after_preview(self) -> None:
         preview = self.preview_branch()
+        folder = self.root / "recorded"
+        folder.mkdir()
         with patch.dict(os.environ, self.environment, clear=True):
-            worktrees.write_record(worktrees.new_record(self.root / "gone", "old", self.repository,
+            worktrees.write_record(worktrees.new_record(folder, "old", self.repository,
                                                         self.base, "fixture-unit", "main"))
         result = self.delete_branch(preview)
         self.assertEqual(result.returncode, 1)
