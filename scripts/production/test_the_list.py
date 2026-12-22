@@ -3226,6 +3226,39 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(reader.call_count, calls)
             self.assertEqual(list_records.load(MORTY.id, out.strip()).next_step, "Refused step.")
 
+    def test_a_filed_item_with_the_same_settings_keeps_the_refusal_of_another(self) -> None:
+        """List 2474: a save of a second item with the same settings does not cause a second refusal of the first."""
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id)
+        done = ("--done-when", "The page opens at once.")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            code, _, errors = self.command(*add, "--title", "Make the page fast", "--next-step", "Check it.", *done)
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            code, _, errors = self.command(*add, "--title", "Remove the token row", "--next-step", "You do nothing.")
+            self.assertEqual((code, errors), (0, ""))
+            code, _, errors = self.command(*add, "--title", "Open the page fast", "--next-step", "Check the page.", *done)
+            self.assertEqual((code, errors), (0, ""))
+            # The refusal is used, so the next new item gets its own review.
+            code, _, errors = self.command(*add, "--title", "Show the date", "--next-step", "Check the date.")
+            self.assertEqual(code, 1)
+            self.assertIn("Name the check.", errors)
+
+    def test_items_of_two_units_do_not_share_a_refusal(self) -> None:
+        """List 2474: a new item of another unit gets its own review and keeps the refusal of the first item."""
+        refused = review.QuestionReviewFailed("", ("Name the check.",))
+        add = ("add", "--item-type", "Bug", "--source", "nate", "--owner", RUNNER.id, "--unit")
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", return_value=refused)):
+            for unit, title in (("queue", "Make the page fast"), ("aws", "Remove the token row")):
+                code, _, errors = self.command(*add, unit, "--title", title)
+                self.assertEqual(code, 1)
+                self.assertIn("Name the check.", errors)
+            for unit, title in (("aws", "Remove the row"), ("queue", "Open the page fast")):
+                code, _, errors = self.command(*add, unit, "--title", title)
+                self.assertEqual((code, errors), (0, ""))
+
     def second_refusal_rules(self, first: tuple[str, ...], second: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """Run a model refusal, then an edit that breaks a fixed rule. Return the rules each refusal names."""
         rules = re.compile(r"[a-z]+(?:-[a-z]+){2,}")
