@@ -1139,10 +1139,10 @@ ROW_EVIDENCE_PROBE = r"""
   check(words().value === 'Why does this step wait?' && evidence().querySelector('h4').textContent === 'hana nextest',
         'Reopen keeps the row draft and its evidence.');
   dialog.querySelector('[name="kind"][value="investigation"]').click();
-  send().click();
-  await until(() => !error().hidden);
-  check(error().textContent === 'Fixture rejected the first send.' && words().value, 'A failed send keeps the draft.');
-  await save('I1', first);
+  const saved = save('I1', first);
+  await until(() => dialog.open && send().disabled);
+  check(error().hidden && words().value, 'A failed Send keeps the draft and goes again.');
+  await saved;
   await openRow(second, other);
   if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
