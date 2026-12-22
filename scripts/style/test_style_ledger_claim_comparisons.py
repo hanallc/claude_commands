@@ -290,7 +290,11 @@ class ClaimComparisons(LedgerTestCase):
                     invalid = copy.release_merged_reservations()
                     with db:
                         _ = db.execute("UPDATE ticket_berth_claims SET worktree=?", (str(self.repo.resolve()),))
-                return empty, invalid, copy.release_merged_reservations(), copy.release_merged_reservations()
+                busy = copy.release_merged_reservations()
+                settled = copy.release_merged_reservations()
+                self.assertIn("invalid holder worktree", str(invalid))
+                self.assertIn("already released", str(settled))
+                return empty, invalid, busy, settled
 
         self.compare_ticket_writers(seed, ("berth-release-claim", "berth-clear-phase"), exercise, proves=(
             "berth-release-claim", "berth-clear-phase", "decide-claim-merged", "decide-claim-sessions",
@@ -323,6 +327,8 @@ class ClaimComparisons(LedgerTestCase):
                 phases.clear()
                 opened = self.refused(lambda: copy.ticket_drop("1"))
                 finished = db.execute("SELECT * FROM pending_ticket_drops").fetchall()
+                self.assertEqual(pending, [("1", "", str(self.root), "7")])
+                self.assertEqual(finished, [("1", "", "", "")])
                 busy = self.refused(lambda: copy.ticket_drop("1"))
                 copy.ticket_drop("1")
                 return failed, pending, opened, finished, busy, copy.ticket_get("1")
@@ -352,6 +358,9 @@ class ClaimComparisons(LedgerTestCase):
                   mock.patch.object(phase_reservation, "release_claim", return_value="released"),
                   closing(sqlite3.connect(copy.database)) as db):
                 merged = copy.ticket_merge("1")
+                self.assertIsNotNone(cast(tuple[str] | None, db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' AND name='ticket_berth_releases'"
+                ).fetchone()))
                 saved = db.execute("SELECT * FROM ticket_berth_releases").fetchall()
                 self.assertEqual(saved, [(CLAIM, "1", str(root))])
                 with mock.patch.object(phase_reservation, "holder_path", return_value=self.root):
@@ -534,8 +543,10 @@ class ClaimComparisons(LedgerTestCase):
             _ = db.execute("UPDATE ticket_counter SET value=8")
 
         def exercise(copy: Ledger) -> object:
+            expected = next(row.id for row in staff.snapshot().find(kind="showrunner"))
             changes = copy.migrate_staff_ids()
             self.assertEqual(changes, (str(copy.database),))
+            self.assertEqual(copy.ticket_get("9")["unit"], str(expected))
             self.assertEqual(copy.ticket_get("9")["unit"], str(copy.bulk_holder().id))
             return copy.ticket_get("9"), copy.migrate_staff_ids()
 
