@@ -454,7 +454,8 @@ class NeedsMeItemsTests(ListPageFixture):
                     list_page.recover_pending(root)
                     list_page.recover_pending(root)
                 self.assertCountEqual([call.args[0] for call in retry.call_args_list], recipients)
-                self.assertEqual(list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()}), [])
+                self.assertEqual(list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()}),
+                                 list_page.SavedWordsRetries([], complete=True))
                 self.assertNotIn("Not sent to " + missed[0].name + ".", self.render_card_fixture(root, include_counts=False).decode())
 
     def check_typed_words_retry(self, number: int, withdraw: bool) -> None:
@@ -686,12 +687,13 @@ window.refreshChoice=snapshot=>{
             _ = list_page.deliver_go(root, receipt)
         fields = {key: [value] for key, value in self.fields(item, "read").items()}
         retries = list_page.saved_words_retries(root, root, fields)
-        with self.assertRaises(FileNotFoundError):
-            _ = list_page.saved_words_retries(root, root / "missing", fields)
         with self.subTest("saved labels"):
             self.assertEqual([retry["fields"].get("answer") for retry in retries], ["Undo"])
         script = list_page.SCRIPT.removesuffix("})();") + """
 window.keepPriority=rememberPriorityWords;
+window.refreshRetries=refresh;
+window.retryDraft=key=>drafts.get(key)?.words;
+window.restorePriority=()=>{unresolvedActionWords.clear();restorePriorityWords();};
 window.reloadRetries=async row=>{
  const source=recordDetails(row).querySelector('[data-saved-words-retries]');
  source.removeAttribute('data-loaded');
@@ -699,17 +701,17 @@ window.reloadRetries=async row=>{
 };
 })();"""
         with patch.object(list_page, "SCRIPT", script):
-            self.browser_action_sequence("const answers=" + json.dumps(retries) + """;
- readback=()=>({words_retries:answers});
+            self.browser_action_sequence("const answers=" + json.dumps(retries.retries) + """;
+ readback=()=>({complete:true,words_retries:answers});
  row.querySelector('.list-toggle').click();await flush();
  row.querySelector('.list-toggle').click();await flush();await flush();
- readback=()=>({words_retries:[...answers,{kind:'list',fields:{request:'park'},preview:{words:'Later',recipients:['Sam']}}]});
+ readback=()=>({complete:true,words_retries:[...answers,{kind:'list',fields:{request:'park'},preview:{words:'Later',recipients:['Sam']}}]});
  await reloadRetries(row);
  check(recordDetails(row).querySelectorAll('[data-words-retry]').length===2,'Keep the answer and the action.');
- readback=()=>({words_retries:[]});
+ readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(row);
  check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove both confirmed retries.');
- readback=()=>({words_retries:answers});
+ readback=()=>({complete:true,words_retries:answers});
  await reloadRetries(row);
  const retry=recordDetails(row).querySelector('[data-action-words-retries] button');
  check(retry?.textContent==='Retry answer delivery','Retry label: '+retry?.textContent);
@@ -734,7 +736,7 @@ window.reloadRetries=async row=>{
  edit('First');submit('tell',field.form);finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
  check(field.form.querySelector('[data-choice-alert]')?.textContent==='Not sent to Alex.',
   'A confirmed retry clears only its own failure.');
- readback=()=>({words_retries:[]});
+ readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(row);
  check(!field.form.querySelector('[data-choice-alert]'),'The complete list clears the saved failure.');
  await tell('First','Chris');
@@ -743,7 +745,7 @@ window.reloadRetries=async row=>{
  check(recordDetails(row).innerText.includes('Not sent to Chris, Sam.'),'Keep both failed sends.');
  edit('First');submit('tell',field.form);finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
  check(!field.value && recordDetails(row).innerText.includes('Not sent to Sam.'),'Clear only the confirmed words.');
- readback=()=>({words_retries:[]});
+ readback=()=>({complete:true,words_retries:[]});
  const source=recordDetails(row).querySelector('[data-saved-words-retries]');
  source.removeAttribute('data-loaded');
  row.querySelector('.list-toggle').click();await flush();
@@ -751,13 +753,42 @@ window.reloadRetries=async row=>{
  check(!recordDetails(row).querySelector('[data-words-retry],[data-choice-alert]'),'Remove a retry confirmed elsewhere.');
  const restored={kind:'tell',fields:{request:'restored'},preview:{words:'Saved words',recipients:['Sam']}};
  edit('Another draft');
- readback=()=>({words_retries:[restored]});
+ readback=()=>({complete:true,words_retries:[restored]});
  await reloadRetries(row);
  check(field.value==='Another draft','Keep a different draft at restore.');
  edit('Saved words');
- readback=()=>({words_retries:[]});
+ readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(row);
  check(!field.value,'Check the delivered words at confirmation.');
+ readback=()=>({complete:true,words_retries:[restored]});
+ await reloadRetries(row);
+ edit('Different');
+ let release;
+ readback=()=>new Promise(resolve=>{release=resolve;});
+ const late=reloadRetries(row);
+ await flush();
+ field.form.querySelector('[data-words-retry] button').click();
+ edit('Saved words');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ release({complete:true,words_retries:[restored]});await late;
+ check(!field.value && !retryDraft(row.dataset.key),'Clear the original Tell restored during delivery.');
+ check(!field.form.querySelector('[data-words-retry]'),'Ignore a late list after confirmation.');
+ readback=()=>({complete:false,words_retries:[{...restored,preview:{...restored.preview,failed:['Sam']}}]});
+ await reloadRetries(row);
+ check(field.form.querySelector('[data-words-retry]')?.innerText.includes('Saved words'),'Show the readable Tell.');
+ readback=()=>({complete:false,words_retries:[]});
+ await reloadRetries(row);
+ check(field.form.querySelector('[data-words-retry]') && field.form.innerText.includes('Not sent to Sam.'),
+  'Keep retries and failures on an incomplete read.');
+ readback=()=>({complete:true,words_retries:[restored]});
+ await reloadRetries(row);
+ field.form.querySelector('[data-words-retry] button').click();
+ readback=()=>({complete:true,words_retries:[]});
+ await reloadRetries(row);
+ check(field.form.innerText.includes('Saved. Delivery is pending.'),'Keep a retry during its send.');
+ edit('Different');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(field.value==='Different' && retryDraft(row.dataset.key)==='Different','Keep the newer Tell.');
  edit('Held words');submit('tell',field.form);finishPost({words_receipt:true,delivery:'check'});await flush();
  const count=requests.length;
  field.form.requestSubmit(field.form.querySelector('[value="tell"]'));await flush();
@@ -767,14 +798,14 @@ window.reloadRetries=async row=>{
  check(field.value==='Held words' && field.form.innerText.includes('The sender has not confirmed delivery.'),'Show the held Tell.');
  const button=field.form.querySelector('[data-words-retry] button');
  const held=Object.fromEntries(requests.at(-1));
- readback=()=>({words_retries:[{kind:'tell',fields:held,preview:{words:'Held words',recipients:['Sam']}}]});
+ readback=()=>({complete:true,words_retries:[{kind:'tell',fields:held,preview:{words:'Held words',recipients:['Sam']}}]});
  await reloadRetries(row);
  const focused=field.form.querySelector('[data-words-retry] button');
  focused.focus();
  await reloadRetries(row);
  check(document.activeElement===focused && button,'Keep focus on the same retry.');
  edit('Draft');edit('Held words');
- readback=()=>({words_retries:[]});
+ readback=()=>({complete:true,words_retries:[]});
  refreshMarkup=listSnapshot();
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const deadline=performance.now()+5000;
@@ -787,10 +818,37 @@ window.reloadRetries=async row=>{
  check(refreshed.querySelector('[data-feedback-form]').elements.words.value==='' &&
   !refreshed.innerText.includes('The sender has not confirmed delivery.'),'Clear the confirmed Tell on refresh.');
  const current=document.querySelector('[data-number="1"]');
+ readback=()=>({complete:false,words_retries:[]});
+ await reloadRetries(current);
+ const emptySource=recordDetails(current).querySelector('[data-saved-words-retries]');
+ check(!emptySource.hasAttribute('data-loaded'),'An incomplete read needs another read.');
+ let reads=0;
+ readback=()=>{reads++;return {complete:true,words_retries:[]};};
+ await refreshRetries();await flush();
+ check(reads>0,'Read an empty incomplete list again on refresh.');
  const [keeper,id]=current.dataset.key.split('/');
  const priority=new URLSearchParams({keeper,id,action:'top',request:'pending',token:'signed',words:'First task'});
+ const storage='studio-priority-words/'+current.dataset.key+'/pending';
+ for(const reload of [false,true]){
+  keepPriority(priority);
+  readback=()=>({complete:true,words_retries:[{kind:'priority',fields:Object.fromEntries(priority),
+   preview:{words:'First task',recipients:['Pat'],failed:['Pat']}}]});
+  await reloadRetries(current);
+  check(refreshed.innerText.includes('Not sent to Pat.'),'Show the failed priority.');
+  if(reload) restorePriority();
+  const before=wordsStatusRequests.length,posts=requests.length;
+  readback=()=>({complete:true,words_retries:[]});
+  await reloadRetries(current);
+  check(wordsStatusRequests.length===before+1 && wordsStatusRequests.at(-1).get('request')==='pending',
+   'Check the priority receipt after another browser sends the words.');
+  finishWordsStatus({words_receipt:true,priority_request:'pending',priority_outcome:'saved',words_delivery:'delivered'});
+  await flush();
+  check(requests.length===posts && !sessionStorage.getItem(storage) &&
+   !refreshed.querySelector('[data-words-retry],[data-choice-alert]'),'Forget a confirmed priority. Reload '+reload);
+ }
  keepPriority(priority);
  await reloadRetries(current);
+ finishWordsStatus({words_receipt:false,priority_outcome:'unknown',words_delivery:'absent'});await flush();
  check(sessionStorage.getItem('studio-priority-words/'+current.dataset.key+'/pending')===priority.toString() &&
   refreshed.querySelector('[data-words-retry]')?.innerText.includes('First task'),'Keep a priority without a receipt.');
 """, add_item=False, reduced_motion=True)
@@ -799,12 +857,32 @@ window.reloadRetries=async row=>{
         entry = list_page.ListRecord(MORTY.id, closed_answer)
         self.assertIn(ask.ask_id, list_page.saved_words_retry_source(entry, list_page.form_secret(root)))
         self.assertEqual(list_page.saved_words_retries(root, root, fields), retries)
-        self.assertTrue(retries[0]["preview"].get("failed"))
+        self.assertTrue(retries.complete)
+        self.assertTrue(retries.retries[0]["preview"].get("failed"))
         closed = self.add("Closed report", number=2)
-        submission = list_page.submit(root, urlencode(self.fields(closed, "tell", words="Check the totals again.")))
+        second = self.choice(2)
+        signed = list_page.signed_token(list_page.form_secret(root), MORTY.id, closed.id, go_ledger.token_prefix(second.ask_id))
+        second_body = urlencode(dict(keeper=MORTY.id, id=closed.id, ask=second.ask_id, token=signed,
+                                     page=list_page.PAGE_PATH, words="Check dates.", answer="Undo"))
+        second_receipt, _ = list_page.save_go(root, root, second_body, "192.0.2.2")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            _ = list_page.deliver_go(root, second_receipt)
+        tell_fields = self.fields(closed, "tell", words="Check the totals again.")
+        submission = list_page.submit(root, urlencode(tell_fields))
         with (patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")),
               patch.object(change_page, "alert_delivery_failures", return_value=True)):
             self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.FailedDelivery)
+        signed_fields = {key: [value] for key, value in tell_fields.items()}
+        partial = list_page.saved_words_retries(root, root / "missing", signed_fields)
+        self.assertFalse(partial.complete)
+        self.assertEqual([(retry["kind"], retry["preview"]["words"]) for retry in partial],
+                         [("tell", "Check the totals again.")])
+        with patch.object(go_ledger, "read", side_effect=ValueError("Invalid Go record")):
+            self.assertEqual(list_page.saved_words_retries(root, root, signed_fields), partial)
+        mismatch = go_ledger.read(root, second_receipt)
+        mismatch["item"] = f"{MORTY.id}/{item.id}"
+        with patch.object(go_ledger, "read", return_value=mismatch):
+            self.assertEqual(list_page.saved_words_retries(root, root, signed_fields), partial)
         _ = the_list.close(MORTY.id, closed.id, "The report is complete.", source=MORTY.name)
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
               self.studio_review_server() as origin):

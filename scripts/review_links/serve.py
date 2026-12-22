@@ -5386,7 +5386,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
                     retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
-                self.json_response(200, {"words_retries": retries})
+                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete})
                 return
             (identity,) = fields["item-state"]
             (keeper,) = fields.get("keeper", [])

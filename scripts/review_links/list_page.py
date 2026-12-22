@@ -4861,7 +4861,18 @@ def go_words_preview(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) ->
     return preview
 
 
-def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) -> list[SavedWordsRetry]:
+@dataclass(frozen=True)
+class SavedWordsRetries:
+    """Only a complete list can confirm that a retry no longer exists."""
+
+    retries: list[SavedWordsRetry]
+    complete: bool
+
+    def __iter__(self) -> Iterator[SavedWordsRetry]:
+        return iter(self.retries)
+
+
+def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) -> SavedWordsRetries:
     """Return signed retries for the saved words on one List item."""
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
         raise question_record.AnswerRefused("use the form on this page")
@@ -4870,6 +4881,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     secret = form_secret(root)
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
+    complete = True
     for request, notice in unconfirmed_list_words(item):
         try:
             prefix, _ = ListFormRequestPrefix.parse(request)
@@ -4887,21 +4899,23 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         try:
             entry = go_ledger.read(ledger, ask.go_id)
         except (OSError, ValueError) as error:
-            # A partial list cannot prove that the browser can remove a retry.
             print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
-            raise
+            complete = False
+            continue
+        if (entry["go_id"], entry["item"], entry["ask"], entry["target"], entry["what"]) != (
+                ask.go_id, f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
+            print(f"review-links List Go {ask.go_id}: record does not match the request", file=sys.stderr)
+            complete = False
+            continue
         preview = go_words_preview(entry, members)
         if not preview["words"] or not preview["recipients"]:
-            continue
-        if (entry["item"], entry["ask"], entry["target"], entry["what"]) != (
-                f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
             continue
         token = signed_token(secret, keeper, identity, go_ledger.token_prefix(ask.ask_id))
         retry_fields = dict(keeper=keeper, id=identity, ask=ask.ask_id, token=token, words=preview["words"])
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
         retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
-    return retries
+    return SavedWordsRetries(retries, complete)
 
 
 @dataclass(frozen=True)
@@ -10586,7 +10600,7 @@ function bindFeedbackForm(form,view=tableView){
   form.captureWords=()=>{
    retainDraft();
    const stamp=draftStamp,sent=words.value;
-   return {words:sent,clear:()=>clearSavedDraft(stamp,sent),clearTell:()=>clearSavedDraft(undefined,sent)};
+   return {words:sent,clear:()=>clearSavedDraft(stamp,sent)};
   };
   words.addEventListener('input',edit);until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
@@ -11098,8 +11112,7 @@ function bindFeedbackForm(form,view=tableView){
     priority?.confirm(result);
     if(staysInPlace) releaseFromShow(item);
     if(result.words_receipt){
-     void checkActionWords(item,submission,data,{check:result.delivery,typedTell,view,
-      confirmed:typedTell ? ()=>clearSavedDraft(undefined,attempt.words) : undefined});
+     void checkActionWords(item,submission,data,{check:result.delivery,typedTell,view});
     }else if(result.send_failure && carriesActionWords){
      hold.restore();
      applySavedState(result,{metadataOnly:true});
@@ -11401,14 +11414,17 @@ function forgetPriorityWords(key,identity){
  if(!records?.size) unresolvedActionWords.delete(key);
  try{sessionStorage.removeItem(priorityWordsStorage+key+'/'+identity);}catch(_){}
 }
-try{
- for(const name of Object.keys(sessionStorage)){
-  if(!name.startsWith(priorityWordsStorage)) continue;
-  const data=new URLSearchParams(sessionStorage.getItem(name));
-  if(data.get('action')==='top' && data.has('keeper') && data.has('id') &&
-     data.has('request') && data.has('token')) retainPriorityWords(data);
- }
-}catch(_){}
+function restorePriorityWords(){
+ try{
+  for(const name of Object.keys(sessionStorage)){
+   if(!name.startsWith(priorityWordsStorage)) continue;
+   const data=new URLSearchParams(sessionStorage.getItem(name));
+   if(data.get('action')==='top' && data.has('keeper') && data.has('id') &&
+      data.has('request') && data.has('token')) retainPriorityWords(data);
+  }
+ }catch(_){}
+}
+restorePriorityWords();
 function bindActionWordsRetries(item,view){
  const rowHost=rowIn(content,item.dataset.key) ?? item;
  const original=rowHost.querySelector('[data-choice-failure]')?.dataset.missing;
@@ -11486,6 +11502,25 @@ function bindOpenActionWordsRetries(key){
   if(item?.dataset.key===key) bindActionWordsRetries(item,view);
  }
 }
+function confirmTell(key,record){
+ const sent=record.preview?.words ?? record.data.get('words');
+ if(!sent) return;
+ const draft=drafts.get(key);
+ const clear=draft?.words===sent;
+ let notice;
+ for(const item of [tableView.openItem,activeListCard()?.item]){
+  if(item?.dataset.key!==key) continue;
+  const detail=recordDetails(item);
+  const form=detail?.querySelector('[data-feedback-form]');
+  form?.clearSentWords?.(undefined,sent);
+  notice ??= form?.querySelector('[data-send-status]');
+  if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
+ }
+ if(!clear) return;
+ drafts.set(key,{...draft,words:''});
+ try{repairRequests.rememberDraft(key,drafts.get(key));}
+ catch(error){if(notice) showActionFailure(notice,error.message);}
+}
 async function restoreSavedWordsRetries(item,source,retry){
  const key=item.dataset.key;
  if(readingSavedWords.has(key) || (!retry && (!source || source.hasAttribute('data-loaded')))) return;
@@ -11502,9 +11537,9 @@ async function restoreSavedWordsRetries(item,source,retry){
  try{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
-  const {words_retries:retries}=await response.json();
+  const {words_retries:retries,complete}=await response.json();
   if(!Array.isArray(retries)) return;
-  source?.setAttribute('data-loaded','');
+  source?.toggleAttribute('data-loaded',complete===true);
   const records=unresolvedActionWords.get(key) ?? new Map();
   const pendingIds=new Set();
   for(const {kind,fields,preview} of retries){
@@ -11516,7 +11551,7 @@ async function restoreSavedWordsRetries(item,source,retry){
     answerNotice(item,preview.what+' Not sent to '+preview.failed.join(', ')+'.',true,identity,true);
    if(existing){
     existing.preview=preview;
-    existing.failed=preview.failed;
+    if(complete===true || preview.failed?.length) existing.failed=preview.failed;
     continue;
    }
    const data=new URLSearchParams(fields);
@@ -11526,18 +11561,21 @@ async function restoreSavedWordsRetries(item,source,retry){
    records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview,typedTell,failed:preview.failed});
   }
   const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
-  for(const [id,record] of records){
-   // Only the result for this priority request can confirm or refuse it.
-   if(record.priority || record.sending || checked.has(id) || pendingIds.has(id)) continue;
-   if(record.typedTell){
-    if(field && field.value===record.preview?.words) field.form.captureWords().clearTell();
-    else record.confirmed?.();
+  if(complete===true){
+   for(const [id,record] of records){
+    if(record.sending || checked.has(id) || pendingIds.has(id)) continue;
+    if(record.priority){
+     if(!latestActionWordsChecks.has(key+'\n'+id))
+      void checkActionWords(item,null,record.data,{priority:true});
+     continue;
+    }
+    if(record.typedTell) confirmTell(key,record);
+    if(record.go) answerNotice(item,'',true,id,true);
+    records.delete(id);
    }
-   if(record.go) answerNotice(item,'',true,id,true);
-   records.delete(id);
+   placeChoiceFailure(rowIn(content,key) ?? item,'');
   }
   if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
-  placeChoiceFailure(rowIn(content,key) ?? item,'');
   const pending=retries.findLast(record=>record.kind==='tell' && !checked.has(record.fields.request));
   if(pending && field && !field.value && !drafts.get(key)?.stamp){
    field.value=pending.preview.words;
@@ -11556,10 +11594,6 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  latestActionWordsChecks.set(latestKey,latest);
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
  const previous=previousRecords.get(identity);
- if(typedTell){
-  const draft=recordDetails(item)?.querySelector('[data-feedback-form]')?.captureWords?.();
-  if(draft?.words.trim()===data.get('words')?.trim()) confirmed=draft.clearTell;
- }
  const checking=priority || previous || typedTell ?
   {data,path,go,priority,typedTell,preview:previous?.preview,failed:previous?.failed,sending:retry || typedTell} : undefined;
  if(checking){
@@ -11628,7 +11662,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  if(view.openItem!==active) bindActionWordsRetries(active,view);
  if(typedTell){
   if(!keep){
-   confirmed?.();
+   confirmTell(key,checking);
    refreshAfterListSave(true);
   }else if(error) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
   return;
@@ -11641,6 +11675,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   answerNotice(item,'',true,identity,true);
   confirmed?.();
  }
+ if(submission===null) return;
  if(message.trim())
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
  else if(retry && (!priority || priorityDelivered))
@@ -12078,7 +12113,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const currentCard=activeListCard()?.item ?? tableView.openItem;
  if(currentCard){
   const retry=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>!record.sending);
-  if(retry) void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
+  void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
  }
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
