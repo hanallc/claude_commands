@@ -49,6 +49,7 @@ with list_stop("the name of the change") as stop:
 
 `files` names each file of the hanadocs folders that the change can write, also a file that the change makes.
 A block that ends before `switch()` gives back the old data and starts the List.
+If the switch write fails, the block also restores the backup and starts the List.
 After `switch()` the List stays stopped until one of these commands:
 
 - `list_stop.py release` starts the List with the new data.
