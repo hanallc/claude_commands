@@ -25,9 +25,9 @@ from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import session_send, sessions
+from scripts.message import repeat_guard, session_send, sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import gate, showrunners, staff, the_list
+from scripts.production import duty_alert, gate, showrunners, staff, the_list
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file, private_publication_peer
 from scripts.whoami import account
 
@@ -140,8 +140,11 @@ class UpkeepTests(unittest.TestCase):
 
     def test_rules_notice_follows_the_download_and_retries_a_failed_send(self) -> None:
         holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
-        for name in ("send", "postmaster", "codex_daemon"):
+        for name in ("send", "postmaster", "codex_daemon", "send_repeat_guard"):
             _ = write_config_fixture(self.root / f"{name}.conf")
+        limits = repeat_guard.configuration()
+        assert isinstance(limits, repeat_guard.Limits), limits
+        state = repeat_guard.SenderState("herdr-upkeep", "fixture", 0)
         sender = self.root / "sender.py"
         _ = sender.write_text(r"""
 import json, sys
@@ -158,7 +161,7 @@ print("SENT: fixture")
               patch.object(herdr, "restore_server"), patch.object(herdr, "refresh_pane_shell", return_value=""),
               patch.object(herdr, "live_sessions", return_value=[]), patch.object(herdr, "save_shared_layout"),
               patch.object(pane_end, "sweep", return_value=[]),
-              patch.object(accounts, "producer_upkeep_members", return_value=()),
+              patch.object(accounts, "producer_upkeep_members", return_value=()) as producers,
               patch.object(gate, "check_nightly_assignments")):
             remote = detection_rules.remote_path()
             remote.parent.mkdir(parents=True)
@@ -172,7 +175,8 @@ print("SENT: fixture")
             other = changed + "\n# new download\n"
             keys: dict[str, str] = {}
             for label, download, fail in (("first", changed, False), ("same", changed, False),
-                                          ("changed", other, True), ("retry", other, False)):
+                                          ("changed", other, True), ("retry", other, False),
+                                          ("third", changed + "\n# third download\n", False)):
                 with self.subTest(label=label):
                     _ = remote.write_text(download)
                     failure = sender.with_suffix(".fail")
@@ -198,11 +202,46 @@ print("SENT: fixture")
                     self.assertIn("permission dialog still shows as blocked", text)
                     self.assertIn("scripts/herdr/detection_rules.py", text)
                     key = args[args.index("--key") + 1]
+                    self.assertIn("download " + key.split(":")[-1][:12], text)
                     if download in keys:
                         self.assertEqual(key, keys[download])
                     else:
                         self.assertNotIn(key, keys.values())
                         keys[download] = key
+                        attempt = repeat_guard.Attempt(state.sender, holder.id, text, state.host, time.time())
+                        self.assertFalse(repeat_guard.transition(state, attempt, limits).held)
+
+            log = sender.with_suffix(".calls")
+            previous = log.read_bytes()
+            clock = ProducerRestoreClock(0)
+
+            def use_remaining_time() -> tuple[()]:
+                clock.advance(operation_deadline.remaining())
+                return ()
+
+            with self.subTest(label="no time after producers"), patch.object(job, "time", clock), \
+                    patch.object(operation_deadline, "time", clock), redirect_stderr(io.StringIO()) as errors:
+                producers.side_effect = use_remaining_time
+                job.upkeep()
+                producers.side_effect = None
+                self.assertEqual(log.read_bytes(), previous)
+                self.assertEqual(len(errors.getvalue().splitlines()), 2)
+                self.assertIn("deadline passed", errors.getvalue())
+            with self.subTest(label="one platform"), patch.object(duty_alert, "recipient", side_effect=StopIteration), \
+                    redirect_stderr(io.StringIO()) as errors:
+                job.upkeep()
+                self.assertEqual(log.read_bytes(), previous)
+                self.assertIn("no other platform", errors.getvalue())
+            with self.subTest(label="no override"), patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / "new")}), \
+                    redirect_stderr(io.StringIO()) as errors:
+                _ = remote.write_text(changed + "\n# first installation\n")
+                job.upkeep()
+                self.assertIn("no local override", errors.getvalue())
+                args = cast(list[str], json.loads(log.read_text().splitlines()[-1]))
+                text = args[args.index("--text") + 1]
+                self.assertIn("Herdr has no rules of ours", text)
+                self.assertIn("permission dialog may not show as blocked", text)
+                self.assertNotIn("still uses the old rules", text)
 
     def test_nightly_check_runs_last_and_retries_all_due_alerts_when_the_owner_returns(self) -> None:
         _ = write_config_fixture(self.root / "gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")
