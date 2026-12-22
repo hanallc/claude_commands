@@ -5,12 +5,14 @@ import html
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlencode
 
 from scripts.lib import conf
+from scripts.production.list_destination import ListDestination
 from scripts.production import record_store, staff, list_records
 from scripts.review_links import page_frame
 
@@ -120,6 +122,67 @@ type ItemLinkLookup = Callable[[int], ItemLinkTarget | None]
 # Give the href that filters the List by a tag, or None when no item has that tag.
 type TagLinkLookup = Callable[[str], str | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
+
+
+def select_old_item[Row: list_records.ScannedListRow](keys: frozenset[str], candidates: Iterable[Row]) -> Row:
+    """Select one item for all the saved names of the same source."""
+    def rank(row: Row) -> tuple[bool, bool, datetime, int]:
+        item = row.item
+        opened = item.opened if isinstance(item.opened, datetime) else datetime.min.replace(tzinfo=UTC)
+        return item.state is not list_records.ItemState.CLOSED, not keys.isdisjoint(item.reviews), opened, item.number
+
+    return max(candidates, key=rank)
+
+
+def old_item_targets(rows: Iterable[list_records.ScannedListRow],
+                     aliases: Iterable[tuple[str, str]] = (),
+                     destinations: Iterable[tuple[str, ListDestination]] = (),
+                     ) -> dict[str, list_records.ScannedListRow]:
+    """Index stored keys once. Resolve each connected group of aliases once."""
+    candidates: dict[str, list[list_records.ScannedListRow]] = {}
+    neighbors: dict[str, set[str]] = {}
+    by_destination: dict[ListDestination, list[str]] = {}
+    def connect(left: str, right: str) -> None:
+        if left and right and left != right:
+            neighbors.setdefault(left, set()).add(right)
+            neighbors.setdefault(right, set()).add(left)
+
+    for left, right in aliases:
+        connect(left, right)
+    for key, destination in destinations:
+        by_destination.setdefault(destination, []).append(key)
+    for row in rows:
+        item = row.item
+        for key in item.reviews:
+            candidates.setdefault(key, []).append(row)
+        if by_destination:
+            for key in by_destination.get(row.destination, ()):
+                candidates.setdefault(key, []).append(row)
+        if isinstance(question := item.native_question, list_records.NativeQuestionItem):
+            candidates.setdefault(question.source_key, []).append(row)
+        for report in list_records.item_reports(item):
+            candidates.setdefault(report.evidence_key, []).append(row)
+            connect(report.evidence_key, report.submission_scope)
+            connect(report.evidence_key, report.original_evidence_key)
+
+    result: dict[str, list_records.ScannedListRow] = {}
+    for key, matches in candidates.items():
+        if key in result or not key:
+            continue
+        if key not in neighbors and len(matches) == 1:
+            result[key] = matches[0]
+            continue
+        group = {key}
+        pending = [key]
+        while pending:
+            for alias in neighbors.get(pending.pop(), ()):
+                if alias not in group:
+                    group.add(alias)
+                    pending.append(alias)
+        selected = select_old_item(frozenset(group), (row for name in group for row in candidates.get(name, ())))
+        for name in group:
+            result[name] = selected
+    return result
 
 
 def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staff.StaffSnapshot, *,
