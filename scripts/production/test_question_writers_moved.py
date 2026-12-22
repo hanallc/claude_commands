@@ -21,6 +21,47 @@ from scripts.review_links.test_answer_sources import ASKER, FILED, KEEPER, MEMBE
 
 
 class MovedQuestionTests(unittest.TestCase):
+    def test_history_move_leaves_found_answer_for_recovery(self) -> None:
+        from scripts.production.test_list_questions import WORK
+
+        fixture = test_answer_sources.AnswerSourceTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        key = fixture.native("question-runner", {"since": FILED, "text": "Choose a runner",
+                                                "question": "Which runner?"}, status="closed")
+        record = questions.read_question_record(record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[1])
+        folder = list_records.folder(KEEPER.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        item = the_list.add(KEEPER.id, "Deliver the page", owner=OWNER.id, source="nate", changes={})
+        parent = KEEPER.id, item.id
+        question = the_list.found_work(*parent, OWNER, WORK, request="ask")
+        claim = folder / f".found-work-{item.id}-{question.question_id}"
+        choice = list_records.FoundWorkAnswer.START
+        with (patch.object(record_store.NumberedRecords, "write", side_effect=OSError("Interrupted write")),
+              self.assertRaisesRegex(OSError, "Interrupted write")):
+            _ = the_list.answer_question(*parent, question.question_id, choice, "Use Studio.", "answer")
+        original = claim.read_bytes()
+        moved = answer_sources.moved_question(record, list_records.load(*parent),
+                                              ListDestination(KEEPER.id, item.number), MEMBERS, was_open=False)
+        the_list.save_moved_history(*parent, moved)
+        self.assertTrue(claim.is_file(), "The history move consumed the Found work claim.")
+        self.assertEqual(claim.read_bytes(), original)
+        saved, = the_list.records(KEEPER.id, include_closed=True)
+        self.assertEqual(saved.id, item.id)
+        self.assertEqual(saved.agent_questions, (question,))
+        history, = saved.filed_exchanges
+        self.assertEqual((history.source_key, history.question), (key, "Which runner?"))
+
+        the_list.recover_found_answers()
+        self.assertFalse(claim.exists())
+        the_list.recover_found_answers()
+        child, = [row for row in the_list.records(KEEPER.id, include_closed=True) if row.id != item.id]
+        recovered = list_records.load(*parent)
+        answer = recovered.agent_questions[0].status
+        assert isinstance(answer, list_records.AgentQuestionAnswer)
+        self.assertEqual((answer.answer, answer.words, answer.number), (choice, "Use Studio.", child.number))
+        self.assertEqual(recovered.filed_exchanges, saved.filed_exchanges)
+
     def test_first_registration_preserves_the_item(self) -> None:
         fixture = test_answer_sources.AnswerSourceTests()
         self.addCleanup(fixture.doCleanups)
