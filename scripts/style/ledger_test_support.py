@@ -440,6 +440,7 @@ class LedgerTestCase(unittest.TestCase):
                 else:
                     self.assertFalse(called, f"Python called ticket actions {sorted(called)}")
                 if read_only:
+                    self.assertIsNotNone(result, "A read-only comparison needs a result")
                     self.assertEqual(ledger.revision(), before)
                 else:
                     self.assertNotEqual(ledger.revision(), before)
