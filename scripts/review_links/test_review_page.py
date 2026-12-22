@@ -3252,6 +3252,7 @@ function installCardTransport(view){
         self.assertFalse(set(keys.values()) & snapshot.records.keys())
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
         self.addCleanup(cache.close)
+        _ = cache.get()
         for path, repaired in repairs.items():
             with self.subTest(path=path.name):
                 published = threading.Event()
@@ -4099,6 +4100,7 @@ function installCardTransport(view){
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
                                                 report=lambda _line: reported.set())
         self.addCleanup(cache.close)
+        _ = cache.get()
         path = self.file_list_handoff(keeper)
         key = self.question('A second source changed?')
         with (patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,

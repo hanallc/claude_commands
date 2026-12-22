@@ -474,13 +474,54 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.hold_states(), [])
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
+    def test_first_load_after_a_quiet_period_keeps_answers_from_either_page(self) -> None:
+        case = self.review_fixture()
+        now = time.monotonic()
+        for route in (review_page.PAGE_PATH, studio_page.PAGE_PATH):
+            with self.subTest(route=route), patch.object(time, "monotonic", side_effect=lambda: now):
+                key = case.question(f"Which layout for {route}?")
+                path = case.question_path(key)
+                cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+                self.addCleanup(cache.close)
+                old = cache.retained()
+                form = case.card_body(old, key, "answer", "Use the wide layout.")
+
+                def render(_query: str) -> bytes:
+                    return update_registration.read_question_record(path).status.encode()
+
+                def answer(handler: serve.ReviewLinksHandler, _route: object) -> None:
+                    _ = review_page.submit(case.root, form, case.status)
+                    handler.redirect(route)
+
+                studio = studio_cache.StudioPageCache(render, self.server.studio_inputs)
+                self.addCleanup(studio.close)
+                cache.readers.studio = studio.readers.studio
+                studio.readers = cache.readers
+                with (patch.object(self.server, "studio_cache", studio),
+                      patch.object(self.server, "review_cache", cache),
+                      patch.object(serve.ReviewLinksHandler, "_post_route", answer)):
+                    self.assertEqual(studio.read("").body, b"open")
+                    now += 1
+                    self.assertEqual(self.post(route, "")[0], 303)
+                    now += 600
+                    other = case.question(f"Another question for {route}?")
+                    cache.start()
+                    page = studio.load("")
+                    self.assertIsInstance(page, studio_cache.StudioPage)
+                    assert isinstance(page, studio_cache.StudioPage)
+                    self.assertEqual(page.body, b"closed")
+                    current = cache.get()
+                    self.assertNotIn(key, current.records)
+                    self.assertIn(other, current.records)
+                    cache.close()
+
     def test_studio_load_gets_an_old_page_at_once_but_never_without_a_save(self) -> None:
         navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
         keeper, item = self.list_keeper_item("First title")
         first = self.request(studio_page.PAGE_PATH, headers=navigation)
-        _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
         item_link = studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{item.id}"})
         with patch.object(self.server.studio_cache, "build", side_effect=OSError("A load must not render.")):
+            _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
             for path in (studio_page.PAGE_PATH, item_link):
                 old = self.request(path, headers=navigation)
                 self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
@@ -3132,6 +3173,9 @@ const until=async(test,message)=>{
         self.assertEqual(self.post("/console/news", "open=review"), (200, b'{"new": [], "menu": "menu-1"}'))
         self.assertEqual(self.post("/console/news", "open=images"), (200, b'{"new": [], "menu": "menu-1"}'))
         self.assertEqual((questions.call_count, studio.call_count), (2, 2))
+        readers = self.server.review_cache.readers
+        self.assertFalse(readers.review.active())
+        self.assertFalse(readers.studio.active())
         decoded = cast(dict[str, list[str]], json.loads(seen.read_bytes()))
         self.assertEqual(decoded["review"], ["q1", "q2"])
 
@@ -3333,7 +3377,8 @@ const until=async(test,message)=>{
         self.assertNotIn(b'<div data-page-top-controls>', review.body)
         with (patch.object(list_page, "render", side_effect=OSError("fixture read failed")),
               redirect_stderr(StringIO()) as log):
-            failed = self.request(studio_page.PAGE_PATH, headers=encoding)
+            # A Review publication can refresh the start query before this request.
+            failed = self.request(studio_page.PAGE_PATH + "?q=uncached", headers=encoding)
         self.assertEqual(failed.status, 503)
         self.assertEqual(failed.headers.get("vary"), "Accept-Encoding")
         self.assertEqual(failed.headers.get("content-encoding"), "gzip")

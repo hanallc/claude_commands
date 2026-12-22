@@ -1984,6 +1984,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if place.startswith(list_page.STUDIO_CARD_PATH + "?"):
                     card = parse_qs(urlsplit(place).query, keep_blank_values=True)
                     if card.keys() == {"body"} and len(card["body"]) == 1:
+                        server.studio_cache.readers.read_studio()
                         url = server.review_cache.get().saved_item_url(card["body"][0])
                         if url:
                             saved = [(key, url if key == "at.studio" else value)
@@ -2262,12 +2263,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         media = "application/json; charset=utf-8"
                         delivery = server.item_delivery_pending(fields.get('delivery', [''])[0])
                         payload = {'version': snapshot.version, 'script': review_page.SCRIPT_VERSION,
-                                   'facts': snapshot.facts(), 'delivery_pending': delivery}
+                                   'facts': snapshot.facts(), 'delivery_pending': delivery,
+                                   'checking': server.review_cache.check_pending(snapshot)}
                         content = json.dumps(payload).encode("utf-8")
                     else:
                         filters = parse_qs(route.query, keep_blank_values=True)
                         show = filters.get('show', filters.get('state', ['open']))[0]
                         page = snapshot.render(show=show or 'open')
+                        if server.review_cache.check_pending(snapshot):
+                            page = page.replace(b' data-request-timeout-seconds=',
+                                                b' data-checking data-request-timeout-seconds=', 1)
                         content = owned_document(page, "review")
                         prepared = snapshot.page_gzip if page is snapshot.page and content is page else b""
                         cache_gzip = True
@@ -2597,12 +2602,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 request_id = request_ids[0]
         if request_id:
             cast(ReviewLinksServer, self.server).start_image_request(request_id)
-        # The news read is a POST with no save.
-        save = nullcontext() if route.path == CONSOLE_NEWS_PATH else cast(ReviewLinksServer, self.server).studio_cache.saving()
+        # News and scheduled logs use POST for reads.
+        read = route.path in (CONSOLE_NEWS_PATH, scheduled_runs.LOG_PATH)
+        cache = cast(ReviewLinksServer, self.server).studio_cache
+        replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
+        save = nullcontext() if read else cache.record_save() if replay else cache.saving()
         try:
             with save:
                 self._post_route(route)
         finally:
+            if not read and not replay:
+                cast(ReviewLinksServer, self.server).review_cache.wake_for_check()
             if request_id:
                 cast(ReviewLinksServer, self.server).finish_image_request(request_id)
 
@@ -3853,6 +3863,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Read the card or inline question for a Studio item."""
         fields = parse_qs(query, keep_blank_values=True)
         if fields.keys() == {"stored-question"} and len(fields["stored-question"]) == 1:
+            cast(ReviewLinksServer, self.server).studio_cache.readers.read_studio()
             key = fields["stored-question"][0]
             started = time.monotonic()
             try:
@@ -3884,6 +3895,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                           list_item: str | None = None) -> None:
         """Build the card before sending its response."""
         server = cast(ReviewLinksServer, self.server)
+        server.studio_cache.readers.read_studio()
         started = time.monotonic()
         version = ""
         status = 200
@@ -3938,8 +3950,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
         if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
+            if query != list_page.COUNTS_QUERY:
+                server.studio_cache.readers.read_studio()
             self.list_counts(include_counts=query != list_page.LINKS_QUERY, include_linked_reviews=query != list_page.COUNTS_QUERY)
             return
+        server.studio_cache.readers.read_studio()
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
             return
@@ -5903,7 +5918,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
 
         def waiting_review(request: console.NewsRequest) -> frozenset[str]:
-            return review_page.waiting_items(request, snapshot=server.review_cache.get())
+            return review_page.waiting_items(request, snapshot=server.review_cache.retained())
 
         def read_items(pages: tuple[console.ConsolePage, ...]) -> console.NewsItemSets:
             if server.mode is ServerMode.LIST_FIXTURE:
@@ -6396,6 +6411,9 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
         """Return the published records without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
+            if self._checked_saves < self.readers.saves:
+                # Defer links until Review checks the sources that the save can change.
+                return list_page.LinkedReviewRead.FROM_DISK
         if isinstance(snapshot, review_page.SnapshotUnavailable):
             return list_page.LinkedReviewRead.FROM_DISK
         if fresh_for is not None and (
@@ -6709,6 +6727,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
+        self.review_cache.readers.studio = self.studio_cache.readers.studio
+        self.studio_cache.readers = self.review_cache.readers
+        self.review_cache.on_review_publication = self.studio_cache.wake_worker
         self.new_item_token: str = page_token(self.store_folder) if mode is ServerMode.LIVE else secrets.token_urlsafe()
         self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")
         self.last_zone_delivery: Future[None] | None = None
@@ -6800,7 +6821,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if isinstance(self.source_watcher, studio_cache.SourceWatcher):
                 self.review_cache.watch = self.source_watcher.subscribe()
                 self.studio_cache.watch = self.source_watcher.subscribe()
-                self.review_cache.on_review_publication = self.studio_cache.wake_worker
                 self.studio_cache.input_paths = (
                     conf.path("review_links"), conf.path("user_zone"), self.store_folder / settings_page.THEME_FILE,
                     *((staff.record_path(),) if staff.is_owner() else ()),

@@ -111,6 +111,27 @@ class StudioPageCacheTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"first")
                 self.assertEqual(sources[path], record_store.file_stamp(path))
 
+    def test_idle_studio_checks_changes_only_at_the_deadline_or_on_return(self) -> None:
+        case = self.fixture()
+        lines: list[str] = []
+        case.cache.report = lines.append
+        now = 0.0
+        with periods(60), patch.object(time, "monotonic", side_effect=lambda: now):
+            _ = case.cache.read("")
+            for now, count in ((299, 2), (300, 2), (600, 2), (1198, 2), (1199, 3)):
+                with self.subTest(second=now):
+                    write(case.record, str(now))
+                    case.cache.check_once()
+                    self.assertEqual(case.renderer.renders, count)
+            self.assertIn("no reader, 15 minutes", lines[-1])
+            now += 900
+            case.cache.check_once()
+            self.assertEqual(case.renderer.renders, 3)
+            write(case.record, "new")
+            self.assertEqual(self.loaded(case.cache.load("")), (":1199:3", "old"))
+            case.cache.check_once()
+            self.assertEqual(self.loaded(case.cache.load("")), (":new:4", "current"))
+
     def test_a_second_read_serves_the_kept_page_and_its_gzip_copy(self) -> None:
         case = self.fixture()
         with periods(60):
@@ -590,6 +611,7 @@ class StudioPageCacheTests(unittest.TestCase):
             pause(fallback, limit)
 
         with periods(120), patch.object(watch, "pause", side_effect=wait_for_write):
+            _ = cache.read("")
             cache.start()
             self.assertTrue(waiting.wait(5))
             self.assertEqual(outputs, ["missing"])

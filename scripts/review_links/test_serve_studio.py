@@ -2291,6 +2291,29 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
                     finally:
                         connection.close()
 
+    def test_review_returns_the_kept_page_and_checks_again_after_a_quiet_period(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        path = case.question_path(key)
+        published = threading.Event()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False, interval=30,
+                                                on_review_publication=published.set)
+        self.addCleanup(cache.close)
+        old = cache.retained()
+        _ = path.write_text(path.read_text().replace(old.records[key].title, 'A different layout?'))
+        with patch.object(self.server, 'review_cache', cache):
+            page = self.request(review_page.PAGE_PATH)
+            self.assertIn(b' data-checking data-request-timeout-seconds=', page.body)
+            version = review_page.PAGE_PATH + '?version=1'
+            before = cast(dict[str, object], json.loads(self.request(version).body))
+            self.assertEqual((before['version'], before['checking']), (old.version, True))
+            cache.start()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            after = cast(dict[str, object], json.loads(self.request(version).body))
+            self.assertFalse(after['checking'])
+            self.assertNotEqual(after['version'], old.version)
+            self.assertEqual(cache.retained().records[key].title, 'A different layout?')
+
     def test_review_later_decision_and_news_use_retained_records(self) -> None:
         self.server.review_cache.close()
         case = self.review_fixture()

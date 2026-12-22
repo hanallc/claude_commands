@@ -242,6 +242,35 @@ class ReviewPageTests(ReviewPageFixture):
             self.assertEqual(cache.get().source_stamps[child], stamp(child))
             self.assertEqual(rebuild.call_count, 2)
 
+    def test_idle_review_builds_on_the_deadline_and_wakes_for_studio_or_invalidation(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_reader_minutes=5\npage_idle_build_minutes=15\n")
+        key = 'page-owner/C1'
+        path = self.fixture.review_list
+        original = path.read_text()
+        lines: list[str] = []
+        now = 0.0
+        with patch.object(time, 'monotonic', side_effect=lambda: now):
+            cache = ReviewWatchFixtureCache(self.root, start_worker=False, report=lines.append)
+            first = cache.retained()
+            for now, builds in ((1, 0), (300, 0), (899, 0), (900, 1)):
+                with self.subTest(second=now):
+                    _ = path.write_text(original.replace(first.records[key].title, f'Layout {now}?', 1))
+                    cache.check_once()
+                    self.assertEqual(len(lines), builds)
+            self.assertIn('no reader, 15 minutes', lines[-1])
+            self.assertEqual(cache.retained().records[key].title, 'Layout 900?')
+            now += 900
+            cache.check_once()
+            self.assertEqual(len(lines), 1)
+            cache.invalidate()
+            cache.check_once()
+            self.assertEqual(len(lines), 2)
+            cache.readers.read_studio()
+            now += 299
+            _ = path.write_text(original)
+            cache.check_once()
+            self.assertEqual(cache.retained().records[key].title, first.records[key].title)
+
     def test_snapshot_checks_a_change_list_and_settings_in_the_next_pass(self) -> None:
         cache = ReviewWatchFixtureCache(self.root, start_worker=False)
         first = cache.get()
@@ -410,6 +439,50 @@ class ReviewPageTests(ReviewPageFixture):
         current = cache.get()
         self.assertNotEqual(current.version, previous.version)
         self.assertIn(key, current.records)
+
+    def test_review_checks_sources_after_a_save_before_serving_the_next_read(self) -> None:
+        # Establish the Question registry and List stores before the four saves.
+        initial = self.question('Initial layout?')
+        seed = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        _ = seed.save(self.card_body(seed.get(), initial, 'answer', 'Use the compact layout.'), self.status)
+        seed.close()
+        for change in ('unchanged', 'answer', 'another page', 'failed build'):
+            with self.subTest(change=change):
+                key = self.question(f'Layout for {change}?')
+                lines: list[str] = []
+                cache = review_page.ReviewSnapshotCache(self.root, interval=30, start_worker=False, report=lines.append)
+                self.addCleanup(cache.close)
+                before = cache.get()
+                if change == 'answer':
+                    _ = cache.save(self.card_body(before, key, 'answer', 'Use the wide layout.'), self.status)
+                elif change in ('another page', 'failed build'):
+                    path = self.question_path(key)
+                    _ = path.write_text(path.read_text().replace(before.records[key].title, 'New layout?'))
+                cache.readers.saves += 1
+                if change == 'failed build':
+                    with (patch.object(cache, '_build_from_stores', side_effect=OSError('Cannot read the sources.')),
+                          self.assertLogs(review_page.__name__, level='WARNING')):
+                        started = time.monotonic()
+                        cache.start()
+                        for _ in range(2):
+                            kept = cache.get()
+                            self.assertIs(kept, before)
+                            self.assertTrue(cache.check_pending(kept))
+                        self.assertLess(time.monotonic() - started, 5)
+                        cache.close()
+                    continue
+                cache.start()
+                current = cache.get()
+                cache.close()
+                self.assertFalse(cache.check_pending(current))
+                if change == 'another page':
+                    self.assertEqual(current.records[key].title, 'New layout?')
+                else:
+                    self.assertEqual(lines, [])
+                    if change == 'answer':
+                        self.assertNotIn(key, {entry['key'] for entry in current.entries})
+                    else:
+                        self.assertEqual(current.version, before.version)
 
     def test_a_rebuild_cannot_restore_a_record_from_before_a_save(self) -> None:
         key = self.question()
@@ -718,6 +791,7 @@ class ReviewPageTests(ReviewPageFixture):
         with patch.object(review_page, 'build_snapshot', side_effect=build):
             cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
             try:
+                _ = cache.get()
                 self.assertTrue(updated.wait(2), 'The worker notices the write during startup.')
                 cache.synchronize()
                 self.assertEqual(cache.get().records[key].title, 'Which layout fits?')
