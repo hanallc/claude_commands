@@ -2273,8 +2273,15 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     from scripts.lib import removal_guard
 
     repository = workspace / form.repo
-    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
-            and not os.path.lexists(repository / form.unit / form.short_name))
+    if form.unit.startswith(".") or not removal_guard.is_real_directory(repository):
+        return False
+    try:
+        _ = (repository / form.unit / form.short_name).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
 
 
 class TestRunPlacement(Enum):

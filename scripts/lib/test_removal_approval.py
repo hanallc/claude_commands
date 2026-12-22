@@ -129,6 +129,13 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("total: 2 rows, 1.00 GiB measured", out)
         digest = hashlib.sha256("".join(f"{line}\n" for line in old).encode()).hexdigest()
         self.assertIn(f"first_run_sha256: {digest}", out)
+        retired = row("/build/proof/gone/work", finished_output.RETIRED_BUILD_REASON, 1)
+        write_full_report(self.lists / "sweep-2a.jsonl", [retired])
+        for platform, kind in (("linux", RemovalKind.RETIRED_UNIT_BUILD), ("darwin", RemovalKind.MAC)):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                code, out = self.first_run(kind.value)
+                self.assertEqual(code, 0, out)
+                self.assertIn("/build/proof/gone/work\t", out)
 
     def test_the_newest_full_list_is_read(self) -> None:
         older, newer = self.lists / "sweep-1.jsonl", self.lists / "sweep-2.jsonl"
