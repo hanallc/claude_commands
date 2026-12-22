@@ -533,7 +533,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(conversation.cancelled, {list_exchange.exchange_message_id(moved.exchanges[-1])})
         link = update_registration.question_link(record)
         path = list_records.item_store(KEEPER.id).path(item.id)
-        with patch.object(record_store.NumberedRecords, "record_list_publication", side_effect=OSError("interrupted")):
+        with patch.object(record_store.NumberedRecords, "write", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 the_list.save_moved_history(KEEPER.id, item.id, moved)
         self.assertFalse(link.exists(), "A reader must never see a link to an unpublished registration.")
