@@ -1840,21 +1840,45 @@ class RebuildRowTests(unittest.TestCase):
 
 
 
+@final
+class FixtureFooterRefresh(codex_footer.FooterRefresh):
+    """Track the render that the worker takes before the test ends."""
+
+    started: int = 0
+
+    @override
+    def next_state(self) -> tuple[int, dict[str, object], codex_footer.Waits]:
+        with self.changed:
+            request = super().next_state()
+            self.started = request[0]
+            return request
+
+    def finish(self) -> None:
+        with self.changed:
+            self.pending = None
+            self.changed.notify_all()
+            _ = self.changed.wait_for(lambda: self.finished >= self.started)
+
+
 class FooterRefreshTests(unittest.TestCase):
     """L5670: a slow or failed render never holds the Codex reply or removes the last good footer."""
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.footers: codex_footer.FooterRefresh = codex_footer.FooterRefresh()
+        self.footers: FixtureFooterRefresh = FixtureFooterRefresh()
         self.released: Event = Event()
         self.failures: int = 0
 
     @override
     def setUp(self) -> None:
-        self.addCleanup(self.released.set)
         waits = codex_footer.Waits(reply=0.05, first=0.5, retry=0.2)
         _ = self.enterContext(patch.object(codex_footer, "reply_waits", return_value=waits))
         _ = self.enterContext(patch.object(codex_footer, "render", side_effect=self.render))
+        self.addCleanup(self.finish_refresh, self.footers)
+
+    def finish_refresh(self, refresh: FixtureFooterRefresh) -> None:
+        self.released.set()
+        refresh.finish()
 
     def render(self, state: dict[str, object]) -> dict[str, object]:
         """Give one footer for each thread and usage; a stalled state waits for the test to release it."""
@@ -1891,7 +1915,8 @@ class FooterRefreshTests(unittest.TestCase):
 
     def test_a_cold_start_waits_for_the_first_footer_only_up_to_the_first_wait(self) -> None:
         self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
-        cold = codex_footer.FooterRefresh()
+        cold = FixtureFooterRefresh()
+        self.addCleanup(self.finish_refresh, cold)
         with patch.object(self, "footers", cold):
             shown, seconds = self.timed_read(self.state("two", 1, stall=True))
             self.assertEqual(shown, "Status line unavailable")
@@ -1919,6 +1944,8 @@ class FooterRefreshTests(unittest.TestCase):
         self.footers.good = (reader, tree, time.monotonic() - 200)
         self.footers.retry_at = time.monotonic() + 10
         self.assertEqual(self.footers.read(self.state("one", 2, stall=True)), codex_footer.aged(tree, 200))
+        self.assertTrue(self.doCleanups())
+        self.assertIsNone(self.footers.pending)
 
     def test_a_new_thread_never_shows_the_footer_of_the_previous_thread(self) -> None:
         self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
