@@ -768,9 +768,11 @@ The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
 It supplies no style item numbers yet. The org chart keeps the old read.
 
-`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.
-Without `--json`, the last two columns show the action and reasons.
+The `step` field gives the current step or `null` when the item has no step.
+Without `--json`, the last three columns show the action, reasons and step.
+The last column stays empty when the item has no step.
 
 `the_list.py take <item>` reads the caller's work before it takes the List write lock.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.

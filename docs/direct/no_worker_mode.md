@@ -34,6 +34,8 @@ Run them from `${WORKING_DIR}` with the normal phase ID and paths.
    "$PY" "$DIRECT/phase_reservation.py" claim --session-dir "${SESSION_DIR}" --phase "<id>" --repo "${WORKING_DIR}"
    ```
 
+   For a sequenced plan, use `start-phase --phase-id <number> --phase-title "<title>" --item L<number>`.
+   Keep `--session-dir` and `--work-order-file`. Omit `--plan-doc`.
    Keep the Work Order and authorized paths in `${PHASE_DIR}/implementation_prompt.md` and `${PHASE_DIR}/files` before the claim.
    `claim` records `phase_baseline` and `progress_baseline_status` without a worker pass.
    Retain any baseline from an earlier launch of this phase.
