@@ -173,7 +173,7 @@ class PaneAstraReviewTests(unittest.TestCase):
         for lens, style, enrolled in (("adversary", False, False), ("contract", True, False),
                                       ("contract", True, True)):
             with self.subTest(lens=lens, style=style, enrolled=enrolled):
-                name = "models-review-" + lens + ("-enrolled" if enrolled else "")
+                name = "review"
                 environment = os.environ.copy()
                 if enrolled:
                     integration = self.command_case.fixture.root / "style-integration"
