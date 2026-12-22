@@ -63,10 +63,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-grumpy.md and do 
 
 #### As-built
 
-`config/list_copy.conf` has the row `store.document_workqueue=~/.claude/docs/plans/workqueue-production-live.md` after `store.document_studio`. A sealed copy holds the production document of workqueue at its path.
-
-**Files:**
-- `config/list_copy.conf` — the document row
+A sealed copy holds the production document of workqueue at its path. The staff file selects the live documents of the local showrunners (List 3016), so `config/list_copy.conf` has no row for this document.
 
 ### Phase 2 — The page server gives its loaded revision  · status: done
 
@@ -355,7 +352,11 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 1. Put the view in a new module `scripts/review_links/console_down.py`. `console.py` loads it with the frame, so it needs no server when it shows. It replaces the use of `#page-unavailable` (`console.py:1237`) for this cause.
 2. Add the GET path `/console/health`. It writes and syncs one small fixed file in the hold folder, then answers 200. A failed write answers 503 with the code `console_down`.
-3. Show the view when no answer, or the code `console_down`, continues for `console_down.after_seconds` (new key, value 10). A normal server restart keeps its socket, so its requests wait and do not show the view.
+3. A slow server is not a console that is down (simone, Dec 22). A page request with no answer proves nothing: it only starts a read of `/console/health`. These results count as down:
+   - A refused or broken connection, or the code `console_down`, on each health read for `console_down.after_seconds` (new key, value 10).
+   - A connected health read with no answer for `console_down.no_answer_seconds` (new key, value 60). The count of `after_seconds` starts at the end of this time (workqueue, Dec 22). Start a second read then, and keep the first one open.
+
+   Each answer 200 of `/console/health`, also a late one, shows that the server is alive and clears the count. Do not cancel a connected health read before `no_answer_seconds`. A normal server restart keeps its socket, so its requests wait and do not show the view.
 4. While the view shows, read `/console/health` each `frame_retry_seconds`. After an answer 200, send the stored entries and then show the page as it was, with its boxes and position.
 5. The time after "Still down at" is the down time plus `console_down.ask_minutes` (new key, value 15). The value 15 is a choice of code-on, not of nate.
 6. "Your last press" comes from the browser store: button name, item name, words or not, time. With no stored entry, leave this part out.
@@ -365,7 +366,7 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 - `scripts/review_links/console_down.py` — new: the view and its script
 - `scripts/review_links/console.py` — the connection
 - `scripts/review_links/serve.py` — `/console/health`
-- `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the two keys
+- `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the three keys
 - `scripts/review_links/test_console_down.py` — new Firefox tests
 
 **Workers:** 2 writers
@@ -376,7 +377,7 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 **Constraints from prior phases:** `save_outbox.py` holds the entries with item name, button name and time. The code `console_down` exists for a failed request write. The outer frame gets the outage time and the cause from the outbox. A pending apply or a List stop is not a console that is down. Phase 10 is complete on `grumpy-p10`: `console_watch.py` reads 200, 503 with `console_down`, and 404 of an older server.
 
-**Acceptance gate:** Firefox tests cover a stopped server, a disk that refuses writes, a short restart with no view, and the return with a stored Go that applies once. The picture agrees with the approved picture in words and layout. The changed test files pass.
+**Acceptance gate:** Firefox tests cover a stopped server, a disk that refuses writes, a short restart with no view, a server that is alive and answers page requests and health reads after 20 seconds with no view, and the return with a stored Go that applies once. The picture agrees with the approved picture in words and layout. The changed test files pass.
 
 ### Phase 10 — builds gets an alert when the console is down  · status: todo
 
@@ -388,9 +389,9 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 **Spec:** nate's approval of view 2 includes this alert.
 
-1. Add `scripts/review_links/console_watch.py`. It reads `/console/health` with a short timeout, keeps one state file, and exits.
+1. Add `scripts/review_links/console_watch.py`. It reads `/console/health` with the time limit `console_down.no_answer_seconds`, keeps one state file, and exits. A lock lets only one watch run at a time.
 2. The notifier tick starts it. `session-notifier.timer` runs `scripts/message/notifier.sh tick` each 15 s, so no system change is necessary. A notifier job has a shortest interval of one minute, so call the watch directly in `cmd_tick`, in the background, only on the machine that runs the page server. Read the name of that machine from the config. Do not write a host name in the code (workqueue, Dec 22). It must not hold the tick lock or delay the tick.
-3. The console is down when the reads fail for `console_down.alert_after_seconds` (new key, value 30). Then send one alert with `--urgent` to the receiver in `console_down.alert_recipient` (new key, value `builds`). One outage gives one alert. A failed send stays in the state file, and the next tick sends it again.
+3. The rule for a slow server is the rule of Phase 9 point 3. The console is down when refused or broken connections, or the code `console_down`, continue for `console_down.alert_after_seconds` (new key, value 30), or when one connected read gets no answer for `console_down.no_answer_seconds`. A late answer 200 clears the state. Then send one alert with `--urgent` to the receiver in `console_down.alert_recipient` (new key, value `builds`). One outage gives one alert. A failed send stays in the state file, and the next tick sends it again.
 4. The text names the time with its zone, the cause (no answer, or the disk refuses writes), and the state of `review-links.service`. When the console returns, the state clears with no message.
 5. Add the row to `scripts/alerts/registry.py` with the next free number: name "Console down", cause "The console does not answer or cannot save", recipient builds, repeat once for each outage, clears when the console answers.
 
@@ -410,7 +411,7 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 **Constraints from prior phases:** `/console/health` answers 200, or 503 with `console_down`. The view says "builds gets an alert at once".
 
-**Acceptance gate:** Tests with a fake server and a fake send cover one outage, a short restart with no alert, a failed send, a return, and a second outage. The tick returns before a slow read ends. The alert tests and the notifier tests pass.
+**Acceptance gate:** Tests with a fake server and a fake send cover one outage, a short restart with no alert, a server that answers after 20 seconds with no alert, a failed send, a return, and a second outage. The tick returns before a slow read ends. The alert tests and the notifier tests pass.
 
 ### Phase 11 — For you carries the last Review actions  · status: todo
 
