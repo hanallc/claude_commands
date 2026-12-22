@@ -3934,7 +3934,12 @@ class Ledger:
     def _finding_observation(self, *, refresh_objects: bool = True) -> Generator[None]:
         """Maintain read results without changing ticket mutation proofs."""
         previous = self._maintaining_findings
-        self._maintaining_findings = self._maintain_findings and not self._connection.in_transaction and not self._git_operation_depth
+        if self._ticket_writer is not None:
+            self._maintaining_findings = bool(_decision(self._ticket_writer, "search-maintain", self._maintain_findings,
+                                                        self._connection.in_transaction, self._git_operation_depth))
+        else:
+            self._maintaining_findings = (self._maintain_findings and not self._connection.in_transaction
+                                           and not self._git_operation_depth)
         if not previous:
             # A selection checks each Git object once; the objects of a refill do not leave the object store.
             if refresh_objects and not self._finding_reads:
@@ -3969,6 +3974,9 @@ class Ledger:
                     if isinstance(stored, StoredFindingProof) else UnstoredFact())
 
     def _footprint_identity(self, finding: HeldFinding, inputs: object) -> object:
+        if self._ticket_writer is not None:
+            return _decision(self._ticket_writer, "search-identity", (finding.finding_id, finding.path, finding.kind,
+                             finding.before, finding.after, encode_proof(inputs)), self._search_locale())
         return (finding.path, finding.kind, finding.before, finding.after,
                 self.finding_needs(finding.finding_id), encode_proof(inputs), self._search_locale())
 
@@ -3989,12 +3997,21 @@ class Ledger:
                 result = calculate()
                 objects = tuple(sorted(self._finding_objects))
                 searches = self._search_edges()
-            if self._judgment_objects_available(objects):
-                edges = searches if results.facts.rust else (("finding_needs_membership", finding.finding_id, ""), *searches)
-                results.store(finding.finding_id, "footprint:" + view, identity, result, versions,
-                              edges, objects, (), footprint=result.files)
-                # A calculated footprint commits its queued writes now; the selection does not hold them in memory.
-                self._flush_refill_writes()
+            present = self._judgment_objects_available(objects)
+            if results.facts.rust:
+                dependencies = cast(list[str] | None, results.facts.rust(
+                    "lookup-footprint-dependencies", [(name, self._judgment_objects[name]) for name in objects]))
+                if dependencies is None:
+                    return result
+                objects = tuple(dependencies)
+                edges = searches
+            elif present:
+                edges = (("finding_needs_membership", finding.finding_id, ""), *searches)
+            else:
+                return result
+            results.store(finding.finding_id, "footprint:" + view, identity, result, versions,
+                          edges, objects, (), footprint=result.files)
+            self._flush_refill_writes()
             return result
 
     def _judgment_objects_available(self, objects: tuple[str, ...]) -> bool:

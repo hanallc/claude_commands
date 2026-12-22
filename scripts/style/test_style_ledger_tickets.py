@@ -706,6 +706,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     _ = peer.execute("UPDATE refill_tables SET version=version+1 WHERE source_table='held_findings'")
                 return refill_findings.FindingFootprint(("stale.rs",), ())
 
+            for inputs in (("work",), ("task",)):
+                proof = refill_findings.FindingFootprint((finding.path,), ())
+                self.assertEqual(copy.finding_footprint(finding, "identity", inputs, lambda: proof), proof)
+                self.assertEqual(copy.stored_finding_footprint(finding, "identity", inputs), proof)
+                self.assertIsInstance(copy.stored_finding_footprint(finding, "identity", ()), refill_inputs.UnstoredFact)
             _ = copy.finding_footprint(finding, "race", (), change_source)
             self.assertIsInstance(copy.stored_finding_footprint(finding, "race", ()), refill_inputs.UnstoredFact)
             for kind, after, suffix in (("restructure", "Extract helpers into part.rs", "part.rs"),
