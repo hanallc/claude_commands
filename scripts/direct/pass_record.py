@@ -1144,8 +1144,14 @@ def dispatch_match(active: dict[str, object] | None, phase: dict[str, object],
             return NoMatchedDispatch()
     if launcher_command and saved_command and not same_launcher:
         return NoMatchedDispatch()
-    if not all(active.get(key, "") == value for key, value in fields.items()
-               if key != "prompt_file" or not stage_two):
+    for key, value in fields.items():
+        saved = active.get(key, "")
+        if saved == value or (key == "prompt_file" and stage_two):
+            continue
+        if key == "called_task" and isinstance(saved, str) and isinstance(value, str):
+            from scripts.lib.models_registry import recorded_role_name
+            if recorded_role_name(saved) == recorded_role_name(value):
+                continue
         return NoMatchedDispatch()
     if active.get("status") not in ("active", "refused") and not (
             dispatch_owned and active.get("status") == "completed" and same_launcher):
