@@ -205,3 +205,44 @@ class PatchTests(unittest.TestCase):
             fast_track.pending(self.runner, folder, "alpha", conf.read("fast_track"))
         self.assertIn("+++ b/outside", review.getvalue())
         self.assertIn("+++ b/sub/inside", review.getvalue())
+
+    def test_patch_bytes_ignore_git_settings(self) -> None:
+        folder = self.repo / "sub"
+        folder.mkdir()
+        order = self.repo / "order"
+        _ = order.write_text("sub/z\n")
+        _ = (folder / ".gitattributes").write_text("a diff=sample\n")
+        _ = (folder / "a").write_text("b\na\nc\na\n\na\nc\nc\nb\na\n\nc\nc\na\na\n\n")
+        _ = (folder / "z").write_text("old\n\n1\n2\n3\n4\n5\n6\n7\nold\n")
+        _ = (folder / "é").write_text("old\n")
+        nested = folder / "nested"
+        _ = self.runner.git(folder, "init", "--quiet", "nested")
+        _ = commit_repository(nested, "Start nested repository", allow_empty=True)
+        _ = commit_repository(self.repo, "Start patch")
+        _ = commit_repository(nested, "Move nested HEAD", allow_empty=True)
+        _ = (folder / "a").write_text("a\na\n\nc\na\nc\nc\n\nc\na\nc\n\n\nb\nc\na\n")
+        _ = (folder / "z").write_text("new\n\n1\n2\n3\n4\n5\n6\n7\nnew\n")
+        _ = (folder / "é").write_text("new\n")
+        paths = ["a", "z", "é", "nested"]
+        _ = self.runner.git(folder, "add", "--", *paths)
+        original = self.runner.run_bytes(folder, "diff", "--cached", "--binary", "--full-index",
+                                         "--no-renames", "HEAD", "--", *paths)
+        self.assertEqual(original.returncode, 0, original.stderr)
+        expected = fast_track.patch_for(self.runner, folder, paths)
+        self.assertEqual(expected, original.stdout)
+        self.assertIn(b"diff --git a/sub/a b/sub/a", expected)
+        self.assertIn(b"Subproject commit", expected)
+        for key, value in {
+            "diff.noPrefix": "true", "diff.mnemonicPrefix": "true", "diff.srcPrefix": "old/",
+            "diff.dstPrefix": "new/", "diff.external": "true", "color.ui": "always",
+            "diff.context": "0", "diff.algorithm": "histogram", "diff.relative": "true",
+            "diff.orderFile": str(order), "diff.sample.textconv": "true", "core.quotePath": "false",
+            "diff.suppressBlankEmpty": "true", "diff.interHunkContext": "5", "diff.indentHeuristic": "false",
+            "diff.ignoreSubmodules": "all", "diff.submodule": "log",
+            "GIT_DIFF_OPTS": "-u0", "GIT_EXTERNAL_DIFF": "true",
+        }.items():
+            settings = {key: value} if key.startswith("GIT_") else {
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": value,
+            }
+            with self.subTest(setting=key), patch.dict(os.environ, settings):
+                self.assertEqual(fast_track.patch_for(self.runner, folder, paths), expected)
