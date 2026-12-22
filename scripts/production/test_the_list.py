@@ -40,7 +40,7 @@ from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_de
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import list_records, plan_state, producer_map, readiness, unrouted_alert
+from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
