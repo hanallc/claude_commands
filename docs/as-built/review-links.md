@@ -1787,6 +1787,12 @@ A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
+The first alert requires a continuous fault for `fault_bug.after_minutes` minutes.
+If the usage service is busy, refuses the read, or the read fails, the watch also requires a later failed attempt.
+A read in progress keeps the hold but does not confirm another failure.
+The watch sends the first alert on the first pass that meets both conditions.
+Other faults and usage failures without an attempt time require only the hold.
+If the fault clears before the first alert, the watch sends no message.
 The **Moves** card appears above Accounts during a move and after it ends.
 The card stays for `accounts_moves_shown_after_end_minutes` after the batch ends. Older records use the last result time. A value of 0 shows only running moves.
 The newest move shows its target, origin, cause and start time. An ended move shows **Ended** and its end time.

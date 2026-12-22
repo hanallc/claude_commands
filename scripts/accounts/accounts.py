@@ -7357,6 +7357,7 @@ class StatusRow:
     read_at: datetime | StatusUnavailable
     read_outcome: agent_accounts.UsageReadOutcome
     attempted_at: datetime | StatusUnavailable
+    usage_read_pending: bool = field(default=False, kw_only=True)
     role_counts: tuple[RoleSessionCounts | NoRoleCount | UnknownRoleCounts, ...] = ()
     role_counts_by_machine: dict[str, dict[str, RoleSessionCountsDocument]] = field(default_factory=dict)
     selected_roles: tuple[str, ...] = ()
@@ -7907,6 +7908,7 @@ def _status_row(
         read_at, usage_store.latest_read_outcome(usage or usage_store.StoredUsage()) if login
         else agent_accounts.UsageReadOutcome.OK,
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
+        usage_read_pending=bool(tool == "claude" and usage and "attempted_at" in usage and "attempt_outcome" not in usage),
         login_ends_at=_stored_claude_login_end(usage)
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
         fable_left_percent=fable_left, limit_reset_count=limit_reset_count, fable_reset_count=fable_reset_count,
@@ -8511,6 +8513,7 @@ class StatusProblem:
     state_source: ObservedStateCause | NoObservedStateCause = field(default_factory=NoObservedStateCause)
     affected_roles: tuple[str, ...] = ()
     login_state_unknown: bool = False
+    usage_failure: status_note.UsageFailure = status_note.UsageAlertRule.HOLD_ONLY
 
 
 HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
@@ -8616,9 +8619,15 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 ProblemCause("usage", f"last good read at {stamp(row.read_at)}"),
                 ProblemStep("run accounts.py status to refresh usage"), True))
         return reading_problems
+    failure: status_note.UsageFailure = status_note.UsageAlertRule.HOLD_ONLY
+    if isinstance(row.attempted_at, datetime) and row.read_outcome in (
+            agent_accounts.UsageReadOutcome.RATE_LIMITED_429, agent_accounts.UsageReadOutcome.REFUSED_401,
+            agent_accounts.UsageReadOutcome.ERROR):
+        # A claim changes the attempt time before it replaces the previous result.
+        failure = status_note.UsageAlertRule.READ_IN_PROGRESS if row.usage_read_pending else row.attempted_at
     return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("usage", cause),
         ProblemStep(step) if step else NoUserStep(), True,
-        login_state_unknown=bool(failed_probe) and _label_is(row.label, "claude"))]
+        login_state_unknown=bool(failed_probe) and _label_is(row.label, "claude"), usage_failure=failure)]
 
 
 def render_status_table(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -9117,7 +9126,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         _observe_status_problem(problem)
     merged = merge_status_problems(problems)
     notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
-        login_state_unknown=problem.login_state_unknown) for problem in merged]
+        login_state_unknown=problem.login_state_unknown, usage_failure=problem.usage_failure) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     if local_sessions.claude_registry_unreadable:
         rows = tuple(
