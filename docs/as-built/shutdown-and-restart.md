@@ -842,7 +842,14 @@ The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
-It keeps the conversation files and document folder.
+It keeps the conversation files.
+A real producer keeps its document folder.
+The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
+It keeps unsafe or shared folders and prints the path and the reason.
+The command checks only the recorded local folder directly under `producer_folder_root`.
+It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
+It prints the path before removal.
+If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
 A producer clone skips the handoff.
 When staff removes a test producer, it records the model keys for the producer's current and former names.
 `agents prune-test-state` removes those model overrides after the test producer is absent.

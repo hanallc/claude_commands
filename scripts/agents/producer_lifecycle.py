@@ -20,7 +20,7 @@ from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr.place import HerdrPlace
-from scripts.lib import atomic_file, build_folders, models_registry
+from scripts.lib import atomic_file, build_folders, models_registry, session_move
 from scripts.maintenance.vault_save import install_producer_media_rules
 from scripts.message import roster
 from scripts.production import broadcast, staff
@@ -31,6 +31,8 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 TEMPLATE = REPOSITORY / "templates/producer/README.md"
 AGENTS_PROGRAM = REPOSITORY / "scripts/agents/shutdown.py"
 RETIRE_SOURCE = "agents retire"
+# Only these standard files can go with a retired test producer.
+TEST_PRODUCER_FILES = frozenset({"README.md", ".gitignore", "handoff.md"})
 
 
 def _path(operation: str, key: str) -> Path:
@@ -479,13 +481,48 @@ def _clear_retirement_state(identity: staff.StaffId) -> None:
         _path(operation, identity).unlink(missing_ok=True)
 
 
+def _remove_test_documents(row: staff.StaffRow) -> None:
+    if not isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        return
+    folder = row.doc.path
+    try:
+        if row.doc.machine != remote.local_machine():
+            raise session_move.MoveRefused(f"documents belong to {row.doc.machine}")
+        if folder.parent != stop_resume.producer_folder(row.name).parent or folder.name == "..":
+            raise session_move.MoveRefused("the folder is outside the first level of the producer root")
+        with staff.slot_operation("producer-first-" + folder.name, folder.name):
+            record = staff.authority_snapshot()
+            if record.completeness is not staff.StaffCompleteness.COMPLETE:
+                raise ValueError("incomplete staff record")
+            if record.by_id(row.id) is not None:
+                raise ValueError("the producer still has a staff row")
+            for other in record.all_rows:
+                if isinstance(other.clone_of, staff.ProducerClone) and other.clone_of.source == row.id:
+                    raise session_move.MoveRefused(f"{other.name} is a clone of this producer")
+                for location in (other.doc, other.worktree):
+                    if (isinstance(location, (staff.LiveDoc, staff.WrappedDoc, staff.PresentWorktree, staff.RemovedWorktree))
+                            and (location.path.is_relative_to(folder) or location.path.resolve().is_relative_to(folder))):
+                        raise session_move.MoveRefused(f"{other.name} uses this folder")
+            if (pending_admission(folder.name) or producer_creation.record_path(folder.name).exists()
+                    or producer_creation.cast_path(folder.name).exists()):
+                raise session_move.MoveRefused("a producer start is pending")
+            session_move.remove_retired_folder(folder.parent, folder.name, allowed=TEST_PRODUCER_FILES,
+                                               before_remove=lambda: print(f"Removing {folder}", flush=True))
+    except session_move.MoveRefused as error:
+        print(f"Keeping {folder}. {error}")
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        raise ValueError(f"{folder}: {error}. Run agents retire {row.name} again.") from error
+
+
 def _complete_retirement_cleanup(row: staff.StaffRow, receipt: Path,
                                  cleanup_profile: Callable[[staff.StaffRow], None] | None) -> None:
     pane_record.forget_retired_producer(row)
     _forget_producer_creation(row)
-    staff.forget_retired_producer_state(row)
     if is_test_kind(row.kind) and cleanup_profile is not None:
         cleanup_profile(row)
+    if row.kind == "test_producer":
+        _remove_test_documents(row)
+    staff.forget_retired_producer_state(row)
     _clear_retirement_state(row.id)
     receipt.unlink(missing_ok=True)
     print(f"{row.name}: retired")

@@ -525,7 +525,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
-| `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; require_list_producer_id refuses a producer rename or retire when page.list.owner names no producer row; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start, and list_keeper_id names the List producer for its notice |
+| `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name, StaffRow, StaffSnapshot, LiveDoc, PresentWorktree. Retirement checks authority_snapshot, StaffCompleteness, by_id, all_rows, ProducerClone, WrappedDoc and RemovedWorktree before it removes test documents. require_list_producer_id blocks rename and retirement when page.list.owner names no producer row. add-producer checks the name and the free row before the first start. list_keeper_id names the List producer for the notice. |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
 | `scripts/production/session_staff.py` | read | active, snapshot |

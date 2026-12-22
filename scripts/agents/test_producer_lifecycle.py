@@ -1239,10 +1239,84 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(creation.exists())
         self.assertIsNone(staff.snapshot().by_id(row.id))
 
+    def test_retirement_removes_only_private_test_producer_documents(self) -> None:
+        _ = self.list_producer()
+        root = self.root / "documents"
+        for case in ("private", "extra", "directory", "link", "outside", "nested", "shared", "worktree",
+                     "alias", "pending", "relative", "creation", "cast", "clone", "retry"):
+            with self.subTest(case=case):
+                name = "i1716-" + case
+                parent = self.root if case == "outside" else root / "group" if case == "nested" else root
+                folder = parent / ("previous" if case == "pending" else name)
+                if case == "alias":
+                    folder.symlink_to(self.root / "target", target_is_directory=True)
+                    folder.resolve().mkdir()
+                else:
+                    folder.mkdir(parents=True)
+                for file in ("README.md", ".gitignore", "handoff.md"):
+                    _ = (folder / file).write_text(file)
+                if case == "extra":
+                    _ = (folder / "notes").write_text("keep")
+                elif case == "directory":
+                    (folder / "notes").mkdir()
+                elif case == "link":
+                    (folder / "README.md").unlink()
+                    (folder / "README.md").symlink_to("handoff.md")
+                elif case == "shared":
+                    _ = fixture_member("producer", name="other", doc=staff.LiveDoc("natedev", folder / "other"))
+                elif case == "worktree":
+                    _ = fixture_member("producer", name="neighbour", worktree=staff.PresentWorktree("natedev", folder))
+                elif case == "relative":
+                    shared = root / "morty" / ".." / name
+                    _ = fixture_member("producer", name="reader", doc=staff.LiveDoc("natedev", shared))
+                elif case in ("creation", "cast"):
+                    journal = producer_creation.record_path(name) if case == "creation" else producer_creation.cast_path(name)
+                    producer_creation.write_record(journal, {"staff": "another"})
+                elif case == "pending":
+                    _ = stop_resume.producer_admission_record(folder.name).write_text("{}")
+                before = set(folder.iterdir())
+                row = fixture_member("test_producer", name=name, doc=staff.LiveDoc("natedev", folder),
+                                     worktree=staff.PresentWorktree("natedev", self.root))
+                if case == "clone":
+                    _ = producer_creation.admit_clone("copy", fixture_runtime_id("copy"), staff.ProducerClone(row.id),
+                        staff.PresentWorktree("natedev", self.root), staff.SessionHome(self.root / ".claude3"))
+                receipt = pane_record.record_directory() / f".producer-retire-{row.id}"
+                with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+                    if case == "retry":
+                        unlink = os.unlink
+
+                        def interrupt(path: str | Path, *, dir_fd: int | None = None) -> None:
+                            unlink(path, dir_fd=dir_fd)
+                            if dir_fd is not None and path == ".gitignore":
+                                raise OSError("interrupted removal")
+
+                        with patch.object(os, "unlink", interrupt):
+                            code, output, errors = command("retire", name)
+                        self.assertNotEqual(code, 0, output)
+                        self.assertIn(f"agents retire {name}", errors)
+                        self.assertIn(str(folder), errors)
+                        self.assertIn("interrupted removal", errors)
+                        self.assertIsNone(staff.snapshot().by_id(row.id))
+                        self.assertTrue(receipt.is_file())
+                        self.assertFalse((folder / ".gitignore").exists())
+                    code, output, errors = command("retire", name)
+                self.assertEqual(code, 0, errors)
+                self.assertFalse(receipt.exists())
+                self.assertFalse(list(receipt.parent.glob(".producer-retired-*")))
+                if case in ("private", "retry"):
+                    self.assertFalse(folder.exists())
+                else:
+                    self.assertEqual(set(folder.iterdir()), before)
+                    if case == "alias":
+                        self.assertTrue(folder.is_symlink())
+                self.assertIn(str(folder), output)
+
     def test_producer_retirement_cleans_up_after_the_handoff(self) -> None:
         _ = self.list_producer()
         row = self.producer("dwight")
         handoff = self.root / "documents/dwight/handoff.md"
         _ = handoff.write_text("No items.\n", encoding="utf-8")
+        _ = (handoff.parent / ".gitignore").write_text("media/")
         self.assert_retirement_cleans_up(row)
         self.assertTrue(handoff.is_file())
+        self.assertEqual({path.name for path in handoff.parent.iterdir()}, {"README.md", ".gitignore", "handoff.md"})
