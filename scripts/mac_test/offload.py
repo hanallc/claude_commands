@@ -3800,7 +3800,7 @@ def return_fix(
             return changes
         if not changes.changed and not changes.removed:
             return fix_return.FixNone()
-        with tempfile.TemporaryDirectory(prefix="mac-fix-") as staging:
+        with tempfile.TemporaryDirectory(prefix="mac-fix-", ignore_cleanup_errors=True) as staging:
             if changes.changed:
                 with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="mac-fix-files-") as names:
                     _ = names.write("".join(f"{path}\n" for path in changes.changed))

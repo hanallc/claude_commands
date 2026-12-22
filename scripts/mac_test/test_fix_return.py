@@ -186,6 +186,27 @@ class ReturnFixTests(unittest.TestCase):
         calls = (self.root / "rsync-calls").read_text()
         self.assertIn("--files-from", calls)
 
+    def test_staging_cleanup_error_keeps_the_completed_write_result(self) -> None:
+        sent = offload.read_tree_key(self.worktree)
+        self.fix_the_mirror()
+        failures: list[Path] = []
+        rmdir = os.rmdir
+
+        def fail_cleanup(path: str, *, dir_fd: int | None = None) -> None:
+            folder = Path(path)
+            if folder.name.startswith("mac-fix-"):
+                failures.append(folder)
+                raise OSError("staging cleanup failed")
+            rmdir(path, dir_fd=dir_fd)
+
+        with patch.object(os, "rmdir", fail_cleanup):
+            result = self.return_fix(sent)
+        for folder in failures:
+            self.addCleanup(shutil.rmtree, folder)
+        self.assertTrue(failures)
+        self.assertEqual((self.worktree / "a.rs").read_text(), "pub(crate) fn a() {}\n")
+        self.assertEqual(result, fix_return.FixApplied(("a.rs", "c.rs"), ("b.rs",)))
+
     def test_changed_worktree_refuses_the_patch(self) -> None:
         sent = offload.read_tree_key(self.worktree)
         self.fix_the_mirror()
@@ -347,6 +368,12 @@ class RollForwardTests(unittest.TestCase):
         fixed = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
         replace = os.replace
         unlink = Path.unlink
+        exists = Path.exists
+
+        def deny_second_sibling(path: Path, *, follow_symlinks: bool = True) -> bool:
+            if path.name.startswith(".b.rs" + fix_return.TEMPORARY_MARK):
+                raise PermissionError("access denied")
+            return exists(path, follow_symlinks=follow_symlinks)
 
         def rename(source: Path, destination: Path) -> None:
             if destination == self.worktree / "src/b.rs":
@@ -364,6 +391,8 @@ class RollForwardTests(unittest.TestCase):
             ("removal failed", patch.object(Path, "unlink", remove),
              fix_return.MirrorChanges(("a.rs",), ("c.rs", "gone.rs")), ("a.rs",), ("c.rs",), 3,
              "2 of 3 files in the worktree: a.rs, c.rs (removed)"),
+            ("access denied", patch.object(Path, "exists", deny_second_sibling),
+             fix_return.MirrorChanges(tuple(fixed), ("gone.rs",)), ("a.rs",), (), 4, "1 of 4 files in the worktree: a.rs"),
         ):
             with self.subTest(reason=reason):
                 for name, content in original.items():
@@ -387,6 +416,23 @@ class RollForwardTests(unittest.TestCase):
                 self.assertEqual(self.files(), {k: fixed[k] if k in changes.changed else v
                                                 for k, v in original.items() if k not in changes.removed})
                 self.assertFalse(self.record().exists())
+
+    def test_first_rename_failure_does_not_count_a_missing_sibling(self) -> None:
+        replace = os.replace
+
+        def fail_first(source: Path, destination: Path) -> None:
+            if destination == self.worktree / "a.rs":
+                record = fix_return.read_record(self.record())
+                (self.worktree / record["renames"][1][0]).unlink()
+                raise OSError("first rename failed")
+            replace(source, destination)
+
+        changes = fix_return.MirrorChanges(("a.rs", "src/b.rs"), ())
+        with patch.object(os, "replace", fail_first):
+            result = fix_return.apply_fix(self.worktree, self.staging, changes, lambda: True)
+        self.assertEqual(self.files()["a.rs"], "old a.rs\n")
+        self.assertEqual(self.files()["src/b.rs"], "old src/b.rs\n")
+        self.assertEqual(result, fix_return.FixFailed("first rename failed"))
 
     def test_whole_return_leaves_no_record(self) -> None:
         changes = fix_return.MirrorChanges(("a.rs", "src/b.rs", "c.rs"), ("gone.rs",))

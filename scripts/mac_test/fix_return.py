@@ -26,7 +26,7 @@ A record in the Git folder tracks the return.
 
 If the record remains, the next verify.sh run calls `fix_return.py finish`
 before its first step. A staging record removes its siblings, so the tree is
-unchanged. A commit record finishes the renames, so the tree has every fix.
+unchanged. A commit record finishes the renames and removals.
 
 Usage:
   fix_return.py finish --repo-root DIR
@@ -330,6 +330,12 @@ def stage_file(source: Path, temporary: Path, destination: Path) -> None:
     os.chmod(temporary, mode & 0o7777)
 
 
+class PartialWriteError(OSError):
+    def __init__(self, result: FixStopped) -> None:
+        super().__init__(result.reason)
+        self.result: FixStopped = result
+
+
 def finish_record(repo_root: Path, path: Path) -> str:
     """Complete the record at path; the caller holds the lock. Return what was done."""
     if not path.exists():
@@ -342,12 +348,26 @@ def finish_record(repo_root: Path, path: Path) -> str:
             temporary.unlink(missing_ok=True)
         path.unlink()
         return f"removed {len(renames)} staged file(s) of a stopped Mac fix; the worktree is unchanged"
-    for temporary, destination in renames:
-        if temporary.exists():
-            os.replace(temporary, destination)
-    for relative in record["removals"]:
-        worktree_path(repo_root, relative).unlink(missing_ok=True)
-    path.unlink()
+    changed: list[str] = []
+    removed: list[str] = []
+    try:
+        for temporary, destination in renames:
+            if temporary.exists():
+                os.replace(temporary, destination)
+                changed.append(str(destination.relative_to(repo_root)))
+        for relative in record["removals"]:
+            target = worktree_path(repo_root, relative)
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                continue
+            removed.append(relative)
+        path.unlink()
+    except OSError as error:
+        if not changed and not removed:
+            raise
+        total = len(renames) + len(record["removals"])
+        raise PartialWriteError(FixStopped(str(error), tuple(changed), tuple(removed), total)) from error
     return f"finished a stopped Mac fix: {len(renames)} file(s) written, {len(record['removals'])} removed"
 
 
@@ -465,14 +485,9 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
                 _ = finish_record(repo_root, path)
                 raise
             write_record(path, FixRecord(state="commit", renames=renames, removals=list(changes.removed)))
-            try:
-                _ = finish_record(repo_root, path)
-            except OSError as error:
-                changed = tuple(name for temporary, name in renames if not (repo_root / temporary).exists())
-                removed = tuple(name for name in changes.removed if not (repo_root / name).exists())
-                if changed or removed:
-                    return FixStopped(str(error), changed, removed, len(renames) + len(changes.removed))
-                raise
+            _ = finish_record(repo_root, path)
+    except PartialWriteError as error:
+        return error.result
     except OSError as error:
         return FixFailed(str(error))
     return FixApplied(changes.changed, changes.removed, withheld)
