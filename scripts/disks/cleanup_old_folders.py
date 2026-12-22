@@ -2484,7 +2484,7 @@ def approved_sidecar_targets(path: Path, guard: CleanupGuard, lease: build_folde
                              approved: WorktreeSidecars) -> Generator[list[removal_guard.CleanupTarget]]:
     lock_stamp = approved.stamps.get(worktree_sidecar_names(path)[1])
     if lock_stamp is None or lease.sidecar_identities() != approved.stamps:
-        raise removal_guard.ChangedEntry("worktree sidecars changed")
+        raise removal_guard.ChangedEntry(RECORDS_CHANGED)
     check = (LeasePidCheck.MATCH_START_IF_PRESENT if guard.bounds.is_gate_child(path)
              else LeasePidCheck.ANY_LIVE_PID)
     if isinstance(reason := keep_for_lease(path, check=check), removal_guard.Kept):
@@ -3441,7 +3441,7 @@ def move_gate_folder(move: GateMoveAttempt, guard: CleanupGuard, approval: Would
         existing = {name: stamp for name, stamp in locked_sidecars.stamps.items()
                     if not (lease.created and name == lock_name)}
         if existing != sidecars.stamps or (lease.created and lock_name in sidecars.stamps):
-            raise removal_guard.ChangedEntry("worktree sidecars changed")
+            raise removal_guard.ChangedEntry(RECORDS_CHANGED)
         entries: dict[Path, CleanupEntry] = {}
         tree = inspect_cleanup_tree(checked, entries, mode=CleanupMode.MOVE_GATE_GIT)
         git_files = require_movable_gate(checked, details.kind, tree, entries)
