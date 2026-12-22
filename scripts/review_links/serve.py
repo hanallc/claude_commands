@@ -78,8 +78,6 @@ SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
 GZIP_FILE_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".json", ".svg", ".txt"})
-# Each file read gives up the interpreter lock. With the default 5 ms, a page that reads many files waits for each busy thread.
-THREAD_SWITCH_SECONDS = 0.0005
 
 
 def _retry_failure_text(reason: str) -> str:
@@ -2552,8 +2550,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 request_id = request_ids[0]
         if request_id:
             cast(ReviewLinksServer, self.server).start_image_request(request_id)
+        # The news read is a POST with no save.
+        save = nullcontext() if route.path == CONSOLE_NEWS_PATH else cast(ReviewLinksServer, self.server).studio_cache.saving()
         try:
-            self._post_route(route)
+            with save:
+                self._post_route(route)
         finally:
             if request_id:
                 cast(ReviewLinksServer, self.server).finish_image_request(request_id)
@@ -3960,23 +3961,36 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return
                 if server.mode is not ServerMode.LIVE:
                     page = server.studio_document(query)
-                elif fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1:
-                    # The browser opens a visible item. Hidden rows and deferred imports need their own render.
-                    page = server.studio_cache.read(studio_cache.START_QUERY)
-                    if not page.shows_item(fields["item"][0]):
-                        page = server.studio_cache.read(query)
                 else:
-                    page = server.studio_cache.read(query)
+                    page = self.studio_kept_page(query, fields)
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
         seen = self.studio_delivered_seen()
-        if isinstance(page, studio_cache.StudioPage):
+        if isinstance(page, studio_cache.StudioPage | studio_cache.OldStudioPage):
             self.studio_response(page, delivery, request_started, conditional="delivery" not in fields, seen=seen)
         else:
             self.html_response(200, self.with_delivered_seen(self.studio_picture_deletes(page), seen),
                                delivery_pending=delivery)
+
+    def studio_kept_page(self, query: str, fields: dict[str, list[str]]) -> studio_cache.StudioPage | studio_cache.OldStudioPage:
+        """Give a page load the kept page at once. Every other read gets a current page."""
+        cache = cast(ReviewLinksServer, self.server).studio_cache
+        if ("X-Studio-Rows" in self.headers
+                and (shown := cache.kept_version(self.headers.get("If-Match", ""))) is not None):
+            return shown
+        load = self.is_page_load() and "delivery" not in fields
+        if not (fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1):
+            return cache.load(query) if load else cache.read(query)
+        # The browser opens a visible item. Hidden rows and deferred imports need their own render.
+        item = fields["item"][0]
+        if load:
+            loaded = cache.load(studio_cache.START_QUERY)
+            if (loaded.page if isinstance(loaded, studio_cache.OldStudioPage) else loaded).shows_item(item):
+                return loaded
+        page = cache.read(studio_cache.START_QUERY)
+        return page if page.shows_item(item) else cache.read(query)
 
     def studio_picture_deletes(self, content: bytes) -> bytes:
         """Include the active picture holds at the time the server sends the page."""
@@ -3996,9 +4010,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return (f'data-render-seconds="{elapsed:.6f}" data-render-median="{median:.6f}" '
                 f'data-render-count="{count}"').encode()
 
-    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
-                        *, conditional: bool, seen: str) -> None:
-        """Send the current Studio page, its changes, or an empty confirmation."""
+    def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
+                        request_started: float, *, conditional: bool, seen: str) -> None:
+        """Send the Studio page, its changes, or an empty confirmation."""
+        page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if seen:
             headers[list_page.DELIVERED_SEEN_HEADER] = seen
@@ -4042,6 +4057,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         content = self.studio_picture_deletes(body)
         # A page refresh reads the keys from the header, so only a navigation compresses the page again.
         if self.is_page_load():
+            if isinstance(shown, studio_cache.OldStudioPage):
+                # The page reads the new version at once.
+                content = content.replace(b"data-page-facts ", b"data-page-facts data-studio-old ", 1)
             content = self.with_delivered_seen(content, seen)
             content = re.sub(rb'data-render-seconds="[^"]*"', self.studio_timing(headers, request_started), content, count=1)
         else:
@@ -7436,7 +7454,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
 def main(arguments: list[str]) -> int:
     reap_children_from_previous_image()
-    sys.setswitchinterval(THREAD_SWITCH_SECONDS)
+    sys.setswitchinterval(conf.read_or_repository("review_links", missing_keys_from_repository=True).number(
+        "thread_switch_seconds"))
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--port", type=int, default=conf.read("review_links").whole("server_port"), help="override the configured server port")
     _ = parser.add_argument("--list-fixture", type=Path, help="serve a private List store and exit when its folder is removed")

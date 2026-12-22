@@ -12799,6 +12799,9 @@ window.consoleNavigate=place=>{
 };
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
+// The server sent a kept page that is out of date. This read waits for the new version.
+if(studioStatus.dataset.studioOld!==undefined)
+ void pageRefresh.refresh(true).then(()=>{delete studioStatus.dataset.studioOld;});
 restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;
