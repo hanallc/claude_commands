@@ -128,7 +128,9 @@ class NeedsMeItemsTests(ListPageFixture):
                                          answer="Keep" if action == "answer" else "")
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertIn(mark, saved.marks)
-                self.assertFalse(the_list.feedback_requests(saved))
+                # Only No can save a notice, and only the notice that tells the team to drop the request.
+                drop = {f"{ask.ask_id}-no"} if action == "no" else set[str]()
+                self.assertFalse(set(the_list.feedback_requests(saved)) - drop)
                 if action in ("answer", "withdraw"):
                     shown = the_list.settled_item(replace(saved, needs_me_sentence=ask.what))
                     self.assertEqual(shown.needs_me_sentence, "")

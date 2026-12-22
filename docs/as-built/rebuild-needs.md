@@ -107,7 +107,8 @@ The card shows `Found by the system check` under `Asked by`.
 The Rebuild details page shows completed requests once per machine and commit, newest completion first.
 The page names each damaged archive and shows the valid records.
 A failed need read leaves the cached system comparison visible.
-Unavailable sources shows one line per distinct failure in the form `<source>: <reason>`.
+Unavailable sources names each source once and shows “At least one record could not be read.”
+The server logs the full reason on stderr.
 Long lines wrap at the row width. A complete read hides the notice.
 For the partial count rule, see [For you](for-you.md).
 The refresh compares running systems with `rebuild.ref` in `rebuild.repo`.
