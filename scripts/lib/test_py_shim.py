@@ -55,7 +55,7 @@ class PythonShimTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "1\n")
 
-    def test_startup_error_does_not_stop_the_command(self) -> None:
+    def test_required_startup_error_stops_the_unmarked_command(self) -> None:
         library = self.folder / "scripts/lib"
         startup = library / "python_startup"
         startup.mkdir(parents=True)
@@ -69,8 +69,8 @@ class PythonShimTests(unittest.TestCase):
                 result = subprocess.run([str(shim), option, "-c", "print('ran command')"], cwd=self.folder,
                                         env=environment, capture_output=True, text=True)
                 self.assertIn("fixture startup failure", result.stderr)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), "ran command")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_marked_command_stops_before_a_write_when_startup_fails(self) -> None:
         library = self.folder / "scripts/lib"
