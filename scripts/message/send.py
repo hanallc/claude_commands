@@ -11412,7 +11412,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         }, durable=True)
                         sync_folder(STATE)
                     with suppress(OSError, ValueError):
-                        print("RESULT_RECEIVED " + proof, file=sys.stderr)
+                        print(report, file=sys.stderr)
                     remove_undeliverable_director_queue(session, owner, batch.receipt)
                     notice_complete = report_undeliverable_director_batch(remaining, archive, result.detail, recipients)
                     if notice_complete and recipients_complete:
@@ -11626,7 +11626,7 @@ def request_result_delivery(identity: staff.StaffId, *, timer: bool = False) -> 
     except OSError:
         owned = False
     if owned is not False:
-        return bool(owned)
+        return owned
     if callbacks := _after_kept_turn.get():
         _ = callbacks.callback(recover_result_wake, identity, timer)
         return False

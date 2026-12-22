@@ -740,7 +740,8 @@ After completion, the finisher only requests delivery of an existing result.
 A pause lock defers the request until unlock.
 If the request write or worker launch fails, the sender tries the existing mailbox directly.
 If the retry has no worker or timer, the sender takes the inbox lock and runs the release loop.
-A busy lock alone cannot confirm a launch. The sender checks that a worker reads the wake pipe.
+The launcher locks the inbox directory until it starts the worker.
+During launch, another sender checks that a worker reads the wake pipe.
 The owner checks the inbox again after it releases the lock.
 If the retry request fails, the sender restores it or uses the existing timer.
 A repeated finish checks the unread result under the worker lock before it restores a parked pass.

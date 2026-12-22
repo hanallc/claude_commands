@@ -1975,7 +1975,7 @@ def _start_release(command: list[str]) -> bool:
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
 
-    saved = awake = False
+    saved = False
     try:
         with ExitStack() as resources:
             descriptor = subprocess.DEVNULL
@@ -1983,15 +1983,21 @@ def _start_release(command: list[str]) -> bool:
                 path, payload = release_request(command)
                 write_text_atomic(path, payload)
                 saved = True
-                awake = wake_release_owner(path.parent)
+                # The directory lock covers launch only. The child inherits the owner lock.
+                launching = os.open(path.parent, os.O_RDONLY)
+                _ = resources.callback(os.close, launching)
+                try:
+                    fcntl.flock(launching, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return wake_release_owner(path.parent)
+                _ = wake_release_owner(path.parent)
             if command[2:3] in (["deliver-kept"], ["release-producer-batch"], ["check-reply-timers"]):
                 lock_name = "reply-timer-check" if command[2] == "check-reply-timers" else "owner"
                 owner = resources.enter_context((release_inbox() / lock_name).open("a"))
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    # A launcher holds the same lock before it starts the worker.
-                    return awake if command[2] == "deliver-kept" else saved
+                    return saved
                 descriptor = owner.fileno()
             environment = os.environ.copy()
             if descriptor != subprocess.DEVNULL:
