@@ -99,6 +99,10 @@ class ReviewPageTests(ReviewPageFixture):
             for page, card in (('Review', snapshot.body(row.key).decode()),
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(requester=row.requester_reference, page=page):
+                    if page == 'For you':
+                        self.assertIn(f'<div class="stop-owner">{expected}</div><div class="stop-producer"></div>', card)
+                        self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
+                        continue
                     self.assertEqual(card.count('<dt>Requester</dt>'), 1)
                     self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
                     self.assertNotIn('<dt>Unit</dt>', card)
@@ -124,12 +128,16 @@ class ReviewPageTests(ReviewPageFixture):
             for page, card in (('Review', snapshot.body(row.key).decode()),
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(role=role, page=page):
+                    if page == 'For you':
+                        self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+                                      re.sub('<(?!/p>)[^>]+>', '', card))
+                        continue
                     fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
                     self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],
                                      [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
 
     def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
-        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
+        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', PRICE_READ_REQUESTER), ('rebuild', 'alice, bob'))
         for kind, label in cases:
             with self.subTest(kind=kind):
                 member = replace(self.fixture.unit, name=label)
@@ -246,7 +254,7 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual((saved.status, saved.completion, saved.evidence), ('done', 'automatic', 'Marked Done in Review.'))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_for_you_navigation_and_review_actions_keep_the_review_draft(self) -> None:
+    def test_needs_me_count_and_review_actions_keep_the_review_draft(self) -> None:
         self.use_legacy_change_index()
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
@@ -285,7 +293,7 @@ window.fetch=async(_url,options)=>options?.method==='POST'
 const sendProbe=fetch;
 window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resolve(Response.json(NOTIFIER)) :
  String(url).endsWith('/console/news') ? Promise.resolve(Response.json({new:[]})) : sendProbe(url,options);
-</script>""".replace('NOTIFIER', json.dumps(payload).replace('</', '<\\/')), 1)
+</script>""".replace('NOTIFIER', json.dumps({**payload, 'go_count': 0, 'needs_me_count': 0}).replace('</', '<\\/')), 1)
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -342,12 +350,12 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(draft,'the draft field');
   draft().value=words;
   draft().dispatchEvent(new frame.contentWindow.Event('input',{bubbles:true}));
-  const entry=nav('for-you');
-  await until(()=>entry && !entry.hidden,'the For you entry');
-  check(entry.querySelector('[data-for-you-count]').textContent==='2' && entry.hasAttribute('data-stale'),
+  const entry=nav('studio'),badge=entry.querySelector('[data-studio-count]');
+  await until(()=>!badge.hidden,'the Needs me count');
+  check(badge.textContent==='2' && entry.hasAttribute('data-stale'),
         'The badge shows the known count when a source fails.');
   entry.click();
-  check(frame.hidden && document.querySelector('[data-console-page=for-you]'),'For you opens its own frame.');
+  check(frame.hidden && !document.querySelector('[data-console-page=studio]').hidden,'The Studio opens in its own frame.');
   nav('review').click();
   check(review()===original && draft()?.value===words,'The console keeps the Review document and draft.');
   const chips=[...review().querySelectorAll('[data-filter-row="type"] [data-filter-value]')];
@@ -498,6 +506,54 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertFalse(any(value.startswith(key+'/') for value in
                              review_page.waiting_items(console.NewsRequest(self.root))))
 
+    def test_restart_keeps_the_refusal_when_the_result_write_fails(self) -> None:
+        key = "page-owner/C1"
+        delivery, _ = review_page.submit(self.root, self.body(key, "question", "Which check passed?"), self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("Offline")) as send,
+              patch.object(change_page, "alert_delivery_failures") as alert,
+              patch.object(self.status, "record_result_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(io.StringIO()) as errors):
+            change_page.deliver(delivery, self.status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
+        alert.assert_called_once()
+        self.assertEqual(len(errors.getvalue().splitlines()), 3)
+        self.assertIn("Offline", errors.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn("Question not delivered.", snapshot.body(key).decode())
+        self.assertEqual(snapshot.records[key].actions, ("question",))
+
+    def test_review_allows_one_new_change_ask_after_refusal(self) -> None:
+        key = "page-owner/C1"
+        words = "Which check passed?"
+        first, _ = review_page.submit(self.root, self.body(key, "question", words), self.status)
+        assert isinstance(first, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=[change_page.FinalSendFailure("Offline"), None]),
+              redirect_stderr(io.StringIO())):
+            self.assertIsInstance(change_page.deliver_with_outcome(first, self.status), change_page.FailedDelivery)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[key].state, review_items.ReviewState.OPEN)
+        self.assertEqual(snapshot.records[key].actions, ("question",))
+        card = snapshot.body(key).decode()
+        self.assertIn("Question not delivered.", card)
+        self.assertIn('value="question"', card)
+        self.assertNotIn('value="later"', card)
+        fresh = self.card_body(snapshot, key, "question", words)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            second, _ = review_page.submit(self.root, fresh, self.status, snapshot=snapshot)
+            assert isinstance(second, change_page.MessageDelivery)
+            self.assertNotEqual(first.attempt, second.attempt)
+            change_page.deliver(second, self.status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        send.assert_called_once()
+        current = review_page.build_snapshot(self.root)
+        self.assertEqual(current.records[key].state, review_items.ReviewState.WAITING)
+        self.assertNotIn('value="question"', current.body(key).decode())
+
     def test_validating_question_keeps_the_handoff_and_returns_the_answer(self) -> None:
         _ = self.enterContext(patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")))
         key = 'page-owner/C1'
@@ -521,25 +577,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         fields = self.card_body(current, key, 'question', question)
         sent = cache.save(fields, self.status)
         self.assertEqual(sent.answer, 'question saved')
-        with patch.object(change_page, 'send_message', side_effect=RuntimeError('The recipient is offline.')):
-            self.deliver_review_message(sent.delivery, self.status)
-        self.assertEqual(self.fixture.messages, [])
+        self.deliver_review_message(sent.delivery, self.status)
         reopened_status = change_page.DeliveryStatus(self.root)
-        unsent = reopened_status.slots(check.page, check.row).question
-        assert isinstance(unsent, change_page.OpenQuestion)
-        self.assertIsInstance(unsent.delivery, change_page.DeliveryIntent)
-        self.assertEqual(cache.save(self.card_body(cache.get(), key, 'question', question), self.status).answer,
-                         'question saved')
-        capture = self.fixture.capture_message
-
-        def reject_alert(recipient: str, sender: str, message: str, **_options: str) -> None:
-            if 'delivery needs attention' in message:
-                raise RuntimeError('The alert recipient is offline.')
-            capture(recipient, sender, message)
-
-        with patch.object(change_page, 'send_message', new=reject_alert):
-            change_page.recover_pending(reopened_status)
-            change_page.recover_pending(reopened_status)
+        change_page.recover_pending(reopened_status)
+        change_page.recover_pending(reopened_status)
         self.assertEqual(len(self.fixture.messages), 1)
         target, _, message = self.fixture.messages[0]
         self.assertEqual(target, 'page-owner')
@@ -814,6 +855,27 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertEqual(moved.words, f'moved to List item {item.number}')
         waiting = review_page.build_snapshot(self.root)
         self.assertEqual(waiting.render_body(waiting.records[key], waiting.assets).count(words.encode()), 1)
+
+    def test_waiting_change_accepts_feedback_and_both_verdicts(self) -> None:
+        for row, outcome in (('C1', 'works'), ('C2', 'not works')):
+            key = 'page-owner/' + row
+            ask, _ = review_page.submit(self.root, self.body(key, 'question', 'Which check passed?'), self.status)
+            assert isinstance(ask, change_page.MessageDelivery)
+            change_page.deliver(ask, self.status)
+            question = self.status.slots(ask.page, row).question
+            assert isinstance(question, change_page.OpenQuestion)
+            snapshot = review_page.build_snapshot(self.root)
+            body = self.card_body(snapshot, key, 'feedback', 'Check the spacing.')
+            feedback, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+            self.deliver_review_message(feedback, self.status)
+            self.assertEqual(self.status.slots(ask.page, row).question, question)
+            snapshot = review_page.build_snapshot(self.root)
+            body = self.card_body(snapshot, key, outcome, 'I checked the layout.')
+            verdict, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+            assert isinstance(verdict, (change_page.MessageDelivery, change_page.NoMessageDelivery))
+            change_page.deliver(change_page.finish_verdict_cleanup(verdict, self.status), self.status)
+            self.assertEqual(change_page.answer_row(ask.page, row)['Verdict'], outcome + ': I checked the layout.')
+            self.assertIsInstance(self.status.slots(ask.page, row).question, change_page.NoQuestion)
 
     def test_both_change_pages_refuse_a_second_handoff(self) -> None:
         key = 'page-owner/C1'
@@ -2334,8 +2396,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         key = 'page-owner/C1'
         old = the_list.add(keeper, 'Original work', owner=owner, source='test', changes={})
         _ = the_list.link(keeper, old.id, (key,), source='test')
-        change_review.save_item_link(self.fixture.review_list, 'C1', old.id, self.fixture.production)
         _ = the_list.close(keeper, old.id, 'Finished', source='test')
+        # Older closed items can still have pending changes.
+        change_review.save_item_link(self.fixture.review_list, 'C1', old.id, self.fixture.production)
         current = the_list.add(keeper, 'Current work', owner=owner, source='test', changes={})
         _ = the_list.link(keeper, current.id, (key,), source='test')
         closed = list_records.load(keeper, old.id)
@@ -2400,7 +2463,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_validation_filing_keeps_the_closed_items_review_link(self) -> None:
         keeper = fixture_member('producer', name='morty')
         original = self.publish_validation_change(keeper.id)
+        # Restore the link after close to represent a pending change on an older closed item.
+        change_review.save_item_link(self.fixture.review_list, 'C4', '', self.fixture.production)
         closed = the_list.close(keeper.id, original.id, 'Finished', source='nate')
+        change_review.save_item_link(self.fixture.review_list, 'C4', original.id, self.fixture.production)
         key = 'page-owner/C4'
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -3161,8 +3227,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 entry = review_page.card_entry(snapshot.records[key], snapshot.members, snapshot.names, snapshot.zone)
                 self.assertTrue(entry.get('answering'))
                 if item.type == review_items.ReviewType.CHANGE:
-                    self.assertEqual(pending.actions, ())
-                    self.assertNotIn('value="question"', snapshot.body(key).decode())
+                    self.assertEqual(pending.actions, ('works', 'not works', 'feedback'))
+                    card = snapshot.body(key).decode()
+                    self.assertRegex(card, r'<textarea (?![^>]*(?:disabled|readonly))[^>]*name="feedback"')
+                    for action in pending.actions:
+                        self.assertIn(f'value="{action}"', card)
+                    self.assertNotIn('value="question"', card)
+                    with self.assertRaisesRegex(change_page.ChangeHandoffRefused, 'already with the showrunner'):
+                        _ = review_page.submit(self.root, self.card_body(snapshot, key, 'question', 'Ask again.'),
+                                               self.status, snapshot=snapshot)
                 reference = pending.id if item.type in (review_items.ReviewType.QUESTION,
                                                         review_items.ReviewType.INVESTIGATION) else key
                 args = ['answer-question','--item',reference,'--text','The second case passes.']
@@ -3528,19 +3601,26 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with patch.object(change_page, 'send_to_staff', new=reject_feedback):
                     with patch.object(atomic_file, 'write_bytes_atomic', new=fail_completion):
-                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                        if action == "question":
+                            change_page.deliver(delivery, self.status)
+                        else:
+                            change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     sends_before_recovery = original_sends
                     self.assertGreater(sends_before_recovery, 0)
-                    self.assertFalse(any(words in message for _, _, message in self.fixture.messages))
+                    self.assertEqual(any(words in message for _, _, message in self.fixture.messages), action == "question")
+                    if action == "question":
+                        self.assertEqual(sends_before_recovery, 1)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
-                self.assertEqual(original_sends, sends_before_recovery)
+                # Each start sends the question again. The team gets one alert.
+                self.assertEqual(original_sends, 3 if action == "question" else sends_before_recovery)
                 alerts = [(target, message) for target, _, message in self.fixture.messages if words in message]
                 self.assertEqual(len(alerts), 1)
                 target, message = alerts[0]
                 self.assertEqual(target, "page-owner")
                 self.assertIn('Last error: fixture recipient offline', message)
-                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict,
+                                      change_page.DeliveryIntent if action == "question" else change_page.NoDelivery)
 
     @legacy_question_store()
     def test_recovery_reuses_the_send_key_when_the_result_write_fails(self) -> None:
@@ -3578,7 +3658,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with patch.object(change_page, "send_message", new=relay):
                     with patch.object(atomic_file, "write_bytes_atomic", new=stop):
-                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                        if case == "response":
+                            change_page.deliver(delivery, self.status)
+                        else:
+                            change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     if case in ("investigation", "response"):
                         verdict = self.status.slots(delivery.page, delivery.row).verdict
                         assert isinstance(verdict, change_page.DeliveryIntent)
@@ -3655,7 +3738,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with (patch.object(atomic_file, 'write_bytes_atomic', new=fail_result),
                       patch.object(atomic_file, 'write_text_atomic', new=fail_receipt)):
-                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                    change_page.deliver(delivery, self.status)
                 self.assertEqual(len(self.fixture.messages), 1)
                 self.assertEqual(self.status.slots(delivery.page, row).question, pending)
                 self.assertEqual(receipt.exists(), failed_write != 'receipt and slots')

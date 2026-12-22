@@ -7,6 +7,8 @@ except FileNotFoundError:
     pass
 
 import argparse
+import ctypes
+import gc
 import hashlib
 import html
 import importlib
@@ -43,6 +45,7 @@ if __name__ == "__main__":
 
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
+from scripts.build_targets.execution_transport import is_box_target
 from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code
@@ -327,7 +330,7 @@ _PAGE_SECTIONS = (
 
 
 def _page_action_button(action: str, icon: str, label: str, dialog_id: str) -> str:
-    # Stand-in until newalways (admin-console) is on main: replace with page_frame.page_action_button
+    # Stand-in until the newalways branch is on main: replace with page_frame.page_action_button
     # and the owner control's actions argument.
     escaped_label = html.escape(label, quote=True)
     return (f'<button type="button" class="page-action" data-page-action="{action}" aria-label="{escaped_label}" '
@@ -495,7 +498,7 @@ class CallNotes(TypedDict, total=False):
 
 CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
     "-E", "--bench", "--bin", "--body", "--change-review", "--checkout", "--checkpoint", "--example",
-    "--filter", "--filterset", "--mac-host", "--mac-repo", "--main-checkout", "--main-repo", "--merge-branch",
+    "--filter", "--filterset", "--main-checkout", "--main-repo", "--merge-branch",
     "--module", "--module-time-limit-s", "--phase", "--previous-checkpoint", "--production", "--repo",
     "--run-ignored", "--skip", "--ssh", "--test", "--test-threads", "--tree", "--type-dir", "--type-dirs",
     "--unit", "--unit-branch",
@@ -779,7 +782,6 @@ class PageOwnerLabels(TypedDict):
 # The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu"}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
 
 
@@ -874,7 +876,7 @@ class RunningAwsPrices:
             request = state.placement_requests.get(assignment.episode)
             return (saved, request) if request is not None else None
         claim = step.remote_claim
-        if target == "hana-gpu" and isinstance(claim, placement.ProviderClaimReference):
+        if is_box_target(target) and isinstance(claim, placement.ProviderClaimReference):
             key = state.current_assignments.get(claim.episode, "")
             saved = state.assignments.get(key)
             request = state.placement_requests.get(claim.episode)
@@ -884,7 +886,7 @@ class RunningAwsPrices:
             return None
         if isinstance(run, LiveBuildRun):
             owner = wire.RunIdentity(run.pid, run.start_time)
-        elif target == "hana-gpu":
+        elif is_box_target(target):
             owner = wire.NO_RUN
         else:
             return None
@@ -902,7 +904,7 @@ class RunningAwsPrices:
                     and (isinstance(owner, wire.RunIdentity) or request.identity.verify == step.verify)
                     and (isinstance(saved.permission, placement.PermissionConsumed)
                          and saved.permission.consumed_at == step.started_at
-                         or target == "hana-gpu" and isinstance(saved.permission, placement.PermissionAvailable)
+                         or is_box_target(target) and isinstance(saved.permission, placement.PermissionAvailable)
                          and step.started_at == 0)):
                 matches.append((saved, request))
         return matches[0] if len(matches) == 1 else None
@@ -1707,8 +1709,16 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
-# The land line serves only this repository (nate via dwight, Dec 12, List 2696: the hover names it).
+# The land line serves only this repository (nate via the producer, Dec 12, List 2696: the hover names it).
 MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
+
+
+class MergeTest(TypedDict):
+    parent: int | None
+    label: str
+    state: str
+    current: bool
+    description: str
 
 
 class MergeGroup(TypedDict):
@@ -1733,6 +1743,7 @@ class MergeGroup(TypedDict):
     hold: str
     round: int
     rounds: list[MergeGroupRound]
+    tests: list[MergeTest]
     active_items: list[str]
     members: list[MergeGroupMember]
 
@@ -1741,7 +1752,10 @@ class _MergeGroupFields(TypedDict):
     merge_group: NotRequired[MergeGroup]
 
 
-def _earlier_rounds(group: merge_group_record.GroupRecord) -> list[MergeGroupRound]:
+def _merge_tests(group: merge_group_record.GroupRecord, members: list[MergeGroupMember], *,
+                 waiting: bool) -> tuple[list[MergeGroupRound], list[MergeTest]]:
+    rows: dict[int, tuple[str, ...]] = {}
+    bases: dict[int, str] = {}
     cutoff = group.run_count if group.subset_id else group.run_count + 1
     results: dict[int, MergeGroupRound] = {}
     attempts: dict[str, dict[merge_bisect.CommandId, merge_bisect.LedgerEntry]] = {}
@@ -1752,17 +1766,170 @@ def _earlier_rounds(group: merge_group_record.GroupRecord) -> list[MergeGroupRou
             commands[entry.command] = entry
     for run_id, commands in attempts.items():
         number = int(run_id.rsplit("/s", 1)[1])
+        entry = next(iter(commands.values()))
+        rows[number] = entry.rows
+        bases[number] = entry.base
         failed = any(isinstance(entry.result, merge_bisect.Failed) for entry in commands.values())
-        results[number] = {"round": number, "purpose": next(iter(commands.values())).purpose,
+        results[number] = {"round": number, "purpose": entry.purpose,
                            "result": "failed" if failed else "no verdict"}
-    gates = [(group.evidence_id(saved.run_id), saved.run.purpose, saved.gate)
+    plan = group.plan
+    if plan is not None:
+        for saved in plan.gates:
+            number = int(group.evidence_id(saved.run_id).rsplit("/s", 1)[1])
+            rows[number] = tuple(plan.row_commits[row] for row in saved.run.rows)
+    gates = [(group.evidence_id(saved.run_id), saved.run.purpose, saved.run.base_commit, saved.gate)
              for saved in group.plan.gates] if group.plan is not None else []
-    gates.extend((saved.subset_id, saved.purpose, saved.result) for saved in group.evidence)
-    for run_id, purpose, result in gates:
+    gates.extend((saved.subset_id, saved.purpose, saved.base_commit, saved.result) for saved in group.evidence)
+    for run_id, purpose, base, result in gates:
         number = int(run_id.rsplit("/s", 1)[1])
+        bases[number] = base
         results[number] = {"round": number, "purpose": purpose,
                            "result": "passed" if result.green else "failed" if result.complete else "no verdict"}
-    return [results[number] for number in sorted(results) if number < cutoff]
+    rounds = [results[number] for number in sorted(results) if number < cutoff]
+    current: int | None = None
+    if isinstance(group.progress, merge_group_record.Gating):
+        run = group.progress.run
+        bases[group.run_count] = run.base_commit
+        rows[group.run_count] = tuple(plan.row_commits[row] for row in run.rows) if plan else run.rows
+        if not waiting and group.hold is None and group.run_count not in results:
+            current = group.run_count
+    active = group.progress.run if current is not None and isinstance(group.progress, merge_group_record.Gating) else None
+    tests = _merge_tree(members, results, rows, current, active.purpose if active else None, bases)
+    if active and active.rows:
+        tests[-1]["description"] += _confirmation_next(plan, active)
+    return rounds, tests
+
+
+def _confirmation_next(plan: merge_bisect.Plan | None, run: merge_bisect.Run) -> str:
+    """Ask the immutable planner what a repeat of the recorded failure would do.
+
+    Only a second run of a red run has a recorded failure to repeat. The search runs a red row alone a second
+    time on the same tree (List 2714).
+    """
+    if plan is None or run not in merge_bisect.search_runs(plan):
+        return ""
+    previous = next((saved.gate for saved in reversed(plan.gates)
+                     if saved.run.base_commit == run.base_commit and saved.run.rows == run.rows
+                     and saved.scope == plan.scope and saved.gate.complete), None)
+    if previous is None or previous.green:
+        return ""
+    try:
+        after = (merge_bisect.observe_search(plan, run, previous) if merge_bisect.searching(plan)
+                 else merge_bisect.observe(plan, run, previous))
+    except ValueError:
+        return ""
+    if any(d.row == run.rows[-1] and d.outcome == merge_bisect.Outcome.SENT_BACK for d in after.decided):
+        return " If it fails the same way again, it goes back to its unit."
+    if isinstance(after.action, merge_bisect.Run) and after.action.purpose == merge_bisect.Purpose.CONFIRM_TIP:
+        return " If the same failure occurs, the planner checks the change on the merged tip."
+    if after.hold == merge_bisect.Hold.UNSETTLED:
+        return " If the same failure occurs, the planner puts the group on hold."
+    return ""
+
+
+def _merge_tree(members: list[MergeGroupMember], results: dict[int, MergeGroupRound],
+                rows: dict[int, tuple[str, ...]], current: int | None,
+                purpose: merge_bisect.Purpose | None, bases: dict[int, str]) -> list[MergeTest]:
+    """Use one node per saved run. A command retry in the same run adds no node."""
+    positions: dict[str, list[int]] = {}
+    for index, member in enumerate(members):
+        positions.setdefault(member["commit"], []).append(index)
+    tests: list[MergeTest] = []
+    failures: dict[int, list[int]] = {}
+    subsets: list[set[int]] = []
+    root: int | None = None
+    last_failure: dict[int, int] = {}
+    tested_after_merges: set[int] = set()
+    numbers = sorted(results)
+    if current is not None:
+        numbers.append(current)
+    original_main = bases.get(numbers[0]) if numbers else None
+    for number in numbers:
+        recorded = results.get(number)
+        run_purpose = recorded["purpose"] if recorded else purpose
+        state: str = recorded["result"] if recorded else "in test"
+        commits = rows.get(number, ())
+        indices = {i for commit in commits for i in positions.get(commit, ())}
+        if number == current:
+            indices = {i for i, member in enumerate(members) if member["active"]}
+        index = len(tests)
+        parent = None
+        description = ""
+        label = f"Test run {number}"
+        if not indices:
+            if (recorded and recorded["purpose"] == merge_bisect.Purpose.MAIN) or (number == current and not commits):
+                label = "main, without the changes"
+                description = "This row tests main without the changes. If it fails, the fault is on main and no change goes back."
+                parent = root
+        else:
+            first, last = min(indices), max(indices)
+            # A subset belongs to the most recent failed test that contains every member.
+            candidates = min((failures.get(i, []) for i in indices), key=len)
+            parent = next((i for i in reversed(candidates) if indices <= subsets[i]), None)
+            confirmation = run_purpose in (merge_bisect.Purpose.CONFIRM_MAIN, merge_bisect.Purpose.CONFIRM_TIP)
+            # The planner puts the required changes before the change under test.
+            targets = positions.get(commits[-1], []) if confirmation and commits else []
+            if targets:
+                parent = last_failure.get(targets[0], parent)
+            if len(indices) == 1:
+                member = members[first]
+                item = member["item"].split("/")[-1]
+                label = f"Change {first + 1}" + (f", {item}" if item else "")
+                name = item or label
+                if parent is not None and subsets[parent] == indices:
+                    label = f"{name} again, alone"
+                    title = f", {member['title']}" if member["title"] else ""
+                    description = f"This row tests {name}{title}, one more time, alone."
+                else:
+                    description = f"This row tests change {first + 1} alone."
+                base_commit = bases.get(number)
+                if run_purpose == merge_bisect.Purpose.CONFIRM_TIP and base_commit and base_commit != original_main:
+                    tested_after_merges.add(first)
+                    label = f"{name} alone, after the merges"
+                    description = description.removesuffix(".") + " after the merges."
+                if run_purpose == merge_bisect.Purpose.CONFIRM_MAIN:
+                    base_name = "main"
+                    if base_commit and (first in tested_after_merges or base_commit != original_main):
+                        if base_commit == original_main:
+                            base_name = "the original main"
+                        label = f"{name} alone, on {base_name}"
+                    description = description.removesuffix(".") + f" on {base_name}."
+            elif len(indices) == len(members):
+                label = f"All {len(indices)} changes"
+                description = f"This row tests {label.lower()} together. If it passes, {label.lower()} merge."
+            else:
+                label = (f"Changes {first + 1} to {last + 1}" if last - first + 1 == len(indices)
+                         else "Changes " + ", ".join(str(i + 1) for i in sorted(indices)))
+                description = f"This row tests {label.lower()} together."
+                if run_purpose == merge_bisect.Purpose.BISECT and parent is not None and first > min(subsets[parent]):
+                    description += " If it fails, the next tests check each half."
+                else:
+                    description += f" If it passes, these {len(indices)} changes merge."
+            if len(indices) > 1 and confirmation:
+                base = "main" if run_purpose == merge_bisect.Purpose.CONFIRM_MAIN else "the merged tip"
+                again = " again" if parent is not None and subsets[parent] == indices else ""
+                description = f"This row tests {label.lower()}{again} on {base}. The test includes the required changes."
+                label += f"{again} on {base}"
+            if state == "passed" and all(members[i]["outcome"] == merge_bisect.Outcome.MERGED for i in indices):
+                state = "passed, merged"
+            if state == "failed":
+                if len(indices) == 1:
+                    last_failure[first] = index
+                for position in targets:
+                    last_failure[position] = index
+                if parent is None:
+                    root = index
+                for i in indices:
+                    failures.setdefault(i, []).append(index)
+        if number == current and purpose == merge_bisect.Purpose.RECHECK:
+            description = "This row repeats a test to check an earlier failure."
+        subsets.append(indices)
+        tests.append({"parent": parent, "label": label, "state": state, "current": number == current,
+                      "description": description if number == current else ""})
+    for position, index in last_failure.items():
+        if members[position]["outcome"] in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE):
+            tests[index]["state"] = "failed, sent back"
+    return tests
 
 
 _LIST_ITEM_KEY = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]*)/(L[1-9][0-9]*)")
@@ -1816,13 +1983,14 @@ def _merge_group_view(group: merge_group_record.GroupRecord, items: Mapping[str,
             row["item_key"] = f"{target.keeper}/L{target.number}"
             row["item_url"] = console_place_url("studio", target.studio_url())
         members.append(row)
+    rounds, tests = _merge_tests(group, members, waiting=waiting)
     since = datetime.strptime(group.group_id[2:17], "%Y%m%dT%H%M%S").replace(tzinfo=UTC).timestamp()
     return {"id": group.group_id, "subset": group.subset_id, "since": since, "runner": group.pinned.merge_branch,
             "units": len({member.row.unit for member in group.members}), "repository": MERGE_LINE_REPOSITORY, "now": "",
             "changes": counts.changes, "active": len(active),
             "merged": counts.merged, "sent_back": counts.sent_back, "pending": counts.pending,
             "waiting": waiting, "part": _merge_group_part(group, len(active)),
-            "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": _earlier_rounds(group),
+            "hold": _MERGE_HOLD_WORDS[group.hold.reason] if group.hold is not None else "", "round": group.run_count, "rounds": rounds, "tests": tests,
             "active_items": list(dict.fromkeys(member["item"] for member in members if member["active"] and member["item"])),
             "members": members}
 
@@ -2157,7 +2325,7 @@ class _WaitingMergeGroup(WaitRow):
     place: Literal[0]
 
 
-# nate via dwight, Dec 11 (List 2696): a held group says what releases it.
+# nate via the producer, Dec 11 (List 2696): a held group says what releases it.
 _MERGE_RELEASE_WORDS: dict[merge_group_record.Release, str] = {
     merge_group_record.Release.ITEMS_CLOSED: "its failure items to close",
     merge_group_record.Release.RESEND: "the merge unit to send the merge group again",
@@ -2187,12 +2355,12 @@ class _MergeLine:
     """What a merge group can wait for: a failed land, a bump, or the group that runs now."""
 
     stops: dict[str, land_runs.LandResult]
-    bump: str
+    bumps: dict[str, str]
     running_changes: int
 
 
 def _merge_run_words(view: MergeGroup) -> str:
-    """What the running test run tests, with each count named (nate via dwight, Dec 12 08:09, List 2696)."""
+    """What the running test run tests, with each count named (nate via the producer, Dec 12 08:09, List 2696)."""
     run, waiting = view["round"], view["pending"]
     # The user, Dec 15 (List 2696): the Now line reads as one plain sentence.
     match view["part"]:
@@ -2211,15 +2379,15 @@ def _merge_run_words(view: MergeGroup) -> str:
 
 def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
                        line: _MergeLine) -> str:
-    """The Now line of the hover: the real state of the group and its cause (nate via dwight, Dec 12, List 2696)."""
+    """The Now line of the hover: the real state of the group and its cause (nate via the producer, Dec 12, List 2696)."""
     if running:
         return _merge_run_words(view)
     if group.hold is not None:
         return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
         return _merge_stop_words(stop)
-    if line.bump:
-        return f"waits for the bump of {line.bump} to merge first"
+    if bump := line.bumps.get(group.pinned.production):
+        return f"waits for the bump of {bump} to merge first"
     if line.running_changes:
         return f"waits for the merge group of {line.running_changes} changes to finish"
     return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
@@ -2334,8 +2502,9 @@ def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    bump = land_queue.pending_bump() if claimed - running else None
-    line = _MergeLine(_merge_group_stops() if claimed - running else {}, bump["label"] if bump is not None else "",
+    bumps = land_queue.pending_bumps() if claimed - running else []
+    line = _MergeLine(_merge_group_stops() if claimed - running else {},
+                      {row.get("destination", ""): row["label"] for row in bumps},
                       sum(views[key]["changes"] for key in running if key in views))
     for key in views:
         views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
@@ -2528,17 +2697,41 @@ class ReportFile:
     version: str
 
 
-def report_file(report: ReportSections | charts.IndexUnavailable,
-                costs: aws_costs.AwsCosts | None = None,
-                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
+def report_body(report: ReportSections | charts.IndexUnavailable, costs: aws_costs.AwsCosts | None) -> str:
+    """Keep the encoded charts and costs until the next cost refresh."""
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
     if costs is not None:
         payload["aws_costs"] = costs
-    if schedule is not None:
-        payload["scheduled_runs"] = schedule
-    text = json.dumps(payload, separators=(",", ":"))
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def schedule_field(schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable) -> str:
+    return ',"scheduled_runs":' + json.dumps(schedule, separators=(",", ":"))
+
+
+def published_report(body: str, schedule: str) -> ReportFile:
+    """A late schedule can replace its own field without a new cost read."""
+    text = body[:-1] + schedule + "}" if schedule else body
     return ReportFile(text, hashlib.sha256(text.encode()).hexdigest()[:REPORT_VERSION_LENGTH])
+
+
+def report_file(report: ReportSections | charts.IndexUnavailable,
+                costs: aws_costs.AwsCosts | None = None,
+                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
+    return published_report(report_body(report, costs), schedule_field(schedule) if schedule is not None else "")
+
+
+def release_refresh_memory() -> None:
+    """Release cycles and return free heap pages when the allocator supports it."""
+    _ = gc.collect()
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except (AttributeError, OSError):
+        return
+    trim.argtypes = [ctypes.c_size_t]
+    trim.restype = ctypes.c_int
+    _ = cast(int, trim(0))
 
 
 class SwapTotals(TypedDict):
@@ -4774,14 +4967,13 @@ def outside_queue_processes(inputs: admission_records.QueueInputs, staff_members
     return sorted(rows, key=lambda row: (-row["cpu_seconds"], row["pid"]))
 
 
-def live_outside_kill_targets() -> dict[str, kill_action.OutsideKillTarget]:
+def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
     """Read the current outside rows and their registered owners."""
     limit = direct_test_time_limit_seconds()
     if limit is None or host_name() != "natedev":
         return {}
-    reading = admission_client.view()
-    members = staff.snapshot()
-    commands = outside_commands(outside_queue_inputs(reading), FeedStaff(members), limit, for_table=True)
+    members = reads.members
+    commands = outside_commands(outside_queue_inputs(reads.view), FeedStaff(members), limit, for_table=True)
     targets: dict[str, kill_action.OutsideKillTarget] = {}
     for command in commands:
         row, caller = command.row, command.caller
@@ -5156,8 +5348,9 @@ def bump_notices(directory: Path, zone: tzinfo, progress: person_actions.BumpPro
 
 
 def move_progress(directory: Path) -> person_actions.BumpProgress:
+    """Keep only the offset and refusals after the ledger reader validates all moves."""
     try:
-        return person_actions.bump_progress(directory)
+        return replace(person_actions.bump_progress(directory), moves={})
     except (OSError, ValueError, TypeError) as error:
         print(f"builds: cannot read applied bumps: {error}", file=sys.stderr)
         return person_actions.BumpProgress()
@@ -5167,6 +5360,7 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
             *, program_memory: program_memory_feed.ProgramMemoryFeed | None = None,
+            staff_source: Callable[[], staff_names.StaffNames] = staff_names.read,
             ci_history: CIRunnerHistory | None = None,
             outside_cpu: OutsideCpuReadings | None = None,
             outside_sampled_at: float | None = None,
@@ -5178,7 +5372,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if isinstance(configuration, conf.UseConfiguredValue):
         configuration = read_configuration()
     names = read_step_names()
-    staff_display = staff_names.read()
+    staff_display = staff_source()
     admission = root() / "admission"
     with codec.snapshot_staff(staff_display.members):
         published = queue_snapshot.read_view_snapshot(admission)
@@ -5507,7 +5701,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             unconfirmed = guest is None and assigned_guest and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
-            hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
+            hana_gpu = is_box_target(step.assignment_target or step.assignment_host)
             key = f"{placement.GUEST_GATE_REASON_LABEL}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -5826,7 +6020,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
         name = QueueRowName.fixed(QueueKind.MAC)
-        work_rows.append({"kind": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",
+        work_rows.append({"kind": "mac-unavailable", "key": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",
             **job_notes(NotGateStep(), names, kind="mac-unavailable"),
             "pid": admission_records.PidNotRecorded(), "machine": "mac", "started_at": 0,
             "read_at": mac_reading.read_at, "used": queue_view.MacMemoryUnavailable(),
@@ -6029,13 +6223,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         break
     for wait_row in waiting_rows:
         wait_row["key"] = step_key(wait_row)
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    providers = gate_targets.caller_gate_registry(registry)
+    scalers = {target.name for target in providers if isinstance(target, target_config.ScalerTarget)}
+    scalers.add(placement.SCALER_GATE_REASON_LABEL)
     for running_row in work_rows:
         if "key" not in running_row:
             running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
-                    or host_label in AWS_MACHINE_TARGETS or running_row.get("assignment_target") in AWS_MACHINE_TARGETS):
+                    or any(name in scalers or is_box_target(name)
+                           for name in (host_label, running_row.get("assignment_target") or ""))):
                 name = running_row.get("machine_name", "")
                 if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
                     running_row["machine_name"] = "—"
@@ -6061,7 +6260,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         pressure_label = admission_records.pressure_text(pressure)
     elif isinstance(pressure, admission_records.PressureUnavailable):
         pressure_label = "unavailable: " + pressure.reason
-    registry = target_config.read_registry(repository_if_fixture_missing=True)
     page: MemoryPage = {
         "colors": configuration.colors,
         "staff_names": staff_display.registry(), "unit_open": staff_display.unit_open(),
@@ -6098,7 +6296,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             *guest_cleanup,
             *(f"Mac unplaced run: pid {run.pid}; {run.command}" for run in mac_reading.unplaced_runs)) if text),
         "targets": target_availability.availability_rows(snapshots, labels, zone),
-        "local_targets": [target.name for target in gate_targets.caller_gate_registry(registry)
+        "local_targets": [target.name for target in providers
                           if isinstance(target, target_config.LocalTarget)],
         "cloud_slots_used": cloud_slots_used, "cloud_slots": cloud_slots,
         "tokens": tokens,
@@ -6193,11 +6391,12 @@ def main(argv: Sequence[str]) -> int:
     last_refresh_request = ""
     next_report_at = 0.0
     schedule = scheduled_runs.ScheduledRuns()
-    timeline: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None
+    timeline = ""
     timeline_refresh = None
     timeline_due = False
-    report_sections: ReportSections | charts.IndexUnavailable = charts.IndexUnavailable("Report is not ready.")
+    body = ""
     report_costs: aws_costs.AwsCosts | None = None
+    feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
@@ -6233,6 +6432,8 @@ def main(argv: Sequence[str]) -> int:
                 print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
                 if report_costs is None:
                     report_costs = aws_costs.empty_costs(instant)
+            body = report_body(report_sections, report_costs)
+            del report_sections
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         # Keep the refresh due while the previous read is pending.
@@ -6244,24 +6445,26 @@ def main(argv: Sequence[str]) -> int:
             if timeline_due and timeline_refresh is None:
                 timeline_due = False
                 if args.once:
-                    timeline = schedule.refresh(datetime.now(UTC))
+                    timeline = schedule_field(schedule.refresh(datetime.now(UTC)))
                 else:
                     timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
             if completed is None and timeline_refresh is not None and timeline_refresh.done():
                 completed, timeline_refresh = timeline_refresh, None
             if completed is not None:
-                timeline = completed.result()
+                timeline = schedule_field(completed.result())
                 refresh_report = True
         except Exception as error:
             print(f"Scheduled runs: {error}", file=sys.stderr)
-            timeline = {"error": "Scheduled runs are unavailable."}
+            timeline = schedule_field({"error": "Scheduled runs are unavailable."})
             refresh_report = True
         if refresh_report:
-            report = report_file(report_sections, report_costs, timeline)
+            completed = None
+            report = published_report(body, timeline)
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
+            del report
         try:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()
@@ -6269,6 +6472,7 @@ def main(argv: Sequence[str]) -> int:
                     mac_reading = queue_view.read_mac_builds()
                     notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
                     notify_mac_script_sources(mac_reading)
+                    del mac_reading
                 next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.
@@ -6279,7 +6483,8 @@ def main(argv: Sequence[str]) -> int:
                 # Count from after the request, so slow reads before it never shorten the interval.
                 next_tokens_at = time.monotonic() + configuration.token_dump_seconds
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
-                program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
+                staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
+                outside_cpu=outside_cpu, outside_sampled_at=now,
                 step_cpu=step_cpu, merge_archive=merge_archive,
                 limit_source=limit_source, mac_source=mac_source)
             last_good = payload
@@ -6298,6 +6503,9 @@ def main(argv: Sequence[str]) -> int:
                         _ = expired.pop("cpu_share", None)
                         payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
+        del payload
+        if refresh_report:
+            release_refresh_memory()
         if args.once:
             return 0
         time.sleep(configuration.interval_seconds)

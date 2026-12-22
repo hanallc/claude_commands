@@ -25,17 +25,64 @@ It verifies that the checkout belongs to the recorded repository.
 It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
-It keeps the worktree record until the checkout and its Git registration are absent.
+It keeps the record until the checkout, its Git registration and its assigned build output are gone.
+If the output remains, `end_landed` keeps both branches and prints the command to retry `finish` with the checkout path.
 A present tree with no work of its own stays, because a unit can use it before its first commit.
-An absent tree has no user, so `end_landed` ends its record even with no work of its own.
+After removal, `end_landed` can end the record even if the tree had no work of its own.
 If worktree setup fails, the checkout stays for review.
 
 Worktree creation releases its source lease before it prepares the target link and calls `write_record()`.
 
+## Rename a branch
+
+The unit home in the staff record uses `<unit>`.
+Each extra checkout uses `<unit>-<short>`.
+Use `worktrees.py rename-branch --check` to review the unit checkouts in the current repository.
+Use `worktrees.py rename-branch <path> --check` to review one checkout.
+Omit `--check` only when you want to rename that branch.
+
+The command requires a matching repository record and a clean checkout on a branch.
+The command refuses a rename if another process holds the publication name, move lock or checkout lock.
+A checkpoint gate owner marker also prevents a rename.
+The command holds the land queue lock from the row check through the origin step.
+It refuses an unreadable or invalid queue or batch.
+It also refuses a pending commit on the branch outside main.
+
+Git ignores replacement objects when it checks tips and ancestry.
+Each existing target tip must be an ancestor of the current tip.
+The command refuses a rename if another worktree uses the source or target branch.
+A rebase or bisect in another worktree can reserve the target branch.
+Git deletes a local target only if its tip still matches the checked commit.
+Git moves the source branch settings to the new name and discards the settings of any local branch it replaces.
+The command keeps local-only branches local.
+
+Before each local rename, the command saves a `.rename` file beside the worktree record.
+This file includes the exact log line for the rename.
+The command uses `origin_deletion` to create and delete origin branches at the checked push URL.
+If the new name points to an older ancestor, the command uses a plain fast-forward push to that URL.
+If Git rejects the push, the command reports the reason and keeps both origin names.
+It checks the exact new tip immediately before it requests deletion of the old name.
+The new origin tip must match the local commit.
+The command deletes the old name if its tip matches the local commit or is an ancestor of that commit.
+The ancestry check for deletion ignores grafts and replacement objects.
+If Git cannot confirm ancestry, the command keeps the old name.
+A lease prevents deletion if the old tip changes after the check.
+Another writer can delete the new name between the check and the deletion.
+The command sets the upstream when the new name holds the local commit.
+`renamed.log` beside `discarded.log` records the time, names and tips.
+The `origin_old` field records the plan from `--check` as `delete`, `keep` or `-` for no old origin name.
+
+Use `rename-branch --check` to see pending renames.
+Run the same rename command again after an interruption.
+Both the preview and the retry check the checkout, land queue, destination and tips again.
+If a pending file lacks `origin_old`, the retry deletes the old name only when the tips match.
+The retry repairs the record and adds the log line only if it is missing.
+The command removes the pending file after all required steps succeed.
+
 ## Finish
 
 `worktrees.py finish <path>` ends a phase worktree after its merge reaches main.
-It runs every check before the first removal, so a refusal changes nothing:
+Before it removes the checkout, it checks these conditions.
 
 - the checkout has no uncommitted or untracked file;
 - the checkout has no ignored file that no build or tool makes again. Only `__pycache__`, `.pytest_cache`, `.direnv` and the `target` link are made again;
@@ -45,16 +92,31 @@ It runs every check before the first removal, so a refusal changes nothing:
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
 
-Then it runs `git worktree remove` under the checkout publication names and the move lock.
+Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
+This includes reservations that only the Berth board lists.
+A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.
+
+For a fixed lease, `finish` reports `<folder>: cannot remove a fixed build folder: lease <file> holds machine <machine>, repository <repository>`.
+For a configured folder, `finish` reports `<folder>: cannot remove a fixed build folder: the build folder rules configure it`.
+If a process holds a lease lock, `finish` reports `the folder or a child holds a lease`.
+When both conditions apply, `finish` reports the first refusal that it finds.
+In each case, `finish` exits with code 1 and keeps the checkout and its output.
+
+After the checks pass, `finish` runs `git worktree remove` under the checkout publication names and the move lock.
 `finished_output.remove_finished_output` removes the build output.
 `finish_absent_record` checks the branch again and deletes the origin branch, the local branch and its config.
 A rerun after a stop continues from the first part that is still present.
+If output removal fails, retry `worktrees.py finish <checkout-path>` after you correct the cause.
+
+If the record is gone, run `worktrees.py finish <output-path>` to remove only the remaining build output.
+The command checks the output form, checkout absence, removal guard, locks and current use.
+It refuses other paths without a record.
 
 | Exit | Meaning | Next step |
 | --- | --- | --- |
-| 0 | The checkout, the output and both branches are gone. | None. |
-| 1 | The printed reason keeps the worktree. | Fix the cause, then run finish again. |
-| 3 | A pushed branch is not on main. | Send the line to bob through the showrunner. |
+| 0 | The command finished the worktree or removed only the requested output. | None. |
+| 1 | The command stopped for the printed reason. | Fix the cause, then run finish again. |
+| 3 | A pushed branch is not on main. | The line names the holder of the `kept-branches` staff duty. Send the line to that holder through the showrunner. With no holder, the line says so and gives the `agents duty move` command. |
 | 4 | The checkout has uncommitted work or ignored files that only it holds. | The producer and the showrunner decide. To drop the work, run `finish --discard`. |
 
 `worktrees.py finish --discard <path>` drops the work: it skips the check of uncommitted files and the check that the branch is on main.
@@ -62,6 +124,18 @@ Before it deletes a branch, it writes one line to `discarded.log` in the worktre
 It removes the checkout with `git worktree remove --force`, then the build output, the origin branch and the local branch.
 All other checks stay: staff use, processes, output locks and other worktrees on the branch.
 Only the producer and the showrunner decide to drop work.
+`finish --discard` first requests a normal release.
+Berth must report pending paths for that outstanding reservation before `finish` requests abandonment.
+An uncovered target keeps the checkout.
+Berth records the same line as `discarded.log` for its reason. Other release errors keep the checkout.
+
+A clean checkout can be on a branch other than its recorded branch.
+Without `--discard`, `finish` adopts that branch only when its tips are on main.
+With `--discard`, `finish` adopts a branch named `<recorded branch>-<suffix>`.
+This checkout's HEAD reflog must show `checkout: moving from <recorded branch> to <branch>`.
+If the local tip does not hold the origin tip, the origin branch stays and the command says so.
+Open case: a direct switch in this checkout to another worker's published round branch passes these checks.
+The exact-path approval for each discard and the `discarded.log` line cover this case.
 
 `worktrees.py make` and `make_worktree.sh` refuse a new worktree while the unit has an idle worktree.
 An idle worktree is on the local `origin/main` history, clean and free of processes.
@@ -70,6 +144,8 @@ The refusal prints one finish command for each idle worktree.
 ## Remove
 
 `worktrees.py remove <path>` reports the checkout and its assigned output.
+Before the report, `remove` and `remove_named` request normal release for every checkout layout.
+A refusal stops the report. Neither command abandons work.
 Use `--repo WORD` to select the repository. The command uses the checkout at `<path>` by default.
 Give the checkout root. The command refuses main checkouts, including submodule main checkouts.
 If the checkout is missing, the command uses its recorded repository by default.

@@ -368,6 +368,23 @@ class SessionTempMoveTests(unittest.TestCase):
         self.assertEqual((destination / "moved-session/tool-results/result.txt").read_text(), "result.txt")
         self.assertEqual(sorted(path.name for path in earlier.iterdir()), ["other-session.jsonl"])
 
+    def test_project_link_keeps_the_conversation_in_the_same_folder(self) -> None:
+        earlier = self.source(self.projects)
+        transcript = earlier / "moved-session.jsonl"
+        note = earlier / "moved-session/note"
+        note.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        _ = note.write_text("saved")
+        destination = self.destination(self.projects)
+        destination.symlink_to(earlier, target_is_directory=True)
+
+        result = worktree_links.place_conversation("moved-session", self.new)
+
+        self.assertEqual(result, worktree_links.ConversationPlaced(False))
+        self.assertTrue(destination.is_symlink())
+        self.assertEqual(transcript.read_text(), "conversation")
+        self.assertEqual(note.read_text(), "saved")
+
     def test_compressed_session_conversation_moves(self) -> None:
         earlier = self.projects / worktree_links.project_folder(self.root / "earlier")
         compressed = earlier / "moved-session.jsonl.zst"
@@ -479,6 +496,46 @@ class WorktreeLayoutFixture(WorktreeLifecycleFixture):
 
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    def test_named_removal_confirms_the_reservation_before_the_first_notice(self) -> None:
+        from scripts.berth import work_name
+        from scripts.direct import phase_reservation
+        from scripts.lib import berth_board
+
+        path = self.make_layout("fixture-unit", "p1")
+        (git_files.at(path).common_dir / phase_reservation.LEDGER_DIRECTORY).mkdir(exist_ok=True)
+        run = self.root / "run"
+        directory = phase_reservation.phase_directory(run, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(path))
+        _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+        checkpoint = self.git(path, "rev-parse", "HEAD")
+        _ = self.git(path, "update-ref", "refs/remotes/origin/main", checkpoint)
+        self.environment["UNIT_HISTORY_DIR"] = str(run / "history")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", checkpoint)))
+        phase_reservation.committed(directory, checkpoint)
+        snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        owner = next(row for row in snapshot.rows if row.name == "fixture-unit")
+        record = staff.StaffSnapshot((replace(owner, run=staff.OpenRun(run)),))
+
+        def notice(_folder: Path, _reason: str) -> None:
+            self.assertTrue(path.is_dir())
+            self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+            self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "staff_record", return_value=record),
+              patch.object(berth_board, "read_board", return_value=berth_board.Board(())),
+              patch.object(phase_reservation, "_reservation_board_data", return_value={
+                  "reservation_id": "r1", "lifecycle": {"status": "released_after_checkpoint", "protected_tip": checkpoint}}),
+              patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+              patch.object(phase_reservation, "_lifecycle", side_effect=[
+                  {"status": "active"}, {"status": "released_after_checkpoint", "protected_tip": checkpoint}]),
+              patch.object(phase_reservation, "_berth") as berth,
+              patch.object(worktrees, "report_retained_folder", side_effect=notice) as report):
+            self.assertEqual(worktrees.remove_named("fixture-unit", "p1"), [])
+        berth.assert_called_once_with(path, "release", "r1", session_key="fixture-key")
+        self.assertTrue(report.called)
+
     def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
         _ = self.git(self.repository, "switch", "main")
         doc = self.repository / "docs/fixture-production-live.md"
@@ -544,7 +601,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 result = self.command(self.repository, arguments + [str(repository), target_branch, str(receipt)] + switches)
                 if repository == other_repo:
                     self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("expected the cargo-liner production repository", result.stderr)
+                    self.assertIn(f"{other_repo}: expected {self.repository}, the repository of {document}", result.stderr)
                     self.assertFalse(receipt.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -1076,7 +1133,7 @@ for path in paths:
         new = old.parent.with_name("renamed-unit") / old.name
         projects = self.home / ".claude/projects"
         shown = self.root / "session-root/fixture-unit"
-        temp = shown / f"claude-{os.getuid()}"
+        temp = shown / f"unit/tmp/claude-{os.getuid()}"
         for checkout in (old, sibling):
             name = worktree_links.project_folder(checkout)
             project = projects / name
@@ -2240,6 +2297,191 @@ for path in paths:
         self.assertFalse(copy.is_symlink())
         self.assertFalse(new.exists())
         self.assertFalse(record.exists())
+
+
+class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
+    ref: str = "refs/heads/old"
+    previews: Path = Path()
+    log: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.previews = self.root / "previews"
+        self.log = self.state / "discarded.log"
+        _ = self.git(self.repository, "branch", "old")
+        _ = self.git(self.repository, "push", "origin", self.ref)
+
+    def run_branch(self, *args: str | Path) -> subprocess.CompletedProcess[str]:
+        return self.command(self.repository, [sys.executable, str(WORKTREES), *map(str, args)])
+
+    def preview_branch(self, *path: Path, origin: str | None = None) -> str:
+        result = self.run_branch("branch-only-preview", *path, self.repository, self.ref, self.previews, "600")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fields = cast(dict[str, object], json.loads(result.stdout))
+        self.assertEqual(fields["local_commit"], self.base)
+        if not path:
+            self.assertEqual(fields["origin_commit"], self.base if origin is None else origin)
+        preview = cast(str, fields["preview_id"])
+        confirmed = self.run_branch("confirm-deletion", self.previews, preview)
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        return preview
+
+    def delete_branch(self, preview: str, *path: Path) -> subprocess.CompletedProcess[str]:
+        return self.run_branch("delete-branch-only", self.previews, preview, *path, self.repository, self.ref)
+
+    def check_tips(self, local: str, origin: str) -> None:
+        for repo, tip in ((self.repository, local), (self.origin, origin)):
+            self.assertEqual(self.git(repo, "for-each-ref", "--format=%(objectname)", self.ref), tip)
+
+    def test_discard_logs_both_tips_before_origin_and_local_deletion(self) -> None:
+        remote = self.commit(self.repository, "later", "remote work")
+        _ = self.git(self.repository, "push", "origin", f"HEAD:{self.ref}")
+        preview = self.preview_branch(origin=remote)
+        hook = self.origin / "hooks/pre-receive"
+        line = f" branch=old local={self.base} origin={remote}"
+        _ = hook.write_text(
+            "#!/bin/sh\n"
+            + f"grep -F {shlex.quote(line)} {shlex.quote(str(self.log))} || exit 1\n"
+            + "unset $(git rev-parse --local-env-vars)\n"
+            + f"git -C {shlex.quote(str(self.repository))} show-ref --verify --quiet {self.ref}\n"
+        )
+        hook.chmod(0o755)
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry, = self.log.read_text().splitlines()
+        self.assertTrue(entry.endswith(line))
+        self.check_tips("", "")
+
+    def test_discard_accepts_absent_origin_branch(self) -> None:
+        _ = self.git(self.origin, "update-ref", "-d", self.ref, self.base)
+        result = self.delete_branch(self.preview_branch(origin=""))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"branch=old local={self.base} origin=-", self.log.read_text())
+        self.check_tips("", "")
+
+    def test_discard_without_a_local_branch_requires_another_origin_holder(self) -> None:
+        unique = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
+        for case, refusal in (("missing", "no local or origin branch"), ("unique", "1 commit"),
+                              ("shared", ""), ("merged", ""), ("ancestor", ""), ("symbolic", "1 commit"),
+                              ("indirect", "protected origin default branch")):
+            with self.subTest(case=case):
+                ref = f"refs/heads/{case}"
+                tip = self.base if case == "merged" else unique
+                main_tip = self.base
+                if case in ("ancestor", "symbolic"):
+                    tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", case)
+                if case == "ancestor":
+                    main_tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Later")
+                    _ = self.git(self.origin, "update-ref", "refs/heads/main", main_tip)
+                if case == "indirect":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/holder", tip)
+                    _ = self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/peer")
+                if case in ("symbolic", "indirect"):
+                    _ = self.git(self.origin, "symbolic-ref", "refs/heads/peer", ref)
+                if case != "missing":
+                    _ = self.git(self.origin, "update-ref", ref, tip)
+                if case == "shared":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/peer", tip)
+                if case == "symbolic":
+                    _ = self.git(self.repository, "config", "protocol.version", "0")
+                result = self.run_branch("branch-only-preview", self.repository, ref, self.previews, "600")
+                if refusal:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(refusal, result.stdout)
+                    if case == "indirect":
+                        # Local Git reports the final target of HEAD. Some servers report each link.
+                        for target, message in ((ref, refusal), ("refs/meta/alias", "default branch chain leaves refs/heads")):
+                            with self.subTest(target=target):
+                                output = (f"ref: refs/heads/peer\tHEAD\n{tip}\tHEAD\nref: {target}\trefs/heads/peer\n"
+                                          f"{tip}\trefs/heads/peer\n{tip}\t{ref}\n{tip}\trefs/heads/holder\n")
+                                with self.assertRaisesRegex(worktrees.Refused, message):
+                                    _ = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                        with self.subTest(case="Unicode separator"):
+                            neighbor = "refs/heads/release\u2028candidate"
+                            output = f"{tip}\t{ref}\n{self.base}\t{neighbor}\n"
+                            origin = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                            self.assertEqual(origin.heads, {ref: tip, neighbor: self.base})
+                    if case == "unique":
+                        _ = self.git(self.origin, "update-ref", "-d", ref, tip)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                fields = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual(fields["origin_commit"], tip)
+                holder = "peer" if case == "shared" else "main"
+                self.assertEqual(fields["held_by"], {"branch": holder, "tip": tip if holder == "peer" else main_tip})
+                previews = {ref: cast(str, fields["preview_id"])}
+                if case == "shared":
+                    peer = self.run_branch("branch-only-preview", self.repository, "refs/heads/peer", self.previews, "600")
+                    self.assertEqual(peer.returncode, 0, peer.stdout)
+                    peer_fields = cast(dict[str, object], json.loads(peer.stdout))
+                    previews["refs/heads/peer"] = cast(str, peer_fields["preview_id"])
+                for branch, preview in previews.items():
+                    confirmed = self.run_branch("confirm-deletion", self.previews, preview)
+                    self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+                for branch, preview in previews.items():
+                    removed = self.run_branch("delete-branch-only", self.previews, preview, self.repository, branch)
+                    remaining = self.git(self.origin, "for-each-ref", "--format=%(objectname)", branch)
+                    if branch == ref:
+                        self.assertEqual(removed.returncode, 0, removed.stderr)
+                        self.assertEqual(remaining, "")
+                        self.assertIn(f"branch={case} local=- origin={tip}", self.log.read_text())
+                    else:
+                        self.assertEqual(removed.returncode, 1)
+                        self.assertIn("1 commit", removed.stderr)
+                        self.assertEqual(remaining, tip)
+
+    def test_discard_refuses_changed_local_tip(self) -> None:
+        preview = self.preview_branch()
+        new = self.commit(self.repository, "later", "new")
+        _ = self.git(self.repository, "update-ref", self.ref, new)
+        self.assertEqual(self.delete_branch(preview).returncode, 1)
+        self.check_tips(new, self.base)
+        self.assertFalse(self.log.exists())
+
+    def test_discard_refuses_changed_origin_tip(self) -> None:
+        preview = self.preview_branch()
+        new = self.commit(self.repository, "later", "new")
+        _ = self.git(self.repository, "push", "origin", f"HEAD:{self.ref}")
+        self.assertEqual(self.delete_branch(preview).returncode, 1)
+        self.check_tips(self.base, new)
+        self.assertFalse(self.log.exists())
+
+    def test_discard_refuses_main_checked_out_and_origin_default_branches(self) -> None:
+        _ = self.git(self.origin, "symbolic-ref", "HEAD", self.ref)
+        for branch, reason in (("main", "protected branch"), ("integration", "registered worktree"),
+                               ("old", "protected origin default branch")):
+            with self.subTest(branch=branch):
+                result = self.run_branch("branch-only-preview", self.repository, f"refs/heads/{branch}",
+                                         self.previews, "600")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stdout)
+        self.check_tips(self.base, self.base)
+
+    def test_discard_refuses_record_after_preview(self) -> None:
+        preview = self.preview_branch()
+        with patch.dict(os.environ, self.environment, clear=True):
+            worktrees.write_record(worktrees.new_record(self.root / "gone", "old", self.repository,
+                                                        self.base, "fixture-unit", "main"))
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("worktree record", result.stderr)
+        self.check_tips(self.base, self.base)
+
+    def test_origin_failure_keeps_local_branch(self) -> None:
+        preview = self.preview_branch()
+        _ = self.git(self.origin, "config", "receive.denyDeletes", "true")
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("delete failed", result.stderr)
+        self.check_tips(self.base, self.base)
+
+    def test_branch_only_with_path_keeps_origin(self) -> None:
+        gone = self.root / "gone"
+        result = self.delete_branch(self.preview_branch(gone), gone)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.check_tips("", self.base)
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

@@ -31,25 +31,24 @@ with open(os.environ["TEST_DETACHED_PACKAGE"] + "/scripts/lib/package_root.py") 
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
-from scripts.message import send
-from scripts.production import session_staff
+from scripts.message import review_hold, send
+from scripts.production import session_staff, staff
 from scripts.lib.atomic_file import write_text_atomic
 
-def deliver(member, membership, text, **options):
-    path = session_staff.inbox_path(member.id)
+def deliver(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
+            result_details: str = "",
+            result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
+    del run_id, result_details, result_pass
+    if after_stop:
+        raise AssertionError("This run started before cancellation.")
+    path = session_staff.inbox_path(identity)
     previous = json.loads(path.read_text()) if path.exists() else {}
     messages = previous.get("messages", [])
     messages.append(text.split("\\n", 1)[1])
     write_text_atomic(path, json.dumps({"messages": messages}))
-    return send.Result("queued", "private fixture")
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.main(["deliver", str(path)])
-
-# The folder finisher starts the delivery process from this script.
-with (patch.object(detached_runs, "__file__", __file__),
-      patch.object(send, "deliver_worker_text", side_effect=deliver),
-      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result)):
+with (patch.object(review_hold, "request_kept_delivery"),
+      patch.object(send, "queue_run_result", side_effect=deliver)):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
 
@@ -68,8 +67,7 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
         environment = {**fixture.environment, "CODEX_THREAD_ID": native,
                        "CLAUDE_CODE_SESSION_ID": "",
                        "CODEX_HOME": str(fixture.root / "codex"), "TEST_FINISH": "1",
-                       "TEST_DETACHED_PACKAGE": str(Path(__file__).resolve().parents[2]),
-                       "DESIGN_ROLES_STATE": str(fixture.root / "roles")}
+                       "TEST_DETACHED_PACKAGE": str(Path(__file__).resolve().parents[2])}
         done_flags: list[str] = []
         if done_message:
             done = fixture.root / "done-message.txt"
@@ -113,9 +111,9 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
     def finished_record(self, path: Path) -> detached_runs.RunRecord:
         def finished() -> bool:
             record = cast(dict[str, object], json.loads(path.read_text()))
-            return record.get("status") == "finished" and bool(record.get("delivery"))
+            return record.get("status") == "finished"
 
-        # The finisher saves the exit before the delivery process writes the inbox.
+        # The finisher saves the message before it marks the run finished.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
         return cast(detached_runs.RunRecord, json.loads(path.read_text()))
 

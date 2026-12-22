@@ -130,7 +130,8 @@ def _default_claude_config_dir() -> Path:
 # file's path. A named account's `projects` is a link into the default
 # directory, so its sessions are pointed at the memory under that directory.
 MEMORY_BASE_VARIABLE = "CLAUDE_CODE_REMOTE_MEMORY_DIR"
-NAMED_ACCOUNT_VARIABLES = ("CLAUDE_CONFIG_DIR", MEMORY_BASE_VARIABLE)
+ACCOUNT_DIALOG_VARIABLE = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+NAMED_ACCOUNT_VARIABLES = ("CLAUDE_CONFIG_DIR", MEMORY_BASE_VARIABLE, ACCOUNT_DIALOG_VARIABLE)
 
 
 def named_account_environment(config_dir: Path) -> dict[str, str]:
@@ -138,6 +139,7 @@ def named_account_environment(config_dir: Path) -> dict[str, str]:
     return {
         "CLAUDE_CONFIG_DIR": claude_config_value(config_dir),
         MEMORY_BASE_VARIABLE: str(_default_claude_config_dir()),
+        ACCOUNT_DIALOG_VARIABLE: "1",
     }
 
 
@@ -330,9 +332,9 @@ class HomeAccountUnchecked:
 _HOME_ACCOUNT_UNCHECKED = HomeAccountUnchecked()
 
 
-def home_account_state() -> LegacyHomeLogin | ConfigOnlyHome:
+def home_account_state(*, read: Callable[[Path], Account | None] | None = None) -> LegacyHomeLogin | ConfigOnlyHome:
     """Read the legacy home once for a pass that attributes several processes."""
-    identity = claude_account(_default_claude_config_dir())
+    identity = (read or claude_account)(_default_claude_config_dir())
     return LegacyHomeLogin(identity) if identity is not None else ConfigOnlyHome()
 
 
@@ -347,14 +349,19 @@ def process_account_directory(setting: ConfiguredClaudeFolder | NoAccountSetting
     return setting
 
 
-def account_of(pid: int, *, home_state: LegacyHomeLogin | ConfigOnlyHome | HomeAccountUnchecked = _HOME_ACCOUNT_UNCHECKED) -> Account | None:
+def account_of(pid: int, *, home_state: LegacyHomeLogin | ConfigOnlyHome | HomeAccountUnchecked = _HOME_ACCOUNT_UNCHECKED,
+               read: Callable[[Path], Account | None] | None = None) -> Account | None:
     """The login selected by a readable process, including pre-cutover sessions."""
     setting = process_config_dir(pid)
-    state = home_account_state() if isinstance(setting, NoAccountSetting) and isinstance(home_state, HomeAccountUnchecked) else home_state
+    state = home_state
+    if isinstance(setting, NoAccountSetting) and isinstance(state, HomeAccountUnchecked):
+        state = home_account_state(read=read)
     setting = process_account_directory(setting, home_state=state)
     if isinstance(setting, ConfiguredClaudeFolder) and setting.path == _default_claude_config_dir() and isinstance(state, LegacyHomeLogin):
         return state.account
-    return claude_account(setting.path) if isinstance(setting, ConfiguredClaudeFolder) else None
+    if not isinstance(setting, ConfiguredClaudeFolder):
+        return None
+    return (read or claude_account)(setting.path)
 
 
 def write_label(config_dir: Path, account: Account) -> None:

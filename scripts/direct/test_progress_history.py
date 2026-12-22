@@ -42,7 +42,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, isolated_staff_file, isolated_source_readers, source_environment,
     fixture_member, fixture_worker, fixture_runtime_id, fixture_session, recorded_showrunner, recorded_unit,
 )
-from scripts.direct import phase_reservation, phase_table, plan_history, progress_history, recorder_state
+from scripts.direct import phase_paths, phase_reservation, phase_table, plan_history, progress_history, recorder_state, work_record
 # These regressions check the private verifier's semantic result before wait closure.
 from scripts.direct.progress_history import _supplier_message  # pyright: ignore[reportPrivateUsage]
 from scripts.direct.recorder_fixture import invoke_recorder
@@ -562,6 +562,11 @@ print('two homes isolated; recorder lock retained; caller restored')
         member = recorded_unit("Example", "unit-a", self.working_dir, document,
                                plan=str(plan_path.relative_to(self.working_dir)))
         _ = staff.set_run(member.id, staff.OpenRun(session_dir))
+
+    def no_heading_note(self, name: str, phase_id: str) -> str:
+        """The stderr line of start-phase for a run plan with no phase heading."""
+        plan = (self.working_dir / "docs" / f"{name}.md").resolve()
+        return f"plan: no phase heading read in {plan}; phase {phase_id} starts with no heading\n"
 
     def start_run(self, name: str, started_at: int, *, unit_owned: bool = False, staff_owned: bool = False) -> Path:
         main_session = f"main-{name}"
@@ -2130,7 +2135,7 @@ print('two homes isolated; recorder lock retained; caller restored')
 
     def forwarded_supplier_wait(self, name: str, body: str = "The checkpoint is merged.", *,
                                 open_phases: Literal[0, 1, 2] = 1,
-                                showrunner_wait: bool = False) -> tuple[Path, Path, str]:
+                                showrunner_wait: bool = False, supplier: str = "uds:/supplier.sock") -> tuple[Path, Path, str]:
         session = (self.covered_wait_phase(name, unit_owned=showrunner_wait) if open_phases else
                    self.start_run(name, 1000, unit_owned=showrunner_wait))
         if open_phases == 2:
@@ -2145,7 +2150,6 @@ print('two homes isolated; recorder lock retained; caller restored')
             "name": "postmaster", "sessionId": postmaster.current_session, "formerNames": [],
             "messagingSocketPath": "/fixture/postmaster/socket",
         }]
-        supplier = "uds:/supplier.sock"
         if showrunner_wait:
             showrunner = fixture_member("showrunner", name="reservation")
             live_sessions.append({"name": showrunner.name, "sessionId": showrunner.current_session,
@@ -2200,6 +2204,91 @@ print('two homes isolated; recorder lock retained; caller restored')
                  wait("WaitingForMemoryOrSlot", 160, 180), wait("WaitingForUser", 100, 200, "other")]
         # Spans 100-150 and 190-200 lie in the phase; the memory wait and the other phase do not count.
         self.assertEqual(progress_history._paused_seconds(waits, "phase", 100, 200, 400), 60)  # pyright: ignore[reportPrivateUsage]
+
+    def claude_notice(self, envelope: str) -> str:
+        return (f"Another Claude session sent a message:\n{envelope}\n\n"
+                + "This came from another Claude session — not typed by your user, ... permission laundering.")
+
+    def relay_prompt(self, body: str, sender: str = "send.py in linus") -> str:
+        return self.claude_notice(
+            f'<cross-session-message from="uds:/run/user/1000/cc-socks/3379459.sock" from-name="relay/{sender}" from-mode="prompting">\n'
+            + body + "\n</cross-session-message>")
+
+    def assert_supplier_finished(self, name: str, session: Path, prompt: str, owner: str = "director") -> None:
+        progress_history.finish_turn_wait(session, owner, source="PEER", prompt=prompt)
+        started, finished = [event for event in self.read_events(name) if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual(finished["wait_id"], started["wait_id"])
+        self.assertEqual(finished["wait_end"], {"state": "Finished", "at": finished["timestamp"], "epoch": 1030})
+        self.assertFalse((session / "turn_wait.json").exists())
+
+    def test_claude_relay_uses_the_native_sender(self) -> None:
+        name = "claude-relay"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        other = fixture_member("producer", name="postmaster")
+        body = (f"URGENT: linus to efficiency: List 2168: go. ...\nSender native id: session:{supplier.current_session}\n"
+                + "Shown sender: linus · showrunner\nSent: 02:14 +07")
+        wrong = body.replace(supplier.current_session, other.current_session)
+        self.assert_forwarded_supplier_wait_stays_open(name, session, self.relay_prompt(wrong + "\n" + body))
+        self.assert_forwarded_supplier_wait_stays_open(name, session, self.relay_prompt("linus · showrunner"))
+        self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_grouped_reply_uses_each_numbered_sender(self) -> None:
+        name = "grouped-relay"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        body = ("Grouped messages\nSender native id: unavailable\nShown sender: send.py\nSent: 02:14 +07\n\n"
+                + "1. linus\n   Sent: 02:12 +07\n   Sender native id: unavailable\n   Waiting.\n\n"
+                + f"2. linus\n   Sent: 02:13 +07\n   Sender native id: session:{supplier.current_session}\n   Go.")
+        self.assert_supplier_finished(name, session, self.relay_prompt(body, "send.py"))
+
+    def test_kept_reply_uses_each_queued_sender(self) -> None:
+        name = "kept-relay"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        body = ("2 kept messages\nSender native id: unavailable\nSent: 02:14 +07\n\n"
+                + "Queued message 1 of 2, from other at 2026-12-05T02:11:00+07:00:\nSender native id: unavailable\nWait.\n\n"
+                + "Queued message 2 of 2, from linus at 2026-12-05T02:12:00+07:00:\n"
+                + f"Sender native id: session:{supplier.current_session}\nSent: 02:12 +07\nGo.")
+        self.assert_supplier_finished(name, session, self.relay_prompt(body, "send.py"))
+
+    def test_kept_reply_includes_a_queued_director_group(self) -> None:
+        name = "kept-group"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        body = ("2 kept messages\nSender native id: unavailable\nSent: 02:14 +07\n\n"
+                + "Queued message 1 of 2, from send.py at 2026-12-05T02:12:00+07:00:\n"
+                + "Sender native id: unavailable\nSent: 02:12 +07\nGrouped messages\n\n"
+                + "1. other\n   Sent: 02:10 +07\n   Sender native id: unavailable\n   Wait.\n\n"
+                + f"2. linus\n   Sent: 02:11 +07\n   Sender native id: session:{supplier.current_session}\n   Go.\n\n"
+                + "Queued message 2 of 2, from other at 2026-12-05T02:13:00+07:00:\n"
+                + "Sender native id: unavailable\nSent: 02:13 +07\nMore news.")
+        self.assert_supplier_finished(name, session, self.relay_prompt(body, "send.py"))
+
+    def test_named_codex_supplier_uses_a_thread_id(self) -> None:
+        name = "named-codex"
+        supplier = fixture_member("showrunner", name="codex-director", backend=staff.CodexBackend(self.root / ".codex"))
+        session, _, _ = self.forwarded_supplier_wait(name, supplier=supplier.name)
+        body = f"Go.\nSender native id: codex:{supplier.current_session}\nSent: 02:14 +07"
+        self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_claude_notice_preserves_postmaster_proof(self) -> None:
+        name = "claude-postmaster"
+        session, _, prompt = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        self.assert_forwarded_supplier_wait_stays_open(name, session, self.claude_notice(prompt.replace("merged", "held")))
+        self.assert_supplier_finished(name, session, self.claude_notice(prompt))
+
+    def test_resumed_director_receives_a_bare_codex_prompt(self) -> None:
+        name = "resumed-supplier"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        director, = staff.active(staff.snapshot(), "unit")
+        resumed = replace(director, current_session=staff.native_id(fixture_runtime_id("resumed-director")))
+        prompt = f"Go.\nSender native id: session:{supplier.current_session}\nSent: 02:14 +07"
+        with staff.supplied_snapshot(staff.StaffSnapshot((supplier, resumed))):
+            progress_history.finish_turn_wait(session, supplier.current_session, source="PEER", prompt=prompt)
+            self.assertTrue((session / "turn_wait.json").exists())
+            self.assert_supplier_finished(name, session, prompt, resumed.current_session)
 
     def test_pending_forward_preserves_body_whitespace_and_ignores_the_record_counter(self) -> None:
         name = "pending-exact-body"
@@ -2768,6 +2857,40 @@ print('two homes isolated; recorder lock retained; caller restored')
                         for path in (self.history_dir / "runs").glob("*.jsonl"):
                             path.unlink()
                         (self.history_dir / "wait_attribution.jsonl").unlink()
+
+    def test_finish_external_wait_reads_once_when_the_file_is_unchanged(self) -> None:
+        wait_id = self.run_command("start-handoff-wait", "--production", "child", "--commit", "b" * 40,
+                                   "--owner-session", "parent", "--reason", "child tests", at=1020)
+        path = self.history_dir / "wait_attribution.jsonl"
+        read = progress_history._external_wait_events  # pyright: ignore[reportPrivateUsage]
+
+        with patch.object(progress_history, "_external_wait_events", wraps=read) as reader:
+            _ = self.run_command("finish-external-wait", "--wait-id", wait_id, at=1040)
+            reader.assert_called_once_with()
+        _ = self.run_command("finish-external-wait", "--wait-id", wait_id, at=1050)
+        _, finished = path.read_text().splitlines()
+        self.assertEqual(json.loads(finished)["wait_end"]["epoch"], 1040)
+
+    def test_finish_external_wait_reads_again_if_another_writer_finishes_first(self) -> None:
+        wait_id = self.run_command("start-handoff-wait", "--production", "child", "--commit", "b" * 40,
+                                   "--owner-session", "parent", "--reason", "child tests", at=1020)
+        path = self.history_dir / "wait_attribution.jsonl"
+        read = progress_history._external_wait_events  # pyright: ignore[reportPrivateUsage]
+
+        def concurrent_read() -> list[dict[str, object]]:
+            events = read()
+            if len(events) == 1:
+                with path.open("a") as output:
+                    _ = output.write(json.dumps(dict(events[0], event_type="wait_finished")) + "\n")
+            else:
+                with path.with_suffix(".lock").open() as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return events
+
+        with patch.object(progress_history, "_external_wait_events", side_effect=concurrent_read) as reader:
+            _ = self.run_command("finish-external-wait", "--wait-id", wait_id, at=1040)
+            self.assertEqual(reader.call_count, 2)
+        self.assertEqual(len(path.read_text().splitlines()), 2)
 
     def test_production_handoff_has_no_phase_attribution_or_phase_uncertainty(self) -> None:
         session = self.covered_wait_phase("handoff")
@@ -3354,11 +3477,40 @@ print('two homes isolated; recorder lock retained; caller restored')
         commit = self.fixture_commit("shared checkpoint")
         voided = self.run_command("checkpoint", "--session-dir", str(first), "--phase", "6", "--commit", commit, at=1015)
         kept = self.run_command("checkpoint", "--session-dir", str(second), "--phase", "6", "--commit", commit, at=1016)
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            ambiguous = progress_history.resolve_checkpoint(commit, self.working_dir, "6")
+            assert isinstance(ambiguous, progress_history.UnresolvedWaitAttribution)
+            self.assertEqual(ambiguous.reason, f"checkpoint {commit} has 2 records and 2 valid phase matches")
+            self.assertCountEqual([item["run_id"] for item in ambiguous.candidates], [first.name, second.name])
         _ = self.run_command("void-checkpoint", "--session-dir", str(first), "--event-id", voided,
                              "--reason", "recorded in the wrong run", at=1020)
         with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
             events = progress_history.load_events({"checkpoint"})[0]
+            self.assertEqual(progress_history.resolve_checkpoint(commit, self.working_dir, "6"),
+                             progress_history.ResolvedCheckpointPhase(events[0]))
         self.assertEqual([(event["event_id"], event["run_id"]) for event in events], [(kept, second.name)])
+
+    def test_checkpoint_lookup_counts_unreadable_rows_with_unknown_or_selected_types(self) -> None:
+        session = self.covered_wait_phase("filtered-checkpoint")
+        commit = self.fixture_commit("filtered checkpoint")
+        _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1015)
+        path = self.history_dir / "runs" / f"{session.name}.jsonl"
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.history_dir)}):
+            checkpoint = progress_history.load_events({"checkpoint"})[0][0]
+            expected = progress_history.ResolvedCheckpointPhase(checkpoint)
+            self.assertEqual(progress_history.resolve_checkpoint(commit, self.working_dir, "6"), expected)
+            with path.open("a") as output:
+                _ = output.write('{"event_type":"pass_started",\n')
+            self.assertEqual(progress_history.resolve_checkpoint(commit, self.working_dir, "6"), expected)
+            original = path.read_text()
+            for row in ('{"event_type":"checkpoint",', f'{{"checkpoint_commit":"{commit}","event_type":"check'):
+                with self.subTest(row=row):
+                    _ = path.write_text(original + row + "\n")
+                    refused = progress_history.resolve_checkpoint(commit, self.working_dir, "6")
+                    assert isinstance(refused, progress_history.UnresolvedWaitAttribution)
+                    reason = f"checkpoint {commit} has 1 records and 1 valid phase matches; 1 unreadable history rows"
+                    self.assertEqual(refused.reason, reason)
+                    self.assertEqual([item["checkpoint_commit"] for item in refused.candidates], [commit])
 
     def test_void_checkpoint_hides_the_wrong_checkpoint_from_every_reader(self) -> None:
         session = self.covered_wait_phase("void-checkpoint")
@@ -4577,7 +4729,7 @@ with patch.object(fcntl, "flock", admission):
             "finish-pass", "--session-dir", str(session_dir), "--status", "completed", at=20_030
         )
         self.assertNotEqual(unowned.returncode, 0)
-        self.assertIn("launcher", unowned.stderr)
+        self.assertIn("killed a launcher, or a launcher ended before its prompt arrived", unowned.stderr)
         wrong_status = self.run_unowned_command(
             "finish-pass",
             "--session-dir",
@@ -4588,7 +4740,8 @@ with patch.object(fcntl, "flock", admission):
             at=20_040,
         )
         self.assertNotEqual(wrong_status.returncode, 0)
-        self.assertIn("--status canceled", wrong_status.stderr)
+        self.assertIn("that the unit director killed or that ended before its prompt arrived, so it takes --status canceled",
+                      wrong_status.stderr)
         self.assertEqual(status.read_text(), "running\n")
         canceled = self.run_unowned_command(
             "finish-pass",
@@ -5003,7 +5156,7 @@ with patch.object(fcntl, "flock", admission):
                 run_id="detached-1", reason="The supervisor ended before the command.")
         self.assertIsInstance(notice, progress_history.StoppedPassNotice)
         self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
-        self.assertEqual(status.read_text(), "error\n")
+        self.assertEqual(status.read_text(), "canceled\n")
 
     def test_invalid_launcher_arguments_leave_the_active_pass_unchanged(self) -> None:
         session = self.start_run("invalid-launcher", 41_000)
@@ -5200,7 +5353,7 @@ with patch.object(fcntl, "flock", admission):
                 worker_name=slot, worker_id=staff.StaffId(fixture_runtime_id("hook-" + slot)),
                 launcher_command=["assign.sh", "--role", slot], prompt=prompt, kind=slot, lens="")
         delivery = pass_recorder.DispatchDelivery("The exact prompt.", instances["impl"], str(self.root / "reply.txt"),
-            actions=pass_recorder.CompletionActions(summary_file=str(self.root / "summary.txt"), held_role="held-reviewer",
+            actions=pass_recorder.CompletionActions(summary_file=str(self.root / "summary.txt"),
                 finish_phase="3", finish_run=True))
         progress_history.save_dispatch_delivery(run, instances["impl"], delivery)
         before = self.pass_slots(run)["test"]
@@ -8057,6 +8210,15 @@ with patch.object(fcntl, "flock", admission):
         phase = recorder_state.open_phases(self.read_state(session_dir))[-1]
         self.assertEqual(phase["id"], "final")
 
+    def test_start_phase_names_a_run_plan_with_no_phase_heading(self) -> None:
+        session_dir = self.start_run("no-headings", 0)
+        _ = self.run_command(
+            "start-phase", "--session-dir", str(session_dir), "--phase-id", "1",
+            "--phase-title", "First phase", at=70_000,
+        )
+        self.assertEqual(self.last_recorder_stderr, self.no_heading_note("no-headings", "1"))
+        self.assertEqual([phase["id"] for phase in recorder_state.open_phases(self.read_state(session_dir))], ["1"])
+
     def test_start_phase_and_progress_report_unknown_plan_statuses(self) -> None:
         session_dir = self.start_run("plan-status", 0)
         plan = self.working_dir / "docs" / "plan-status.md"
@@ -8956,10 +9118,12 @@ with patch.object(fcntl, "flock", admission):
                             progress_history.InterruptedWorkerPasses(Path(cast(str, arguments.session_dir))))
                 else:
                     self.assertEqual(refused[0], successful[0])
-                self.assertEqual(successful[2], "")
+                started = command == "start-phase"
+                self.assertEqual(successful[2], self.no_heading_note(f"refresh-success-{command}", "3") if started else "")
                 self.assertEqual(
                     refused[2],
-                    "phase table not written: target belongs to another unit\n",
+                    (self.no_heading_note(f"refresh-failure-{command}", "3") if started else "")
+                    + "phase table not written: target belongs to another unit\n",
                 )
 
     def test_progress_refresh_writes_the_production_phase_note(self) -> None:
@@ -9302,7 +9466,7 @@ with patch.object(fcntl, "flock", admission):
                 self.assertEqual(self.open_phase_ids(session_dir), ["45"])
                 self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
 
-    def test_reopening_a_phase_with_a_gone_checkout_clears_an_outstanding_reservation(self) -> None:
+    def test_reopening_a_phase_with_a_gone_checkout_keeps_an_outstanding_reservation(self) -> None:
         checkpoint = commit_repository(self.working_dir, "Checkpoint", allow_empty=True)
         session_dir = self.start_run("gone-checkout", 40_000, unit_owned=True)
         self.start_numbered_phase(session_dir, "45", 40_010)
@@ -9313,6 +9477,8 @@ with patch.object(fcntl, "flock", admission):
         _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(missing), encoding="utf-8")
         self.finish_numbered_phase(session_dir, 40_020)
 
+        before = {path: path.read_bytes() for path in directory.iterdir() if path.is_file()}
+        history = (session_dir / plan_history.STATE_FILENAME).read_bytes()
         board = {"reservation_id": "r1", "lifecycle": {"status": "outstanding", "protected_tip": checkpoint}}
         with patch.object(phase_reservation, "_reservation_board_data", return_value=board) as read_board:
             result = self.run_failing_command(
@@ -9322,17 +9488,11 @@ with patch.object(fcntl, "flock", admission):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"because {missing} is missing", result.stderr)
         read_board.assert_called_once_with(self.working_dir, "r1")
-        commands = [shlex.split(command)[2:] for command in result.stderr.split("`")[1::2]]
-        common = ["--session-dir", str(session_dir), "--phase", "45", "--repo", str(self.working_dir)]
-        self.assertEqual(commands, [["committed", *common, "--commit", checkpoint],
-                                    ["clear", *common, "--released", checkpoint]])
-        with (patch.object(phase_reservation, "_berth", side_effect=AssertionError("Unexpected Berth call")),
-              redirect_stdout(io.StringIO())):
-            for command in commands:
-                self.assertEqual(phase_reservation.main(command), 0)
-            self.start_numbered_phase(session_dir, "45", 40_040)
-        self.assertEqual(self.open_phase_ids(session_dir), ["45"])
-        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.AWAITING_FIRST_TOUCH)
+        self.assertIn("reservation r1 as outstanding", result.stderr)
+        self.assertNotIn("--released", result.stderr)
+        self.assertEqual((session_dir / plan_history.STATE_FILENAME).read_bytes(), history)
+        self.assertEqual({path: path.read_bytes() for path in directory.iterdir() if path.is_file()}, before)
+        self.assertEqual(self.open_phase_ids(session_dir), [])
 
     def test_an_open_phase_retry_keeps_its_claim_from_any_cwd(self) -> None:
         source = self.model_phase_source()
@@ -9372,7 +9532,6 @@ with patch.object(fcntl, "flock", admission):
         session_dir = self.start_run("still-open-57c", 40_000)
         self.start_numbered_phase(session_dir, "57c", 40_010)
         directory = phase_reservation.phase_directory(session_dir, "57c")
-        directory.mkdir(parents=True)
         worktree = directory / phase_reservation.WORKTREE_FILE
         _ = worktree.write_text(str(self.working_dir) + "\n", encoding="utf-8")
         scratch = self.root / "scratch"
@@ -9444,7 +9603,7 @@ with patch.object(fcntl, "flock", admission):
         self.start_numbered_phase(session_dir, "19", started_at + 400)
         self.start_numbered_phase(session_dir, "20", started_at + 500)
         self.assertEqual(self.open_phase_ids(session_dir), ["19", "20"])
-        self.assertEqual(self.last_recorder_stderr, "")
+        self.assertEqual(self.last_recorder_stderr, self.no_heading_note("overlapping-phases", "20"))
 
     def test_four_open_phases_keep_separate_passes_checkpoints_waits_and_etas(self) -> None:
         base = 40_000
@@ -9456,7 +9615,7 @@ with patch.object(fcntl, "flock", admission):
         for index, phase_id in enumerate(ids):
             started = base + index * 10
             self.start_numbered_phase(session, phase_id, started)
-            self.assertEqual(self.last_recorder_stderr, "")
+            self.assertEqual(self.last_recorder_stderr, self.no_heading_note("four-open-phases", phase_id))
             self.start_slot_pass(session, f"worker-{index}", "impl", started + 1,
                                  "gpt-called", 0, "--phase-id", phase_id)
             self.team_slot = ""
@@ -9534,6 +9693,45 @@ with patch.object(fcntl, "flock", admission):
         finished = self.phase_events("finish-older-phase", "phase_finished")[-1]
         self.assertEqual(finished.get("phase_id"), "6")
         self.assertNotIn("pass_instance_id", finished)
+
+    def test_a_phase_records_its_work_and_its_end(self) -> None:
+        started_at = 42_000
+        session_dir = self.start_run("work-record", started_at)
+        plan = self.working_dir / "docs" / "work-record.md"
+        _ = plan.write_text(plan.read_text(encoding="utf-8") + "\n## Phases\n\n### Phase 6 — Work  · status: todo\n",
+                            encoding="utf-8")
+        order = self.root / "order.md"
+        _ = order.write_text("Goal\n\nList 2899\n", encoding="utf-8")
+
+        def saved(phase_id: str) -> work_record.WorkRecord:
+            record = work_record.read(phase_paths.phase_directory(session_dir, phase_id))
+            assert isinstance(record, work_record.WorkRecord), record
+            return record
+
+        for phase_id, extra, kind, item in (
+                ("6", ("--work-order-file", str(order)), "phase", "L2899"),
+                ("l2217fail", (), "item", "L2217"),
+                ("ticket-1", ("--kind", "style"), "style", ""),
+                ("oGrp415", ("--kind", "merge", "--item", "L12"), "merge", "L12"),
+                ("adhoc", (), "task", "")):
+            with self.subTest(phase=phase_id):
+                self.start_numbered_phase(session_dir, phase_id, started_at + 10, *extra)
+                self.assertEqual(saved(phase_id), work_record.WorkRecord(
+                    work_record.WorkKind(kind), phase_id, item, pass_recorder.iso_time(started_at + 10)))
+        self.finish_numbered_phase(session_dir, started_at + 20, "--phase-id", "6")
+        self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 20))
+        self.start_numbered_phase(session_dir, "6", started_at + 30)
+        self.assertEqual((saved("6").start, saved("6").end), (pass_recorder.iso_time(started_at + 30), ""))
+        _ = self.run_command("finish-phase", "--session-dir", str(session_dir), "--phase-id", "6",
+                             "--status", "stopped", at=started_at + 40)
+        self.assertEqual(saved("6").end, "")
+        for at in (started_at + 50, started_at + 60):
+            _ = self.run_command("drop-phase", "--session-dir", str(session_dir), "--phase-id", "6",
+                                 "--reason", "No work remains", at=at)
+            self.assertEqual(saved("6").end, pass_recorder.iso_time(started_at + 50))
+        refused = self.run_failing_command("start-phase", "--session-dir", str(session_dir), "--phase-id", "l9",
+                                           "--phase-title", "Work", "--item", "9", at=started_at + 70)
+        self.assertIn("is not a List item name", refused.stderr)
 
     def test_finish_phase_naming_a_phase_that_is_not_open_is_refused(self) -> None:
         started_at = 42_000
@@ -10579,6 +10777,19 @@ class LastDispatchTests(StaffTestCase):
         run, worker = self.dispatch_fixture({})
         self.assertEqual(progress_history.last_dispatch(worker.id), progress_history.NoDispatchRecorded())
         (run / unit_runs.STATE_FILE).unlink()
+        self.assertEqual(progress_history.last_dispatch(worker.id), progress_history.NoDispatchRecorded())
+
+    def test_last_dispatch_reads_a_link_to_a_deleted_run_as_no_dispatch(self) -> None:
+        run, worker = self.dispatch_fixture({})
+        link = staff.record_path().parent / "dispatches" / str(worker.id)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        deleted = run.parent / "deleted-run"
+        deleted.mkdir()
+        link.symlink_to(pass_recorder.state_path(deleted))
+        self.assertIsInstance(progress_history.last_dispatch(worker.id), progress_history.DispatchHistoryUnknown)
+        deleted.rmdir()
+        self.assertEqual(progress_history.recorded_dispatch_run(worker.id),
+                         progress_history.DispatchRunNotRecorded.DELETED_RUN)
         self.assertEqual(progress_history.last_dispatch(worker.id), progress_history.NoDispatchRecorded())
 
     def test_last_dispatch_keeps_the_role_and_id_of_a_refused_fix_after_a_completed_review(self) -> None:

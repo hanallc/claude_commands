@@ -36,6 +36,19 @@ class GeneratedSourceTests(NixFixture):
         with patch.dict(os.environ, {copy_record.ROOT_ENV: str(numbered.parent)}):
             self.assertFalse(nix_env.generated_source(numbered))
 
+    def test_generated_source_checks_the_build_clone_path(self) -> None:
+        build = self.root / "build"
+        folder = build / "clone"
+        folder.mkdir(parents=True)
+        with patch.object(copy_record, "build_root", return_value=build):
+            for path in (folder, build / "other"):
+                with self.subTest(path=path):
+                    _ = (folder / copy_record.RECORD).write_text(json.dumps({
+                        "task": "gate:fixture", "generated_source": True,
+                        "test_hana_clone": True, "clone_path": str(path),
+                    }))
+                    self.assertEqual(nix_env.generated_source(folder), path == folder)
+
     def test_generated_source_requires_a_readable_registered_record_with_true_field(self) -> None:
         with patch.dict(os.environ, {copy_record.ROOT_ENV: str(self.root / 'scratch')}):
             folder = scratch.new('gate:generated-source', 'proof')
@@ -63,6 +76,51 @@ class GeneratedSourceTests(NixFixture):
 
 
 class EnsureTests(NixFixture):
+    def test_trusted_envrc_through_a_symlinked_folder_needs_only_one_approval(self) -> None:
+        envrc = self.envrc(self.work)
+        alias = self.home / "alias"
+        alias.symlink_to(self.work, target_is_directory=True)
+        base = {**self.env, "DIRENV_DENY": "1"}
+        for allowed in (1, 0):
+            found = {"path": str(alias / ".envrc"), "allowed": allowed}
+            base["DIRENV_STATUS"] = json.dumps({"state": {"foundRC": found}})
+            self.assertIsInstance(nix_env.ensure(alias, base), nix_env.Loaded)
+        self.assertEqual([row["args"] for row in self.direnv_calls()],
+                         [["allow", str(envrc)], ["export", "json"], ["export", "json"]])
+
+    def test_trusted_envrc_needs_approval_when_status_gives_no_proof(self) -> None:
+        for index, status in enumerate(('{"state":{"foundRC":null}}', '{}', 'invalid',
+                                        '{"state":{"foundRC":{"path":"/other/.envrc","allowed":0}}}')):
+            with self.subTest(status=status):
+                directory = self.work / str(index)
+                envrc = self.envrc(directory)
+                base = {**self.env, "DIRENV_DENY": "1", "DIRENV_STATUS": status}
+                self.assertIsInstance(nix_env.ensure(directory, base), nix_env.Loaded)
+                self.assertEqual([row["args"] for row in self.direnv_calls()[-2:]],
+                                 [["allow", str(envrc)], ["export", "json"]])
+
+    def test_trusted_envrc_keeps_approval_until_its_contents_change(self) -> None:
+        envrc = self.envrc(self.work)
+        approval = Path(self.env["DIRENV_APPROVAL"])
+        base = {**self.env, "DIRENV_DENY": "1"}
+        allow = ["allow", str(envrc)]
+        export = ["export", "json"]
+        self.assertIsInstance(nix_env.ensure(self.work, base), nix_env.Loaded)
+        self.assertEqual([row["args"] for row in self.direnv_calls()], [allow, export])
+        os.utime(approval, (1, 1))
+        before = approval.stat()
+        self.assertIsInstance(nix_env.ensure(self.work, base), nix_env.Loaded)
+        self.assertEqual([row["args"] for row in self.direnv_calls()], [allow, export, export])
+        self.assertEqual(approval.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(approval.stat().st_ino, before.st_ino)
+        _ = envrc.write_text("use flake .#changed\n")
+        self.assertIsInstance(nix_env.ensure(self.work, base), nix_env.Loaded)
+        self.assertEqual([row["args"] for row in self.direnv_calls()], [allow, export, export, allow, export])
+        self.assertNotEqual(approval.stat().st_mtime_ns, before.st_mtime_ns)
+        status = ["status", "--json"]
+        self.assertEqual([row["args"] for row in self.direnv_commands()],
+                         [status, allow, export, status, export, status, allow, export])
+
     def test_empty_export_preserves_loaded_environment_and_still_requires_nix_proof(self) -> None:
         envrc = self.envrc(self.work)
         for output in ("", "\n"):
@@ -115,7 +173,7 @@ class EnsureTests(NixFixture):
         if not isinstance(result, nix_env.Refused):
             self.fail(str(result))
         self.assertIn(shlex.join(["direnv", "allow", str(path)]), result.reason)
-        self.assertEqual(len(self.direnv_calls()), 1)
+        self.assertEqual(len(self.direnv_commands()), 1)
         self.assertFalse(Path(self.env["DIRENV_APPROVAL"]).exists())
 
     def test_trusted_symlink_cannot_approve_an_outside_envrc(self) -> None:
@@ -153,7 +211,7 @@ class EnsureTests(NixFixture):
         if not isinstance(result, nix_env.NoEnvrc):
             self.fail(str(result))
         self.assertEqual(result.env, self.env)
-        self.assertEqual(self.direnv_calls(), [])
+        self.assertEqual(self.direnv_commands(), [])
 
     def test_passed_deadline_refuses_before_direnv_runs(self) -> None:
         import time
@@ -165,7 +223,7 @@ class EnsureTests(NixFixture):
             result = nix_env.ensure(self.work, self.env)
         self.assertEqual(result, nix_env.Refused(f"nix_env: {self.work}: deadline passed"))
         run.assert_not_called()
-        self.assertEqual(self.direnv_calls(), [])
+        self.assertEqual(self.direnv_commands(), [])
 
     def cli(self, *arguments: str, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(ROOT / "scripts/lib/py"), str(HELPER), *arguments], cwd=self.work,
@@ -241,7 +299,7 @@ class EnsureTests(NixFixture):
             with self.subTest(options=options):
                 result = self.cli("exec-claude", *options, "--session-id", "conversation-" + name)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), [str(session_root / name), name])
+                self.assertEqual(json.loads(result.stdout), [str(session_folder.temp_folder(session_root / name)), name])
 
         override = self.bin / "custom-claude"
         self.script(override, 'import json, os, sys\nprint(json.dumps([sys.argv[1:], os.environ["TMPDIR"]]))\n')
@@ -250,7 +308,8 @@ class EnsureTests(NixFixture):
                           extra={"CLAUDE_BIN": override.name})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout),
-                         [["--session-id", "conversation-worker-name", "argument with spaces"], str(session_root / "worker-name")])
+                         [["--session-id", "conversation-worker-name", "argument with spaces"],
+                          str(session_folder.temp_folder(session_root / "worker-name"))])
 
     def test_cli_exec_names_the_resolved_loaded_envrc(self) -> None:
         target = self.envrc(self.home / "rust/source")
@@ -274,7 +333,7 @@ class EnsureTests(NixFixture):
         self.assertNotIn("NIX_ENV_ENVRC", environment)
         self.assertEqual(environment["KEEP"], "caller")
         self.assertEqual(environment["REMOVE"], "old")
-        self.assertEqual(self.direnv_calls(), [])
+        self.assertEqual(self.direnv_commands(), [])
 
     def test_verify_requires_the_flake_export_to_supply_a_shell(self) -> None:
         _ = self.flake(self.work)
@@ -308,7 +367,7 @@ class EnsureTests(NixFixture):
                    if line.startswith("import time:")}
         self.assertTrue(imports, result.stderr)
         self.assertEqual(imports.intersection({"dataclasses", "inspect", "subprocess", "shlex"}), set())
-        self.assertEqual(self.direnv_calls(), [])
+        self.assertEqual(self.direnv_commands(), [])
 
 
 class GitNixFixture(NixFixture):
@@ -547,7 +606,7 @@ class RegisteredCopyTests(GitNixFixture):
                 self.assertIsInstance(outcome, nix_env.Loaded)
                 checked.assert_called_once_with(checkout / ".envrc")
                 direnv = [call for call in run.call_args_list if call.args[0][0] == "direnv"]
-                self.assertEqual([call.args[0][1] for call in direnv], ["allow", "export"])
+                self.assertEqual([call.args[0][1] for call in direnv], ["status", "allow", "export"])
             self.assertEqual(build_folders.build_folder_state(checkout), "free")
             with build_folders.numbered_copy_use_lease(checkout) as lease:
                 self.assertIsInstance(lease, build_folders.NumberedCopyUseLease)

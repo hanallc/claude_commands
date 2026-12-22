@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta
 from errno import EACCES, EAGAIN
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
@@ -24,18 +25,47 @@ from zoneinfo import ZoneInfo
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
+from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, WordDecision
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import producer_map, record_store, refused_actions, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import (
-    answer_sources, change_page, for_you, for_you_page, item_links, page_frame, review_submissions, send_hold,
+    answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
+    send_hold, staff_names,
 )
-from scripts.review_links.list_page_test_support import ListPageFixture, NOW, OWNER
-from scripts.review_links.test_page_frame import window_probe_results
+from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
+from scripts.review_links.browser_test_support import MarionetteFirefox
+from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 from scripts.statusline import rebuild_row
+
+
+COLUMNS = ("stop-number", "stop-owner", "stop-producer", "stop-item", "stop-state", "stop-next")
+
+
+def column(card: str, name: str) -> str:
+    """Return the inner markup of one column of a Needs me row."""
+    start = card.index(f'<div class="{name}">') + len(f'<div class="{name}">')
+    ends = [card.find(f'<div class="{other}">', start) for other in COLUMNS] + [card.rindex("</article>")]
+    return card[start:min(end for end in ends if end >= start)].removesuffix("</div>")
+
+
+def wait_for_stop_rows(browser: MarionetteFirefox) -> None:
+    """Wait until the Studio shows the rows that stop work now."""
+    script = ("const done=arguments[0],end=performance.now()+10000;(function check(){"
+              + "const row=document.querySelector('[data-stops-now] [data-action]');"
+              + "if(row || performance.now()>end) done(Boolean(row));else setTimeout(check,25);})();")
+    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": script}))
+    assert result["value"] is True, "The Studio shows no row that stops work."
+
+
+def chain_of(card: str) -> str:
+    """Return the sender chain of a Needs me row."""
+    found = re.search(r'<p class="stop-chain">(.*?)</p>', card)
+    assert found is not None
+    return found[1]
 
 
 class ForYouPageTests(unittest.TestCase):
@@ -74,73 +104,12 @@ class ForYouPageTests(unittest.TestCase):
               patch("scripts.accounts.account_colors.role_colors", side_effect=conf.Unusable("Cannot read colors."))):
             markup = for_you_page.render().decode()
         read_rows.assert_called_once_with()
-        self.assertIn('data-count="2" data-count-confirmed', markup)
+        self.assertIn('data-count="2"', markup)
         self.assertIn("<h2>Check the new link</h2>", markup)
         self.assertIn("<h2>Confirm the layout</h2>", markup)
-        self.assertIn("<dt>Unit</dt><dd>Console &amp; Studio</dd>", markup)
-        self.assertIn('<p data-for-you-sources role="status" hidden>', markup)
+        self.assertIn("Console &amp; Studio", markup)
+        self.assertIn('<p data-for-you-sources hidden>', markup)
         self.assertNotIn('Unavailable sources · staff colors.', markup)
-
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_escape_restores_focus_to_the_refreshed_item_link_or_card(self) -> None:
-        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
-        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
-        row = for_you.ForYouRow("action/fixture", "action", "Confirm the layout", "Go", "natedev", "",
-                               "fixture", "The card is ready.", "", "", "open", "manual", "",
-                               item=ActionListItem(2403))
-        target = item_links.ItemLinkTarget("fixture", 2403, "Confirm the layout", closed=False)
-        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
-              patch.object(for_you, "read_for_console") as read,
-              patch("scripts.review_links.for_you_page._item_targets") as targets):
-            read.return_value = for_you.ForYouSnapshot((row,), ())
-            targets.return_value = {2403: target}
-            initial = for_you_page.render()
-            read.return_value = for_you.ForYouSnapshot((replace(row, reason="The card changed."),), ())
-            with_link = for_you_page.render()
-            targets.return_value = {}
-            without_link = for_you_page.render()
-
-        probe = br"""<script>
-(async()=>{
- const errors=[];
- const check=(ok,message)=>{if(!ok) throw new Error(message);};
- const until=async(test,message)=>{
-  const end=performance.now()+5000;
-  while(!test()){
-   check(performance.now()<end,message);
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
- };
- const findCard=()=>document.querySelector('[data-action="action/fixture"]');
- const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
- const realFetch=window.fetch.bind(window);
- let fresh=location.pathname;
- window.fetch=(url,options)=>realFetch(url===location.pathname ? fresh : url,options);
- try{
-  for(const keepLink of [true,false]){
-   const card=findCard(), link=card.querySelector('[data-review-item-link]');
-   link.focus();
-   link.click();
-   await until(()=>dialog.open && frame.contentDocument?.querySelector('h1'),'The item dialog did not open.');
-   fresh=keepLink ? '/with-link' : '/without-link';
-   document.dispatchEvent(new Event('visibilitychange'));
-   await until(()=>findCard()!==card,'The page did not replace the card.');
-   check(dialog.open && !link.isConnected,'Refresh must keep the dialog open.');
-   frame.contentDocument.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
-   const replacement=findCard();
-   const target=keepLink ? replacement.querySelector('[data-review-item-link]') : replacement;
-   await until(()=>!dialog.open && document.activeElement===target,'Escape did not restore focus.');
-  }
- }catch(error){errors.push(String(error));}
- await realFetch('/results',{method:'POST',body:JSON.stringify(errors)});
-})();
-</script>"""
-        page = initial.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results({
-            for_you_page.PAGE_PATH: page, "/with-link": with_link, "/without-link": without_link,
-            page_frame.STUDIO_PAGE_PATH: b"<!doctype html><h1>Item 2403</h1>",
-        }, for_you_page.PAGE_PATH, "firefox"), [[]])
 
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
@@ -149,7 +118,7 @@ class ForYouPageTests(unittest.TestCase):
                                  ("list-go/fixture/L1/A1", "/console/list.html#item=L1", "Open Go ask")):
             with self.subTest(key=key):
                 markup = for_you_page.card(replace(row, key=key, command=href, question_href=href))
-                self.assertIn(f'class="for-you-card" data-action="{key}"', markup)
+                self.assertIn(f'class="stop-row" data-action="{key}"', markup)
                 self.assertIn(f'href="/console/studio.html#item=fixture%2FL1&amp;key=fixture%2FL1">{label}</a>', markup)
                 self.assertIn('data-review-item-link="" aria-haspopup="dialog"', markup)
                 self.assertNotIn('target=', markup)
@@ -225,7 +194,18 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', auto)
+        self.assertIn('data-stop-at="1795050000.0"', auto)
+        self.assertIn('<span class="stop-pill stop-command">Command for you</span>', auto)
+
+    def test_wait_time_turns_gold_at_24_hours(self) -> None:
+        row = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
+                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+        zone = ZoneInfo("America/New_York")
+        boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00")
+        recent = for_you_page.card(row, zone=zone, today=boundary - timedelta(minutes=1))
+        old = for_you_page.card(row, zone=zone, today=boundary)
+        self.assertIn('<span class="stop-waits">waits 23 h</span>', recent)
+        self.assertIn('<span class="stop-waits old-request">waits 24 h</span>', old)
 
     def test_invalid_request_time_keeps_both_cards_on_the_page(self) -> None:
         settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -246,17 +226,12 @@ class ForYouPageTests(unittest.TestCase):
                       patch.object(for_you, "read_for_console", return_value=snapshot)):
                     markup = for_you_page.render().decode()
 
-                self.assertEqual(markup.count('class="for-you-card"'), 2)
-                self.assertIn("Check the report", markup)
-                self.assertIn("Confirm the layout", markup)
-                self.assertEqual(markup.count("<dt>Requested</dt><dd>Not recorded</dd>"), 1)
-                self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 20:00 EST</time>', markup)
+                self.assertEqual(markup.count('class="stop-row"'), 2)
+                # The row with a request time comes first. The row with no time comes last.
+                self.assertLess(markup.index("Confirm the layout"), markup.index("Check the report"))
+                self.assertIn('data-stop-at="1795050000.0"', markup)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_word_card_shows_the_decision_and_only_the_words_to_type(self) -> None:
-        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
-        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
+    def test_word_row_shows_the_decision_and_only_the_words_to_type(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "The image <fix> needs your go",
                                "go: finish <image> & run the checks", "natedev", "/fixture/repo",
                                "fixture", "This old reason must stay hidden.", "", "", "open", "manual", "",
@@ -264,99 +239,20 @@ class ForYouPageTests(unittest.TestCase):
                                                      "The team runs the checks & publishes the image.",
                                                      "The <image> change waits."),
                                tab="fusion & images")
-        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
-              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((row,), ()))):
-            page = for_you_page.render()
 
-        probe = br"""<script>
-(async()=>{
- const failures=[];
- const check=(ok,message)=>{if(!ok) throw new Error(message);};
- try{
-  frameElement.style.width='1440px';
-  document.documentElement.dataset.theme='dark';
-  await new Promise(resolve=>requestAnimationFrame(resolve));
-  check(innerWidth===1440,'The card uses a 1440px viewport.');
-  const card=document.querySelector('article[data-action="action/fixture"]');
-  const [left,right]=card.children;
-  const words=left.innerText.replace(/\s+/g,' ').trim();
-  check(words==='The image <fix> needs your go You approve: The team can replace <image>. '+
-        'After you say go: The team runs the checks & publishes the image. '+
-        'If you do nothing: The <image> change waits. You clear this card when it is done. Clear',
-        'The card shows the title, three decision lines, and Clear in order.');
-  check(!card.innerText.includes('This old reason must stay hidden.'),'The old reason is absent.');
-  const direction=right.firstElementChild;
-  const command=right.querySelector('code');
-  check(direction.innerText==='Type this in the fusion & images tab.','The direction names the tab.');
-  check(command.innerText==='go: finish <image> & run the checks','The box contains only the command.');
-  check(direction.getBoundingClientRect().bottom<=command.getBoundingClientRect().top,
-        'The direction is above the command.');
-  check(left.getBoundingClientRect().right<=right.getBoundingClientRect().left,'The card has two columns.');
-  check([card,left,right,command.closest('pre')].every(element=>element.scrollWidth<=element.clientWidth),
-        'The card and command fit the page.');
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        page = page.replace(b"</body>", probe + b"</body>", 1)
-        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: page},
-                                             for_you_page.PAGE_PATH, "chrome"), [[]])
+        markup = for_you_page.card(row)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_recovered_frame_uses_the_configured_status_age_limit(self) -> None:
-        settings = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        _ = write_config_fixture(settings / "review_links.conf", "page_refresh_seconds=120\n")
-        _ = write_config_fixture(settings / "console.conf", "status.review.age_limit_seconds=120\n")
-        with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
-              patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((), ()))):
-            recovered = for_you_page.render()
-
-        setup = br"""<script>
-const realFetch=window.fetch.bind(window);
-let cut=false;
-window.fetch=(url,options)=>realFetch(url===location.pathname ? (cut ? '/cut' : '/fresh') : url,options);
-const realNow=Date.now.bind(Date),realInterval=window.setInterval.bind(window);
-let elapsed=0,tick;
-Date.now=()=>realNow()+elapsed;
-window.setInterval=(fn,delay)=>delay===1000 ? (tick=fn,0) : realInterval(fn,delay);
-</script>"""
-        probe = br"""<script>
-(async()=>{
- const failures=[];
- const check=(ok,message)=>{if(!ok) throw new Error(message);};
- const status=document.querySelector('[data-page-status]');
- try{
-  check(status.dataset.state==='Failed','The frame starts with a read failure.');
-  document.querySelector('[data-for-you-retry]').click();
-  const end=performance.now()+5000;
-  while(status.dataset.state!=='Live'){
-   check(performance.now()<end,'The frame did not recover.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
-  elapsed=46000;
-  tick();
-  check(status.dataset.state==='Live','The recovered frame must still be Live at 46 seconds.');
-  elapsed=121000;
-  tick();
-  check(status.dataset.state==='Late','The recovered frame must be Late after 120 seconds.');
-  const cards=document.querySelector('[data-for-you-cards]');
-  cut=true;
-  document.querySelector('[data-for-you-retry]').click();
-  const cutEnd=performance.now()+5000;
-  while(status.dataset.state!=='Failed'){
-   check(performance.now()<cutEnd,'The frame accepted a cut response.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
-  check(cards.isConnected && !cards.querySelector('[data-test-cut]'),'The frame keeps its cards after a cut response.');
- }catch(error){failures.push(String(error));}
- await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();
-</script>"""
-        failed = for_you_page.unavailable().replace(b"</head>", setup + b"</head>", 1)
-        failed = failed.replace(b"</body>", probe + b"</body>", 1)
-        cut = recovered.replace(b'<div data-for-you-cards', b'<div data-for-you-cards data-test-cut', 1)[:-1]
-        self.assertEqual(window_probe_results({for_you_page.PAGE_PATH: failed, "/fresh": recovered, "/cut": cut},
-                                              for_you_page.PAGE_PATH, "chrome"), [[]])
+        item = markup[markup.index('<div class="stop-item">'):markup.index('<div class="stop-state">')]
+        next_step = markup[markup.index('<div class="stop-next">'):]
+        self.assertIn("<h2>The image &lt;fix&gt; needs your go</h2>", item)
+        for label, sentence in (("You approve:", "The team can replace &lt;image&gt;."),
+                                ("After you say go:", "The team runs the checks &amp; publishes the image."),
+                                ("If you do nothing:", "The &lt;image&gt; change waits.")):
+            self.assertIn(f"<p><strong>{label}</strong> {sentence}</p>", item)
+        self.assertNotIn("This old reason must stay hidden.", markup)
+        self.assertIn('<p class="for-you-instruction">Type this in the fusion &amp; images tab.</p>', next_step)
+        self.assertIn(page_frame.copy_code_block("go: finish <image> & run the checks"), next_step)
+        self.assertLess(next_step.index("for-you-instruction"), next_step.index("data-copy-code"))
 
 
 class ForYouStudioTests(ListPageFixture):
@@ -379,6 +275,67 @@ class ForYouStudioTests(ListPageFixture):
              update_registration.RefusalAnswer("Keep the hold", "The queued merges stay paused.")),
             "Release the merge hold?", tool="Bash")
         return update_registration.file_refusal_question(unit, NOW, draft)
+
+    def test_sender_and_item_on_each_card(self) -> None:
+        unit = replace(OTHER, kind="unit", name="Workshop", parent=staff.ReportsTo(OWNER.id))
+        names = staff_names.StaffNames(staff.StaffSnapshot((unit, OWNER, MORTY)), read_colors=False)
+        _ = write_config_fixture(conf.path("producer_map"), f"{OWNER.id}={MORTY.id}\n")
+        requesters = Requesters(names.members)
+        item = self.add("Check the report", number=3184)
+        href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(MORTY.id, item.number, only_item=True)
+        question = for_you.ForYouRow("question/fixture/L3184.md", "action", "Check the report?", "", "", "",
+                                     unit.name, "Check the totals.", "", "", "open", "automatic", "", question_href=href)
+        refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
+        action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
+        target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
+        ask = list_records.Ask("A1", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
+        go = list_page.go_request_row(list_page.ListRecord(MORTY.id, item), ask, requesters)
+        for kind, row in (
+            ("manual", action),
+            ("GitHub", replace(action, card_kind=for_you.GITHUB_ACCESS_CARD)),
+            ("word", replace(action, tab="Release", command="Go")),
+            ("legacy", question),
+            ("pending", replace(question, question_href="", refusal=refusal)),
+            ("refusal", replace(question, refusal=refusal)),
+            ("Go", go),
+        ):
+            with self.subTest(kind=kind):
+                card = for_you_page.card(row, names=names, requesters=requesters, targets={3184: target})
+                chain = chain_of(card)
+                for role, member in (("Unit", unit), ("Showrunner", OWNER), ("Producer", MORTY)):
+                    self.assertIn(f"{role} ", chain)
+                    self.assertIn(member.name, chain)
+                self.assertIn(unit.name, column(card, "stop-owner"))
+                self.assertIn(MORTY.name, column(card, "stop-producer"))
+                self.assertEqual(card.count('class="stop-chain"'), 1)
+                self.assertIn(">3184</a>", column(card, "stop-number"))
+                self.assertIn(href.replace("&", "&amp;"), card)
+        with self.subTest(kind="Go controls"):
+            card = for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
+                                     go_fields='<input type="hidden" name="ask" value="A1">')
+            self.assertIn('<span class="stop-pill stop-go">Waiting for your Go</span>', card)
+            self.assertIn('data-go-box-form="go"', column(card, "stop-next"))
+            self.assertIn('data-go-box-form="no"', column(card, "stop-next"))
+            self.assertIn("<p>Check totals.</p>", column(card, "stop-item"))
+        with self.subTest(kind="no item"):
+            service = replace(action, item=NoActionListItem.ABSENT, card_kind=AWS_PRICE_CARD, requested_by="price-service")
+            card = for_you_page.card(service, names=names)
+            self.assertEqual(column(card, "stop-owner"), "price-service")
+            self.assertIn(for_you_page.NO_ITEM, column(card, "stop-number"))
+            self.assertIn("no List item", chain_of(card))
+        with self.subTest(kind="rebuild"):
+            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
+                                       "", "open", "automatic", "", requests=(request, request, other))
+            comparison = replace(rebuild, requests=())
+            self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
+            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            chain = chain_of(card)
+            self.assertEqual(chain.count("Workshop"), 1)
+            self.assertIn(OWNER.name, chain)
+            self.assertEqual(chain.count(MORTY.name), 2)
+            self.assertIn('<span class="stop-pill stop-rebuild">Rebuild</span>', card)
 
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()
@@ -412,6 +369,26 @@ class ForYouStudioTests(ListPageFixture):
         self.assertNotIn("python3 -", outside)
         self.assertNotIn("Why the unit ran the command", outside)
 
+    def test_studio_total_counts_a_refusal_question_once(self) -> None:
+        """The refusal question is a row that stops work now and a List row. The total counts it once."""
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
+                script = ("const done=arguments[0],end=performance.now()+10000;(function check(){"
+                          + "const text=document.querySelector('[data-list-count]')?.textContent ?? '';"
+                          + "if(text.endsWith(' · 0 wait for you') || performance.now()>end) done(text);"
+                          + "else setTimeout(check,25);})();")
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": script}))
+        self.assertTrue(str(result["value"]).endswith(" · 1 need you: 1 stop work now · 0 wait for you"), result["value"])
+
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
         action = store.add(title="Check the report", command="Go", machine="natedev", cwd="/fixture",
@@ -428,7 +405,7 @@ class ForYouStudioTests(ListPageFixture):
             response = connection.getresponse()
             self.assertEqual(response.status, 200)
             markup = response.read().decode()
-            self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", markup)
+            self.assertNotIn("data-stop-at=", markup)
             token = re.search(r'data-clear-token="([^"]+)"', markup)
             card = re.search(r'data-clear-id="(action/[^"]+)"', markup)
             assert token is not None and card is not None
@@ -455,6 +432,13 @@ class ForYouStudioTests(ListPageFixture):
         if filed:
             answer_sources.file_saved_question(record, staff.snapshot(), required=True)
         return record
+
+    def test_status_line_counts_an_open_refusal_question(self) -> None:
+        _ = self.refusal_card_fixture(filed=False)
+        with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                     "REBUILD_NEEDS_DIR": str(self.root / "needs")}):
+            snapshot = for_you.read_for_status_line(rebuild=rebuild_row.RebuildAnswer((), False, needs=()))
+        self.assertEqual(snapshot.status_line_actions().other_count, 1)
 
     def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
         for filed in (False, True):
@@ -527,10 +511,11 @@ class ForYouStudioTests(ListPageFixture):
               patch.object(change_page, "send_to_staff", side_effect=send),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
-            url = origin + for_you_page.PAGE_PATH
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
             try:
                 with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                     browser.wait_for_load(url)
+                    wait_for_stop_rows(browser)
                     probe = r"""
 const done=arguments[0], fetchPage=window.fetch.bind(window);
 const timer=setTimeout(()=>done(null),3000);
@@ -548,7 +533,7 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                     self.assertIs(result["value"], True)
                     self.assertTrue(started.wait(2))
                     self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
-                    with cast(HTTPResponse, urlopen(url, timeout=2)) as response:
+                    with cast(HTTPResponse, urlopen(origin + for_you_page.PAGE_PATH, timeout=2)) as response:
                         page = response.read()
                     self.assertIn(b'data-refusal-status role="status">Sending answer.</p>', page)
                     self.assertIn(b'data-refusal-answer="Keep it" disabled', page)
@@ -556,15 +541,58 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             finally:
                 release.set()
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
-    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the answer test.")
+    def test_answer_hides_the_card_at_the_press_and_a_failure_shows_it_again(self) -> None:
         unit, draft = self.refusal_draft()
         _ = update_registration.file_refusal_question(unit, NOW, draft)
-        # Keep the automatic refresh outside the probe.
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=60\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
+                probe = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const card=cards.querySelector('[data-stop-refusal]'), fetchPage=window.fetch.bind(window);
+let release;
+const answer=new Promise(resolve=>release=resolve);
+window.fetch=async(url,options)=>{
+ if(typeof url==='string' && url.includes('view=studio-inline')){
+  await answer;
+  return new Response('',{status:404});
+ }
+ return fetchPage(url,options);
+};
+const choice=card.querySelector('[data-refusal-answer="Keep it"]');
+choice.focus();
+choice.click();
+const press={hidden:card.hidden};
+const timer=setTimeout(finish,5000);
+const observer=new MutationObserver(()=>{if(!card.hidden) finish();});
+observer.observe(card,{attributeFilter:['hidden']});
+release();
+function finish(){
+ clearTimeout(timer);observer.disconnect();
+ const status=card.querySelector('[data-refusal-status]');
+ done({press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
+  enabled:!choice.disabled,title:card.querySelector('h2').textContent});
+}
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {
+                    "press": {"hidden": True}, "hidden": False,
+                    "status": "This question is no longer available.", "enabled": True,
+                    "title": "Move the file?",
+                })
+
+    def watch_answer_delivery(self) -> threading.Event:
         delivered = threading.Event()
         deliver = change_page.deliver_with_outcome
-        read_hold = send_hold.Holds.result
 
         def deliver_answer(delivery: change_page.MessageDelivery | change_page.NoMessageDelivery,
                            status: change_page.DeliveryStatus) -> change_page.DeliveryOutcome:
@@ -572,6 +600,18 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             if isinstance(outcome, change_page.DeliveryConfirmed):
                 delivered.set()
             return outcome
+
+        _ = self.enterContext(patch.object(change_page, "deliver_with_outcome", deliver_answer))
+        return delivered
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the delivery status test.")
+    def test_answer_with_undo_shows_confirmed_delivery(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        # Keep the automatic refresh outside the probe.
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        delivered = self.watch_answer_delivery()
+        read_hold = send_hold.Holds.result
 
         def read_completed_hold(holds: send_hold.Holds, hold_id: str, *,
                                 wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
@@ -585,16 +625,17 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(change_page, "send_to_staff", return_value="sent") as send,
-              patch.object(change_page, "deliver_with_outcome", deliver_answer),
               patch.object(send_hold.Holds, "result", read_completed_hold),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
-            url = origin + for_you_page.PAGE_PATH
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
                 probe = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
-const currentCard=()=>cards.querySelector('.for-you-refusal');
+const currentCard=()=>cards.querySelector('[data-stop-refusal]');
+const rowsPath=document.querySelector('[data-stops-now]').dataset.stopsPath;
 const status=document.querySelector('[data-for-you-answer-sent]');
 const fetchPage=window.fetch.bind(window);
 const partialToken='fixture-partial-read';
@@ -606,11 +647,11 @@ window.fetch=async(url,options)=>{
     response.headers.get('X-Send-Hold')!=='pending'){
   wordsSaved=(await response.clone().json()).words_saved===true;
  }
- if(wordsSaved && !partial && url===location.pathname && response.ok){
+ if(wordsSaved && !partial && url===rowsPath && response.ok){
   const page=await response.clone().text();
   const card=currentCard();
   if(!partial && card?.hasAttribute('data-refusal-delivery') &&
-     page.includes(' data-refusal-read-complete') && !page.includes('class="for-you-refusal"')){
+     page.includes(' data-refusal-read-complete') && !page.includes(' data-stop-refusal')){
    cardBeforePartial=card;
    return new Response(page.replace(' data-refusal-read-complete','')
     .replace(/data-clear-token="[^"]*"/,'data-clear-token="'+partialToken+'"'));
@@ -648,7 +689,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
     def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\npage_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -656,9 +697,10 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
               patch.object(change_page, "defer_studio_review", wraps=change_page.defer_studio_review) as defer,
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
-            url = origin + for_you_page.PAGE_PATH
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
                 probe = r"""
 const send=arguments[0],done=arguments[1],cards=document.querySelector('[data-for-you-cards]');
 const snapshot=()=>{
@@ -680,14 +722,16 @@ check();
                     "status": "Answer saved. Delivery failed: The owner is offline.",
                     "disabled": True, "count": "1",
                 })
-                _ = browser.command("WebDriver:Navigate", {"url": url})
+                # The same address with a hash does not load the page again, so refresh it.
+                _ = browser.command("WebDriver:Refresh", {})
                 browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
                 reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                   {"args": [False], "script": probe}))
                 self.assertEqual(reloaded["value"], result["value"])
                 send.side_effect = None
                 send.return_value = "sent"
-                change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
+                change_page.recover_deferred_studio_notices(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
                 after_retry = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const removed=()=>!cards.querySelector('[data-action^="question/"]');
@@ -732,9 +776,9 @@ document.dispatchEvent(new Event('visibilitychange'));
               patch.object(review_submissions, "move_reply_proofs"),
               self.studio_review_server() as origin):
             browser = self.firefox()
-            url = origin + for_you_page.PAGE_PATH
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
             probe = r"""
-const card=document.querySelector('[data-action^="question/"]');
+const card=document.querySelector('[data-stops-now] [data-action^="question/"]');
 return {
  fault:card.querySelector('[role="status"]')?.textContent ?? '',
  links:[...card.querySelectorAll('a')].map(link=>[link.textContent,new URL(link.href).pathname]),
@@ -742,6 +786,7 @@ return {
 """
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": ("Studio could not add this question. The List file could not be read. "
                               "It is tried again each minute."),
@@ -749,30 +794,35 @@ return {
                 })
                 question = update_registration.file_refusal_question(unit, NOW, draft)
                 self.assertNotIn("studio_filing_error", question.item)
-                _ = browser.command("WebDriver:Navigate", {"url": url})
+                # The same address with a hash does not load the page again, so refresh it.
+                _ = browser.command("WebDriver:Refresh", {})
                 browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
-                    "fault": "", "links": [["Ask question", page_frame.STUDIO_PAGE_PATH],
+                    "fault": "", "links": [["1", page_frame.STUDIO_PAGE_PATH],
+                                           ["Ask question", page_frame.STUDIO_PAGE_PATH],
                                            ["Later", page_frame.STUDIO_PAGE_PATH]],
                 })
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
-    def test_escape_returns_from_the_studio_item_to_for_you(self) -> None:
+    def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
+        delivered = self.watch_answer_delivery()
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
               patch.object(change_page, "send_to_staff", return_value="sent"),
               patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
             browser = self.firefox()
-            url = origin + for_you_page.PAGE_PATH
+            url = origin + page_frame.STUDIO_PAGE_PATH + "#show=needs-me"
             with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
                 browser.wait_for_load(url)
+                wait_for_stop_rows(browser)
 
                 def run(script: str) -> object:
                     response = cast(dict[str, object], browser.command(
@@ -780,77 +830,57 @@ return {
                     return response["value"]
 
                 opening = r"""
-const done=arguments[0], link=document.querySelector('[data-review-item-link]');
-const dialog=document.querySelector('#review-bug-dialog'), frame=dialog.querySelector('iframe');
-const timer=setTimeout(()=>done({
- path:frame.contentWindow.location.href,text:frame.contentDocument.body?.innerText
-}),10000);
-function loaded(){
- const child=frame.contentDocument;
- if(new URL(child.URL).pathname !== new URL(link.href).pathname) return;
- const observer=new MutationObserver(check);
- function check(){
-  const form=child.querySelector('[data-studio-question-card] [data-review-form]');
-  if(!form || !form.querySelector('[value="answer"]') || form.querySelector('[data-refusal-editor]')?.hidden!==false) return;
-  clearTimeout(timer);observer.disconnect();frame.removeEventListener('load',loaded);
-  done({open:dialog.open,path:frame.contentWindow.location.pathname,item:new URLSearchParams(
-   new URL(frame.src).hash.slice(1)).get('item'),editor:!!form.querySelector('textarea')});
- }
- observer.observe(child.body,{subtree:true,childList:true,attributes:true});check();
+const done=arguments[0], link=document.querySelector('[data-stops-now] .stop-number a');
+const dialog=document.querySelector('[data-list-review-dialog]');
+const overlay=dialog.querySelector('[data-list-linked-overlay]');
+const timer=setTimeout(()=>{observer.disconnect();done({open:dialog.open,text:overlay.innerText.slice(0,200)});},10000);
+const observer=new MutationObserver(check);
+function check(){
+ const form=overlay.querySelector('[data-studio-question-card] [data-review-form]');
+ if(!dialog.open || !form?.querySelector('[data-refusal-answer="Keep it"]')) return;
+ clearTimeout(timer);observer.disconnect();
+ done({open:dialog.open,item:overlay.querySelector('[data-list-item]')?.dataset.key ?? ''});
 }
-frame.addEventListener('load',loaded);
+observer.observe(dialog,{subtree:true,childList:true,attributes:true});
 link.focus();
 link.click();
+check();
 """
-                result = run(opening)
                 expected = parse_qs(urlsplit(row.question_href).fragment)["item"][0]
-                self.assertEqual(result, {"open": True, "path": page_frame.STUDIO_PAGE_PATH, "item": expected, "editor": True})
+                self.assertEqual(run(opening), {"open": True, "item": expected})
                 escape = r"""
-const done=arguments[0], dialog=document.querySelector('#review-bug-dialog');
-const link=document.querySelector('[data-review-item-link]'), frame=dialog.querySelector('iframe');
-const editor=frame.contentDocument.querySelector('[data-review-form] textarea');
-let closed;
-function unloaded(){
- if(!closed || frame.contentWindow.location.href!=='about:blank') return;
- frame.removeEventListener('load',unloaded);
- done(closed);
-}
-frame.addEventListener('load',unloaded);
-dialog.addEventListener('close',()=>{
- closed={closed:!dialog.open,focus:document.activeElement===link,location:location.href};
- unloaded();
-},{once:true});
-editor.focus();
-editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+const done=arguments[0], dialog=document.querySelector('[data-list-review-dialog]');
+const link=document.querySelector('[data-stops-now] .stop-number a');
+dialog.addEventListener('close',()=>requestAnimationFrame(()=>done({
+ closed:!dialog.open,focus:document.activeElement===link,
+ location:location.pathname,show:new URLSearchParams(location.hash.slice(1)).get('show')})),{once:true});
+document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
 """
-                result = run(escape)
-                self.assertEqual(result, {"closed": True, "focus": True, "location": url})
-                result = run(opening)
-                self.assertEqual(result, {"open": True, "path": page_frame.STUDIO_PAGE_PATH, "item": expected, "editor": True})
+                self.assertEqual(run(escape), {"closed": True, "focus": True,
+                                               "location": page_frame.STUDIO_PAGE_PATH, "show": "needs-me"})
+                self.assertEqual(run(opening), {"open": True, "item": expected})
                 submit = r"""
-const done=arguments[0], frame=document.querySelector('#review-bug-dialog iframe');
-const form=frame.contentDocument.querySelector('[data-studio-question-card] [data-review-form]');
-const fetchPage=frame.contentWindow.fetch.bind(frame.contentWindow);
+const done=arguments[0], dialog=document.querySelector('[data-list-review-dialog]');
+const form=dialog.querySelector('[data-studio-question-card] [data-review-form]');
+const fetchPage=window.fetch.bind(window);
 const timer=setTimeout(()=>done(-1),10000);
-frame.contentWindow.fetch=async(url,options)=>{
+window.fetch=async(url,options)=>{
  const result=await fetchPage(url,options);
- if(options?.method==='POST' && new URL(url,frame.contentWindow.location.href).pathname==='/console/studio/card'){
-  clearTimeout(timer);done(result.status);
+ if(options?.method==='POST' && new URL(url,location.href).pathname==='/console/studio/card'){
+  clearTimeout(timer);window.fetch=fetchPage;done(result.status);
  }
  return result;
 };
 form.querySelector('[data-refusal-answer="Keep it"]').click();
 """
                 self.assertEqual(run(submit), 200)
+                # The server can confirm the save before it delivers the answer.
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
                 removed = r"""
-const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const done=arguments[0], cards=document.querySelector('[data-stops-now] [data-for-you-cards]');
 const observer=new MutationObserver(check);
 const timer=setTimeout(()=>{observer.disconnect();done(JSON.stringify({
- count:cards.dataset.count, actions:[...cards.querySelectorAll('[data-action]')].map(card=>card.dataset.action),
- requests:performance.getEntriesByType('resource').filter(entry=>entry.name.includes('/console/')).slice(-8)
-  .map(entry=>({path:new URL(entry.name).pathname,status:entry.responseStatus,
-   start:Math.round(entry.startTime),ms:Math.round(entry.duration)})),
- now:Math.round(performance.now())}));},10000);
+ count:cards.dataset.count, actions:[...cards.querySelectorAll('[data-action]')].map(card=>card.dataset.action)}));},10000);
 function check(){
  if(cards.querySelector('[data-action^="question/"]') || cards.dataset.count!=='0') return;
  clearTimeout(timer);observer.disconnect();done(true);
@@ -861,7 +891,7 @@ check();
 """
                 result = run(removed)
                 if result is not True:
-                    self.fail(f"For You card stays: {result}")
+                    self.fail(f"The Needs me row stays: {result}")
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
         self.assertIn("Keep it", closed.item.get("review_log", ""))

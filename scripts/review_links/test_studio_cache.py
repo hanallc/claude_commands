@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import cast
 from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
@@ -28,7 +27,7 @@ class Inputs:
     """Hold the non-List inputs that a test changes."""
 
     def __init__(self) -> None:
-        self.members: staff.StaffSnapshot = cast(staff.StaffSnapshot, object())
+        self.members: staff.StaffSnapshot = staff.StaffSnapshot(())
         self.zone: ZoneInfo = ZONE
         self.reviews: str = "first version"
 
@@ -101,6 +100,17 @@ class StudioPageCacheTests(unittest.TestCase):
         self.addCleanup(made.cache.close)
         return made
 
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "This system has no O_PATH.")
+    def test_only_a_content_read_records_the_source_after_an_o_path_open(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "item.md"
+            _ = path.write_bytes(b"first")
+            with studio_cache.recorded_reads() as sources:
+                os.close(os.open(path, os.O_PATH))
+                self.assertNotIn(path, sources)
+                self.assertEqual(path.read_bytes(), b"first")
+                self.assertEqual(sources[path], record_store.file_stamp(path))
+
     def test_a_second_read_serves_the_kept_page_and_its_gzip_copy(self) -> None:
         case = self.fixture()
         with periods(60):
@@ -138,6 +148,18 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertIsNot(fresh, first)
             self.assertIs(fresh.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
             self.assertIs(case.cache.read(""), fresh)
+
+        with patch.object(studio_cache, "render_byte_limit", return_value=limit + 2 * len(first.body)):
+            pages = [fresh]
+            for generation in range(3):
+                with self.subTest(generation=generation):
+                    write(case.record, "first")
+                    current = case.cache.read("")
+                    expected = tuple(studio_cache.PreviousStudioRender(page.etag, page.body)
+                                     for page in reversed(pages[-2:]))
+                    pages.append(current)
+                    self.assertEqual(current.history, expected)
+                    self.assertIs(case.cache.read(""), current)
 
     def test_refresh_stops_when_the_cache_drops_the_page_then_its_slot(self) -> None:
         case = self.fixture()
@@ -686,7 +708,9 @@ class StudioPageCacheTests(unittest.TestCase):
 
     def test_a_staff_zone_or_review_change_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
-        changes = (lambda: setattr(case.inputs, "members", object()),
+        member = staff.StaffRow(staff.StaffId("keeper"), "producer", "morty", staff.StaffRoot(),
+                                current_session=staff.StaffId("session"))
+        changes = (lambda: setattr(case.inputs, "members", staff.StaffSnapshot((member,))),
                    lambda: setattr(case.inputs, "zone", ZoneInfo("Europe/Berlin")),
                    lambda: setattr(case.inputs, "reviews", "second version"))
         with periods(60):

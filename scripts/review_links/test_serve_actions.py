@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -28,7 +29,7 @@ from functools import partial
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import Mock, call, patch
 from typing import IO, cast
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
@@ -46,12 +47,13 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
-    image_store, images, investigations_page, list_page, refusal_answer_index, review_actions, review_events,
+    record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console, for_you,
+    image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, session_folder
+from scripts.lib.user_zone import user_zone
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import assignment, rebuild_row
@@ -62,9 +64,8 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
-    def test_studio_ask_and_answer_keep_their_own_pending_delivery_records(self) -> None:
+    def test_studio_recovery_retries_only_the_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(change_page, "studio_alert_targets", return_value=())):
@@ -81,23 +82,16 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(change_page, "send_to_staff", return_value=None) as delivered:
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        self.assertEqual(delivered.call_count, 2)
-        self.assertEqual(len({cast(str, entry.kwargs["key"]) for entry in delivered.call_args_list}), 2)
+        delivered.assert_called_once()
+        self.assertEqual(delivered.call_args, pending.call_args_list[1])
         for entry, text in zip(pending.call_args_list, words, strict=True):
             self.assertEqual(entry.args[0], row.item.owner)
             self.assertIn(text, cast(str, entry.args[2]))
-        first_ask, first_answer = pending.call_args_list
-        retried_ask, = (entry for entry in delivered.call_args_list if entry.kwargs == first_ask.kwargs)
-        self.assertEqual(retried_ask.args[:2], first_ask.args[:2])
-        self.assertIn(words[0], cast(str, retried_ask.args[2]))
-        self.assertIn("This question no longer accepts a reply.", cast(str, retried_ask.args[2]))
-        self.assertNotIn("answer-question", cast(str, retried_ask.args[2]))
-        self.assertIn(first_answer, delivered.call_args_list)
 
-    def test_studio_ask_recovery_delivers_the_original_reply_command(self) -> None:
+    def test_studio_accepts_a_late_reply_to_the_original_ask(self) -> None:
         self.check_studio_ask_recovery("open")
 
-    def test_studio_ask_recovery_omits_the_command_after_the_question_closes(self) -> None:
+    def test_studio_alert_omits_the_command_when_the_question_closes_during_send(self) -> None:
         self.check_studio_ask_recovery("new-alert")
 
     def test_studio_alert_omits_the_command_after_the_question_closes(self) -> None:
@@ -105,11 +99,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_pending_studio_alert_with_a_missing_question_does_not_block_the_next_alert(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
-        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()),
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("The owner is offline.")),
               patch.object(change_page, "studio_alert_targets", return_value=())):
-            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.DeliveryUnconfirmed)
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.FailedDelivery)
         fields = case.status.closeout_fields(delivery.page, delivery.row)
         first, = fields.get("pending_alerts", [])
         self.assertIn("answer-question", first["message"])
@@ -181,7 +174,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_studio_ask_input_error_releases_the_delivery_attempt(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
         with (patch.object(update_registration, "read_question_record",
                            side_effect=update_registration.InputError("The Question could not be parsed.")),
@@ -194,7 +186,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         failure = case.status.failed_delivery(delivery.page, delivery.row)
         assert isinstance(failure, change_page.FailedDelivery)
         self.assertEqual(failure.last_error, "The Question could not be parsed.")
-        self.assertTrue(case.status.has_deferred_questions())
+        self.assertFalse(case.status.has_deferred_studio_notices())
 
     def test_studio_ask_recovers_its_reference_from_the_save_receipt(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -215,11 +207,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertNotIn("review_ask", saved.saved)
         self.assertFalse(saved.saved["saved"])
         restarted = change_page.DeliveryStatus(case.status.root)
-        with patch.object(change_page, "send_to_staff", return_value=None) as sent:
+        with (patch.object(change_page, "send_to_staff", return_value=None) as sent,
+              patch.object(restarted, "record_result_locked", wraps=restarted.record_result_locked) as record):
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
-        self.assertEqual(sent.call_args.kwargs["review_ask"], reference)
+        self.assertNotIn("purpose", sent.call_args.kwargs)
+        self.assertIn("Does the wide layout fit?", cast(str, sent.call_args.args[2]))
+        record.assert_called_once()
+        recovered = cast(change_page.MessageDelivery, record.call_args.args[0])
+        assert isinstance(recovered.page, change_page.UserQuestionPage)
+        self.assertEqual(recovered.page.saved.get("review_ask"), reference)
 
     def test_studio_undo_replay_confirms_the_save_while_delivery_is_blocked(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -936,23 +934,163 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertFalse(snapshot.records[key].unread_answer)
         self.assertNotIn(words.encode(), test_review_page.retained_body(snapshot, key))
 
-    def test_review_waits_for_directory_sync_and_list_commit_before_feature_closeout(self) -> None:
-        case = self.review_fixture(changes=1, feature_project=True)
+    @contextmanager
+    def busy_review_repository(self, listing: Path) -> Generator[None]:
+        root = listing.parent
+        # A second process must hold the lock because the owner can enter it again.
+        writer = [sys.executable, '-m', 'scripts.lib.main_push_lock', '--checkout', str(root), '--',
+                  sys.executable, '-c', 'import sys; print("locked", flush=True); sys.stdin.read()']
+        with subprocess.Popen(writer, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            assert process.stdout is not None
+            self.assertEqual(process.stdout.readline(), 'locked\n')
+            yield
+
+    def verdict_tick(self) -> None:
+        with patch.object(serve, "loaded_module_stamps", return_value={}):
+            self.server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(self.server)
+        thread = self.server.verdict_recovery
+        assert thread is not None
+        thread.join(TEST_HANG_GUARD_SECS)
+        self.assertFalse(thread.is_alive())
+
+    def check_verdict_retry(self, scenario: str) -> None:
+        case = self.review_fixture(changes=1, feature_project=True, use_git=True)
+        listing = case.fixture.review_list
+        intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, "C1").intent
+        key = "page-owner/C1"
+        self.propose_feature(key)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        git = ["git", "-C", str(listing.parent)]
+        with (patch.object(self.server, "service_actions"),
+              patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_to_staff") as send,
+              patch.object(change_page, "close_feature_log", wraps=change_page.close_feature_log) as closeout,
+              patch.object(change_page, "apply_saved_linked_verdict", wraps=change_page.apply_saved_linked_verdict) as linked):
+            with self.busy_review_repository(listing):
+                status, body = self.post(review_page.PAGE_PATH, case.card_body(cache.get(), key, "works"))
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                self.assertEqual(case.fixture.proposal(key)["status"], "landed")
+                send.assert_called_once()
+                self.assertTrue(intent.is_file())
+                if scenario == "still busy":
+                    self.verdict_tick()
+                    self.assertTrue(intent.is_file())
+                    self.assertNotEqual(subprocess.run([*git, "rev-parse", "--verify", "HEAD"], capture_output=True).returncode, 0)
+                if scenario == "restart":
+                    _ = self.enterContext(patch.object(change_review, "_verdict_commits", set[Path]()))
+                    self.server.delivery_status = change_page.DeliveryStatus(case.root)
+                    change_page.recover_pending(self.server.delivery_status)
+                    self.assertEqual(change_review.deferred_verdict_commits(case.root), (intent,))
+            if scenario == "other write":
+                change_review.record_review_log(listing, "C1", "Checked.", case.fixture.production)
+            self.verdict_tick()
+            self.assertFalse(intent.exists())
+            self.assertFalse(change_review.deferred_verdict_commits(case.root))
+            self.assertEqual(subprocess.check_output([*git, "show", f"HEAD:{listing.name}"]), listing.read_bytes())
+            self.assertEqual(subprocess.check_output([*git, "rev-list", "--count", "HEAD"]), b"1\n")
+            send.assert_called_once()
+            linked.assert_called_once()
+            self.assertEqual(closeout.call_args_list, [call(key, "works", check_only=True), call(key, "works")])
+
+    def test_list_close_queues_works_for_the_same_timed_retry(self) -> None:
+        case = self.review_fixture(changes=1, use_git=True)
+        listing = case.fixture.review_list
+        keeper = fixture_member("producer", name="morty").id
+        item = the_list.add(keeper, "Check the move", owner=case.fixture.unit.id, source="test", changes={})
+        change_review.save_item_link(listing, "C1", item.id, case.fixture.production)
+        with patch.object(self.server, "service_actions"), patch.object(self.server, "delivery_status", case.status):
+            with (self.busy_review_repository(listing),
+                  patch.object(change_review, "end_row_scratch", return_value=["try folder not checked: busy"])):
+                change_review.record_close_verdicts(keeper, item.id, ("page-owner/C1",))
+                self.assertEqual(change_review.review_snapshot(listing).reviewed[0]["Verdict"], "works")
+            self.verdict_tick()
+            saved = subprocess.check_output(["git", "-C", str(listing.parent), "show", f"HEAD:{listing.name}"])
+            self.assertEqual(saved, listing.read_bytes())
+            intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, "C1").intent
+            self.assertEqual(change_review.PendingVerdictCleanup.load(intent).work, change_review.VerdictWork.SCRATCH)
+            with patch.object(change_page, "apply_saved_linked_verdict") as linked:
+                change_page.recover_pending(change_page.DeliveryStatus(case.root))
+                linked.assert_not_called()
+            self.assertFalse(intent.exists())
+
+    def test_timed_retry_commits_works_without_another_write(self) -> None:
+        self.check_verdict_retry("idle")
+
+    def test_timed_retry_keeps_works_when_the_lock_is_still_busy(self) -> None:
+        self.check_verdict_retry("still busy")
+
+    def test_restart_restores_the_timed_verdict_retry(self) -> None:
+        self.check_verdict_retry("restart")
+
+    def test_timed_retry_accepts_another_writers_commit(self) -> None:
+        self.check_verdict_retry("other write")
+
+    def test_review_saves_works_when_git_is_busy(self) -> None:
+        case = self.review_fixture(changes=2, use_git=True)
+        listing = case.fixture.review_list
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        with (patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_page, 'send_to_staff') as send):
+            with self.busy_review_repository(listing), redirect_stderr(StringIO()) as errors:
+                status, body = self.post(review_page.PAGE_PATH, case.card_body(cache.get(), 'page-owner/C1', 'works'))
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                self.assertIn('written but not committed', errors.getvalue())
+                self.assertEqual(change_review.review_snapshot(listing).reviewed[0]['Verdict'], 'works')
+                send.assert_called_once()
+                request = case.card_body(cache.get(), 'page-owner/C2', 'not works')
+                status, body = self.post(review_page.PAGE_PATH, request)
+                self.finish_background_writes()
+                self.assertEqual(status, 200, body)
+                verdicts = {row['#']: row['Verdict'] for row in change_review.review_snapshot(listing).reviewed}
+                self.assertEqual(verdicts, {'C1': 'works', 'C2': 'not works'})
+            change_review.record_review_log(listing, 'C1', 'Check complete.', case.fixture.production)
+            saved = subprocess.check_output(['git', '-C', str(listing.parent), 'show', f'HEAD:{listing.name}'])
+            self.assertEqual(saved, listing.read_bytes())
+
+    def test_studio_saves_linked_verdicts_when_git_is_busy(self) -> None:
+        case = self.review_fixture(changes=2, use_git=True)
+        listing = case.fixture.review_list
+        keeper = fixture_member('producer', name='morty').id
+        item = the_list.add(keeper, 'Check the moves', owner=case.fixture.unit.id, source='test', changes={})
+        keys = ('page-owner/C1', 'page-owner/C2')
+        _ = the_list.link(keeper, item.id, keys, source='test')
+        for row in ('C1', 'C2'):
+            change_review.save_item_link(listing, row, item.id, case.fixture.production)
+        browser = list_page.change_card_browser(case.root)
+        assert browser is not None
+        with self.busy_review_repository(listing):
+            for key, outcome in zip(keys, ('works', 'not works')):
+                change = review_page.read_linked_changes(case.root, {key}, staff.snapshot(), zone=user_zone())[key]
+                target = review_actions.read_linked_change_target(f'{keeper}/{item.id}', change)
+                card = review_page.linked_change_fields(change, target, browser)
+                fields = {name: [value] for name, value in {**card, 'outcome': outcome, 'feedback': ''}.items()}
+                with redirect_stderr(StringIO()) as errors:
+                    delivery = review_page.submit_linked_change(case.root, browser, fields, case.status).delivery
+                self.assertIn('written but not committed', errors.getvalue())
+                assert isinstance(delivery, change_page.MessageDelivery)
+                cleanup = delivery.scratch_cleanup
+                assert isinstance(cleanup, change_review.PendingVerdictCleanup)
+                self.assertEqual(cleanup.verdict, outcome)
+                if outcome == 'not works':
+                    with (patch.object(the_list, 'apply_linked_change_fault', side_effect=OSError('List write failed')),
+                          self.assertRaises(change_review.VerdictDurabilityUnconfirmed)):
+                        change_page.apply_saved_linked_verdict(cleanup, case.status)
+        self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.WORKING)
+
+    def test_feature_closeout_requires_directory_sync_but_accepts_a_commit_warning(self) -> None:
+        case = self.review_fixture(changes=1, feature_project=True, use_git=True)
         key = 'page-owner/C1'
         self.propose_feature(key)
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         listing = case.fixture.review_list
         intent = change_review.PendingVerdictCleanup.for_row(case.root, listing, 'C1')
-        events: list[str] = []
-
-        def commit(*_args: object, report_warning: Callable[[str], None]) -> None:
-            events.append('commit')
-            if events.count('commit') == 1:
-                report_warning('The fixture commit failed.')
-
-        def sync_directory(_folder: Path) -> None:
-            events.append('sync')
-
         with (patch.object(change_review, 'sync_folder', side_effect=OSError('The fixture directory sync failed.')) as sync,
               patch.object(self.server, 'review_cache', cache),
               patch.object(self.server, 'delivery_status', case.status),
@@ -965,16 +1103,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             send.assert_not_called()
             recover.assert_called_once_with(case.status, only=replace(intent, verdict='works', feature_review=key))
             self.assertEqual(sync.call_args_list, [call(listing.parent)] * 3)
+        fields = cast(dict[str, object], json.loads(intent.intent.read_text()))
+        self.assertNotIn('require_git_commit', fields)
+        fields['require_git_commit'] = True
+        _ = intent.intent.write_text(json.dumps(fields))
         with (patch.object(change_page, 'send_to_staff') as send,
-              patch.object(change_review, 'sync_folder', side_effect=sync_directory),
-              patch.object(change_review, '_commit', side_effect=commit)):
+              self.busy_review_repository(listing), redirect_stderr(StringIO()) as errors):
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
-            self.assertEqual(case.fixture.proposal(key)['status'], 'open')
-            self.assertTrue(intent.intent.exists())
-            send.assert_not_called()
+            self.assertIn('written but not committed', errors.getvalue())
+            send.assert_called_once()
+            self.assertEqual(case.fixture.proposal(key)['status'], 'landed')
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
-        self.assertEqual(events, ['sync', 'commit', 'sync', 'commit'])
-        self.assertEqual(case.fixture.proposal(key)['status'], 'landed')
+            send.assert_called_once()
+        self.assertTrue(intent.intent.exists())
+        change_page.recover_pending(change_page.DeliveryStatus(case.root))
         self.assertFalse(intent.intent.exists())
 
     def test_review_alerts_once_when_a_durable_feature_closeout_is_permanently_blocked(self) -> None:
@@ -2074,163 +2216,59 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
 
-    def test_the_disks_measure_returns_its_state_and_sessions(self) -> None:
-        from scripts.disks import disks_page, sessions
-
-        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        _ = self.enterContext(patch.object(disks_page, "output_folder", return_value=self.root / "disks"))
-        start = self.enterContext(patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 7)))
-        folders: sessions.SessionReport = {"root": "/session", "sessions": []}
-        _ = self.enterContext(patch.object(session_folder, "session_root", return_value=self.root))
-        _ = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
-        _ = self.enterContext(patch.object(disks_page, "session_name_registry", return_value={}))
-        answer: dict[str, object] = {"state": "started", "target": 7, "sessions": folders, "staff_names": {}}
-        status, body = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(body)), (200, answer))
-        self.assertEqual(start.call_count, 1)
-        start.assert_called_once_with(ANY, force=False)
-        self.assertNotEqual(self.post("/other/measure", "")[0], 200)
-        self.assertEqual(start.call_count, 1)
-        start.reset_mock()
-        status, body = self.post("/disks/measure", "force=1")
-        self.assertEqual((status, json.loads(body)), (200, answer))
-        start.assert_called_once_with(ANY, force=True)
-
-    def test_the_disks_measure_returns_its_state_when_sessions_are_unavailable(self) -> None:
-        from scripts.disks import disks_page, sessions
-
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(disks_page, "output_folder", return_value=self.root / "disks"),
-              patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(
-                  disks_page.MeasureStart.STARTED, 7)),
-              patch.object(disks_page, "session_name_registry", return_value={}),
-              patch.object(session_folder, "session_root", return_value=self.root),
-              patch.object(sessions, "session_report", side_effect=OSError("The sessions are unavailable."))):
-            status, response = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(response)),
-                         (200, {"state": "started", "target": 7, "sessions": None, "staff_names": {}}))
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(disks_page, "output_folder", return_value=self.root / "disks"),
-              patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(
-                  disks_page.MeasureStart.STARTED, 7)),
-              patch.object(disks_page, "session_name_registry", return_value={}),
-              patch.object(session_folder, "session_root", return_value=None)):
-            status, response = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(response)),
-                         (200, {"state": "started", "target": 7, "sessions": None, "staff_names": {}}))
-
-    def test_the_disks_refresh_returns_the_role_color_for_a_new_session_folder(self) -> None:
-        from scripts.disks import disks_page, sessions
-
-        root = self.root.parent / "sessions"
-        root.mkdir()
-        folders: sessions.SessionReport = {"root": str(root), "sessions": []}
-        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        _ = self.enterContext(patch.object(disks_page, "output_folder", return_value=self.root / "disks"))
-        _ = self.enterContext(patch.object(disks_page, "start_measure", return_value=disks_page.MeasureRequest(
-            disks_page.MeasureStart.CURRENT, 7)))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))
-        report = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
-        scan = self.enterContext(patch.object(session_folder, "session_folders", wraps=session_folder.session_folders))
-        snapshot = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
-        status, body = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(body)),
-                         (200, {"state": "current", "target": 7, "sessions": folders, "staff_names": {}}))
-
-        name = "report-impl-2"
-        member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
-                                current_session=staff.StaffId("worker-session"))
-        path = root / name
-        path.mkdir()
-        session_folder.write_record(path, {"owner": member.id, "session_id": member.current_session})
-        snapshot.return_value = staff.StaffSnapshot((member,))
-        folders["sessions"].append({"name": name, "size": None, "state": "running", "held": []})
-
-        scan.reset_mock()
-        status, body = self.post("/disks/measure", "")
-        answer = cast(dict[str, object], json.loads(body))
-        self.assertEqual((status, answer["sessions"]), (200, folders))
-        self.assertEqual(scan.call_count, 1)
-        report.assert_called_with(root, [(path, {"owner": member.id, "session_id": member.current_session})])
-        names = cast(dict[str, str], answer["staff_names"])
-        span = ElementTree.fromstring(names[name])
-        self.assertEqual((span.tag, span.text, span.get("data-color-text"), span.get("style")),
-                         ("span", name, "role.worker", "color:#ff0404"))
-
-        with patch.object(disks_page, "session_name_registry", side_effect=OSError("The staff names are unavailable.")):
-            status, body = self.post("/disks/measure", "")
-        self.assertEqual((status, json.loads(body)),
-                         (200, {"state": "current", "target": 7, "sessions": folders, "staff_names": None}))
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_open_frame_publishes_its_own_count(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_rows_and_count_follow_the_snapshot(self) -> None:
         snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
         with (patch.object(for_you, "read_for_console", return_value=snapshot) as read,
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}) as separate):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 1, "entries": []}) as payload):
             evaluate = self.open_for_you_browser()
             evaluate(r"""
-check(page().querySelector('[data-copy-code]'),'The frame shows the open card.');
-check(!entry.hidden && entry.querySelector('b').textContent==='1','The frame publishes the count from its cards.');
+(async()=>{
+ await until(()=>stops().querySelector('[data-copy-code]'));
+ check(!stops().hidden,'The Studio shows the open row.');
+ await until(()=>badgeCount()==='1');
+})();
 """)
-            separate.assert_not_called()
             read.return_value = for_you.ForYouSnapshot((), ())
+            payload.return_value = {"available": True, "count": 0, "entries": []}
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
- await until(()=>page().querySelector('[data-for-you-empty]:not([hidden])'));
- check(entry.hidden && !page().querySelector('[data-copy-code]'),'One empty snapshot hides the entry and clears the card.');
+ await until(()=>!stops().querySelector('[data-copy-code]'));
+ check(stops().hidden,'An empty snapshot hides the group.');
+ await until(()=>badge.hidden);
 })();
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_retry_recovers_the_first_failed_frame(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_retry_recovers_the_first_failed_read(self) -> None:
         with patch.object(for_you, "read_for_console", side_effect=OSError("Fixture read failed.")) as read:
             evaluate = self.open_for_you_browser()
             evaluate(r"""
-window.firstDocument=page();
-check(page().querySelector('[data-for-you-retry]')?.textContent==='Retry','The failed frame offers Retry.');
-check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy control.');
+(async()=>{
+ await until(()=>!stops().querySelector('[data-for-you-unavailable]').hidden);
+ check(stops().querySelector('[data-for-you-retry]')?.textContent==='Retry','The failed read offers Retry.');
+ check(!stops().querySelector('[data-copy-code]'),'The failed read shows no row.');
+})();
 """)
             read.side_effect = None
             read.return_value = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
             evaluate(r"""
 (async()=>{
- page().querySelector('[data-for-you-retry]').click();
- await until(()=>page().querySelector('[data-copy-code]'));
- check(page()===firstDocument && !entry.hidden,'Retry recovers the same frame and updates the count.');
- await until(()=>page().querySelector('[data-page-status][data-state="Live"]'));
+ stops().querySelector('[data-for-you-retry]').click();
+ await until(()=>stops().querySelector('[data-copy-code]'));
+ check(stops().querySelector('[data-for-you-unavailable]').hidden,'Retry recovers the rows.');
 })();
 """)
             read.side_effect = OSError("Fixture read failed again.")
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
- await until(()=>!page().querySelector('[data-for-you-unavailable]').hidden);
- check(!page().querySelector('[data-copy-code]'),'A failed refresh removes the previous Copy control.');
- check(!entry.hidden && entry.hasAttribute('data-stale'),'The badge marks the last count stale.');
-})();
-""")
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_refresh_recovers_after_invalid_request_timeout(self) -> None:
-        settings = conf.path("review_links")
-        valid = settings.read_text(encoding="utf-8")
-        _ = write_config_fixture(settings, "page_request_timeout_seconds=invalid\n")
-        snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
-        with patch.object(for_you, "read_for_console", return_value=snapshot):
-            evaluate = self.open_for_you_browser()
-            reply = self.request(for_you_page.PAGE_PATH)
-            self.assertEqual(reply.status, 503)
-            self.assertIn(b"data-for-you-retry", reply.body)
-            atomic_file.write_text_atomic(settings, valid)
-            evaluate(r"""
-(async()=>{
- const original=page();
- const retry=original.querySelector('[data-for-you-unavailable]:not([hidden]) [data-for-you-retry]');
- check(retry,'The error page has a Retry button.');
- actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
- await until(()=>page().querySelector('[data-copy-code]'));
- check(page()===original && retry.parentElement.hidden,'The same frame refreshes and hides Retry.');
+ await until(()=>!stops().querySelector('[data-for-you-unavailable]').hidden);
+ stops().querySelector('[data-for-you-retry]').click();
+ check(stops().querySelector('[data-for-you-unavailable]').hidden,'Retry hides the failure at the press.');
+ await until(()=>!stops().querySelector('[data-for-you-unavailable]').hidden);
+ check(stops().querySelector('[data-copy-code]'),'A failed read keeps the last rows.');
 })();
 """)
 
@@ -2253,41 +2291,16 @@ check(!page().querySelector('[data-copy-code]'),'The failed frame has no Copy co
                     self.assertTrue(f'data-action="{action.key}"'.encode() in reply.body,
                                     "The page hides a readable action.")
                     self.assertIn(b'data-action="rebuild/natedev"', reply.body)
-                    self.assertIn(b'data-count="2" data-count-partial', reply.body)
-                    self.assertIn(b'data-for-you-partial role="status">At least one record could not be read.', reply.body)
+                    self.assertIn(b'data-count="2"', reply.body)
+                    self.assertIn(b'<p data-for-you-partial>At least one record could not be read.', reply.body)
                     self.assertIn(b"Unavailable sources", reply.body)
                     self.assertIn(source, reply.body)
             _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed_store = self.request(for_you_page.PAGE_PATH)
-            self.assertIn(b'data-for-you-unavailable><p', failed_store.body)
+            self.assertNotIn(b'data-count=', failed_store.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', failed_store.body)
             self.assertIn(b"rebuild needs", failed_store.body)
-
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_applies_completion_while_selection_defers_script_reload(self) -> None:
-        first = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
-        with patch.object(for_you, "read_for_console", return_value=first) as read:
-            evaluate = self.open_for_you_browser()
-            evaluate(r"""
-window.original=page();
-original.getSelection().selectAllChildren(original.querySelector('h1'));
-check(original.getSelection().toString()==='For you','The title is selected.');
-check(original.querySelector('[data-copy-code]'),'The open card has a Copy button.');
-""")
-            read.return_value = for_you.ForYouSnapshot((), ())
-            with patch.object(for_you_page, "SCRIPT_VERSION", "fixture-next"):
-                evaluate(r"""
-(async()=>{
- actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
- await until(()=>page()!==original || original.defaultView.eval('Boolean(pageReloadHeld)'));
- check(page()===original,'The selection defers the script reload.');
- check(entry.hidden && !page().querySelector('[data-copy-code]'),'The completion removes the badge and Copy button.');
- check(original.getSelection().toString()==='For you','The selection remains.');
- original.getSelection().removeAllRanges();
- await until(()=>page()!==original && page().querySelector('[data-script-version="fixture-next"]'));
-})();
-""")
 
     def test_for_you_hides_a_saved_rebuild_when_the_request_store_fails(self) -> None:
         revision = "a" * 40
@@ -2301,15 +2314,14 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             _ = source.rename(completed / source.name)
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed = self.request("/console/for-you.html")
-            self.assertIn(b"Some actions could not be read.", failed.body)
+            self.assertNotIn(b"data-count=", failed.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', failed.body)
-            self.assertIn(b"data-for-you-retry", failed.body)
             recovered = self.request("/console/for-you.html")
-            self.assertIn(b"Nothing needs you now.", recovered.body)
+            self.assertIn(b'data-count="0"', recovered.body)
             self.assertNotIn(b'data-action="rebuild/natedev"', recovered.body)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_refresh_keeps_selection_and_copy_feedback_on_an_unchanged_card(self) -> None:
+    def test_needs_me_refresh_keeps_selection_and_copy_feedback_on_an_unchanged_row(self) -> None:
         first = self.for_you_fixture_row()
         second = self.for_you_fixture_row("action/second")
         with patch.object(for_you, "read_for_console", return_value=for_you.ForYouSnapshot((first, second), ())) as read:
@@ -2317,7 +2329,8 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             evaluate(r"""
 (async()=>{
  const doc=page();
- window.original=doc.querySelector('article');
+ await until(()=>stops().querySelector('article'));
+ window.original=stops().querySelector('article');
  window.copy=original.querySelector('[data-copy-code]');
  Object.defineProperty(doc.defaultView.navigator,'clipboard',{value:{writeText:async()=>{}}});
  copy.click();
@@ -2330,14 +2343,14 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
  await until(()=>page().querySelector('[data-action="action/second"]').textContent.includes('Updated reason.'));
- check(page().querySelector('article')===original,'Refresh keeps the unchanged card.');
+ check(stops().querySelector('article')===original,'Refresh keeps the unchanged row.');
  check(!copy.querySelector('[data-copied-icon]').hidden,'The Copy confirmation survives the refresh.');
  check(page().getSelection().toString()==='github-warmup','The command selection survives the refresh.');
 })();
 """)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_page_and_navigation_follow_the_open_actions(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_rows_and_count_follow_the_open_actions(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         _ = write_config_fixture(conf.path("statusline"), "rebuild.cwd.natedev=/etc/nixos\n")
         store = ActionStore()
@@ -2356,85 +2369,48 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
             (), False, expected, probes=rebuild_row.RunningSystemProbes(True, True), running_paths=paths,
             evaluated_system_paths={machine: rebuild_row.EvaluatedSystemPath(path, 1.0, revision)
                                     for machine, path in paths.items()})
-        browser = shared_chrome(self)
-        session = browser.session
-        _ = browser.command("Emulation.setDeviceMetricsOverride",
-                            {"width": 1360, "height": 852, "deviceScaleFactor": 1, "mobile": False}, session)
-        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
-            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
-
-        def evaluate(expression: str) -> None:
-            reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, session)
-            self.assertNotIn("exceptionDetails", reply, reply)
-
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(rebuild_row, "_read_cache", return_value=comparison),
-              patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""})):
-            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=for-you")
+        with patch.object(rebuild_row, "_read_cache", return_value=comparison):
+            evaluate = self.open_for_you_browser()
             evaluate(r"""
 (async()=>{
- window.check=(ok,message)=>{if(!ok) throw new Error(message);};
- window.until=async predicate=>{
-  const end=performance.now()+14000;
-  while(!predicate()){
-   if(performance.now()>end) throw new Error('The For you page did not update.');
-   await new Promise(resolve=>requestAnimationFrame(resolve));
-  }
- };
- window.entry=document.querySelector('[data-page=for-you]');
- window.actionFrame=()=>document.querySelector('[data-console-page=for-you]');
- window.cards=()=>actionFrame()?.contentDocument.querySelector('[data-for-you-cards]');
- await until(()=>cards()?.textContent.includes('Nothing needs you now.'));
- check(entry.hidden && cards().querySelectorAll('article').length===0,'Zero actions give an empty page and no entry.');
+ await until(()=>stops().querySelector('[data-for-you-cards]').dataset.count==='0');
+ check(stops().hidden && badge.hidden,'Zero actions give no group and no count.');
  check(document.querySelector('[data-page=review]'),'Review stays in navigation.');
- document.querySelector('[data-page=settings]').click();
- check(!actionFrame(),'Leaving the empty page releases its frame.');
 })();
 """)
             action = add_action("Restore GitHub access")
             need.add_need("natedev", revision, "The new backup settings are ready to apply.", "devtools", "release")
             evaluate(r"""
 (async()=>{
- await until(()=>!entry.hidden && entry.querySelector('b').textContent==='2');
- entry.click();
- check(!actionFrame().hidden && entry.getAttribute('aria-current')==='page','The entry opens the For you page.');
- await until(()=>cards()?.querySelectorAll('article').length===2);
- const page=actionFrame().contentDocument;
- check(page.querySelector('h1').textContent==='For you','The page has its own heading.');
- check(getComputedStyle(page.body).backgroundColor==='rgb(18, 18, 17)','The page uses the dark theme.');
- check(!cards().textContent.includes('Completed action') && !cards().textContent.includes('Withdrawn action'),
+ await until(()=>stops().querySelectorAll('article:not([hidden])').length===2, 14000);
+ await until(()=>badgeCount()==='2', 14000);
+ const cards=stops().querySelector('[data-for-you-cards]');
+ check(!cards.textContent.includes('Completed action') && !cards.textContent.includes('Withdrawn action'),
        'Completed and withdrawn actions are absent.');
- const [access,rebuild]=cards().querySelectorAll('article');
+ const [access,rebuild]=cards.querySelectorAll('article');
  check(access.querySelector('h2').textContent==='Restore GitHub access' &&
        access.textContent.includes('The release is waiting.') && access.textContent.includes('Run on the Mac'),
        'The action shows the cause and the machine.');
  check(rebuild.querySelector('h2').textContent==='Rebuild natedev' &&
        rebuild.textContent.includes('Run on natedev in /etc/nixos.'),'The rebuild shows the working directory.');
-})();
-""")
-            if proof := os.environ.get("FOR_YOU_PROOF"):
-                picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
-                _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
-            evaluate(r"""
-(() => {
  const clipboard={writeText:text=>{window.copied=text;return Promise.resolve();}};
- Object.defineProperty(actionFrame().contentWindow.navigator,'clipboard',{value:clipboard});
- cards().querySelector('[data-copy-code]').click();
- check(copied==='github-warmup' && entry.querySelector('b').textContent==='2','Copy preserves the open action.');
+ Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
+ access.querySelector('[data-copy-code]').click();
+ check(copied==='github-warmup' && badgeCount()==='2','Copy keeps the open action.');
 })();
 """)
             (need.needs_folder() / f"natedev-{revision}.json").unlink()
             evaluate(r"""
 (async()=>{
- await until(()=>entry.querySelector('b').textContent==='1' && cards()?.querySelectorAll('article').length===1);
- check(cards().textContent.includes('Restore GitHub access'),'The finished rebuild leaves the page.');
+ await until(()=>stops().querySelectorAll('article').length===1 && badgeCount()==='1', 14000);
+ check(stops().textContent.includes('Restore GitHub access'),'The finished rebuild leaves the group.');
 })();
 """)
             _ = store.mark_done(action, evidence="GitHub access works.")
             evaluate(r"""
 (async()=>{
- await until(()=>entry.hidden && cards()?.querySelector('[data-for-you-empty]:not([hidden])'));
- check(!actionFrame().hidden && cards().querySelectorAll('article').length===0,'The last completion clears the page.');
+ await until(()=>stops().hidden && badge.hidden, 14000);
+ check(!stops().querySelector('article'),'The last completion clears the group.');
 })();
 """)
 
@@ -2524,7 +2500,7 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         self.assertIn(fragment.replace("&", "&amp;").encode(), for_you_page.render())
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_for_you_page_shows_requester_roles_and_opens_the_item(self) -> None:
+    def test_needs_me_rows_show_requester_roles_and_open_the_item(self) -> None:
         _ = change_page.console_folder(self.root)
         producer = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="sdlc")
@@ -2554,57 +2530,50 @@ check(original.querySelector('[data-copy-code]'),'The open card has a Copy butto
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         browser = MarionetteFirefox(self.root.parent)
         self.addCleanup(browser.close)
-        url = f"http://127.0.0.1:{self.port}{for_you_page.PAGE_PATH}"
-        with browser.single_origin_page(url, 1440, 900, dark=True):
+        url = f"http://127.0.0.1:{self.port}{page_frame.STUDIO_PAGE_PATH}#show=needs-me"
+        with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
             browser.wait_for_load(url)
             answer = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
                 "args": [expected], "script": """
 const [expected,done]=arguments;
 const check=(ok,message)=>{if(!ok) throw new Error(message);};
 const until=async(test,message)=>{
- const end=performance.now()+5000;
+ const end=performance.now()+10000;
  while(!test()){
   check(performance.now()<end,message);
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
 (async()=>{
- const findCard=key=>document.querySelector('[data-action="'+CSS.escape(key)+'"]');
+ const findRow=key=>document.querySelector('[data-stops-now] [data-action="'+CSS.escape(key)+'"]');
+ await until(()=>expected.every(([key])=>findRow(key)),'The Studio lacks an action row.');
  for(const [key,roles,linked] of expected){
-  const card=findCard(key), rows=card?.querySelector('.for-you-requesters');
-  check(rows,'The action card lacks requester rows: '+key);
-  const [left,right]=card.children, command=right.querySelector('.code-block');
-  check(left.getBoundingClientRect().right<=right.getBoundingClientRect().left &&
-   command.nextElementSibling===rows && command.getBoundingClientRect().bottom<=rows.getBoundingClientRect().top,
-   'The requester rows must appear below the command in the right column.');
-  const labels=[...rows.querySelectorAll('dt')].map(label=>label.textContent);
-  const expectedLabels=roles.map(([label])=>label);
-  if(linked) expectedLabels.push('Item');
-  expectedLabels.push('Requested');
-  check(labels.join()===expectedLabels.join(),'The action card has incorrect row labels: '+key);
-  const names=[...rows.querySelectorAll('dd .staff-name')];
+  const row=findRow(key),chain=row.querySelector('.stop-chain');
+  const words=roles.map(([label,name])=>label+' '+name);
+  if(!linked) words.push('no List item');
+  check(chain.textContent===words.join(' · '),'The row has an incorrect sender chain: '+chain.textContent);
+  const names=[...chain.querySelectorAll('.staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
    names[i].textContent===name && getComputedStyle(names[i]).color===color),
-   'The action card has incorrect staff names or colors: '+key);
-  const link=rows.querySelector('[data-review-item-link]');
-  check(linked ? link?.textContent==='#2403' && link.ariaHasPopup==='dialog' : !link,
-   'The action card has an incorrect item link: '+key);
+   'The row has incorrect staff names or colors: '+key);
+  check(row.querySelector('.stop-owner').textContent===roles[0][1] &&
+   row.querySelector('.stop-producer').textContent===roles.at(-1)[1],'The row has an incorrect owner or producer: '+key);
+  const link=row.querySelector('.stop-number a');
+  check(linked ? link?.textContent==='2403' && link.ariaHasPopup==='dialog' : !link,
+   'The row has an incorrect item link: '+key);
  }
- const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
- const link=findCard(expected[0][0]).querySelector('[data-review-item-link]');
- const place=location.href;
+ const dialog=document.querySelector('[data-list-review-dialog]'),overlay=dialog.querySelector('[data-list-linked-overlay]');
+ const link=findRow(expected[0][0]).querySelector('.stop-number a'),place=location.href;
  link.focus();
  link.click();
- await until(()=>dialog.open && frame.contentDocument?.querySelector(
-  '[data-number="2403"] .list-toggle[aria-expanded="true"]'),'The List item did not open.');
- const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]:not([hidden])')]
-  .map(row=>row.dataset.number);
- check(rows.join()==='2403' && location.href===place,'The dialog must show only item 2403 and keep the address.');
+ await until(()=>dialog.open && overlay.querySelector('[data-list-item][data-number="2403"]'),'The List item did not open.');
+ check(overlay.querySelectorAll('[data-list-item]').length===1 && location.href===place,
+  'The dialog must show only item 2403 and keep the address.');
  dialog.querySelector('[data-close]').click();
  await until(()=>!dialog.open && document.activeElement===link,'Close did not restore focus.');
-})().then(()=>done('The For you page opened item 2403 and restored focus.'),error=>done(String(error)));
+})().then(()=>done('The Studio opened item 2403 and restored focus.'),error=>done(String(error)));
 """}))
-            self.assertEqual(answer["value"], "The For you page opened item 2403 and restored focus.")
+            self.assertEqual(answer["value"], "The Studio opened item 2403 and restored focus.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_review_for_you_shows_requester_roles_and_opens_the_item(self) -> None:
@@ -2639,11 +2608,12 @@ const until=async(test,message)=>{
                 assert metadata is not None
                 rows = ElementTree.fromstring(metadata[0])
                 self.assertEqual([field.text for field in rows.findall("dt")],
-                                 ["Machine", "Working directory", *labels, "Waiting work", "Completion"])
+                                 ["Asked at", "Machine", "Working directory", *labels, "Waiting work",
+                                  "Completion"])
                 values = rows.findall("dd")
-                self.assertEqual(["".join(field.itertext()) for field in values[2:2+len(names)]], list(names))
+                self.assertEqual(["".join(field.itertext()) for field in values[3:3+len(names)]], list(names))
                 if "Item" in labels:
-                    link = values[5].find("a")
+                    link = values[6].find("a")
                     assert link is not None
                     self.assertEqual((link.text, link.get("aria-haspopup")), ("#2403", "dialog"))
                 else:
@@ -2760,8 +2730,8 @@ const until=async(test,message)=>{
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_open_for_you_keeps_the_badge_stale_until_a_complete_read(self) -> None:
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_keeps_the_badge_stale_until_a_complete_read(self) -> None:
         store = ActionStore()
         _ = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
                       cwd="/fixture", requested_by="fixture", reason="The login needs your browser.",
@@ -2780,21 +2750,25 @@ const until=async(test,message)=>{
         with patch.object(rebuild_row, "read", return_value=current):
             evaluate = self.open_for_you_browser(from_navigation=True)
             evaluate(r"""
-check(previousBadgeLabel==='For you: 1, stale','The shell marks the partial count stale.');
-check(page().querySelector('[data-for-you-partial]:not([hidden])'),'The frame reports the partial read.');
-check(entry.getAttribute('aria-label')==='For you: 1, stale','The frame keeps the partial count stale.');
-check(page().querySelector('[data-for-you-sources]')?.textContent.includes('action bad.json'),
-      'The warning names the damaged action record.');
-check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
+(async()=>{
+ check(previousBadgeStale && badgeCount()==='1','The shell marks the partial count stale.');
+ await until(()=>!stops().querySelector('[data-for-you-partial]').hidden);
+ check(entry.hasAttribute('data-stale'),'The open Studio keeps the partial count stale.');
+ check(stops().querySelector('[data-for-you-sources]').textContent.includes('action bad.json'),
+       'The warning names the damaged action record.');
+ check(stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
+})();
 """)
             damaged.unlink()
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
- await until(()=>page().querySelector('[data-count-confirmed]'));
- check(entry.getAttribute('aria-label')==='For you: 1','A complete read clears the stale marker.');
- check(!page().querySelector('[data-for-you-sources]').textContent &&
-       !page().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
+ await until(()=>stops().querySelector('[data-for-you-partial]').hidden);
+ dispatchEvent(new Event('focus'));
+ await until(()=>!entry.hasAttribute('data-stale'));
+ check(badgeCount()==='1','A complete read clears the stale marker.');
+ check(!stops().querySelector('[data-for-you-sources]').textContent &&
+       !stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
        'A complete read removes the source warning and Retry.');
 })();
 """)
@@ -2814,16 +2788,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         evaluate = self.open_for_you_browser()
         evaluate(r"""
 (async()=>{
- window.visibleCard=()=>page().querySelector('[data-clear-id]:not([hidden])');
+ await until(()=>stops().querySelector('[data-clear-id]'));
+ window.visibleCard=()=>stops().querySelector('[data-clear-id]:not([hidden])');
  window.clearCard=()=>visibleCard().querySelector('[data-for-you-clear]').click();
  window.undoClear=()=>document.querySelector('[data-send-undo] button');
- window.badgeCount=()=>entry.querySelector('[data-for-you-count]').textContent;
  check(visibleCard() && badgeCount()==='1','The page and badge show the open card.');
  clearCard();
- check(!visibleCard() && entry.hidden && badgeCount()==='0','Clear hides the card and updates the badge at once.');
+ check(!visibleCard() && badge.hidden,'Clear hides the row and its count at once.');
  await until(undoClear);
  document.querySelector('[data-page=settings]').click();
- check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the frame when Settings opens.');
+ check(actionFrame.isConnected && actionFrame.hidden,'A held Clear keeps the Studio when Settings opens.');
  check(undoClear(),'Undo stays available on Settings.');
 })();
 """)
@@ -2831,13 +2805,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         evaluate(r"""
 (async()=>{
  entry.click();
- check(!actionFrame.hidden && undoClear(),'For you reopens the frame with its held Clear.');
+ check(!actionFrame.hidden && undoClear(),'The Studio shows its held Clear again.');
  undoClear().click();
  await until(visibleCard);
- check(!entry.hidden && badgeCount()==='1','Undo restores the card and badge.');
+ await until(()=>badgeCount()==='1');
  clearCard();
- await until(()=>page().querySelector('[data-for-you-cards][data-count="0"]'));
- check(!visibleCard() && entry.hidden,'The clear remains after a fresh read.');
+ await until(()=>stops().querySelector('[data-for-you-cards][data-count="0"]'));
+ check(!visibleCard() && badge.hidden,'The clear remains after a fresh read.');
 })();
 """)
         self.assertEqual(store.get(first).evidence, "Cleared in For you.")
@@ -2847,14 +2821,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
 (async()=>{
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
  await until(visibleCard);
- check(page().querySelectorAll('[data-clear-id]').length===1 && badgeCount()==='1','Only the new occurrence shows.');
+ check(stops().querySelectorAll('[data-clear-id]').length===1,'Only the new occurrence shows.');
  const settings=document.querySelector('[data-page=settings]');
  clearCard();
  settings.click();
  check(actionFrame.isConnected && actionFrame.hidden,'Navigation keeps the frame before the hold response.');
  await until(undoClear);
  undoClear().click();
- await until(()=>!actionFrame.isConnected && !entry.hidden && badgeCount()==='1');
+ await until(()=>badgeCount()==='1');
  check(settings.getAttribute('aria-current')==='page','Undo restores the count while Settings stays open.');
 })();
 """)
@@ -2871,12 +2845,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             evaluate = self.open_for_you_browser()
             evaluate(r"""
 (async()=>{
- const card=page().querySelector('[data-clear-id]');
+ await until(()=>stops().querySelector('[data-clear-id]') && badgeCount()==='1');
+ const card=stops().querySelector('[data-clear-id]');
  card.querySelector('[data-for-you-clear]').click();
- check(card.hidden && entry.hidden,'Clear hides the card during the hold.');
- await until(()=>page().querySelector('[data-for-you-notice]:not([hidden])'));
- check(!card.hidden && !entry.hidden,'A failed clear restores the card and badge.');
- check(page().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
+ check(card.hidden && badge.hidden,'Clear hides the row and its count during the hold.');
+ await until(()=>stops().querySelector('[data-for-you-notice]:not([hidden])'));
+ await until(()=>!card.hidden && badgeCount()==='1');
+ check(stops().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
        'The notice names the card.');
 })();
 """)
@@ -2950,12 +2925,12 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-        self.assertEqual(json.loads(body), payload)
+        self.assertEqual(json.loads(body), {**payload, "go_count": 0, "needs_me_count": 0})
         self.assertEqual(read.call_count, 1)
         with patch.object(console, "for_you_payload", side_effect=OSError("Fixture read failed.")):
             reply = self.request("/console/for-you.json")
         self.assertEqual(reply.status, 503)
-        self.assertEqual(json.loads(reply.body), {"available": False})
+        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0, "needs_me_count": 0})
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,
@@ -3313,28 +3288,17 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(request.result(timeout=TEST_HANG_GUARD_SECS), (200, b'{"new": []}'))
             read.assert_called_once()
 
-    def test_investigation_mark_read_saves_and_reports_refused_or_failed_requests(self) -> None:
+    def test_old_investigations_page_redirects_and_studio_reads_list_changes(self) -> None:
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         morty = self.configure_list_keeper()
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))))
         owner = staff.StaffId("fixture-owner")
-        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
-        fields = {"owner": owner, "id": item.id,
-                  "token": investigations_page.request_token(self.root, owner, item.id)}
-        self.assertEqual(self.request(investigations_page.PAGE_PATH).status, 303)
-        self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields))[0], 400)
-        _ = investigation.answer(owner, item.id, "Found it.")
-        for body in (urlencode({**fields, "token": "bad"}), urlencode(fields) + '&owner=other'):
-            with self.subTest(body=body):
-                self.assertEqual(self.post(investigations_page.PAGE_PATH, body)[0], 400)
-                self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
-        with patch.object(investigations_page, "submit", side_effect=OSError("fixture write failed")):
-            status, body = self.post(investigations_page.PAGE_PATH, urlencode(fields))
-            self.assertEqual(status, 503)
-            self.assertIn(b'"reason"', body)
-        self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
-        self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields)), (200, b'{"state": "read"}'))
-        self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.READ)
+        record = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, record.id, "Found it.")
+        # List 595: Investigations is a redirect to Review; no page posts Mark read to it.
+        self.assertEqual(self.request("/console/investigations.html").status, 303)
+        self.assertNotEqual(self.post("/console/investigations.html", urlencode({"owner": owner, "id": record.id}))[0], 200)
+        self.assertEqual(investigation.load(owner, record.id).state, investigation.InvestigationState.ANSWER_READY)
         item = the_list.add(morty.id, "Read the List page", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         response = self.request(studio_page.PAGE_PATH)
@@ -3360,6 +3324,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         no_query = self.request(list_page.PAGE_PATH)
         self.assertEqual(no_query.headers["location"], studio_page.PAGE_PATH)
         self.assertIn(item.title.encode(), self.request(no_query.headers["location"]).body)
+
+    def test_studio_rejects_empty_and_oversized_row_batches(self) -> None:
+        page = self.server.studio_cache.read("")
+        count = record_table.MAX_WINDOW_ROWS + 1
+        screen = studio_cache.StudioScreen(0, 0, (), ((0, 1),) * count, b"")
+        with patch.object(self.server.studio_cache, "read", return_value=replace(page, screen=screen)):
+            for positions in ("", ",".join(map(str, range(count)))):
+                with self.subTest(positions=positions):
+                    reply = self.request(studio_page.PAGE_PATH, headers={"X-Studio-Rows": positions, "If-Match": page.etag})
+                    self.assertEqual(reply.status, 400)
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
         keeper, item = self.list_keeper_item("Read the Studio page")
@@ -3419,10 +3393,14 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn("Read the updated Studio page", difference["rows"])
         self.assertNotIn(stable.title, difference["rows"])
         self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
-        for validator in ('W/"unknown"', etag):
-            with self.subTest(validator=validator):
-                full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": validator})
-                self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": 'W/"unknown"'})
+        self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        older = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": etag})
+        self.assertEqual((older.status, older.content_type, older.headers["etag"]),
+                         (200, studio_page.DELTA_MEDIA, changed.headers["etag"]))
+        older_delta = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(older.body)))
+        self.assertEqual(older_delta["base"], etag)
+        self.assertEqual(older_delta["rows"], difference["rows"])
         current = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": changed.headers["etag"]})
         self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", changed.headers["etag"]))
         with self.subTest(query="type=bug"):
@@ -3793,7 +3771,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(serve, "tailscale_ip", return_value="100.64.0.9")):
             self.assertEqual(self.request(f"{studio_page.AVATAR_PATH}/all/01-64.webp").status, 403)
 
-    def test_list_serves_published_review_links_and_counts_in_separate_requests(self) -> None:
+    def test_studio_serves_published_review_links_and_counts_without_a_second_request(self) -> None:
         case = self.review_fixture(changes=1)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         snapshot = cache.get()
@@ -3813,9 +3791,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             markup = gzip.decompress(page.body)
             self.assertIn(b"Read the published review", markup)
             self.assertIn(b"1 change for you", markup)
-            self.assertIn(b'data-list-counts-url="/console/studio.html?counts=1"', markup)
-            self.assertNotIn(footer.encode(), markup)
-            counts.assert_not_called()
+            self.assertNotIn(b'data-list-counts-url=', markup)
+            self.assertIn(footer.encode(), markup)
+            etag = page.headers["etag"]
+            refresh = self.request(studio_page.PAGE_PATH, headers={"If-None-Match": etag, studio_page.DELTA_HEADER: "1"})
+            self.assertEqual((refresh.status, refresh.body, refresh.headers["etag"]), (304, b"", etag))
+            counts.assert_called_once()
+            counts.reset_mock()
             with patch.object(list_page, "records", side_effect=AssertionError("The counts request read the List.")):
                 response = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}",
                                         headers=encoding)
@@ -3969,7 +3951,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertIn(b"Checking linked reviews", page.body)
                 self.assertNotIn(b"Reviews done", page.body)
                 read.assert_not_called()
-                updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                self.assertNotIn(b'?counts=1', page.body)
+                self.assertIn(f'?{list_page.LINKS_QUERY}'.encode(), page.body)
+                with patch.object(list_page, "counts_strip", side_effect=AssertionError("Links read the counts.")):
+                    updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.LINKS_QUERY}")
                 read.assert_called_once()
                 request = uuid4().hex
                 fields = {"keeper": owner, "id": item.id, "request": request, "words": "Which check passed?",
@@ -4056,7 +4041,6 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         case = self.review_fixture(changes=1)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         version = cache.get().version
-        self.assertEqual(cache.linked_version(), version)
         self.assertEqual(review_page.build_snapshot(case.root).version, version)
 
     def test_studio_review_dialog_uses_the_linked_question_copy(self) -> None:

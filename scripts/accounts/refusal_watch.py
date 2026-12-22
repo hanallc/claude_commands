@@ -32,7 +32,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-from scripts.lib import conf, registry_rows
+from scripts.lib import conf, file_lock, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
@@ -1235,7 +1235,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                           if group != "ungrouped"}
     except registry_rows.ObsoleteRoleSection as error:
         return [*lines, str(error)]
-    weekly_limits: dict[accounts.ClaudeGroup, WeeklyLimitMove] = {}
+    weekly_groups: set[accounts.ClaudeGroup] = set()
     weekly_limit_owners: set[str] = set()
     for session in owners:
         session_id = session["session_id"]
@@ -1263,27 +1263,27 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         _ = _observe_refusal(state, session_id, event, login, now, stale_after, dry_run=dry_run)
         refusing_logins.add(login.casefold())
         weekly_limit_owners.add(session_id)
-        weekly_limits[head.group] = WeeklyLimitMove(
-            head, selection_checks[head.group], moves.MovePreparation(trigger_started, dict(step_times)))
-    moved_groups: set[accounts.ClaudeGroup] = set()
-    if weekly_limits:
-        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config,
-                                    weekly_limits=tuple(weekly_limits.values())))
+        if head.group in weekly_groups:
+            continue
+        weekly_groups.add(head.group)
+        limit = WeeklyLimitMove(head, selection_checks[head.group],
+                                moves.MovePreparation(trigger_started, dict(step_times)))
+        lines.extend(run_auto_moves(now, dry_run=dry_run, account_config=account_config, weekly_limits=(limit,)))
         if not dry_run:
-            after_weekly = accounts.group_accounts()
-            moved_groups.update(group for group in weekly_limits
-                                if after_weekly.get(group) != selected_groups.get(group))
-            selected_groups = after_weekly
             state = _load_state()
             original_state = deepcopy(state)
-    # Start the weekly move before refreshing usage for other work.
+    moved_groups: set[accounts.ClaudeGroup] = set()
+    if weekly_groups and not dry_run:
+        after_weekly = accounts.group_accounts()
+        moved_groups.update(group for group in weekly_groups if after_weekly.get(group) != selected_groups.get(group))
+        selected_groups = after_weekly
     other_owners = [session for session in owners if session["session_id"] not in weekly_limit_owners]
     other_completion = any(
         isinstance(target := accounts.group_label(selected_groups, group), str)
         and not accounts.group_completion_paused(group)
         and any(not accounts.session_on_account(member, target) for member in members)
-        for group, members in all_members.items() if group not in weekly_limits)
-    if owners and not dry_run and (other_owners or heads.keys() - weekly_limits.keys() or other_completion):
+        for group, members in all_members.items() if group not in weekly_groups)
+    if owners and not dry_run and (other_owners or heads.keys() - weekly_groups or other_completion):
         refresh_usage()
         now = max(now, datetime.now(timezone.utc))
     waiting_groups: set[accounts.ClaudeGroup] = set()
@@ -1467,6 +1467,15 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                 try:
                     held_claim = claim_scope.enter_context(_write_for_selection(
                         group_name, selection_checks[group_name]))
+                    if _completion_owned(group_name, moves.AnyGroupSelection(), lines):
+                        target = selection_checks[group_name].account
+                        for member, event, _ in group:
+                            directory = Path(member.get("config_dir", str(accounts.main_config_dir())))
+                            if isinstance(target, str) and accounts.claude_config_label(directory) != target:
+                                _set_transition(state, member["session_id"], event.entry_id, "group selected", "")
+                        _save_state(state)
+                        busy_groups.add(group_name)
+                        continue
                 except accounts.GroupMoveBusy:
                     lines.append(f"{group_name}: {moves.GROUP_MOVE_BUSY_REASON}")
                     busy_groups.add(group_name)
@@ -1579,7 +1588,7 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     if not proof_group:
         before_rules = dict(selected_groups)
         lines.extend(run_auto_moves(now, dry_run=dry_run, moved_groups=frozenset(moved_groups | busy_groups),
-                                    account_config=account_config, skip_groups=frozenset(weekly_limits)))
+                                    account_config=account_config, skip_groups=frozenset(weekly_groups)))
         if not dry_run:
             selected_groups = accounts.group_accounts()
             moved_groups.update(group for group in accounts.CLAUDE_GROUPS
@@ -1647,10 +1656,21 @@ def _completion_why(group_name: accounts.ClaudeGroup, target: str, transition: a
     return f"complete {group_name} move to {target}"
 
 
+def _completion_owned(group: accounts.ClaudeGroup, selection: str | moves.AnyGroupSelection, lines: list[str]) -> bool:
+    batch = moves.running_group_batch(group, selection)
+    if batch is None:
+        return False
+    lines.append(f"{group}: move {batch.progress.batch_id} (pid {batch.owner.pid}) is completing this selection")
+    return True
+
+
 def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.GroupAccounts,
                      skipped: frozenset[accounts.ClaudeGroup], state: WatchState,
                      refusals_of: Callable[[list[str]], SessionRefusals], stale_after: timedelta) -> list[str]:
     """A committed group choice is stable. Complete its off-target local members without choosing again."""
+    if not dry_run:
+        from scripts.agents import stop_resume
+        stop_resume.complete_late_resumes()
     trigger_started = monotonic()
     lines: list[str] = []
     eligible = _eligible_groups(selected_groups, skipped)
@@ -1697,18 +1717,21 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 preparation = moves.MovePreparation(trigger_started, {
                     moves.MoveStep.MEMBER_DISCOVERY: discovery_seconds})
                 with ExitStack() as startup_scope:
-                    initial_batch = ""
                     try:
                         with _write_for_selection(group_name, GroupSelection(target, transition), completion=True) as claim:
+                            if isinstance(transition, accounts.GroupTransition) and _completion_owned(
+                                    group_name, transition.move_id, lines):
+                                continue
                             if target_refused:
                                 lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
                                 continue
+                            startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
                             if isinstance(transition, accounts.NoGroupTransition):
-                                startup = moves.HandMoveWait(group_name, target, moves.MoveInitiator.AUTOMATIC)
                                 transition = accounts.set_group_account(group_name, target,
                                     why=f"complete {group_name} move to {target}", now=now, held_claim=claim,
                                     move_id=startup.batch_id, hand_wait=startup, keep_claim=startup_scope)
-                                initial_batch = startup.batch_id
+                            else:
+                                accounts.stage_group_completion(startup, transition, startup_scope)
                             preparation = preparation.admitted()
                     except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged, moves.GroupAdmissionClosed):
                         continue
@@ -1716,7 +1739,7 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                         outcomes = accounts.move_sessions(tuple(session.session_id for session in members), target,
                             why=_completion_why(group_name, target, transition),
                             cause=accounts.move_origin_fields(transition.origin)["cause"],
-                            intent=moves.SelectedGroupMove(group_name, transition.move_id, initial_batch))
+                            intent=moves.SelectedGroupMove(group_name, transition.move_id, startup.batch_id))
                     lines.extend(accounts.move_result_line(outcome) for outcome in outcomes)
     return lines
 
@@ -1828,6 +1851,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
     Each machine reads only its own registry, so it moves only the members that it runs.
     It writes no group selection. The move batch reads the current group account again under the row lock.
     """
+    from scripts.agents import stop_resume
+    stop_resume.complete_late_resumes()
     account_config = accounts.read_account_settings(account_config)
     with herdr.process_action():
         trigger_started = monotonic()
@@ -1860,6 +1885,8 @@ def complete_local_groups(now: datetime, *, max_age: timedelta,
                 members = [session for session in members if not _newer_by_hand_move(
                     latest_requests.get(session.session_id), planned.target, planned.selected_at)]
                 if not members:
+                    continue
+                if _completion_owned(group_name, planned.selection_id, lines):
                     continue
                 with moves.use_move_preparation(preparation):
                     outcomes = accounts.move_sessions(tuple(session.session_id for session in members), planned.target,
@@ -2293,6 +2320,8 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
             continue
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
+                if limit is not None and not dry_run and _completion_owned(rule.group, moves.AnyGroupSelection(), lines):
+                    continue
                 lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, preparation,
                                                     weekly_limit=limit is not None))
         except (accounts.GroupMoveBusy, ObservedGroupSelectionChanged):
@@ -2320,8 +2349,17 @@ def run_auto_moves(now: datetime, *, dry_run: bool = False,
 
 
 def renew_expired_logins(now: datetime, dry_run: bool, *, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> list[str]:
-    """Probe local noted accounts before any move takes the queue lock."""
+    """Probe local accounts with missing or expired login tokens."""
     account_config = accounts.read_account_settings(account_config)
+    if dry_run:
+        return _login_probes(now, True, account_config)
+    lock = accounts.login_renewals_file().with_suffix(".probe.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(lock):
+        return _login_probes(now, False, account_config)
+
+
+def _login_probes(now: datetime, dry_run: bool, account_config: conf.ConfigRead) -> list[str]:
     stored = usage_store.load()
     attempts = accounts.login_renewal_attempts()
     lines: list[str] = []
@@ -2356,15 +2394,14 @@ def run(now: datetime | None = None, *, dry_run: bool = False, proof_group: froz
     from scripts.accounts import unit_watchdog
 
     at = now or datetime.now(timezone.utc)
+    renewed = renew_expired_logins(at, dry_run, account_config=account_config)
     if dry_run:
-        lines = [*renew_expired_logins(at, True, account_config=account_config),
-                 *_run(at, True, proof_group, account_config=account_config),
+        lines = [*renewed, *_run(at, True, proof_group, account_config=account_config),
                  *(unit_watchdog.run(at, dry_run=True) if not proof_group and recover_units else [])]
     else:
         with _watch_lock():
-            renewed = renew_expired_logins(at, False, account_config=account_config)
-            # A probe can save a reading after the pass started.
-            at = max(at, datetime.now(timezone.utc)) if renewed else at
+            # Another caller can save a reading while this pass waits for the probe lock.
+            at = max(at, datetime.now(timezone.utc))
             lines = [*renewed, *_run(at, False, proof_group, refresh_usage=refresh_usage, account_config=account_config),
                      *(unit_watchdog.run(at, dry_run=False) if not proof_group and recover_units else [])]
     if not proof_group and socket.gethostname().split(".", 1)[0] == role_map.ROLE_MAP_HOST:

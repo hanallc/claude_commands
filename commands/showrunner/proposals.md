@@ -18,7 +18,7 @@ Question records share the issues folder, but they are not proposals. Use `/show
 
 An issue belongs here when `proposed_by` names this production or one of its units. Each child production lists its own proposals.
 
-Issue rows show the P number, title, proposer and creation date. Each style decision has one row per rule and crate.
+Issue rows show the title, proposer and creation date. Each style decision has one row per rule and crate.
 
 Rule candidates remain outside this table. Use `style_proposals.py candidates` or `drop-candidate --idea "<text>"` to manage them.
 

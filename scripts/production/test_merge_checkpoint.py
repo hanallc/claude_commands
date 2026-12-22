@@ -30,9 +30,10 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, caller_
 from scripts.production import delivery_store, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
-from scripts.worktree import worktrees
+from scripts.worktree import finished_worktrees, worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
+from scripts.lib import build_folders_test_support, finished_output, removal_guard
 from scripts.lib import (
     build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, step_report,
 )
@@ -40,9 +41,12 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import MergeCheckpointBatchFixture, set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 MAC_RECOVERY = ("{ [ ! -f scripts/lib/waiting_rows.py ] || "
@@ -70,6 +74,22 @@ class ParentProductionTests(unittest.TestCase):
             self.assertIn("--merge-test", submitted[0])
             self.assertEqual(submitted[1], list(verify))
             self.assertEqual(cast(dict[str, str], run.call_args_list[1].kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
+
+    def test_every_command_of_a_merge_test_marks_its_queued_steps(self) -> None:
+        # A plain cargo or unittest command is a merge test too: its queued steps go first (List 2714).
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            folder = Path(temporary).resolve()
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            commands = (("cargo", "nextest", "run"), ("scripts/lib/py", "-m", "unittest", "scripts.fixture"))
+            result = subprocess.CompletedProcess(commands[0], 0, "", "")
+            with mock.patch.object(subprocess, "run", return_value=result) as run:
+                _ = merge_checkpoint.run_checkpoint_tests(production, (), commands, frozenset(), frozenset(),
+                    folder / "test.log", "fixture-tip", "fixture-base", checkpoint="fixture-tip",
+                    base_tip="")
+            self.assertEqual([cast(list[str], call.args[0]) for call in run.call_args_list], [list(command) for command in commands])
+            for call in run.call_args_list:
+                self.assertEqual(cast(dict[str, str], call.kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
 
     def test_rust_merge_test_ranks_ahead_of_an_older_step(self) -> None:
         with AdmissionFixture() as fixture:
@@ -114,7 +134,7 @@ class ParentProductionTests(unittest.TestCase):
 
             def run_steps(*_: object, **_options: object) -> tuple[mock.Mock]:
                 marks.append(checkpoint_gate.merge_test_options(gate))
-                return (mock.Mock(result=merge_bisect.Passed(), retried=()),)
+                return (mock.Mock(result=merge_bisect.Passed(), retried=(), confirmed=()),)
 
             with (mock.patch.object(checkpoint_gate, "restore_test_tree"),
                   mock.patch.object(checkpoint_gate, "test_steps",
@@ -311,6 +331,64 @@ class CheckpointTestFolderTests(unittest.TestCase):
 
 
 @final
+class OriginFetchTests(MergeCheckpointBatchFixture):
+    def rename_topic(self) -> str:
+        tip = self.git("rev-parse", "HEAD", cwd=self.other)
+        _ = self.git("push", "origin", "HEAD:refs/heads/topic", cwd=self.other)
+        _ = self.git("branch", "-m", "topic", "topic/rework", cwd=self.origin)
+        return tip
+
+    def test_fetch_after_rename_keeps_unrelated_tracking_refs(self) -> None:
+        tip = self.rename_topic()
+        _ = self.git("update-ref", "refs/remotes/origin/retained", tip, cwd=self.other)
+        _ = self.git("config", "fetch.prune", "true")
+        fetched = merge_checkpoint.fetch_origin_heads(self.checkout, "--verbose")
+        self.assertIn("refs/remotes/origin/topic/rework", fetched)
+        for tree in (self.checkout, self.other):
+            self.assertEqual(self.git("rev-parse", "origin/topic/rework", cwd=tree), tip)
+            self.assertEqual(self.git("rev-parse", "origin/retained", cwd=tree), tip)
+
+    def resolve(self, revision: str) -> str:
+        batch = self.root / "batch.txt"
+        _ = batch.write_text(self.batch_line("alpha", "2", revision))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            requests = merge_checkpoint.batch_requests(batch, "example", "")
+            with mock.patch.object(merge_checkpoint, "git", wraps=merge_checkpoint.git) as commands:
+                resolved = merge_checkpoint.resolve_batch_checkpoints(requests)
+        network = [call.args[1] for call in commands.call_args_list if call.args[1] in ("fetch", "ls-remote")]
+        self.assertEqual(network, ["fetch"])
+        return resolved[0].commit
+
+    def test_narrow_fetch_updates_the_named_unit_ref(self) -> None:
+        old = self.git("rev-parse", "origin/alpha-branch")
+        _ = self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        tip = self.checkpoint()
+        self.assertEqual(self.git("rev-parse", "origin/alpha-branch"), old)
+        self.assertEqual(self.resolve("origin/alpha-branch"), tip)
+        self.assertEqual(self.git("rev-parse", "origin/alpha-branch", cwd=self.other), tip)
+
+    def test_cached_phase_ref_ignores_an_unrelated_rename(self) -> None:
+        old = self.rename_topic()
+        _ = self.git("update-ref", "refs/remotes/origin/alpha-phase", old)
+        tip = self.checkpoint(push=False)
+        _ = self.git("push", str(self.origin), "HEAD:refs/heads/alpha-phase", cwd=self.unit)
+        self.assertEqual(self.resolve("refs/remotes/origin/alpha-phase"), tip)
+        self.assertEqual(self.git("rev-parse", "origin/topic", cwd=self.other), old)
+
+    def test_stopped_batch_recognizes_its_merge_after_branch_rename(self) -> None:
+        commit = self.checkpoint()
+        line = self.batch_line("alpha", "2", commit)
+        stopped = self.interrupt_batch(line)
+        _ = self.git("branch", "-m", "production", "renamed", cwd=self.origin)
+        _ = self.git("branch", "-m", "production", "renamed")
+        _ = self.doc.write_text(self.doc.read_text().replace("`production`", "`renamed`"))
+        result = self.land_batch([line])
+        self.assertIn(f"batch: restart — no test run ended green on {stopped}", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "renamed^2", cwd=self.origin), commit)
+        self.assertEqual(self.events("checkpoint-test"), [[], []])
+
+
 class MergeCheckpointTests(CheckpointMergeFixture):
     def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
         self.prepare_bump_gate(blocked=False)
@@ -524,6 +602,34 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 _ = merge_checkpoint.merge(request, save_delivery=False)
             merge.assert_called_once()
             self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)
+
+    def test_failed_release_keeps_the_checkout_and_phase_state(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, merged = self._saved_item_merge()
+            run = self.root / "run"
+            directory = phase_reservation.phase_directory(run, request.phase)
+            _ = phase_reservation.enroll(directory, request.phase, "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+            _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+            held = phase_reservation.Acquisition("r1", "c1", request.commit)
+            self.assertTrue(phase_reservation.record_active(directory, held))
+            phase_reservation.committed(directory, request.commit)
+            state = (directory / phase_reservation.STATE_FILE).read_bytes()
+            with (mock.patch.object(merge_checkpoint, "_checkpoint_work",
+                                    return_value=phase_reservation.CheckpointWork(run, request.phase)),
+                  mock.patch.object(phase_reservation, "_lifecycle", return_value={"status": "active"}),
+                  mock.patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+                  mock.patch.object(phase_reservation, "_berth", return_value={"message": "ledger busy"}),
+                  mock.patch.object(merge_checkpoint, "record") as record,
+                  mock.patch.object(merge_checkpoint, "end_phase_scratch") as end,
+                  self.assertRaises(checkpoint_gate.Stop) as stopped):
+                merge_checkpoint.finish_checkpoint(request, merged, "green")
+            self.assertIn("ledger busy", stopped.exception.detail)
+            record.assert_not_called()
+            end.assert_not_called()
+            self.assertTrue(self.unit.is_dir())
+            self.assertEqual((directory / phase_reservation.STATE_FILE).read_bytes(), state)
+            self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
 
     def test_bound_release_uses_the_same_earlier_run_as_the_merge(self) -> None:
         fixture_list_items(self.env, 2467)
@@ -958,7 +1064,8 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 workspace = self.root / "workspace"
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
-                                         f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         f"roots.workspace={workspace}\nroots.build={build}\n"
+                                         + build_folders_test_support.worktree_build_root_settings(build)
                                          + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
@@ -1011,12 +1118,23 @@ done
                     self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
                     self.assertFalse(absent.exists())
                 self.assertIn(str(trees["dirty-work"]), result.stdout)
-                ended = f"worktrees: ended — {absent}; branch absent-work"
-                self.assertEqual(ended in result.stdout, not promotion_fails)
+                self.assertNotIn(f"worktrees: ended — {absent}", result.stdout)
                 if promotion_fails:
                     self.assertIn("is on promotion-blocked, expected main", result.stdout)
                 else:
-                    self.assertLess(result.stdout.index(promotion), result.stdout.index(ended))
+                    output = build / "origin/absent/work"
+                    kept = f"worktrees: kept — {absent}: {output} stays: run worktrees.py finish {shlex.quote(str(absent))}"
+                    self.assertIn(kept, result.stdout.splitlines())
+                    self.assertLess(result.stdout.index(promotion), result.stdout.index(kept))
+                    self.assertTrue(output.is_dir())
+                    with mock.patch.dict(os.environ, self.env):
+                        names = removal_guard.KnownNames(frozenset({"origin"}), frozenset({"absent"}))
+                        guard = removal_guard.read(build_top=build, names=names, mount_reader=lambda: (Path("/"), build))
+                        with (mock.patch.object(removal_guard, "read", return_value=guard),
+                              mock.patch.object(finished_output, "form_folder_use", return_value="")):
+                            finished = finished_worktrees.finish(absent)
+                    self.assertEqual(finished, worktrees.Ended(absent, "absent-work"), finished)
+                    self.assertFalse(output.exists())
                 on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()
                 self.assertEqual(on_main, not promotion_fails)
                 self.assertEqual(self.git("rev-parse", "HEAD"),
@@ -1064,12 +1182,36 @@ done
             with self.subTest(attempt=attempt):
                 result = self.run_checkpoint(checkpoint).process
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("alpha: staff parent is receiving; use that production", result.stdout)
+                self.assertIn("alpha: staff parent is receiving, and the unit made no worktree", result.stdout)
                 self.assertEqual((self.git("show-ref"), self.git("status", "--porcelain")), before)
                 self.assertEqual(self.git("show-ref", cwd=self.origin), origin)
                 self.assertEqual(self.doc.read_bytes(), document)
                 self.assertEqual(Path(self.env["STAFF_FILE"]).read_bytes(), record)
                 self.assertEqual(self.events("checkpoint-test"), [])
+
+    def test_a_unit_of_another_repo_merges_from_its_worktree_in_this_repo(self) -> None:
+        """List 5805: a unit whose own worktree is in another repo sends a row from a worktree it made here."""
+        checkpoint = self.checkpoint()
+        receiving_checkout = self.root / "receiving"
+        _ = self.git("init", "-b", "main", str(receiving_checkout), cwd=self.root)
+        _ = shutil.copy(self.unit / ".unit.toml", receiving_checkout / ".unit.toml")
+        _ = self.git("-c", "user.name=Checkpoint Test", "-c", "user.email=checkpoint@example.invalid",
+                     "commit", "--allow-empty", "-m", "receiving start", cwd=receiving_checkout)
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            parent = recorded_showrunner("receiving", self.root / "receiving-production.md")
+            unit = unit_membership("example", "alpha")
+            moved = staff.move(unit.id, staff.ReportsTo(parent.id))
+            _ = staff.set_worktree(moved.id, staff.PresentWorktree(local_machine(), receiving_checkout),
+                                   expected=moved.worktree)
+        records = self.root / "worktree-records"
+        self.env["WORKTREES_STATE_DIR"] = str(records)
+        made = {"version": 1, "path": str(self.unit), "branch": "alpha-branch", "repo": str(self.checkout),
+                "base": checkpoint, "merge_branch": "production", "owner": "alpha", "made_at": STARTED, "stage": "done"}
+        (records / "made").mkdir(parents=True)
+        _ = (records / "made" / "alpha.json").write_text(json.dumps(made), encoding="utf-8")
+        result = self.run_checkpoint(checkpoint).process
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), checkpoint)
 
 
 @final
@@ -1150,6 +1292,20 @@ class GateScopeEnvironmentTests(unittest.TestCase):
     def test_a_gate_without_its_own_scope_keeps_the_run_slice(self) -> None:
         environment = {process_stop.DETACHED_SLICE_ENV: "builds-detached-r1.slice"}
         self.assertEqual(merge_checkpoint.GateScope("", ()).environment(environment), environment)
+
+    # L5715: the run removed its TMPDIR when the merge command ended, and the bump gate lost its temporary files.
+    def test_a_gate_takes_back_the_caller_temp_folder(self) -> None:
+        run_temp = {"TMPDIR": "/session/u/t/run/tmp", "TEMP": "/session/u/t/run/tmp", "TMP": "/session/u/t/run/tmp"}
+        for unit in ("bump-gate-x.scope", ""):
+            with self.subTest(unit=unit):
+                scope = merge_checkpoint.GateScope(unit, ("systemd-run",) if unit else ())
+                environment = scope.environment({**run_temp, process_stop.DETACHED_OUTER_TEMP_ENV: "/session/u/tmp",
+                                                 "KEEP": "1"})
+                self.assertEqual(environment, {"TMPDIR": "/session/u/tmp", "TEMP": "/session/u/tmp",
+                                               "TMP": "/session/u/tmp", "KEEP": "1"})
+                environment = scope.environment({**run_temp, process_stop.DETACHED_OUTER_TEMP_ENV: "", "KEEP": "1"})
+                self.assertEqual(environment, {"KEEP": "1"})
+                self.assertEqual(scope.environment({**run_temp, "KEEP": "1"}), {**run_temp, "KEEP": "1"})
 
 
 @final

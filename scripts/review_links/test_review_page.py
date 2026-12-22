@@ -21,13 +21,14 @@ import sys
 import time
 import threading
 import unittest
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta
 from typing import BinaryIO, Callable, TextIO, cast, override
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, urgency
+from scripts.lib import atomic_file, conf, file_lock, urgency
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from pathlib import Path
@@ -40,12 +41,12 @@ from scripts.production.issues import Issue
 from scripts.production.investigation import InvestigationKind
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    answer_sources, change_browser, change_page, for_you, page_frame, review_items, review_page, review_link,
-    decision_items, repair_list_1669, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
+    answer_sources, change_browser, change_page, question_record, for_you, page_frame, review_items, review_page, review_link,
+    decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
     review_later, review_submissions,
 )
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
-from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results
+from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, firefox_probe_results, source_retry_results
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import (
     unpack_index as unpack_index, BODY_READY_SCRIPT as BODY_READY_SCRIPT,
@@ -258,6 +259,92 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual(list_records.load(keeper, identity), before)
         self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
         self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+
+    def test_for_you_and_studio_close_the_same_refusal_without_deadlock(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        linked = the_list.refusal_studio_item(question)
+        assert linked is not None
+        destination, item = linked
+        keeper = destination.keeper
+        saved = the_list.save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which file?", request="ask-file", recipient=question.owner)
+        assert saved is not None
+        identity, = the_list.open_question_ids(saved.item)
+        path = question_record.lock_path(list_records.item_store(keeper).path(item.id), identity)
+        studio_locked = threading.Event()
+        for_you_started = threading.Event()
+
+        @contextmanager
+        def acquire(target: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if target == path and studio_locked.is_set():
+                for_you_started.set()
+            with file_lock.exclusive(target, wait=wait) as lock:
+                if target == path and not studio_locked.is_set():
+                    studio_locked.set()
+                    self.assertTrue(for_you_started.wait(TEST_HANG_GUARD_SECS))
+                    # Detect an inverted lock order without blocking the test.
+                    with update_registration.outstanding_lock(
+                            update_registration.outstanding_path_for_owner(question.owner), wait=False):
+                        pass
+                yield lock
+
+        def studio() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                _ = the_list.close(keeper, item.id, "Closed in Studio.", source=list_records.PAGE_SOURCE)
+
+        def card() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                the_list.close_refusal_from_for_you(question.owner, question.source_name or question.path.name,
+                                                   update_registration.staff_question_exchange_id(question.item))
+
+        with patch.object(the_list, "exclusive", acquire), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(studio)
+            self.assertTrue(studio_locked.wait(TEST_HANG_GUARD_SECS))
+            second = pool.submit(card)
+            first.result(timeout=TEST_HANG_GUARD_SECS)
+            second.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.CLOSED)
+
+    def test_for_you_closes_a_refusal_after_a_reply_during_the_lock_wait(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        linked = the_list.refusal_studio_item(question)
+        assert linked is not None
+        destination, item = linked
+        keeper = destination.keeper
+        saved = the_list.save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which file?", request="ask-file", recipient=question.owner)
+        assert saved is not None
+        path = question_record.lock_path(list_records.item_store(keeper).path(item.id), saved.message.id)
+        waiting = threading.Event()
+
+        @contextmanager
+        def acquire(target: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if target == path:
+                with file_lock.exclusive(path, wait=False) as probe:
+                    self.assertEqual(probe, file_lock.LockResult.BUSY)
+                waiting.set()
+            with file_lock.exclusive(target, wait=wait) as lock:
+                yield lock
+
+        def card() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                the_list.close_refusal_from_for_you(question.owner, question.source_name or question.path.name,
+                                                   update_registration.staff_question_exchange_id(question.item))
+
+        with patch.object(the_list, "exclusive", acquire), ThreadPoolExecutor(1) as pool:
+            with file_lock.exclusive(path):
+                close = pool.submit(card)
+                self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                reply = the_list.save_message(keeper, item.id, sender=question.owner,
+                    action=list_exchange.ConversationAction.REPLY, words="The archive.", request="reply-file",
+                    reply_to=saved.message.id)
+                assert reply is not None
+                self.assertIsNot(reply.item.state, list_records.ItemState.CLOSED)
+            close.result(timeout=TEST_HANG_GUARD_SECS)
+        current = list_records.load(keeper, item.id)
+        self.assertIs(current.state, list_records.ItemState.CLOSED)
+        assert current.conversation is not None
+        self.assertIn(reply.message, current.conversation.messages)
 
     def test_studio_can_close_a_refusal_after_later_expires(self) -> None:
         question = self.file_refusal(self.fixture.unit)
@@ -981,7 +1068,14 @@ window.fetch=(url,options)=>{
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    def test_response_followup_hides_the_card_when_undo_shows(self) -> None:
+    def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
+        markup = browser_markup(self.root).replace(
+            '<ul data-review-source-notices hidden></ul>', '<ul data-review-source-notices><li>Source unavailable.</li></ul>'
+        ).replace('data-retry-review-read hidden', 'data-retry-review-read')
+        self.assertEqual(source_retry_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_response_followup_hides_the_card_before_undo_shows(self) -> None:
         _ = write_config_fixture(self.fixture.temporary / 'config/review_links.conf', 'undo_seconds=30\n')
         owner = self.ready_submission_recipient()
         _ = self.file_response(owner.id)
@@ -990,9 +1084,10 @@ window.fetch=(url,options)=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
  const check=(ok,message)=>{if(!ok) failures.push(message);};
  const respond=window.fetch;
- let releaseHold;
+ let releaseHold,releaseUndo;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && !String(url).endsWith('/undo'))
+  if(String(url).endsWith('/undo')) return new Promise(resolve=>{releaseUndo=()=>resolve(respond(url,options));});
+  if(options?.method==='POST')
    return new Promise(resolve=>{releaseHold=()=>resolve(respond(url,options));});
   return respond(url,options);
  };
@@ -1005,7 +1100,7 @@ window.fetch=(url,options)=>{
   form.elements.feedback.value=words;
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(()=>releaseHold,'The follow-up did not request a hold.');
-  check(row()?.isConnected && recordIsOpen(row()),'The Response stays open until the Undo toast shows.');
+  check(!row(),'The Response leaves before the hold reply.');
   releaseHold();
   const toast=()=>window.top.document.querySelector('[data-send-undo]');
   await until(()=>toast()?.querySelector('button'),'The follow-up Undo toast did not show.');
@@ -1014,6 +1109,8 @@ window.fetch=(url,options)=>{
   check(toast().getAnimations().some(animation=>animation.effect.getKeyframes().at(-1).opacity==='0'),
    'The toast fades out.');
   toast().querySelector('button').click();
+  check(releaseUndo && row() && recordIsOpen(row()),'Undo must restore the Response before the reply.');
+  releaseUndo();
   await until(()=>recordIsOpen(row()) && !toast(),'Undo did not return the Response.');
   const restored=await readyReviewCard(row());
   check(restored.elements.feedback.value===words && posts.length===1 && posts[0].get('outcome')==='question',
@@ -2488,17 +2585,20 @@ function installCardTransport(view){
 
         class TitleLimit:
             def whole(self, key: str) -> int:
-                return {'question_title_max_chars':40}[key]
+                if key == 'question_title_max_chars':
+                    reads.append(key)
+                    return 40
+                # The Git history read takes its time limit from the same file.
+                return read_config('production', missing_keys_from_repository=True).whole(key)
 
-        def config(stem: str) -> conf.ConfigRead | TitleLimit:
+        def config(stem: str, *, missing_keys_from_repository: bool = False) -> conf.ConfigRead | TitleLimit:
             if stem == 'production':
-                reads.append(stem)
                 return TitleLimit()
-            return read_config(stem)
+            return read_config(stem, missing_keys_from_repository=missing_keys_from_repository)
 
         with patch.object(conf, 'read_or_repository', side_effect=config):
             rendered = review_page.render(self.root).decode()
-        self.assertEqual(reads, ['production'])
+        self.assertEqual(reads, ['question_title_max_chars'])
         self.assertIn('data-title-limit="40"', rendered)
         self.assertIn(title, rendered.split('data-review-index>', 1)[1].split('</script>', 1)[0])
 
@@ -2590,27 +2690,6 @@ function installCardTransport(view){
         self.assertEqual(snapshot.records[key].text, f'{title}\n{ledger}')
         self.assertEqual(snapshot.records[key].actions, ())
 
-    def test_repair_list_1669_dry_run_checks_the_saved_link_without_writing(self) -> None:
-        proposal, _ = self.decisions()
-        members = staff.snapshot()
-        source = next(item for item in review_items.read(self.root, members=members) if item.key == proposal)
-        selected = [replace(source, id=repair_list_1669.NEW_PROPOSAL),
-                    replace(source, id=repair_list_1669.LINKED_PROPOSAL)]
-        keeper = record_store.list_keeper(conf.read("console"), members)
-        assert keeper is not None
-        row = the_list.add(keeper.id, "Read the linked proposal", owner=source.owner, source="fixture",
-                           changes={}, number=2246)
-        _ = the_list.link(keeper.id, row.id, (source.key,), source="fixture")
-        output = io.StringIO()
-        with (patch.object(review_items, "read", return_value=selected),
-              patch.object(decision_items, "file_item") as file, redirect_stdout(output)):
-            self.assertEqual(repair_list_1669.main([]), 0)
-        file.assert_not_called()
-        self.assertIn("cargo-liner/P815", output.getvalue())
-        self.assertIn("bob/P814", output.getvalue())
-        self.assertIn("L2246", output.getvalue())
-        self.assertIs(list_records.load(keeper.id, row.id).report, list_records.NoListReport.ABSENT)
-
     def test_review_scope_after_an_action_and_reply(self) -> None:
         proposal, efficiency = self.decisions()
         report = self.legacy_investigation()
@@ -2676,8 +2755,8 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertEqual(output.getvalue().splitlines(),
                          ['3 efficiencies move: 2 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
-                          '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
-                          'page-owner/E3: List item 3',
+                          '0 List items of closed efficiencies close.', 'List 1 · tests: Faster checks',
+                          'List 2 · tests: An old change', 'List 3 · tests: Fewer builds',
                           '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
                           '0 List items of closed efficiencies close.'])
         opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
@@ -2755,6 +2834,8 @@ function installCardTransport(view){
             self.assertEqual(decision_items.move('proposal', write=True), 0)
         lines = output.getvalue().splitlines()
         self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
+        self.assertEqual(lines[2:], ['List 1 · Fewer checks', 'List 2 · Old idea',
+                                     'List 3 · Some later idea', 'List 4 · Tidy logs'])
         opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
                          [('Fewer checks', list_records.ItemState.NEW, ()),

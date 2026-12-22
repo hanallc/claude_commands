@@ -1,15 +1,18 @@
 """Check producer batch recovery with private state."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, redirect_stderr
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import runpy
 import stat
+import socket
 import subprocess
 import sys
 import tempfile
@@ -144,6 +147,16 @@ class TimerHost:
         return sys.stderr
 
 
+@contextmanager
+def held_release_inbox(root: Path) -> Iterator[Path]:
+    """Keep requests in a private inbox without starting a worker."""
+    with mock.patch.object(review_hold, "message_state_directory", return_value=root / "message"):
+        inbox = review_hold.release_inbox()
+        with (inbox / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield inbox
+
+
 def use_local_timer() -> AbstractContextManager[object]:
     """Use the local fake timer on each test machine."""
     return mock.patch.object(review_hold, "sys", TimerHost())
@@ -162,7 +175,7 @@ class ProducerBatchTests(unittest.TestCase):
         binaries.mkdir()
         FakeProducerTimers(self.root).install(binaries)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "CONF_DIR": str(config), "USER_ZONE": "UTC",
+            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"), "CONF_DIR": str(config), "USER_ZONE": "UTC",
             "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
         })))
         _ = self.enterContext(use_local_timer())
@@ -235,7 +248,7 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         refusal = self.root / "refuse-producer-timer"
         refusal.touch()
         self.clock = FIRST_AT + 20
-        with redirect_stderr(io.StringIO()) as errors:
+        with redirect_stderr(io.StringIO()) as errors, mock.patch.object(review_hold, "_start_release"):
             review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 20)
         self.assertIn("producer batch timer:", errors.getvalue())
         refusal.unlink()
@@ -519,9 +532,11 @@ class ClearReviewHoldTests(StaffTestCase):
         from scripts.herdr.test_herdr import ClaudeForegroundSocket
         from scripts.message import sessions
 
-        row = fixture_member("producer", name="Planner")
+        inbox = self.enterContext(held_release_inbox(self.root))
+        row = fixture_member("producer", name="Planner", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
         previous = staff.native_id(fixture_runtime_id("review-hold-before-clear"))
         row = staff.update_current_session(row.current_session, previous)
+        before = set(inbox.glob("*.json"))
         self.assertNotEqual(row.id, row.current_session)
         new_session = fixture_runtime_id("review-hold-after-clear")
         hold = review_hold.LegacyReviewHoldKey(row.current_session)
@@ -545,14 +560,17 @@ class ClearReviewHoldTests(StaffTestCase):
               mock.patch.object(os, "getppid", return_value=pid),
               mock.patch.object(staff, "runtime_id", return_value=new_session),
               foreground.installed(self.root / "clear-processes"),
-              mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),
-              mock.patch.object(review_hold, "_start_release") as launch):
+              mock.patch.object(pane_record, "process_arguments", return_value=["claude"])):
             with mock.patch("sys.stdin", io.StringIO(payload)):
                 record_pane()
             current = staff.by_id(row.id)
             assert current is not None
             self.assertEqual(current.current_session, new_session)
-            with mock.patch("sys.stdin", io.StringIO(payload)):
+            request, payload_text = review_hold.release_request([*review_hold.kept_command(row.id), "--unread", previous])
+            self.assertEqual(set(inbox.glob("*.json")) - before, {request})
+            self.assertEqual(request.read_text(), payload_text)
+            with (mock.patch.object(review_hold, "_start_release") as launch,
+                  mock.patch("sys.stdin", io.StringIO(payload))):
                 release_review()
 
         launch.assert_called_once()
@@ -564,13 +582,49 @@ class ClearReviewHoldTests(StaffTestCase):
 class ReleaseScopeTests(unittest.TestCase):
     """A release starts outside the caller's cgroup (rca 261215-1)."""
 
+    @override
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": directory})))
+
+    def test_release_worker_does_not_inherit_the_callers_claude_account(self) -> None:
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
+              mock.patch.object(process_stop, "user_scope_available", return_value=False),
+              mock.patch.object(subprocess, "Popen") as launch):
+            review_hold.start_kept_delivery(STAFF_ID)
+            child = cast(dict[str, str], launch.call_args.kwargs.get("env", os.environ))
+            self.assertEqual(child, {key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"})
+            self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "/fixture/claude1")
+
+    def test_timer_gate_removes_only_the_callers_claude_account(self) -> None:
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(review_hold, "release_inbox", return_value=Path(directory))):
+            command = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+            expected = {"PATH": os.environ["PATH"], "LC_ALL": "C", "CONF_DIR": directory, "XDG_STATE_HOME": directory}
+            baseline = subprocess.run(command, check=True, capture_output=True, text=True, env=expected)
+            result = subprocess.run(review_hold.timer_gate(command), check=True, capture_output=True, text=True,
+                                    env={**expected, "CLAUDE_CONFIG_DIR": "/fixture/claude1"})
+            self.assertEqual(json.loads(result.stdout), json.loads(baseline.stdout))
+
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
               mock.patch.object(subprocess, "Popen") as launch):
             review_hold.start_kept_delivery(STAFF_ID)
         command = cast(list[str], launch.call_args.args[0])
-        self.assertEqual(command[:4], ["systemd-run", "--user", "--scope", "--quiet"])
-        self.assertEqual(command[command.index("--") + 1:][-2:], ["deliver-kept", STAFF_ID])
+        self.assertEqual(command[2:], ["release-worker", "start", "deliver-kept", STAFF_ID])
+        from scripts.message import send
+        with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
+              mock.patch.object(subprocess, "Popen") as scoped, mock.patch.object(socket, "socketpair") as sockets):
+            sendall = mock.Mock()
+            parent = mock.MagicMock(recv=mock.Mock(return_value=b"R"), sendall=sendall)
+            child = mock.MagicMock(fileno=mock.Mock(return_value=7))
+            sockets.return_value = parent, child
+            send.hand_over_release_worker(0, startup=tuple(command[4:]))
+        launch_args = cast(list[str], scoped.call_args.args[0])
+        self.assertEqual(scoped.call_args.kwargs["stdout"], 7)
+        self.assertEqual(launch_args[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+        self.assertEqual(launch_args[-4:], ["release-worker", "confirm", "deliver-kept", STAFF_ID])
+        sendall.assert_called_once_with(b"G")
 
     def test_a_kept_delivery_starts_directly_without_a_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=False),

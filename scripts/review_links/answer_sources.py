@@ -36,7 +36,7 @@ from scripts.review_links.review_events import ReviewLog, is_staff_reply as _ans
 
 @dataclass(frozen=True)
 class LegacyListLink:
-    """The link names a number without a unique List keeper."""
+    """The link names a number without a unique List producer."""
 
     number: int
 

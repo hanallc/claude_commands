@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
+from functools import cached_property
 import fcntl
 from hashlib import sha256
 import hmac
@@ -23,6 +24,7 @@ import threading
 import time
 from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, final
 
+from scripts.build_targets.execution_transport import is_box_target
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
@@ -965,7 +967,7 @@ def remote_verify_owner(step: admission_records.RunningStep, machine: str) -> Re
     if (machine == "natedev" and step.started_at > 0
             and isinstance(claim, placement.ProviderClaimReference)
             and claim.target == step.assignment_target
-            and (claim.target, claim.provider) in (("hana-gpu", "ssh"), ("mac", "mac"))
+            and ((is_box_target(claim.target) and claim.provider == "ssh") or (claim.target, claim.provider) == ("mac", "mac"))
             and claim.episode and claim.attempt and claim.claim_id
             and isinstance(step.measured, admission_records.RemoteMemoryUnavailable)
             and isinstance(step.verify, admission_records.VerifyCall)
@@ -990,12 +992,31 @@ def queued_target(run: KillCandidate, members: staff.StaffSnapshot, processes: d
     return target
 
 
-def live_gate_targets() -> dict[str, GateKillTarget]:
+class LiveReads:
+    """Read the admission view, the staff rows and the process table at most once for one Kill request.
+
+    A failed read is not kept, so each target source tries it again and fails alone.
+    """
+
+    @cached_property
+    def view(self) -> admission_records.QueueRead:
+        return admission_client.view()
+
+    @cached_property
+    def members(self) -> staff.StaffSnapshot:
+        return staff.snapshot()
+
+    @cached_property
+    def processes(self) -> dict[int, memory_admit.ProcessIdentity]:
+        return memory_admit.process_table(PROC)
+
+
+def live_gate_targets(reads: LiveReads) -> dict[str, GateKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
-    return gate_targets((entry.step for entry in admission_client.view().explanation.running), machine,
-                        staff.snapshot, lambda: memory_admit.process_table(PROC))
+    return gate_targets((entry.step for entry in reads.view.explanation.running), machine,
+                        lambda: reads.members, lambda: reads.processes)
 
 
 def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
@@ -1020,12 +1041,11 @@ def gate_targets(steps: Iterable[admission_records.RunningStep], machine: str,
     return result
 
 
-def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
+def live_targets(reads: LiveReads) -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
-    reading = admission_client.view()
-    explanation = reading.explanation
+    explanation = reads.view.explanation
     steps = (entry.step for entry in explanation.running if memory_admit.running_has_reservation(entry.step))
     candidates = [run for step, reservation in zip(steps, explanation.decided_from.reservations, strict=True)
                   if isinstance(run := candidate(step, reservation, machine), KillCandidate)]
@@ -1034,9 +1054,9 @@ def live_targets() -> dict[str, KillTarget | GateKillTarget | TreeKillTarget]:
     between = between_steps_runs(explanation)
     if not candidates and not between and not verify_owners:
         return {}
-    members = staff.snapshot()
+    members = reads.members
     counts = Counter(run.reference for run in candidates)
-    processes = memory_admit.process_table(PROC)
+    processes = reads.processes
     result: dict[str, KillTarget | GateKillTarget | TreeKillTarget] = {}
     for run in candidates:
         if counts[run.reference] != 1:
@@ -1166,17 +1186,21 @@ class SavedKillAction:
 def remote_claim_ended(claim: placement.ProviderClaimReference) -> bool:
     """Confirm that the exact GPU trial or Mac claim has ended."""
     try:
-        if (claim.target, claim.provider) == ("hana-gpu", "ssh"):
+        if is_box_target(claim.target) and claim.provider == "ssh":
             trial = execution_identity.assigned_claim_id(claim.episode, claim.attempt)
             if trial != claim.claim_id:
                 return False
             if gpu_trial_records.assigned_gpu_cleanup_confirmed(trial, require_cleanup_record=True):
                 return True
+            if claim.target == "cargo-aws":
+                from scripts.aws_target import cargo_placement
+
+                gpu_trial_records.stop_active_controller(trial, cargo_placement.controller_unit(trial))
             status = admission_client.placement_status(claim.episode, claim.attempt).status
             return (isinstance(status, admission_wire.KnownPlacementStatus) and status.claim == claim
                     and placement.assigned_claim_reference(status.assignment) == claim
                     and isinstance(status.state, placement.ClosedAssignment)
-                    and gpu_trial_records.settled_gpu_attempt_never_booked(trial))
+                    and gpu_trial_records.settled_gpu_attempt_never_booked(trial, claim.target))
         if (claim.target, claim.provider) == ("mac", "mac"):
             paths = claim_state.state_paths()
             identity = claim_state.ClaimIdentity(claim.claim_id, claim.episode, claim.attempt)
@@ -1314,8 +1338,8 @@ class KillActions:
     """Persist each stop, recover its notice, and publish recent results."""
 
     def __init__(self, root: Path,
-                 outside_targets: Callable[[], dict[str, OutsideKillTarget]] | None = None) -> None:
-        self._outside_targets: Callable[[], dict[str, OutsideKillTarget]] | None = outside_targets
+                 outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = None) -> None:
+        self._outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = outside_targets
         self._folder: Path = root / ".review-link-build-kill"
         self._key: bytes = secrets.token_bytes(32)
         self._lock: threading.Lock = threading.Lock()
@@ -1422,12 +1446,13 @@ class KillActions:
             except FileNotFoundError:
                 _ = actions.pop(reference, None)
         targets: dict[str, AnyKillTarget] = {}
-        # Each source reads on its own, so one failed read leaves the other rows their Kill.
-        sources: tuple[Callable[[], Mapping[str, AnyKillTarget]], ...] = (
+        # The sources share one read of each input; one failed source leaves the other rows their Kill.
+        reads = LiveReads()
+        sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
             live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
         for source in sources:
             try:
-                targets.update(source())
+                targets.update(source(reads))
             except (OSError, ValueError, admission_wire.AdmissionUnavailable):
                 continue
         now_in_zone = datetime.now(user_zone())
@@ -1707,16 +1732,16 @@ class KillActions:
             if current_number != kill_number:
                 return NoStopRoute()
             if isinstance(target, OutsideKillTarget):
-                current = self._outside_targets().get(reference) if self._outside_targets is not None else None
+                current = self._outside_targets(LiveReads()).get(reference) if self._outside_targets is not None else None
                 if current is None or self.handle(current, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, TreeKillTarget):
-                current_tree = live_targets().get(reference)
+                current_tree = live_targets(LiveReads()).get(reference)
                 if current_tree is None or self.handle(current_tree, kill_number) != handle:
                     return NoStopRoute()
             if isinstance(target, GateKillTarget):
                 # Use the same source that offered the route.
-                current_gate = (live_gate_targets() if target.route.program == "gate.py" else live_targets()).get(reference)
+                current_gate = (live_gate_targets if target.route.program == "gate.py" else live_targets)(LiveReads()).get(reference)
                 if current_gate is None or self.handle(current_gate, kill_number) != handle:
                     return NoStopRoute()
             route = target.route
@@ -1726,7 +1751,7 @@ class KillActions:
             if isinstance(target, KillTarget) and isinstance(route, DetachedCommand) and isinstance(state, RunningDetachedRun):
                 queued = (resolved_target(target.candidate, staff.snapshot(), memory_admit.process_table(PROC))
                           if isinstance(run, VerifiedVerifyCall) and not target.remote_claims
-                          else live_targets().get(reference))
+                          else live_targets(LiveReads()).get(reference))
                 if not isinstance(queued, KillTarget) or self.handle(queued, kill_number) != handle:
                     state = detached_run_state(route, target.recipient)
                     if not isinstance(state, EndedDetachedRun):

@@ -20,8 +20,8 @@ class StopFields(TypedDict, total=False):
     stop_reason: str
     scope_error: str
     hold_stop_requests: list[str]
+    # The on-disk key marks a committed run stop. Older supervisors use the same key.
     stop_pass_requested: Literal[True]
-    self_stop: Literal[True]
 
 
 class RunRecord(StopFields):
@@ -55,21 +55,10 @@ class RunRecord(StopFields):
     exit_code: NotRequired[int]
     finished_at: NotRequired[str]
     delivery: NotRequired[str]
-    delivered_at: NotRequired[float]
-    ended_pass_result_released: NotRequired[Literal[True]]
-    worker_result_receipt: NotRequired[object]
-    blocked_notice_accepted: NotRequired[Literal[True]]
-    input_box_waits: NotRequired[int]
-    input_box_notice_accepted: NotRequired[Literal[True]]
-    turn_failed_notice_accepted: NotRequired[Literal[True]]
-    push_retries: NotRequired[int]
-    push_alert_attempted: NotRequired[Literal[True]]
     # Set when the run ended without its supervisor: "supervisor gone".
-    completion_pending: NotRequired[bool]
     ended: NotRequired[str]
     # An empty id records a worker run outside a pass. Older records omit the field.
     pane_dispatch_id: NotRequired[str | PaneDispatchUnavailable]
-    orphan_result_superseded: NotRequired[Literal[True]]
 
 
 def _is_hold_stop_requests(value: object) -> TypeGuard[list[str]]:
@@ -92,7 +81,7 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and not isinstance(raw["pid"], bool)
                     and all(isinstance(arg, str) for arg in cast(list[object], raw["command"]))
                     and all(key not in raw or type(raw[key]) is int
-                            for key in ("command_pid", "command_group", "exit_code", "push_retries", "input_box_waits"))
+                            for key in ("command_pid", "command_group", "exit_code"))
                     and all(key not in raw or isinstance(raw[key], str)
                             for key in ("supervisor_started", "command_started", "tree_key", "finished_at",
                                         "delivery", "ended", "stop_reason", "scope_error", "stop_notice_id"))
@@ -100,15 +89,11 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and ("pending_hold_stop_requests" not in raw or (
                         raw.get("stop_pass_requested") is True and "command_slice" in raw
                         and _is_hold_stop_requests(raw["pending_hold_stop_requests"])))
-                    and ("delivered_at" not in raw or type(raw["delivered_at"]) in (int, float))
-                    and ("completion_pending" not in raw or isinstance(raw["completion_pending"], bool))
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
                     and all(key not in raw or raw[key] is True
-                            for key in ("stop_pass_requested", "self_stop", "orphan_result_superseded",
-                                        "blocked_notice_accepted", "push_alert_attempted", "input_box_notice_accepted",
-                                        "turn_failed_notice_accepted",
+                            for key in ("stop_pass_requested",
                                         "slice_cleanup_pending", "slice_leftovers",
-                                        "completion_after_slice_cleanup", "ended_pass_result_released"))
+                                        "completion_after_slice_cleanup"))
                     and ("pane_dispatch_id" not in raw or isinstance(pane_dispatch, str)
                          or (isinstance(pane_dispatch, dict)
                              and isinstance(cast(dict[str, object], pane_dispatch).get("unavailable"), str))))
@@ -124,7 +109,7 @@ def read_detached_stop_fields(path: Path, run_id: object) -> StopFields:
     requests = saved.get("hold_stop_requests", [])
     if (not isinstance(run_id, str) or saved.get("run_id") != run_id or not isinstance(reason, str)
             or not _is_hold_stop_requests(requests)
-            or any(key in saved and saved[key] is not True for key in ("stop_pass_requested", "self_stop"))):
+            or ("stop_pass_requested" in saved and saved["stop_pass_requested"] is not True)):
         raise worker_lifecycle.WorkerStateUnreadable(path, "invalid stop fields")
     fields: StopFields = {"stop_reason": reason}
     if isinstance(error := saved.get("scope_error"), str):
@@ -133,8 +118,6 @@ def read_detached_stop_fields(path: Path, run_id: object) -> StopFields:
         fields["hold_stop_requests"] = requests
     if saved.get("stop_pass_requested") is True:
         fields["stop_pass_requested"] = True
-    if saved.get("self_stop") is True:
-        fields["self_stop"] = True
     return fields
 
 

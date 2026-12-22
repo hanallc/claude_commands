@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -37,7 +36,7 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_events,
     review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
@@ -73,7 +72,7 @@ def is_draft_id(value: object) -> bool:
 def submission_title(words: str, *, word_cut: bool = False) -> str:
     """The title of a New item: its first line with words, at most 120 characters.
 
-    With word_cut (a Bug or an Enhancement, List 2495), a longer line is cut at its last full word
+    With word_cut (a Bug, an Enhancement or a Feature, List 2495), a longer line is cut at its last full word
     and ends with an ellipsis. Other kinds keep the first 120 characters.
     """
     line = next(line.strip() for line in words.splitlines() if line.strip())
@@ -2187,6 +2186,20 @@ def _locked_legacy_list_target(folder: Path, members: staff.StaffSnapshot | None
             yield item
 
 
+def filed_list_submission(draft_id: str, recipient: staff.StaffId) -> SavedSubmission | None:
+    """Read the native item for a published draft receipt without repairing or claiming the draft."""
+    folder = _request_folder(draft_id)
+    filing = _draft_filing(folder, repair_index=False)
+    if not isinstance(filing, FiledDraft):
+        return None
+    receipt = filing.destination
+    if (not isinstance(receipt, NativeSubmissionDestination) or receipt.recipient_id != recipient
+            or _request_folder(receipt.request_id) != folder):
+        return None
+    located = locate_native_submission(receipt.address, receipt, search_stores=False)
+    return located.saved() if isinstance(located, LocatedSubmission) else None
+
+
 def _is_earlier_native_draft(folder: Path, destination: NativeSubmissionDestination) -> bool:
     return not destination.request_id.startswith(folder.name + "-")
 
@@ -2257,7 +2270,7 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
 
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                          deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
-    """Retry the unconfirmed notices from the published receipt."""
+    """Send each unconfirmed notice from the published receipt once."""
     folder = _attachment_root(root) / draft_id.value
     receipt = folder / "receipt.json"
     with exclusive(folder / ".notices.lock", wait=False) as lock:
@@ -2266,20 +2279,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         saved = _read_location_hint(folder, receipt_only=True)
         if not isinstance(saved, ListItemDestination) or not saved.pending_notices:
             return
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
-        pause = settings.number("delivery_pause_seconds")
-        for attempt in range(tries):
-            if not saved.pending_notices:
-                return
-            if attempt and pause:
-                time.sleep(pause)
-            for notice in saved.pending_notices:
-                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
-                    saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
-                    _write_location(receipt, saved)
-        if saved.pending_notices:
-            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
+        for notice in saved.pending_notices:
+            if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
+                saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
+                _write_location(receipt, saved)
+        for missed in saved.pending_notices:
+            delivery_stops.record(1, f"New item notice {draft_id.value}:{missed.role}", 1)
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
@@ -2922,7 +2927,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
                                        reply_proof=proof, notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
-            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed == "enhancement")
+            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed in new_item_dialog.REPORT_LIST_KINDS)
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
 
@@ -3290,7 +3295,8 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
                 save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
                 save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        with scoped_submission(scoped, members=members) as current:
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
+        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()

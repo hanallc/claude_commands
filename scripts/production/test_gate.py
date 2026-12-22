@@ -92,6 +92,13 @@ def old_root_references(checkout: Path) -> list[tuple[str, str]]:
     root_prefix, gate_name = gate_key.split(".")
     computed_gate_key = re.compile(
         rf'([\'\"]){root_prefix}\.\{{(\w+)\}}\1[^\n]*\n\s*for \2 in \([^\n]*([\'\"]){gate_name}\3')
+    # The first nonempty literal starts with a key prefix, the full key or an escape for the first letter.
+    prefixes = "|".join(re.escape(gate_key[:end]) for end in range(1, len(gate_key)))
+    first = ord(gate_key[0])
+    escaped_first = rf"\\(?:{first:o}|[xuU]0*{first:x}|N\{{)"
+    join = r"""(?:\s|\)|\\\n|#[^\n]*\n)*(?:\+|[a-zA-Z]{0,2}["']|})"""
+    key_start = re.compile(
+        rf"""["'](?:\\\n)*(?:{re.escape(gate_key)}|{escaped_first}|(?:{prefixes})(?:\{{|\\|["']{join}))""")
     excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
     # The /tune order record names each tuned key with its order number. It reads no root.
     order_record = Path("config/settings-orders.json")
@@ -120,7 +127,7 @@ def old_root_references(checkout: Path) -> list[tuple[str, str]]:
                 found.append((relative.as_posix(), line.strip()))
         for match in computed_gate_key.finditer(source):
             found.append((relative.as_posix(), " ".join(match.group().split())))
-        if path.suffix == ".py" and root_prefix in source and gate_name in source:
+        if path.suffix == ".py" and root_prefix in source and gate_name in source and key_start.search(source):
             lines = source.splitlines()
             for call in ast.walk(ast.parse(source, filename=str(path))):
                 if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr not in readers:
@@ -448,6 +455,38 @@ class GateFolderGuardTests(unittest.TestCase):
         _ = (fixture / "build_folders.conf").write_text(setting + "\n")
         with mock.patch.dict(os.environ, environment, clear=True):
             self.assertEqual(old_root_references(checkout), [("tracked.conf", setting)])
+
+    def test_old_root_scan_finds_keys_in_parts(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        checkout = root / "checkout"
+        checkout.mkdir()
+        environment = fixture_git_environment(root)
+        path = checkout / "reader.py"
+        key = _OLD_GATE_KEY
+        joined = repr(key)
+        field = '''f"roots.{'gate'}"'''
+        first_field = '''f"{'ro'}ots.gate"'''
+        cases = (
+            ('"roots." + "gate"', ["'roots.' + 'gate'"]),
+            ('"ro" "ots.gate"', [joined]),
+            ('"roots."  # first part\n    r"gate"', [joined]),
+            ('("roots.") \\\n    + "gate"', ["'roots.' + 'gate'"]),
+            (r'"\x72oots.gate"', [joined]),
+            (r'"roots.\u0067ate"', [joined]),
+            (field, [field]),
+            (first_field, [first_field]),
+            (f'""\n    "{key}"', [f'"{key}")', joined]),
+        )
+        path.touch()
+        for arguments in (("init", "-q"), ("add", "--", path.name)):
+            _ = subprocess.run(["git", *arguments], cwd=checkout, env=environment, check=True,
+                               capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        with mock.patch.dict(os.environ, environment, clear=True):
+            # Check each spelling alone so that another spelling cannot trigger the parse.
+            for expression, expected in cases:
+                with self.subTest(expression=expression):
+                    _ = path.write_text(f'settings.text("roots.other_gate")\nsettings.text({expression})\n')
+                    self.assertEqual(old_root_references(checkout), [(path.name, value) for value in expected])
 
     def _remove_finished_build_output(self) -> None:
         from scripts.lib import finished_output

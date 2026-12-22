@@ -34,7 +34,7 @@ Pane launchers call `assign <role> <prompt-file>` with these options:
 - `--fix-cause <cause> --fix-pass <number> --activity <text>` for repairs
 - `--early-ready <sentinel>` for a review with two stages
 
-Use `impl`, `test`, `fix`, `review`, `astra-designer`, or `astra-reviewer` as the explicit role.
+Use `impl`, `test`, `fix`, or `review` as the explicit role.
 Selection uses the first idle or resumable worker in role-number order.
 The first standard assignment creates the default team.
 Each assign opens a new pass and submits its prompt, even with a prompt file that ran before.
@@ -47,6 +47,10 @@ Retire, wrap, and promote retain worker threads. Idle workers stay closed until 
 When the stop budget is unusable, `worker.py end` prints the configuration refusal and exits 7.
 The worker row stays.
 Correct the named configuration and run `end <name>` again.
+
+The command `detached_runs.py stop` ends only the run. The pass stays open.
+The worker receives the STOPPED result and the reason as its next message.
+The sender restores a parked worker for delivery.
 
 When the last turn of a pass ended with no DONE, for any reason, `end` stops the pass.
 It saves what the turn left in the reply file: the reply text, the error line, or "The turn left no reply.", and any finished run results.
@@ -64,7 +68,7 @@ If the STOPPED notice remains pending, `end` keeps the worker.
 Run `end <name>` again after the completion or notice settles.
 
 For assignment, exit 0 means submitted or accepted for detached compaction.
-The pass and any held role stay active.
+The pass stays active.
 The launcher returns at once. End the director turn after any assigned synchronous review.
 When compaction is due, the launcher prints `<worker>: compaction runs detached; the prompt follows`.
 The child survives a signal to the caller's process group.

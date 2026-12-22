@@ -18,6 +18,7 @@ from unittest import mock
 from scripts.buildlog import record
 from scripts.copies import remote_copy_records
 from scripts.copies import copies
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.accounts import accounts
@@ -199,7 +200,7 @@ with patch.object(subprocess, 'run', pause_clone):
                     _, error = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.fail(f"The clone maker exited before Git started: {error.decode(errors='replace')}")
                 checkout = Path(line)
-                self.assertTrue(checkout.is_relative_to(self.base / "scratch"))
+                self.assertEqual(checkout.parent, self.base / "build")
                 process.kill()
                 _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -322,7 +323,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertTrue(errors.getvalue().startswith("accounts: anomaly:"))
 
     def test_mirror_receiver_names_the_check_that_refused_it(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         receive = ("mirror-receive", "--path", str(tree), "--owner", "verify",
@@ -340,7 +342,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertIn("busy; held by an unreadable holder (mirror process check)", refused.stderr)
 
     def test_mirror_receiver_refusal_names_each_process_and_its_use(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         with subprocess.Popen(["cat"], cwd=tree, stdin=subprocess.PIPE) as child:
@@ -362,7 +365,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertNotIn("session reader", refused.stderr)
 
     def test_invalid_mirror_record_still_reports_the_writer(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_RECORD).write_text("[]")
         pid = os.getpid() + 1
@@ -385,6 +389,7 @@ with patch.object(subprocess, 'run', pause_clone):
         checkout = copies.clone(self.source, "gate:remove-trust")
         self.add_clone_project_settings(checkout, paths)
         copies.mark_mirror(checkout, "clone-owner", "hana", "fixture")
+        self.assertIn(str(checkout), scratch.holds())
         remove = scratch.remove
 
         def delete(folder: Path) -> None:
@@ -401,6 +406,7 @@ with patch.object(subprocess, 'run', pause_clone):
                               "--repository", "hana", "--session", "fixture")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(checkout.exists())
+        self.assertNotIn(str(checkout), scratch.holds())
         self.assert_clone_project_removed(checkout, paths)
 
     def test_mirror_removal_writes_one_row_with_the_size_removed(self) -> None:
@@ -730,8 +736,9 @@ with patch.object(subprocess, 'run', pause_clone):
         result = self.cli("clone", str(self.source), "--task", "gate:symlink", "--name", "camera")
         self.assertEqual(result.returncode, 0, result.stderr)
         checkout = Path(result.stdout.strip())
-        self.assertTrue(checkout.is_relative_to(alias))
-        self.assertNotEqual(checkout, checkout.resolve())
+        self.assertFalse(checkout.is_relative_to(alias))
+        self.assertEqual(checkout.parent, self.base / "build")
+        self.assertEqual(checkout, checkout.resolve())
         self.assertEqual(self.git(checkout, "rev-parse", "--absolute-git-dir"),
                          str((checkout / ".git").resolve()))
         self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), self.head)

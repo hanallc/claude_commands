@@ -17,6 +17,7 @@ from unittest.mock import Mock, call, patch
 from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
+from scripts.hooks import staff_session_identity
 from scripts.herdr import herdr, detection_rules, herdr_types
 from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -100,6 +101,28 @@ class UpkeepTests(unittest.TestCase):
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
 
+    def test_copy_check_reads_the_panes_once_and_checks_only_stale_units_and_showrunners(self) -> None:
+        parent = staff.ReportsTo(staff.StaffId("parent"))
+        members: tuple[tuple[str, staff.Kind], ...] = (
+            ("alpha", "unit"), ("beta", "unit"), ("gamma", "unit"),
+            ("director", "showrunner"), ("producer", "producer"), ("worker", "worker"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, parent, current_session=staff.StaffId(name))
+                     for name, kind in members)
+        launches = {row.name: {"staff_id": row.id, "pane_id": row.name, "written_at": "2026-12-20"} for row in rows}
+        reports = {row.name: f"old-{row.name}" for row in rows}
+        reports["beta"] = "beta"
+        panes = [{"pane_id": pane, "session_id": value} for pane, value in reports.items()]
+        read_panes = Mock(return_value=panes)
+        with (patch.object(pane_record, "read_strict", return_value=launches) as read,
+              patch.object(herdr, "Herdr", return_value=Mock(panes=read_panes)),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(staff_session_identity, "rebind_copy") as repair):
+            self.assertEqual(job._copy_panes("agents"), (launches, reports))  # pyright: ignore[reportPrivateUsage]
+        read.assert_called_once_with("agents")
+        read_panes.assert_called_once_with()
+        self.assertEqual(repair.call_args_list, [
+            call(row, entries={row.name: launches[row.name]}, reports=reports) for row in (rows[0], rows[2], rows[3])])
+
     def test_layout_and_rule_refresh_share_the_current_running_sessions(self) -> None:
         current = herdr.SessionEntry(name="shared", running=True, default=False,
             session_dir="/tmp/shared", socket_path="/tmp/shared.sock")
@@ -117,15 +140,11 @@ class UpkeepTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")
         state = self.root / "merge-gate"
         main = state / "main-red"
-        nightly = state / "nightly-red"
         main.mkdir(parents=True)
-        nightly.mkdir()
         finished = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         for number in range(26):
             gate.save_main_red(main, gate.MainRedResult(f"main-{number}", "example/test_case.py",
                 "commit", "tree", "commit", finished, "quiet", ()))
-            gate.save_nightly_red(nightly, gate.NightlyRedResult(f"nightly-{number}", "main", "tree",
-                finished, (), "failed", "not part of this check", origin=gate.NightlyResultOrigin.NIGHTLY))
         steps = Mock()
         with (patch.object(herdr, "restore_server") as restore,
               patch.object(herdr, "refresh_pane_shell", return_value=""),
@@ -133,7 +152,6 @@ class UpkeepTests(unittest.TestCase):
               patch.object(herdr, "save_shared_layout") as scan,
               patch.object(detection_rules, "refresh") as rules,
               patch.object(accounts, "producer_upkeep_members", return_value=()) as producers,
-              patch.object(gate, "nightly_owner_name", return_value="quiet") as owner,
               patch.object(showrunners, "registered_showrunners",
                            return_value=showrunners.ShowrunnerDiscovery()) as lookup,
               patch.object(showrunners, "send_to_address",
@@ -144,29 +162,23 @@ class UpkeepTests(unittest.TestCase):
                 steps.attach_mock(action, name)
             job.upkeep()
             lookup.assert_called_once_with()
-            owner.assert_called_once()
             send.assert_not_called()
             self.assertEqual([action[0] for action in steps.mock_calls],
                              ["restore", "scan", "rules", "producers", "lookup"])
             self.assertEqual(output.getvalue().count("quiet is not running"), 1)
             self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertUnsent)
                                  for path in main.glob("*.json")), 26)
-            self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertUnsent)
-                                 for path in nightly.glob("*.json")), 26)
 
             lookup.return_value = showrunners.ShowrunnerDiscovery([
-                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock", zone="", doc="")])
+                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock",
+                                         address="session:quiet", zone="", doc="")])
             job.upkeep()
         self.assertEqual(lookup.call_args_list, [call(), call()])
-        self.assertEqual(owner.call_count, 2)
-        self.assertEqual(send.call_count, 52)
+        self.assertEqual(send.call_count, 26)
         self.assertEqual({args.args[1] for args in send.call_args_list},
-                         {*(f"main-red-unassigned:main-{number}" for number in range(26)),
-                          *(f"gate-nightly-unassigned:nightly-{number}" for number in range(26))})
+                         {f"main-red-unassigned:main-{number}" for number in range(26)})
         self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertSent)
                              for path in main.glob("*.json")), 26)
-        self.assertEqual(sum(isinstance(gate.read_nightly_red(path).alerted, gate.NightlyAlertSent)
-                             for path in nightly.glob("*.json")), 26)
 
     def test_restore_failure_runs_the_nightly_check_and_fails_the_job(self) -> None:
         with (patch.object(herdr, "restore_server", side_effect=OSError("restore failed")) as restore,

@@ -16,7 +16,7 @@ truthful, not only a rename.
 
 Run `~/.claude/scripts/adhoc_review/shared_review.py` with `~/.claude/scripts/lib/py`.
 Pass the returned `owner` and `review` IDs as `OWNER REVIEW`.
-For `/adhoc_review join bob`, run `join bob` on the owner's machine.
+For `/adhoc_review join avery`, run `join avery` on the owner's machine.
 
 Apply `remaining` from `join` with the Step 3 status command.
 

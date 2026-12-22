@@ -20,7 +20,7 @@ from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import investigation, list_exchange, repair_l2633_requesters, staff, the_list
+from scripts.production import investigation, list_exchange, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
 
@@ -77,10 +77,10 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(error.splitlines(), [
             f"investigation: {reports[0].id}: only the owner or a parent can remove this investigation"])
         self.assertEqual(investigation.records(OWNER.id), list(reports))
-        self.assertEqual(self.command("remove", "--id", reports[0].id), (0, f"removed {reports[0].id}\n", ""))
+        self.assertEqual(self.command("remove", "--id", reports[0].id), (0, f"removed from Review: {reports[0].title}\n", ""))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command("remove", "--id", reports[1].id, *owner_args),
-                             (0, f"removed {reports[1].id}\n", ""))
+                             (0, f"removed from Review: {reports[1].title}\n", ""))
         self.assertEqual(investigation.records(OWNER.id, include_read=True), [])
         self.assertEqual(self.command("remove", "--id", reports[0].id),
                          (1, "", f"investigation: {reports[0].id}: no investigation for owner {OWNER.id}\n"))
@@ -89,39 +89,58 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(self.command("remove", "--id", "I999"),
                          (1, "", f"investigation: I999: no investigation for owner {OWNER.id}\n"))
 
-    def test_requester_repair_removes_the_false_mockup_from_both_records(self) -> None:
-        bob = replace(LIST_KEEPER, name="bob")
-        builds = replace(RUNNER, name="builds")
-        morty = replace(OTHER, kind="producer", name="morty")
-        members = staff.StaffSnapshot((bob, builds, morty, OWNER))
-        words = "Check the build result."
-        wrong_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
-        native = investigation.write_record(bob.id, "Check the build result", wrong_words,
-                                            waiting_why="The build must finish.")
-        path = investigation.review_record_path(bob.id, native.id)
-        report = the_list.report_from_investigation(native, list_records.ReportKind.BUG, investigation.investigation_record_key(native))
-        saved = investigation.file_on_list(path, lambda _item: the_list.file_report(
-            bob.id, report, native.title, owner=OWNER.id, producer=bob.id, unit=OWNER.name, source="nate via /new_item"))
+    def linked_report(self, requester: list_records.ListRequester,
+                      state: list_records.ItemState = list_records.ItemState.NEW) -> tuple[str, str]:
+        report = investigation.write_record(LIST_KEEPER.id, "Check the build", "Why did the check fail?",
+                                            waiting_why="The owner checks the result.")
+
+        def file(item: investigation.Investigation) -> list_destination.ListDestination:
+            evidence = the_list.report_from_investigation(
+                item, list_records.ReportKind.INVESTIGATION, investigation.investigation_record_key(item))
+            return the_list.file_report(LIST_KEEPER.id, evidence, item.title, owner=LIST_KEEPER.id,
+                                        producer=LIST_KEEPER.id, unit="", source=OWNER.name,
+                                        requested_by=requester, state=state)
+
+        saved = investigation.file_on_list(investigation.review_record_path(LIST_KEEPER.id, report.id), file)
         assert isinstance(saved.list_destination, list_destination.ListDestination)
-        identity = f"L{saved.list_destination.number}"
-        with (patch.object(repair_l2633_requesters, "RECORDS", {identity: ("builds", native.id)}),
-              patch.object(staff, "snapshot", return_value=members),
-              patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": morty.current_session}),
-              redirect_stdout(io.StringIO())):
-            self.assertEqual(repair_l2633_requesters.main([]), 0)
-            self.assertEqual(list_records.load(bob.id, identity).requested_by, list_records.RequestedBy.NATE)
-            self.assertEqual(investigation.load(bob.id, native.id).question, wrong_words)
-            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
-            changed = list_records.load(bob.id, identity)
-            self.assertEqual(changed.requested_by, builds.id)
-            assert isinstance(changed.report, list_records.ListReport)
-            self.assertEqual(changed.report.words, words)
-            self.assertEqual(investigation.load(bob.id, native.id).question, words)
-            list_path = list_records.folder(bob.id) / f"{identity}.md"
-            saved_times = (list_path.stat().st_mtime_ns, path.stat().st_mtime_ns)
-            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
-            self.assertEqual((list_path.stat().st_mtime_ns, path.stat().st_mtime_ns), saved_times)
-            self.assertEqual(list_records.load(bob.id, identity), changed)
+        return saved.id, f"L{saved.list_destination.number}"
+
+    def test_remove_refuses_to_change_protected_filings(self) -> None:
+        _ = self.enterContext(patch.object(staff, "runtime_id", return_value=OWNER.current_session))
+        new = list_records.ItemState.NEW
+        cases = (
+            (list_records.RequestedBy.NATE, new, "only the requester"),
+            (OTHER.id, new, "only the requester"),
+            (list_records.SessionRequester("session-without-staff" + new_item_dialog.NO_STAFF_ROW), new, "only the requester"),
+            (OWNER.id, list_records.ItemState.WORKING, "only a New item"),
+            (OWNER.id, new, "nate wrote"),
+        )
+        for requester, state, reason in cases:
+            with self.subTest(requester=requester, state=state):
+                identity, number = self.linked_report(requester, state)
+                if reason == "nate wrote":
+                    _ = the_list.update(LIST_KEEPER.id, number, {"title": "Check the second build"},
+                                        source=list_records.PAGE_SOURCE)
+                paths = (investigation.review_record_path(LIST_KEEPER.id, identity),
+                         list_records.item_store(LIST_KEEPER.id).path(number))
+                before = [path.read_bytes() for path in paths]
+                code, output, error = self.command("remove", "--owner", LIST_KEEPER.id, "--id", identity)
+                self.assertEqual((code, output, len(error.splitlines())), (1, "", 1))
+                self.assertIn(reason, error)
+                self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_remove_resumes_after_review_write_fails(self) -> None:
+        _ = self.enterContext(patch.object(staff, "runtime_id", return_value=OWNER.current_session))
+        identity, number = self.linked_report(OWNER.id)
+        args = ("remove", "--owner", LIST_KEEPER.id, "--id", identity)
+        with patch.object(investigation.Investigations, "write", side_effect=OSError("Review write failed")):
+            self.assertEqual(self.command(*args), (1, "", "investigation: Review write failed\n"))
+        self.assertEqual(investigation.load(LIST_KEEPER.id, identity).id, identity)
+        closed = list_records.load(LIST_KEEPER.id, number)
+        self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+        self.assertEqual(self.command(*args), (0, f"{identity} removed from Review. {number} closed.\n", ""))
+        self.assertEqual(list_records.load(LIST_KEEPER.id, number), closed)
+        self.assertEqual(investigation.records(LIST_KEEPER.id, include_read=True), [])
 
     def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:
         """List 2495: an Investigation answer is never refused. A failed draft saves in its simple form."""
@@ -201,7 +220,7 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(item.state, investigation.InvestigationState.OPEN)
         self.assertTrue(item.filed)
         self.assertEqual((item.answered, item.read), ("", ""))
-        self.assertIn(f"I1 | open | {title}", self.command("list")[1])
+        self.assertIn(f"open | List {row.number} · {title}", self.command("list")[1])
         answer = "The cause is known.\n\n## Answer\n\nKeep this heading too.\n"
         self.assertEqual(self.command("answer", "--id", "I1", "--text", answer), (0, "", ""))
         ready = investigation.load(OWNER.id, "I1")
@@ -290,7 +309,7 @@ class InvestigationTests(unittest.TestCase):
         read = investigation.load(OWNER.id, item.id)
         self.assertTrue(read.read)
         self.assertEqual(read.answered, ready.answered)
-        self.assertIn(f"{item.id} | read | {item.title}", self.command("list", "--all")[1])
+        self.assertIn(f"read | {item.title}", self.command("list", "--all")[1])
         self.assertEqual(investigation.records(OWNER.id, include_read=True), [read])
         before, timestamp = path.read_bytes(), path.stat().st_mtime_ns
         _ = investigation.mark_read(OWNER.id, item.id)
@@ -485,7 +504,7 @@ class InvestigationTests(unittest.TestCase):
         self.assertIn(path, sources)
         expected = f"investigation: {path}: I2: invalid investigation: missing frontmatter\n"
         self.assertEqual(errors.getvalue(), expected)
-        self.assertEqual(self.command("list"), (0, "I1 | open | Cause\n", expected))
+        self.assertEqual(self.command("list"), (0, "open | Cause\n", expected))
         for args in (("answer", "--id", "I2", "--text", "Found it."), ("read", "--id", "I2")):
             with self.subTest(args=args):
                 self.assertEqual(self.command(*args)[0], 1)
@@ -538,7 +557,7 @@ class InvestigationTests(unittest.TestCase):
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertTrue(errors.getvalue().startswith(f"investigation: {path}: I2: invalid investigation:"))
                 result, output, error = self.command("list")
-                self.assertEqual((result, output), (0, "I1 | open | Cause\n"))
+                self.assertEqual((result, output), (0, "open | Cause\n"))
                 self.assertEqual(error, errors.getvalue())
                 with self.assertRaises(list_destination.InvestigationError):
                     _ = investigation.load(OWNER.id, "I2")

@@ -1,6 +1,7 @@
 """Hash the admission sources without importing admission code."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 
@@ -31,6 +32,11 @@ RELOAD_SOURCE_SUFFIX = ".py"
 def admission_code_version(scripts: Path | None = None) -> str:
     root = scripts if scripts is not None else Path(__file__).resolve().parents[1]
     return source_version(root, ADMISSION_CODE_PATHS)
+
+
+def caller_code_version() -> str:
+    """The code version a caller sends: the one its run started with, else the code on disk now."""
+    return os.environ.get("BUILDLOG_ADMISSION_CODE_VERSION") or admission_code_version()
 
 
 def reload_source_version(root: Path) -> str:

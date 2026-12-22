@@ -28,7 +28,22 @@ per-run JSONL files under:
 ```
 
 The live session cache remains in
-`<run root>/<run-id>/progress_history_state.json`. The run root is `/session/<name>/run` for a run made in a session folder, else `/tmp/claude/unit` (`/tmp/claude/delegate` for a run started before the folder rename). Deleting `/tmp`
+`/session/<name>/unit/progress_history_state.json`. Its `run_id` names the history file, and each start has its own id.
+An older run keeps its state in `<run root>/<run-id>/`. The run root is `/session/<name>/run`, `/tmp/claude/unit` or `/tmp/claude/delegate`.
+`work_names` in the state holds the folder name of each phase (`scripts/direct/work_names.py`):
+
+| Work | Folder in `/session/<name>/` |
+| --- | --- |
+| A List item | `L2899` |
+| Second work of the same item | `L2899/reviewer` |
+| A plan phase | `rich-text-phase-8` |
+| A style ticket | `style-2066` |
+| A merge | `merge-415` |
+| Other work | `task-<phase id>` |
+| The claim of an edit with no phase | `unit/edits/adhoc-edit-<hash>` |
+
+`progress_history.py work-folder` saves the name, makes the folder and prints it.
+ Deleting `/tmp`
 does not remove the durable event stream.
 
 The guard refuses old recorder state with a root `phase_last_percent` key.
@@ -355,9 +370,15 @@ progress_history.py aggregate [--percent <N>]
 `review-trial` reports code and UX counts and review times for one phase instance.
 [Review regime records](review-regime-trial.md) define its sources, output, and checkpoint parser.
 
+`finish-phase --status stopped`, `finish-run --status stopped`, and `drop-phase` release stopped phase claims with `--keep-work`.
+Berth keeps the work on its branch. For ticket drops, the ledger handles the release after the recorder saves the drop.
+If Berth refuses the release, the recorder keeps the claim and prints the claim ID and reason on one stderr line.
+
+A completed phase keeps its active or pending claim. The recorder prints the claim ID and reason on one stderr line.
+
 `drop-phase` closes an open phase as stopped and records `phase_dropped` with the newest finished instance ID and reason.
 It refuses an unknown phase, a completed newest instance, or an empty reason.
-A repeat with the same reason changes nothing; a different reason adds a new event.
+A repeat with the same reason retries any outstanding release without a new event. A different reason adds a new event.
 The board shows no row for the dropped attempt.
 
 The recorder stores all open phases in `open_phases`.
@@ -416,10 +437,10 @@ process `TZ` is not read.
 calls, per invocation so the agent subprocess never inherits it. The recorder
 rejects an unowned call, because a hand-written pass forges one that never ran
 and `findings.py gate` counts passes to decide whether a phase is converging.
-The single exception is a launcher the unit director killed, whose pass stays
-open: `finish-pass --status canceled --orphaned-launcher` closes it, and only
-that status, and only while a pass is open. A review with lens `ux` records
-no pass: the unit director's `UX review` activity carries that time. Code review
+The exception is a launcher that the unit director killed or that ended before
+its prompt arrived. Its pass stays open:
+`finish-pass --status canceled --orphaned-launcher` closes it, and only that
+status, and only while a pass is open. A review with lens `ux` records no pass: the unit director's `UX review` activity carries that time. Code review
 uses the unit's `review` or `review2` slot. Review evidence records `arm: own`;
 earlier `arm: pool` records remain readable. No recorded review differs from a
 recorded review with zero findings.

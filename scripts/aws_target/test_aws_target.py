@@ -38,11 +38,49 @@ from scripts.buildlog import cli
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.production import staff
+from scripts.production import fixture_conf_keys, staff
 from scripts.production.staff_test_support import duty_holder_fixture
+from scripts.lib.source_scan_test_support import parse_module, repository_scan
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
+
+WRITER_FILES = (
+    'aws_target.py', 'aws_trial.py', 'cloud_gate.py', 'controller_lock.py', 'deploy.py',
+    'gate_dispatch.py', 'gpu_size_trial.py', 'ledger.py', 'measurement.py', 'teardown.py',
+)
+_writer_trees: dict[tuple[str, str | bytes], ast.Module] = {}
+
+
+def setUpModule() -> None:
+    unittest.addModuleCleanup(_writer_trees.clear)
+
+
+def source_tree(source: str | bytes, filename: str) -> ast.Module:
+    """Reuse the installed writers across fixtures. Other files need only the current parse."""
+    path = Path(filename)
+    if path.name not in WRITER_FILES or path.parent.name != 'aws_target':
+        return parse_module(source, filename)
+    # The config scan reads bytes. The protocol check reads text from each installed copy.
+    # Keep bytes separate if an encoding declaration can change their meaning.
+    key = source
+    if (isinstance(source, str) and not source.startswith('\ufeff')
+            and not any('coding' in line for line in source.split('\n', 2)[:2])):
+        key = source.encode('utf-8')
+    identity = (path.name, key)
+    if identity not in _writer_trees:
+        _writer_trees[identity] = parse_module(source, filename)
+    return _writer_trees[identity]
+
+
+def scan_parse(source: str | bytes, filename: str = '<unknown>', mode: str = 'exec') -> ast.AST:
+    if mode == 'exec':
+        return source_tree(source, filename)
+    return ast.parse(source, filename, mode)
+
+
+# Replace only the two readers' local ast bindings. Annotation expressions still use the normal parser.
+SCAN_AST = SimpleNamespace(**{**vars(ast), 'parse': scan_parse})
 
 
 class GateLockReportTests(CostFixture):
@@ -173,10 +211,21 @@ class LedgerMigrationTests(CostFixture):
             now - 1, (ledger.PricedResource('fixture-fixed', Decimal(0)),), 'fixture'))
         installed = self.root / '.claude/scripts/aws_target'
         installed.mkdir(parents=True)
-        for name in ('aws_target', 'aws_trial', 'cloud_gate', 'controller_lock', 'deploy', 'gate_dispatch',
-                     'gpu_size_trial', 'ledger', 'measurement', 'teardown'):
-            _ = copy2(Path(__file__).with_name(name + '.py'), installed)
+        for name in WRITER_FILES:
+            _ = copy2(Path(__file__).with_name(name), installed)
+        _ = self.enterContext(mock.patch.object(aws_target, 'ast', SCAN_AST))
         return book, now
+
+    def test_writer_parse_tracks_replacements_at_the_same_path(self) -> None:
+        path = self.root / 'replacement' / 'aws_target' / 'measurement.py'
+        path.parent.mkdir(parents=True)
+        _ = path.write_text('version = 1', encoding='utf-8')
+        first = source_tree(path.read_bytes(), str(path))
+        self.assertIs(source_tree(path.read_text(), str(path)), first)
+        _ = path.write_text('version = 2', encoding='utf-8')
+        changed = source_tree(path.read_text(), str(path))
+        self.assertEqual(ast.unparse(changed), 'version = 2')
+        self.assertIsNot(changed, first)
 
     def test_apply_refuses_an_old_installed_writer_before_fencing(self) -> None:
         book, now = self.apply_fixture()
@@ -330,7 +379,9 @@ class LedgerMigrationTests(CostFixture):
 
 
 class ConfigNumberReaderTests(unittest.TestCase):
+    @repository_scan()
     def test_literal_numeric_readers_match_the_config_notes(self) -> None:
+        _ = self.enterContext(mock.patch.object(fixture_conf_keys, 'ast', SCAN_AST))
         root = Path(__file__).resolve().parents[2]
         paths = subprocess.check_output(
             ['git', 'ls-files', '-z', 'config/', 'scripts/'], cwd=root, text=True, timeout=TEST_HANG_GUARD_SECS)
@@ -366,7 +417,7 @@ class ConfigNumberReaderTests(unittest.TestCase):
             if not re.search(rb'\.\s*(?:number|whole)\b', content):
                 continue
             resolved: dict[tuple[int, str], str] | None = None
-            for node in ast.walk(ast.parse(content, filename=str(path))):
+            for node in ast.walk(source_tree(content, str(path))):
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                     continue
                 expected = reader_notes.get(node.func.attr)
@@ -1374,11 +1425,16 @@ class TurnOnPriceReadTests(CostFixture):
         self.assertEqual(self.starts, [(self.settings, self.state)])
 
     def test_the_tick_refreshes_the_account_with_only_hana_gpu_on(self) -> None:
-        self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\nenabled.hana-gpu=on')
-        with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
-            self.tick()
-        self.assertEqual(self.starts, [(self.settings, self.state)])
-        charges.assert_called_once()
+        for target in ('hana-gpu', 'cargo-aws'):
+            with self.subTest(target=target):
+                self.starts.clear()
+                self.configure_targets('enabled.claude-aws=off\nenabled.hana-aws=off\n'
+                    + f'enabled.hana-gpu={"on" if target == "hana-gpu" else "off"}\n'
+                    + f'enabled.cargo-aws={"on" if target == "cargo-aws" else "off"}')
+                with mock.patch.object(aws_target.AccountRefresh, 'refresh_charges') as charges:
+                    self.tick()
+                self.assertEqual(self.starts, [(self.settings, self.state)])
+                charges.assert_called_once()
 
     def test_the_tick_starts_no_read_while_a_quota_row_is_current(self) -> None:
         _ = (self.state / 'spot-prices.json').write_text(json.dumps({'prices': [], 'regions': [

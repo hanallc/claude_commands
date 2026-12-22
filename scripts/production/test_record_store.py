@@ -4,15 +4,21 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from collections.abc import Callable
+from contextlib import AbstractContextManager, redirect_stderr
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
+from scripts.lib import conf, showrunner_state, testing_marker
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import issues, record_store, staff
+from scripts.production import issues, record_store, staff, the_list
 from scripts.production.issues import Issue
 
 
@@ -26,8 +32,64 @@ class NumberedRecordsTests(unittest.TestCase):
             "SHOWRUNNER_STATE_DIR": str(directory), "CONF_DIR": str(configuration)}))
         return directory
 
+    def test_an_unavailable_list_keeper_names_the_key_the_id_the_cause_and_a_command(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        settings = conf.read("console")
+        producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
+        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+        cases = ((staff.StaffSnapshot(()), "no staff row has this ID"),
+                 (staff.StaffSnapshot((replace(producer, kind="showrunner"),)), "the row is a showrunner, not a producer"),
+                 (staff.StaffSnapshot((producer,), pending_retire=(keeper,)), "the row waits for retirement"),
+                 (staff.StaffSnapshot((replace(producer, exited=exited),)), "the row has an exit record"),
+                 (staff.StaffSnapshot((replace(producer, doc=staff.WrappedDoc("natedev", Path("/fixture/doc.md"))),)),
+                  "the row has a wrapped document"),
+                 (staff.StaffSnapshot((replace(producer, worktree=staff.RemovedWorktree("natedev", Path("/fixture/tree"))),)),
+                  "the row has a removed worktree"))
+        for members, cause in cases:
+            with self.subTest(cause=cause):
+                self.assertIsNone(record_store.list_keeper(settings, members))
+                with self.assertRaises(ValueError) as raised:
+                    _ = record_store.list_keeper_row(settings, members)
+                self.assertEqual(str(raised.exception), f"The List producer is unavailable: page.list.owner is {keeper}, and {cause}. "
+                                 + f"Check the row with: {staff.row_check(keeper)}")
+        self.assertEqual(record_store.list_keeper_row(settings, staff.StaffSnapshot((producer,))), producer)
+
+    def test_the_key_reader_refuses_an_empty_value_or_a_value_that_is_not_a_staff_id(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        check = "Check it with: ~/.claude/scripts/lib/py ~/.claude/scripts/lib/conf.py get console page.list.owner"
+        for value, cause in (("", "page.list.owner='': value is empty"), ("morty", "'morty' is not a staff ID"),
+                             ("01a00000-0000", "'01a00000-0000' is not a staff ID")):
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={value}\n")
+            with self.subTest(value=value), self.assertRaises(staff.ListKeeperUnset) as raised:
+                _ = staff.list_keeper_id()
+            text = str(raised.exception)
+            self.assertTrue(text.startswith("page.list.owner in config/console.conf gives no List producer staff ID: "), text)
+            self.assertTrue(text.endswith(f"{cause}. {check}"), text)
+            with self.assertRaisesRegex(ValueError, "^The List producer is unavailable: page.list.owner in config/console.conf"):
+                _ = record_store.list_keeper_row(conf.read("console"), staff.StaffSnapshot(()))
+
+    def test_the_list_producer_row_counts_a_row_with_an_exit_record(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        row = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper,
+                             exited=staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request"))
+        members = staff.StaffSnapshot((row,))
+        self.assertEqual(the_list.list_producer_row(members), row)
+        self.assertEqual(the_list.list_sender_name(members), "morty")
+        self.assertIsNone(record_store.list_keeper(conf.read("console"), members))
+
+    def test_the_sender_label_without_a_list_producer_writes_one_anomaly_line(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(the_list.list_sender_name(staff.StaffSnapshot(())), "the List producer")
+        self.assertEqual(errors.getvalue(), 'anomaly: the sender label is "the List producer": No current producer row has '
+                         + f"the List producer ID {keeper} from page.list.owner. Check the row with: {staff.row_check(keeper)}\n")
+
     def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
-        keeper = staff.StaffId("keeper")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
         directory = self.list_directory(keeper)
         store = record_store.NumberedRecords(keeper, "list", "L", "list item", ValueError)
         morty = staff.StaffRow(store.owner, "producer", "morty", staff.StaffRoot(), current_session=store.owner)
@@ -55,9 +117,9 @@ class NumberedRecordsTests(unittest.TestCase):
                 _ = store.next_number()
 
     def test_second_keeper_cannot_allocate_a_list_number(self) -> None:
-        keeper = staff.StaffId("keeper")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
         _ = self.list_directory(keeper)
-        second = staff.StaffId("second")
+        second = staff.StaffId("01a00000-0000-7000-8000-000000000002")
         members = staff.StaffSnapshot((
             staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper),
             staff.StaffRow(second, "producer", "second", staff.StaffRoot(), current_session=second),
@@ -90,14 +152,14 @@ class NumberedRecordsTests(unittest.TestCase):
         _ = self.git(doc.parent, "commit", "-m", "Set the proposals folder.")
         return self.git(doc.parent, "rev-parse", "HEAD")
 
-    def test_history_reuses_one_git_read_until_a_commit_changes(self) -> None:
+    def test_history_reuses_one_log_until_a_commit_changes(self) -> None:
         doc = self.git_history_fixture()
         old, new = (doc.parent / name for name in ("old", "new"))
         _ = self.commit_folder(doc, old)
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (old,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (old,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         _ = self.commit_folder(doc, new)
         self.assertEqual(set(record_store.historical_issue_folders(doc)), {old, new})
 
@@ -115,7 +177,7 @@ class NumberedRecordsTests(unittest.TestCase):
         cached_sources: list[Path] = []
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=cached_sources)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         self.assertIn(doc.parent / ".git/refs/heads/main", cached_sources)
         self.assertCountEqual(uncached_sources, cached_sources)
 
@@ -155,7 +217,70 @@ class NumberedRecordsTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
+
+    def test_a_moved_ref_reads_the_log_only_for_a_document_change(self) -> None:
+        doc = self.git_history_fixture()
+        root = doc.parent
+        folder, new = root / "proposals", root / "new"
+        first = self.commit_folder(doc, folder)
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+
+        def logs_read(expected: set[Path]) -> int:
+            """Read the folders again and count the full log reads."""
+            with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+                found = set(record_store.historical_issue_folders(doc, sources=record_store.DerivedSources()))
+            self.assertEqual(found, expected)
+            return sum("--follow" in str(call) for call in git.call_args_list)
+
+        _ = self.git(root, "branch", "review")
+        self.assertEqual(logs_read({folder}), 0)
+        _ = (root / "other.md").write_text("Another file.\n")
+        _ = self.git(root, "add", "other.md")
+        _ = self.git(root, "commit", "-m", "Change another file.")
+        self.assertEqual(logs_read({folder}), 0)
+        _ = self.git(root, "reset", "--hard", first)
+        self.assertEqual(logs_read({folder}), 0)
+        _ = self.git(root, "pack-refs", "--all")
+        self.assertEqual(logs_read({folder}), 0)
+        _ = self.commit_folder(doc, new)
+        self.assertEqual(logs_read({folder, new}), 1)
+        _ = self.git(root, "reset", "--hard", first)
+        self.assertEqual(logs_read({folder}), 1)
+
+    def test_live_history_ignores_a_checkpoint_move(self) -> None:
+        home = self.git_history_fixture().parent
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        root = home / ".claude"
+        doc = root / "docs/plans/sample-production.md"
+        doc.parent.mkdir(parents=True)
+        _ = self.git(root, "init", "-b", "main")
+        published, pending, ignored = (home / name for name in ("published", "pending", "ignored"))
+        first = self.commit_folder(doc, published)
+        merge = home / "integration"
+        _ = self.git(root, "worktree", "add", "-b", "integration", str(merge))
+        _ = self.commit_folder(merge / doc.relative_to(root), pending)
+        _ = self.git(root, "switch", "-c", "scratch")
+        other = self.commit_folder(doc, ignored)
+        _ = self.git(root, "switch", "main")
+        _ = self.git(root, "branch", "-D", "scratch")
+        live = doc.with_name("sample-production-live.md")
+        _ = live.write_text(f"- **Merge checkout:** `{merge}`\n")
+        checkpoint = root / ".git/refs/checkpoint-groups/sample"
+        checkpoint.parent.mkdir()
+        _ = checkpoint.write_text(first + "\n")
+        sources = record_store.DerivedSources()
+        self.assertEqual(set(record_store.historical_issue_folders(live, sources=sources)), {published, pending})
+        self.assertNotIn(checkpoint, sources)
+        # Repack the same tips to force a tip read.
+        _ = self.git(root, "pack-refs", "--all")
+        _ = checkpoint.write_text(other + "\n")
+        with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+            self.assertEqual(set(record_store.historical_issue_folders(live)), {published, pending})
+        commands = [str(call) for call in git.call_args_list]
+        self.assertEqual(len(commands), 1)
+        self.assertIn("refs/heads/main", commands[0])
+        self.assertIn("refs/heads/integration", commands[0])
 
     def test_history_retries_a_failed_git_read(self) -> None:
         doc = self.git_history_fixture()
@@ -171,7 +296,7 @@ class NumberedRecordsTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
 
     def test_history_skips_refs_to_missing_objects(self) -> None:
         doc = self.git_history_fixture()
@@ -190,6 +315,41 @@ class NumberedRecordsTests(unittest.TestCase):
             _ = tuple(record_store.historical_issue_folders(doc.parent / "other.md"))
         self.assertEqual((raised.exception.repository, raised.exception.detail),
                          (doc.parent, "fatal: bad object HEAD"))
+
+    def test_private_state_keeps_the_proof_move_inside_its_folder_without_a_runner(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        state = root / "state"
+        outside = root / "vault"
+        private = state / "rust" / "hanadocs"
+        for folder in (outside, private):
+            folder.mkdir(parents=True)
+            _ = (folder / "question.md").write_text("original")
+        link = state / "alias"
+        link.symlink_to(outside)
+        config = root / "config"
+        _ = write_config_fixture(config / "staff.conf", f"producer_folder_root={link}\n")
+        _ = write_config_fixture(config / "issue_score.conf")
+        owner = staff.StaffId("owner")
+        registry = state / "review-folders" / owner / "question.json"
+        registry.parent.mkdir(parents=True)
+        _ = registry.write_text(json.dumps([str(outside)]))
+        document = state / "production.md"
+        _ = document.write_text(f"- **Proposals:** `{outside}`\n")
+        with (patch.object(showrunner_state, "active_test_run_folder", return_value=None),
+              patch.dict(os.environ, HOME=str(state), SHOWRUNNER_STATE_DIR=str(state), CONF_DIR=str(config),
+                         STAFF_FILE=str(state / "staff.json"))):
+            self.assertEqual(record_store.configured_review_vaults(), (private,))
+            self.assertIsNone(record_store.issues_folder(document))
+            self.assertEqual(record_store.known_folders(record_store.RecordKind.QUESTION, owner, (link,),
+                                                        document=document, include_history=False),
+                             (state / owner / "questions",))
+            self.assertEqual(list(record_store.local_review_paths((outside,))), [private / "question.md"])
+
+    def test_run_folder_supplies_the_question_store_after_the_environment_clears(self) -> None:
+        run = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with testing_marker.mark_test_run_folder(run), patch.dict(os.environ, clear=True):
+            self.assertEqual(record_store.default_question_folder(staff.StaffId("owner")),
+                             run / "showrunner-state" / "owner" / "questions")
 
     def test_producer_question_folders_do_not_read_the_producer_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": directory}):
@@ -379,3 +539,35 @@ class SourceChecksTests(unittest.TestCase):
         sources.derive([ref], lambda _moved: True)
         self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP,
                                                      folder / "record.md": record_store.MISSING_STAMP}))
+
+
+class NewestRevisionTests(unittest.TestCase):
+    def test_a_revision_reader_drops_the_result_of_an_older_revision(self) -> None:
+        # Each old revision of a changed list stayed in the console's memory (List 2921).
+        from scripts.production import change_review, proposals_table
+        from scripts.review_links import efficiency_reviews
+
+        def saved_ranges(_path: Path, _stamp: record_store.FileStamp) -> change_review.ReviewedRanges:
+            return change_review.ReviewedRanges(0, (), ())
+
+        def saved_rows(_path: Path, _stamp: record_store.FileStamp) -> tuple[efficiency_reviews.EfficiencyLedgerRow, ...]:
+            return (efficiency_reviews.EfficiencyLedgerRow(1, 0, 1, "open"),)
+
+        def saved_index(_path: Path, _name: str, _stamp: record_store.FileStamp) -> list[list[str]]:
+            return [["title", "2026-12-19"]]
+
+        readers: tuple[tuple[str, Callable[[Path, record_store.FileStamp], object], AbstractContextManager[object]], ...] = (
+            ("change review ranges", change_review._prepare_reviewed_ranges,  # pyright: ignore[reportPrivateUsage]
+             patch.object(change_review, "_saved_reviewed_ranges", saved_ranges)),
+            ("efficiency ledger", efficiency_reviews.efficiency_ledger_index,
+             patch.object(efficiency_reviews, "_saved_efficiency_rows", saved_rows)),
+            ("proposed improvements", proposals_table._indexed_proposed_improvements,  # pyright: ignore[reportPrivateUsage]
+             patch.object(record_store, "load_review_source_index", saved_index)))
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "list.md"
+        for name, read, saved in readers:
+            with self.subTest(name), saved:
+                first = read(path, (1, 1, 1, 1, 1, 1))
+                self.assertIs(read(path, (1, 1, 1, 1, 1, 1)), first)
+                held = sys.getrefcount(first)
+                _ = read(path, (2, 2, 2, 2, 2, 2))
+                self.assertEqual(sys.getrefcount(first), held - 1)

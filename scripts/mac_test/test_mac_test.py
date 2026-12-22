@@ -41,7 +41,7 @@ from scripts.production import hold_words, staff
 from scripts.build_hold.build_hold_test_support import (
     FIXTURE_HOLD_CLI, fixture_hold_words, fixture_words_patch, hold_cli_arguments,
 )
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -1792,6 +1792,7 @@ for arguments in (
         self.assertEqual(len(self.hold_events(2)), 2)
 
         with isolated_staff_file(self.root / "staff.json", self.environment):
+            _ = fixture_list_producer()
             member = fixture_member("producer", name="before-rename")
             result = self.command("block", "--holder", member.id, "--for", "staff hold")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -3232,6 +3233,18 @@ class MacActivityScriptTests(NotificationGuardedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, f"active=1\nwork={work}\nrc=0\n")
 
+    def test_cargo_subcommands_outside_the_mirror_are_work(self) -> None:
+        for executable, active in (("/home/bin/cargo-mend", 1), ("/home/bin/cargo-clippy", 1),
+                                   ("/toolchain/bin/cargo", 1), ("/usr/bin/python3", 0)):
+            with self.subTest(executable=executable):
+                # No process uses the mirror, so only the program name can count the process.
+                setup = ("id() { echo 501; }\npgrep() { return 1; }\nlsof() { printf 'p42\\nn/elsewhere\\n'; }\n"
+                         + f"ps() {{ printf '42 501 {executable}\\n'; }}\n")
+                result = subprocess.run(["bash", "-c", setup + mac_test.mac_activity_script()],
+                                        capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"active={active}\nwork={active}\nrc=0\n")
+
 
 class ClaimPassEnded(Exception):
     """Stop the test after one claim watcher pass."""
@@ -3281,6 +3294,8 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("owner-start")))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("Unexpected external command")))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected external command")))
+        # No Git call: an unread revision keeps the watcher in this process.
+        _ = self.enterContext(mock.patch.object(mac_test, "source_revision", return_value=""))
 
     @staticmethod
     def run_private_shell(command: str, root: Path,
@@ -3903,6 +3918,31 @@ fi
         self.assertIn("nothing ran on the Mac for 15 minutes", output)
         check.assert_called_once()
 
+    def test_a_missing_fence_of_an_ended_owner_releases_the_claim_while_the_mac_is_active(self) -> None:
+        # The Dec 18 state (L3119): the owner ended, its start fence was missing, and other runs kept the Mac active.
+        path, fence = self.saved_mirror_claim(claim_id="3285932d10125a23958c23c6f124f144", pid=149058,
+                                              what="clippy cargo-berth")
+        fence.parent.mkdir(parents=True)
+        _ = write_config_fixture(self.root / "mac_test.conf",
+                                  "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\nkept_run_cleanup_minutes=30\n")
+        times = [self.now, self.now + timedelta(minutes=29), self.now + timedelta(minutes=31)]
+        kept: list[bool] = []
+
+        def next_pass(_seconds: float) -> None:
+            kept.append(path.exists())
+            if len(times) == 1:
+                raise ClaimPassEnded
+            _ = times.pop(0)
+
+        output = io.StringIO()
+        with self.watch_mirror(mac_test.MacActive(2, 2)), \
+             mock.patch.object(mac_test, "utc_now", side_effect=lambda: times[0]), \
+             mock.patch.object(time, "sleep", side_effect=next_pass), redirect_stdout(output):
+            self.assertEqual(mac_test.command_watch_claim(self.paths, mac_test.read_config()), 0)
+        self.assertEqual(kept, [True, True])
+        self.assertFalse(path.exists())
+        self.assertIn("its run ended and left nothing on the Mac for 30 minutes", output.getvalue())
+
     def test_kept_claim_releases_only_after_confirmed_boot_change_and_exact_cleanup(self) -> None:
         from scripts.mac_test import eligibility
         from scripts.mac_test.offload_test_commands import install_saved_folder_recovery
@@ -4079,6 +4119,20 @@ fi
 
         self.addCleanup(end_orphan)
         return pid
+
+    def test_watcher_reexecutes_itself_when_the_source_revision_changes(self) -> None:
+        revisions = iter(["old", "old", "new"])
+        with mock.patch.object(mac_test, "source_revision", side_effect=lambda: next(revisions)), \
+             mock.patch.object(mac_test, "claim_watch_pass", return_value=True) as passes, \
+             mock.patch.object(time, "sleep", side_effect=[None, None, ClaimPassEnded]), \
+             mock.patch.object(os, "execv", side_effect=ClaimPassEnded) as execv:
+            with self.assertRaises(ClaimPassEnded):
+                _ = mac_test.command_watch_claim(self.paths, mac_test.read_config())
+            # The new process must find the watcher lock free.
+            with mac_test.lock_if_available(self.paths.claim_watch_lock) as acquired:
+                self.assertTrue(acquired)
+        self.assertEqual(passes.call_count, 2)
+        execv.assert_called_once_with(sys.executable, sys.orig_argv)
 
     def test_watcher_ends_the_orphan_fence_holders_of_an_ended_owner(self) -> None:
         # The Dec 1 state: the owner on natedev ended, and its Mac process tree kept the start fence for hours.

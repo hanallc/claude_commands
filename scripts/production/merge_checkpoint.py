@@ -29,10 +29,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
-from contextvars import ContextVar
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -192,10 +194,13 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--publish-review"]:
 from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInDailyLimit, DailyLimitScope,
                                            OutsideDailyLimit, command_daily_limit, daily_limit_scope)
 from scripts.copies import copies
+from scripts.build_queue import placement
 from scripts.build_queue.admission_records import ItemRecord
-from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
-from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
-from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
+from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, index_move, merged_branch
+from scripts.lib.atomic_file import (
+    is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic,
+)
+from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS, VerifyCommand, verify_command
 from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
                                 land_runs, merge_bisect)
 from scripts.production import merge_group_record, production_log, promotion, the_list
@@ -404,7 +409,8 @@ def report_pushed_worktrees(production: ProductionDocument, *, present: bool) ->
         report_worktree_result(result)
 
 
-def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.CompletedProcess[str]:
+def git(checkout: Path, *args: str, berth_session: str = "",
+        environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Allow a stop during the Git process wait in a deferred loop."""
     command = ["git", "-C", str(checkout), *args]
     if args[:1] == ("merge",):
@@ -420,7 +426,7 @@ def git(checkout: Path, *args: str, berth_session: str = "") -> subprocess.Compl
     # Two checks, not args[:2] == ("push", "origin"): test_gate_promotion reads that tuple as a direct push.
     pass_fds = main_push_lock.held_merge_lock_fds() if args[:1] == ("push",) and args[1:2] == ("origin",) else ()
     return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False,
-                                                               pass_fds=pass_fds))
+                                                               pass_fds=pass_fds, env=environment))
 
 
 def local_git(checkout: Path, *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -485,7 +491,11 @@ def parse_merge_tests(lines: list[str], checkout: Path, *, check_programs: bool 
             first_comment = index
             break
     commands: list[tuple[str, ...]] = []
-    for entry in cast(list[str], re.findall(r"`([^`]+)`", field.text[:first_comment])):
+    value = field.text[:first_comment]
+    rule = checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS
+    if re.search(rf"\b{rule[0]}\b", re.sub(r"`[^`]*`", "", value)):
+        commands.append(rule)
+    for entry in cast(list[str], re.findall(r"`([^`]+)`", value)):
         try:
             words = [os.path.expandvars(os.path.expanduser(word)) for word in shlex.split(entry)]
         except ValueError as error:
@@ -515,6 +525,8 @@ def daily_limit_merge_tests(merge_tests: tuple[tuple[str, ...], ...],
     if not merge_tests:
         raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs a gate.py Merge tests entry; this production has none")
     for command in merge_tests:
+        if command == checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS:
+            raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs gate.py merge tests. The rule {command[0]} uses verify.sh.")
         if not checkpoint_gate.is_gate_command(command):
             raise Refusal(f"{OUTSIDE_DAILY_LIMIT_FLAG} needs gate.py merge tests: Merge tests entry "
                           + f"`{shlex.join(command)}` is not gate.py, so the words cannot reach its gate")
@@ -603,13 +615,18 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         except OSError as error:
             raise checkpoint_gate.Stop("gate checkout", "failed", str(error),
                                        "the showrunner will inspect the failed checkout") from error
-    git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "gate checkout"))
-    top = Path(good(git(checkout, "rev-parse", "--show-toplevel"), "gate checkout"))
+    metadata = good(git(checkout, "rev-parse", "--absolute-git-dir", "--show-toplevel"), "gate checkout")
+    directory, separator, toplevel = metadata.partition("\n")
+    if not separator or "\n" in toplevel:
+        raise Refusal(refusal)
+    git_dir, top = Path(directory), Path(toplevel)
     owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
     registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):
         raise Refusal(refusal)
+    if (directories := _CHECKOUT_DIRS.get()) is not None:
+        directories[checkout] = git_dir
     locked = git_dir / "locked"
     created_by_gate = bool(reason and locked.is_file() and not locked.is_symlink()
                            and locked.read_text(encoding="utf-8").rstrip("\n") == reason)
@@ -662,7 +679,7 @@ def advance_showrunner_checkout(production: GateProduction, tip: str) -> None:
         require_merge_branch(production.showrunner)
         branch = f"refs/heads/{production.merge_branch}"
         before = good(git(checkout, "rev-parse", branch), "showrunner checkout")
-        git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "showrunner checkout"))
+        git_dir = _checkout_git_dir(checkout, "showrunner checkout")
         if any((git_dir / name).exists() for name in (*IN_PROGRESS, "REVERT_HEAD", "sequencer")):
             reason = "a Git operation is in progress"
         elif good(git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
@@ -693,7 +710,7 @@ def deliver_checkout_notices(production: GateProduction) -> None:
     notices = tuple(production.pending_checkout_notices)
     production.pending_checkout_notices.clear()
     for message in notices:
-        send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
+        _ = send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -719,14 +736,18 @@ def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip
                 # Git also locks HEAD when the update includes its reflog.
                 if git(checkout, "symbolic-ref", "-q", "HEAD").stdout.strip() != branch:
                     raise Refusal(f"HEAD no longer names {branch}")
-                _ = good(git(checkout, "update-index", "--refresh"), "showrunner checkout")
-                _ = good(git(checkout, "read-tree", "-m", "-u", before, tip), "showrunner checkout")
-                try:
-                    expect("commit\n", "commit")
-                except (OSError, Refusal):
-                    if git(checkout, "rev-parse", "--verify", branch).stdout.strip() == before:
-                        _ = good(git(checkout, "read-tree", "-m", "-u", tip, before), "showrunner checkout")
-                    raise
+                # The index lock stays held until the branch moves (List 5889).
+                with index_move.one_lock_move(checkout, tip) as private:
+                    _ = good(git(checkout, "update-index", "--refresh", environment=private), "showrunner checkout")
+                    _ = good(git(checkout, "read-tree", "-m", "-u", before, tip, environment=private),
+                             "showrunner checkout")
+                    try:
+                        expect("commit\n", "commit")
+                    except (OSError, Refusal):
+                        if git(checkout, "rev-parse", "--verify", branch).stdout.strip() == before:
+                            _ = good(git(checkout, "read-tree", "-m", "-u", tip, before, environment=private),
+                                     "showrunner checkout")
+                        raise
             finally:
                 # Git aborts an open ref transaction at EOF.
                 inputs.close()
@@ -748,6 +769,8 @@ def gate_merge_tests(production: GateProduction, commands: tuple[tuple[str, ...]
 
 def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout: Path) -> None:
     for command in commands:
+        if command == checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS:
+            continue
         program = command[0]
         located = checkout / program if "/" in program else shutil.which(program)
         if located is None or not (Path(located).is_file() and os.access(located, os.X_OK)):
@@ -755,8 +778,37 @@ def require_merge_test_programs(commands: tuple[tuple[str, ...], ...], checkout:
                           + f"nor an executable file in {checkout}")
 
 
-def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot
-                      ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path]:
+class WorkCheckout(NamedTuple):
+    """A worktree that a unit made in the destination repo, when the unit's own worktree is in another repo."""
+    path: Path
+    branch: str
+
+
+def _work_checkout(unit: str, main_checkout: Path, commit: str) -> WorkCheckout | None:
+    """Find the made worktree of the unit in this repo whose branch holds the commit; any one when no commit is given."""
+    for path in sorted(worktree_records.state_folder().glob("*.json")):
+        try:
+            made = worktree_records.read_record(path)
+        except (OSError, ValueError):
+            continue
+        if made.owner != unit or made.stage is not worktree_records.MakeStage.DONE:
+            continue
+        checkout = Path(made.path)
+        if not worktree_records.registered_checkout(checkout, main_checkout, made.branch):
+            continue
+        if commit and git(main_checkout, "merge-base", "--is-ancestor", commit, f"refs/heads/{made.branch}").returncode:
+            continue
+        return WorkCheckout(checkout, made.branch)
+    return None
+
+
+def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnapshot, commit: str = ""
+                      ) -> tuple[staff.StaffRow, staff.StaffRow | None, list[staff.StaffRow], Path, WorkCheckout | None]:
+    """Find the unit of a row and the staff parent whose production records it.
+
+    A unit of another production whose own worktree is in another repo can send a row from a worktree that it made
+    in this repo. The row then merges as a row of this production (List 5805).
+    """
     name = unit_names.name(name)
     rows = record.children(production.owner.id, "unit")
     selected = next((row for row in rows if row.name == name), None)
@@ -766,14 +818,21 @@ def _checkpoint_staff(production: Production, name: str, record: staff.StaffSnap
     except worktree_records.Refused as error:
         raise Refusal(str(error)) from error
     parent = None
+    work = None
     if selected.parent != staff.ReportsTo(production.owner.id):
         parent = record.parent_of(selected)
-        if parent is None or base_kind(parent.kind) != "showrunner" or not worktree_in_repo(selected, main_checkout):
+        if parent is None or base_kind(parent.kind) != "showrunner":
             raise Refusal(f"unit {name}: staff parent is {parent.name if parent else 'unavailable'}; use that production")
-        rows.extend(record.children(parent.id, "unit"))
+        if worktree_in_repo(selected, main_checkout):
+            rows.extend(record.children(parent.id, "unit"))
+        elif (work := _work_checkout(name, main_checkout, commit)) is not None:
+            parent = None
+        else:
+            raise Refusal(f"unit {name}: staff parent is {parent.name}, and the unit made no worktree in {main_checkout}"
+                          + (f" whose branch holds {commit[:10]}" if commit else "") + "; use that production")
     if isinstance(selected.worktree, staff.RemovedWorktree):
         raise Refusal(f"unit {name} is not a staff unit of this production")
-    return selected, parent, rows, main_checkout
+    return selected, parent, rows, main_checkout, work
 
 
 def check_queued_checkpoint(unit: str, destination: str, branch: str, line: str) -> MergeRequest:
@@ -833,7 +892,7 @@ def fetch_queued_commit(destination: str, line: str) -> str:
         return ""
     try:
         fetched = change_review.git_step("-C", str(checkout), "fetch", "--no-prune", "--no-write-fetch-head", "origin",
-                                         request.unit.branch)
+                                         origin_refspec(request.unit.branch))
     except (change_review.ChangeReviewError, OSError) as error:
         return str(error)
     if fetched.returncode:
@@ -846,12 +905,14 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
     record = staff.snapshot()
     production = read_production(cast(str, args.production), record)
     name = cast(str, args.unit)
-    selected, parent, rows, main_checkout = _checkpoint_staff(production, name, record)
+    selected, parent, rows, main_checkout, work = _checkpoint_staff(production, name, record, cast(str, args.hash))
     parent_production = read_production(parent) if parent is not None else StaffParentIsDestination()
     resolver = session_staff.RowResolver(record)
     unit = unit_from_row(selected, resolver)
     if isinstance(unit, UnitUnavailable):
         raise Refusal(f"unit {name}: {unit.reason}")
+    if work is not None:
+        unit = unit._replace(worktree=work.path, branch=work.branch)
     units = (unit, *(unit_from_row(row, resolver) for row in rows
                      if row.id != selected.id and worktree_in_repo(row, main_checkout)))
     policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))))
@@ -912,19 +973,49 @@ def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | 
     return tuple(found[commit] for commit in commits if commit in found)
 
 
-def fetch_origin_unit_branch(checkout: Path, branch: str, *flags: str) -> bool:
-    """Fetch the unit branch if it exists on origin."""
-    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", branch)
-    if fetched.returncode and git(checkout, "ls-remote", "--exit-code", "origin",
-                                  f"refs/heads/{branch}").returncode == 2:
+def origin_refspec(branch: str) -> str:
+    return f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+
+
+def remove_origin_blockers(checkout: Path, output: str, heads: set[str]) -> bool:
+    """Remove only stale tracking refs that conflict with a rejected destination."""
+    prefix = "refs/remotes/origin/"
+    rejected = {fields[3].removeprefix(prefix) for line in output.splitlines()
+                if line.startswith("! ") and len(fields := line.split()) == 4 and fields[3].startswith(prefix)}
+    rejected.intersection_update(heads)
+    if not rejected:
         return False
-    _ = good(fetched, "ancestry")
-    return True
+    refs = good(git(checkout, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", prefix), "ancestry")
+    removed = False
+    for line in refs.splitlines():
+        fields = line.split()
+        if len(fields) != 2:  # Keep symbolic refs such as origin/HEAD.
+            continue
+        ref, old = fields
+        branch = ref.removeprefix(prefix)
+        if branch not in heads and any(name.startswith(branch + "/") or branch.startswith(name + "/")
+                                       for name in rejected):
+            _ = good(git(checkout, "update-ref", "--no-deref", "-d", ref, old), "ancestry")
+            removed = True
+    return removed
 
 
-def fetch_origin_heads(checkout: Path, *flags: str) -> str:
-    """Fetch the origin heads and keep tracking refs that other worktrees use."""
-    fetched = git(checkout, "fetch", "--no-prune", *flags, "origin", "+refs/heads/*:refs/remotes/origin/*")
+def fetch_origin_heads(checkout: Path, *flags: str, branches: Sequence[str] = ("*",),
+                       required: Sequence[str] = ()) -> str:
+    """Fetch explicit destinations together. A missing unit branch can have a phase branch instead."""
+    command = ("fetch", "--no-prune", "--porcelain", *flags, "origin")
+    fetched = git(checkout, *command, *map(origin_refspec, branches))
+    if fetched.returncode:
+        listing = good(git(checkout, "ls-remote", "--heads", "origin"), "ancestry")
+        heads = {line.split("\trefs/heads/", 1)[1] for line in listing.splitlines() if "\trefs/heads/" in line}
+        if heads.issuperset(required):
+            present = [branch for branch in branches if branch == "*" or branch in heads]
+            if not present:
+                return ""
+            if len(present) != len(branches):
+                fetched = git(checkout, *command, *map(origin_refspec, present))
+            if fetched.returncode and remove_origin_blockers(checkout, fetched.stdout, heads):
+                fetched = git(checkout, *command, *map(origin_refspec, present))
     _ = good(fetched, "ancestry")
     return fetched.stdout
 
@@ -942,7 +1033,7 @@ def on_origin(request: MergeRequest) -> str | None:
     else:
         if git(checkout, "merge-base", "--is-ancestor", request.commit, unit_tip).returncode == 0:
             return f"origin/{request.unit.branch}"
-    fetched = fetch_origin_heads(checkout, "--porcelain", "--verbose")
+    fetched = fetch_origin_heads(checkout, "--verbose")
     advertised = {fields[2]: fields[1] for line in fetched.splitlines()
                   if line[:1] in (" ", "+", "*", "=") and len(fields := line[1:].split()) == 3
                   and fields[2].startswith("refs/remotes/origin/")}
@@ -1169,8 +1260,32 @@ def change_review_commits(request: MergeRequest) -> list[change_review.Commit]:
     return commits
 
 
+# The checkpoint records and MERGE_HEAD belong to the worktree. Read their contents on each use.
+_CHECKOUT_DIRS = ContextVar[dict[Path, Path] | None]("checkpoint_git_dirs", default=None)
+
+
+@contextmanager
+def _checkout_directories() -> Generator[None]:
+    token = _CHECKOUT_DIRS.set({})
+    try:
+        yield
+    finally:
+        _CHECKOUT_DIRS.reset(token)
+
+
+def _checkout_git_dir(checkout: Path, step: str) -> Path:
+    directories = _CHECKOUT_DIRS.get()
+    key = checkout.absolute()
+    if directories is not None and key in directories:
+        return directories[key]
+    directory = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), step))
+    if directories is not None:
+        directories[key] = directory
+    return directory
+
+
 def git_record_path(checkout: Path, relative: str, step: str) -> Path:
-    return checkout / good(git(checkout, "rev-parse", "--git-path", relative), step)
+    return _checkout_git_dir(checkout, step) / relative
 
 
 def checkpoint_step_record(checkout: Path, merge_head: str, step: str) -> Path:
@@ -1324,7 +1439,7 @@ def merge_paths(checkout: Path, base: str, tip: str) -> tuple[str, ...]:
     tree = git(checkout, "merge-tree", "--write-tree", base, tip)
     if tree.returncode not in (0, 1):
         _ = good(tree, "scope")
-    output = good(git(checkout, "diff", "--name-only", base, tree.stdout.split("\n", 1)[0].strip()), "scope")
+    output = good(git(checkout, "diff", "--name-only", "--no-renames", base, tree.stdout.split("\n", 1)[0].strip()), "scope")
     return tuple(line for line in output.splitlines() if line)
 
 
@@ -1333,11 +1448,15 @@ def changed_paths(request: MergeRequest, base: str = "") -> tuple[str, ...]:
     return merge_paths(request.production.checkout, base or merge_tip_ref(request.production), request.commit)
 
 
-def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]]) -> frozenset[str]:
+def docs_only_paths(checkout: Path, checkpoints: Iterable[tuple[str, str]],
+                    merge_tests: tuple[tuple[str, ...], ...]) -> frozenset[str]:
     """Read each checkpoint's own paths from Git before main joins the merge.
 
     A path counts when it is a regular Markdown file under docs/ or a README.md, and no test file names it.
     """
+    # Rust sources can include Markdown. Let the crate rule select the tests.
+    if checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS in merge_tests:
+        return frozenset()
     paths: set[str] = set()
     for checkpoint, parent in checkpoints:
         row_paths: set[str] = set()
@@ -1381,7 +1500,7 @@ def checkpoint_test_selection(rows: Iterable[tuple[MergeRequest, str]]) -> tuple
     for row, parent in rows:
         if not isinstance(row.kind, CodeCheckpoint):
             continue
-        paths = docs_only_paths(row.production.checkout, ((row.commit, parent),))
+        paths = docs_only_paths(row.production.checkout, ((row.commit, parent),), row.merge_tests)
         if paths:
             docs_paths.update(paths)
         else:
@@ -1921,7 +2040,7 @@ OPEN_MERGE_ERROR = "You have not concluded your merge (MERGE_HEAD exists)."
 
 
 def merge_head_path(checkout: Path) -> Path:
-    return Path(good(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"), "merge"))
+    return _checkout_git_dir(checkout, "merge") / "MERGE_HEAD"
 
 
 def read_open_merge(path: Path) -> OpenMerge | NoOpenMerge:
@@ -2048,7 +2167,7 @@ def prepare_checkpoint(production: ProductionDocument, merge_head: str, *, publi
     if isinstance(batch_checkout, BatchGateRun):
         batch_checkout.published_tip = fetch_gate_base(production, "push")
     merge_main(production, batch_checkout=batch_checkout)
-    output = good(git(checkout, "diff", "--name-only", published_tip or before_merge_tip, "HEAD"), "test")
+    output = good(git(checkout, "diff", "--name-only", "--no-renames", published_tip or before_merge_tip, "HEAD"), "test")
     return tuple(output.splitlines())
 
 
@@ -2132,7 +2251,7 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
                     if settings_only_merge:
                         checkpoint_gate.report("test", "ok", f"main moved only by settings commits; merged at {tip} with no retest")
                     else:
-                        paths = tuple(good(git(checkout, "diff", "--name-only", tested_tip, tip), "test").splitlines())
+                        paths = tuple(good(git(checkout, "diff", "--name-only", "--no-renames", tested_tip, tip), "test").splitlines())
                         cancellation.interruptible(partial(retest, paths, tip))
                 tested_tip = expected_tip = tip
         _ = require_tested_tip(production, expected_tip)
@@ -2187,7 +2306,8 @@ def require_live_files_clear(checkout: Path, tip: str, step: str) -> None:
         raise checkpoint_gate.Stop(step, "held", refusal, "remove the listed conflicts before publication")
 
 
-def validate_checkpoint_copy(production: ProductionDocument, base: str, command: list[str], log: Path) -> str:
+def validate_checkpoint_copy(production: ProductionDocument, base: str, command: list[str], log: Path, *,
+                             while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
     """Validate an exact commit in a private copy and import its result."""
     checkout = production.checkout
     try:
@@ -2200,8 +2320,10 @@ def validate_checkpoint_copy(production: ProductionDocument, base: str, command:
                         _ = good(git(copy, "config", "--local", key, identity.stdout.strip()), "push")
             environment = {**os.environ, "CARGO_TARGET_DIR": str(copy / "target")}
             try:
-                _ = run_validation_push([*command, "--validate-only"], copy, log, environment,
-                                        pass_fds=(build_folders.build_folder_lock_fd(copy.parent),))
+                with while_validating():
+                    _ = run_validation_push([*command, "--validate-only"], copy, log, environment,
+                                            pass_fds=(build_folders.build_folder_lock_fd(copy.parent),),
+                                            wait=wait_stoppable)
             except ValidationPushFailed as error:
                 paths = frozenset(checkout / path.relative_to(copy) if path.is_relative_to(copy) else path
                                   for path in error.paths)
@@ -2284,16 +2406,40 @@ def validation_push_failure(checkout: Path, log: Path, status: int,
     return ValidationPushFailed(f"{cause} — log {log}", frozenset(paths))
 
 
+type ValidationWait = Callable[[list[str], Path, dict[str, str], IO[str], tuple[int, ...]], int]
+"""Run the validation command with its output file and give its exit status."""
+
+
+def wait_stoppable(command: list[str], checkout: Path, environment: dict[str, str], output: IO[str],
+                   pass_fds: tuple[int, ...]) -> int:
+    """Run a command that has no effect on origin. A stop ends its process group at once."""
+    with cancellation.deferred_stops():
+        process = subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
+                                   stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            return cancellation.interruptible(process.wait)
+        except BaseException:
+            process_group.stop_process_group(process)
+            raise
+
+
+def wait_complete(command: list[str], checkout: Path, environment: dict[str, str], output: IO[str],
+                  pass_fds: tuple[int, ...]) -> int:
+    """Run a command that can change origin. A stop waits for its end."""
+    with subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
+                          stdout=output, stderr=subprocess.STDOUT) as process:
+        return process.wait()
+
+
 def run_validation_push(command: list[str], checkout: Path, log: Path, environment: dict[str, str], *,
-                        pass_fds: tuple[int, ...] = ()) -> str:
+                        pass_fds: tuple[int, ...] = (),
+                        wait: ValidationWait = wait_complete) -> str:
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a+", encoding="utf-8", errors="replace") as output:
         _ = output.write("\n=== validate_and_push.sh ===\n")
         output.flush()
         attempt = output.tell()
-        with subprocess.Popen(command, cwd=checkout, env=environment, pass_fds=pass_fds,
-                              stdout=output, stderr=subprocess.STDOUT) as process:
-            status = process.wait()
+        status = wait(command, checkout, environment, output, pass_fds)
         _ = output.seek(attempt)
         if status:
             raise validation_push_failure(checkout, log, status, output)
@@ -2302,7 +2448,8 @@ def run_validation_push(command: list[str], checkout: Path, log: Path, environme
 
 def push_validate(production: ProductionDocument, fix_commit: str, log: Path, cancel_prior: bool = False,
                   *, tested_tip: str, before_publish: Callable[[str], None] | None = None,
-                  already_validated: bool = False) -> str:
+                  already_validated: bool = False,
+                  while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
     """Validate the tested tip in a private copy and publish that exact commit.
 
     No step reads the checkout HEAD. A commit added to the checkout after the tests never reaches origin.
@@ -2317,7 +2464,8 @@ def push_validate(production: ProductionDocument, fix_commit: str, log: Path, ca
     require_live_files_clear(showrunner_checkout(production), base, "push")
     environment = main_push_lock.held_environment(production.checkout)
     environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
-    tip = base if already_validated else validate_checkpoint_copy(production, base, command, log)
+    tip = (base if already_validated
+           else validate_checkpoint_copy(production, base, command, log, while_validating=while_validating))
     push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
     environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
                        CANCEL_PRIOR=str(cancel_prior).lower())
@@ -2587,7 +2735,7 @@ def notify_style(checkout: Path, branch: str, tip: str) -> bool:
         _ = sys.stdout.flush()
         result = subprocess.run(
             [PYTHON, script, "notify", "--repo-dir", str(checkout), "--branch", branch, "--tip", tip],
-            capture_output=True, text=True, check=False, timeout=30,
+            capture_output=True, text=True, check=False, timeout=30, env=session_send.notice_environment(),
         )
         if result.returncode or result.stdout.strip() or result.stderr.strip():
             detail = failure_detail(result)
@@ -2677,10 +2825,18 @@ class GateScope:
         """The gate environment. A gate in its own scope is outside the caller's run slice, so it drops that slice.
 
         The AWS gate controller refuses a caller whose run slice names a slice that does not hold it.
+        The gate outlives the caller's detached command, and that run removes its TMPDIR when the command ends.
+        So the gate takes back the TMPDIR of the detached run's caller.
         """
-        if not self.unit:
-            return dict(environment)
-        return {key: value for key, value in environment.items() if key != process_stop.DETACHED_SLICE_ENV}
+        result = dict(environment)
+        if (outer := result.pop(process_stop.DETACHED_OUTER_TEMP_ENV, None)) is not None:
+            for key in ("TMPDIR", "TEMP", "TMP"):
+                _ = result.pop(key, None)
+            if outer:
+                result.update(TMPDIR=outer, TEMP=outer, TMP=outer)
+        if self.unit:
+            _ = result.pop(process_stop.DETACHED_SLICE_ENV, None)
+        return result
 
 
 def gate_scope(merge_head: str) -> GateScope:
@@ -2738,7 +2894,7 @@ def start_gate(request: MergeRequest, paths: tuple[str, ...], merge_head: str, t
     log = path.with_name("bump-gate.log")
     parent = request.parent_production
     record: checkpoint_gate.BumpGateRecord = {
-        "tip": tip, "checkpoint": request.commit,
+        "tip": tip, "checkpoint": request.commit, "destination": request.production.name,
         "production_doc": str(parent.doc), "name": parent.name,
         "owner_id": str(parent.owner.id), "unit_id": str(request.unit.staff_id),
         "merge_branch": request.production.merge_branch, "checkout": str(request.production.checkout),
@@ -2847,7 +3003,8 @@ def check_publication_sources(request: MergeRequest, commits: list[change_review
 
 
 def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str, *,
-                       before_publish: Callable[[str], None] | None = None, already_validated: bool = False) -> str:
+                       before_publish: Callable[[str], None] | None = None, already_validated: bool = False,
+                       while_validating: Callable[[], AbstractContextManager[None]] = nullcontext) -> str:
     """Publish the tested tip through the production's selected push command."""
     if isinstance(request.push, GitPush):
         if before_publish is not None:
@@ -2857,21 +3014,23 @@ def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str,
         return push_validate(request.production,
                              f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
                              log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
-                             tested_tip=tested_tip, before_publish=before_publish, already_validated=already_validated)
+                             tested_tip=tested_tip, before_publish=before_publish, already_validated=already_validated,
+                             while_validating=while_validating)
 
 
 def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, *, group_id: str = "") -> None:
     """Record one completed item and print its director's result."""
     promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
-    record(request, merge_head, tests_green)
     owner = (request.staff_record.by_id(request.unit.staff_id)
              if request.staff_record is not None else None)
-    if owner is not None and is_test_kind(owner.kind):
+    if owner is not None and (is_test_kind(owner.kind) or isinstance(request.kind, CodeCheckpoint)):
         try:
             work = _checkpoint_work(request, owner)
-            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head, work=work)
+            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
+                                                           work=work, repository=request.production.checkout)
         except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
+    record(request, merge_head, tests_green)
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)
     promotion.report_checkpoint_publication(showrunner_checkout(request.production), request.production.merge_branch,
@@ -3132,11 +3291,13 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                         if isinstance(shared, PublishNow) or not shared.tip:
                             report_pushed_worktrees(request.production, present=True)
                         if bump:
-                            paths = tuple(good(git(request.production.checkout, "diff", "--name-only",
+                            paths = tuple(good(git(request.production.checkout, "diff", "--name-only", "--no-renames",
                                                    before_merge_tip, tip), "test").splitlines())
                             start_gate(request, paths, merge_head, tip)
                         gate_lock.close()
                         published = promote(request, tip, local_only=True)
+                        if bump_claim is not None:
+                            _notify_bump_owner(request, merge_head, tip)
                         delete_landed_branch(request, work_branch, published, tip)
             finally:
                 if tip:
@@ -3563,11 +3724,27 @@ def _test_item_groups(steps: Iterable[checkpoint_gate.CheckpointTestStep],
         yield item, tuple(group)
 
 
+class _SelectedSteps(NamedTuple):
+    """The commands that test one merged tree, each with its first step in the selecting checkout."""
+    tree: str
+    steps: dict[merge_bisect.CommandId, checkpoint_gate.CheckpointTestStep]
+
+
 def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
                     merge_tests: tuple[tuple[str, ...], ...], tip: str, base: str,
                     log: Path, *, item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None,
                     authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None = None,
                     ) -> merge_bisect.GateResult:
+    selected = _select_group_steps(production, paths, merge_tests, tip, base, log, authorize)
+    if isinstance(selected, merge_bisect.GateResult):
+        return selected
+    return _run_group_steps(production, selected, tip, log, item_for_step)
+
+
+def _select_group_steps(production: ProductionDocument, paths: tuple[str, ...],
+                        merge_tests: tuple[tuple[str, ...], ...], tip: str, base: str, log: Path,
+                        authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None,
+                        ) -> _SelectedSteps | merge_bisect.GateResult:
     checkout = production.checkout
     tree = ""
     try:
@@ -3606,14 +3783,22 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
     selected = tuple(by_command)
     if authorize is not None and not authorize(tip, tree, selected):
         return _group_no_verdict("The planner did not authorize a new gate.", tip, tree)
+    return _SelectedSteps(tree, by_command)
+
+
+def _run_group_steps(production: ProductionDocument, selected: _SelectedSteps, tip: str, log: Path,
+                     item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None,
+                     ) -> merge_bisect.GateResult:
+    tree = selected.tree
     results: dict[merge_bisect.CommandId, merge_bisect.CommandResult] = {}
     retried: set[tuple[merge_bisect.CommandId, str]] = set()
-    for command, step in by_command.items():
+    confirmed: set[tuple[merge_bisect.CommandId, str]] = set()
+    for command, step in selected.steps.items():
         try:
             item = item_for_step(step) if item_for_step is not None else None
             with copies.export_item(item) if item is not None else nullcontext():
                 # A land group tests a merge: mark its gates as merge test runs (List 1670).
-                with checkpoint_gate.merge_test_run():
+                with checkpoint_gate.merge_test_run(), checkpoint_gate.fail_fast_run():
                     (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
                                                             retry_failed_steps=False, merge_head=tip, run_to_end=True)
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
@@ -3621,18 +3806,26 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         else:
             results[command] = run.result
             retried.update((command, name) for name in run.retried)
-    return merge_bisect.GateResult(tip, tree, selected, results, frozenset(retried))
+            confirmed.update((command, name) for name in run.confirmed)
+            if isinstance(run.result, merge_bisect.Failed):
+                # Fail fast (List 2714): the first red command ends the run. It holds only the commands that ran.
+                break
+    return merge_bisect.GateResult(tip, tree, tuple(results), results, frozenset(retried),
+                                   confirmed=frozenset(confirmed))
 
 
-def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
-             merge_tests: tuple[tuple[str, ...], ...] = (), log: Path | None = None,
-             row_commits: Mapping[str, str] | None = None,
-             item: ItemRecord | None = None,
-             merge_row: Callable[[str], None] | None = None,
-             item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None,
-             authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None = None,
-             ) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
-    """Build and test a group run in its private checkout."""
+class _MergedRun(NamedTuple):
+    """The merged tip of a group run in its checkout."""
+    checkout: Path
+    log: Path
+    base: str
+    tip: str
+
+
+def _merge_group_run(run: merge_bisect.Run, checkout: Path, log: Path | None,
+                     row_commits: Mapping[str, str] | None, merge_row: Callable[[str], None] | None,
+                     ) -> _MergedRun | merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Merge the rows of a group run on its base in checkout."""
     try:
         checkout = checkout.resolve()
         root = good(git(checkout, "rev-parse", "--show-toplevel"), "prepare group")
@@ -3644,11 +3837,17 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
         dirty = good(git(checkout, "status", "--porcelain", "--untracked-files=no"), "prepare group")
         if dirty:
             return _group_no_verdict(f"{checkout} has local changes\n{dirty}")
-        base = good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{run.base_commit}^{{commit}}"),
-                    "prepare group")
-        commits = tuple(good(git(checkout, "rev-parse", "--verify", "--end-of-options",
-                                 f"{row if row_commits is None else row_commits[row]}^{{commit}}"), "prepare group")
-                        for row in run.rows)
+        ids = (run.base_commit, *(row if row_commits is None else row_commits[row] for row in run.rows))
+        if all(MERGE_TARGET_ID.fullmatch(value) for value in ids):
+            revisions = [f"{value}^{{commit}}" for value in ids]
+            resolved = good(git(checkout, "rev-parse", "--revs-only", "--end-of-options", *revisions, "--"),
+                            "prepare group").splitlines()
+            if len(resolved) != len(ids) or not all(MERGE_TARGET_ID.fullmatch(value) for value in resolved):
+                return _group_no_verdict("Git did not resolve each group commit")
+        else:
+            resolved = [good(git(checkout, "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"),
+                             "prepare group") for value in ids]
+        base, commits = resolved[0], tuple(resolved[1:])
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("a", encoding="utf-8") as output:
             _ = output.write(f"Prepare {run.purpose} on {base}\n")
@@ -3679,9 +3878,28 @@ def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
         tip = good(git(checkout, "rev-parse", "--verify", "HEAD"), "prepare group")
     except (checkpoint_gate.Stop, OSError, ValueError, KeyError) as error:
         return _group_no_verdict(str(error))
-    production = ProductionDocument(checkout, checkout.name, "", checkout, log, ZoneInfo("UTC"))
+    return _MergedRun(checkout, log, base, tip)
+
+
+def _tree_production(checkout: Path, log: Path) -> ProductionDocument:
+    return ProductionDocument(checkout, checkout.name, "", checkout, log, ZoneInfo("UTC"))
+
+
+def run_tree(run: merge_bisect.Run, scope: frozenset[str], checkout: Path, *,
+             merge_tests: tuple[tuple[str, ...], ...] = (), log: Path | None = None,
+             row_commits: Mapping[str, str] | None = None,
+             item: ItemRecord | None = None,
+             merge_row: Callable[[str], None] | None = None,
+             item_for_step: Callable[[checkpoint_gate.CheckpointTestStep], ItemRecord] | None = None,
+             authorize: Callable[[str, str, tuple[merge_bisect.CommandId, ...]], bool] | None = None,
+             ) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Build and test a group run in its private checkout."""
+    merged = _merge_group_run(run, checkout, log, row_commits, merge_row)
+    if not isinstance(merged, _MergedRun):
+        return merged
+    production = _tree_production(merged.checkout, merged.log)
     with copies.export_item(item) if item is not None else nullcontext():
-        return _test_group_tip(production, tuple(sorted(scope)), merge_tests, tip, base, log,
+        return _test_group_tip(production, tuple(sorted(scope)), merge_tests, merged.tip, merged.base, merged.log,
                                item_for_step=item_for_step, authorize=authorize)
 
 
@@ -4141,31 +4359,34 @@ def unpushed_checkpoint_sources(production: ProductionDocument, published: str) 
     for line in merges.splitlines():
         parents, _, subject = line.partition("\t")
         source = parents.split()[1]
-        target = checkpoint_merge_target(source, production.merge_branch)
-        if subject.endswith(target) and re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+",
-                                                      subject.removesuffix(target)):
+        if re.fullmatch(rf"Merge {unit_names.NAME.pattern} phase .+ \({source[:7]}\) into \S+", subject):
             sources.add(source)
     return sources
 
 
-def needs_tracking_ref_refresh(checkout: Path, revision: str, refreshed: set[str]) -> bool:
-    """Check whether the revision uses a tracking ref that the batch has not fetched."""
-    if not revision.startswith(("origin/", "remotes/origin/", "refs/remotes/origin/")):
-        return False
-    base = re.split(r"[~^:]|@\{", revision, maxsplit=1)[0]
-    symbolic = git(checkout, "rev-parse", "--verify", "--quiet", "--symbolic-full-name", base)
-    ref = symbolic.stdout.rstrip("\n")
-    return symbolic.returncode == 0 and ref.startswith("refs/remotes/origin/") and ref not in refreshed
+def tracking_branch(checkout: Path, revision: str) -> str:
+    """Keep revision suffixes for resolution after the branch refresh."""
+    match = re.match(r"^(?:(?:refs/)?remotes/)?origin/(.+)", revision)
+    if not match:
+        return ""
+    branch = re.split(r"[~^:]|@\{", match[1], maxsplit=1)[0]
+    if git(checkout, "check-ref-format", f"refs/heads/{branch}").returncode:
+        raise Refusal(f"Invalid origin branch in {revision}")
+    if branch == "HEAD":
+        target = git(checkout, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+        if target.stdout.startswith("refs/remotes/origin/"):
+            return target.stdout.strip().removeprefix("refs/remotes/origin/")
+    return branch
 
 
 def resolve_batch_checkpoints(requests: tuple[MergeRequest, ...]) -> tuple[MergeRequest, ...]:
     checkout = requests[0].production.checkout
-    refreshed = {f"refs/remotes/origin/{branch}" for branch in dict.fromkeys(request.unit.branch for request in requests)
-                 if fetch_origin_unit_branch(checkout, branch, "--no-write-fetch-head")}
+    named = tuple(tracking_branch(checkout, request.commit) for request in requests)
+    branches = dict.fromkeys(branch or request.unit.branch for branch, request in zip(named, requests, strict=True))
+    _ = fetch_origin_heads(checkout, "--no-write-fetch-head", branches=tuple(branches),
+                           required=tuple(filter(None, named)))
     resolved: dict[int, MergeRequest] = {}
     for index, request in enumerate(requests):
-        if needs_tracking_ref_refresh(checkout, request.commit, refreshed):
-            continue
         try:
             resolved[index] = resolved_checkpoint(request)
         except checkpoint_gate.Stop:
@@ -4233,13 +4454,23 @@ class SavedBatchRows(NamedTuple):
                 or isinstance(state, PendingGateBatch) and isinstance(state.dropped_commit, NoBatchDrop))
 
     def has_published_checkpoint(self, checkout: Path, published: str) -> bool:
-        for commit in self.commits:
-            probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
-            object_type = good(probe, "batch")
-            if object_type == f"{commit} missing" and not probe.stderr:
+        probe = local_git(checkout, "cat-file", "--batch-check=%(objecttype)",
+                          input_text="".join(f"{commit}\n" for commit in self.commits))
+        types = probe.stdout.splitlines()
+        # A batch diagnostic has no commit ID. Retry in order to keep the first decisive result.
+        retry = probe.returncode or probe.stderr or len(types) != len(self.commits)
+        for index, commit in enumerate(self.commits):
+            if retry:
+                single = local_git(checkout, "cat-file", "--batch-check=%(objecttype)", input_text=f"{commit}\n")
+                object_type = good(single, "batch")
+                if single.stderr:
+                    raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {single.stderr.strip()}")
+            else:
+                object_type = types[index]
+            if object_type == f"{commit} missing":
                 continue
-            if object_type != "commit" or probe.stderr:
-                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {probe.stderr.strip() or object_type}")
+            if object_type != "commit":
+                raise ValueError(f"saved checkpoint {commit}: expected commit type, Git reported {object_type}")
             if batch_ancestor(checkout, commit, published, local_only=True):
                 return True
         return False
@@ -4522,7 +4753,8 @@ class _GroupBatch:
         for request in self.requests.values():
             policy.append({"push": "git" if isinstance(request.push, GitPush) else "validate_and_push",
                            "kind": type(request.kind).__name__,
-                           "tests": [shlex.join(command) for command in request.merge_tests],
+                           "tests": [command[0] if command == checkpoint_gate.CHANGED_CRATES_AND_DEPENDENTS
+                                     else shlex.join(command) for command in request.merge_tests],
                            "flakes": [*sorted(request.flakes)],
                            "flaky_tests": [*sorted(request.flaky_tests)]})
         return merge_group_record.Pinned(self.production.merge_branch, self.production.name, policy, main, base)
@@ -4616,11 +4848,13 @@ def finish_stopped_batch(requests: tuple[MergeRequest, ...], *, group_id: str = 
     return finish_batch_stop(stop, batch_stop_notices(requests, stop), group_id=group_id)
 
 
-def _group_scope(batch: _GroupBatch, group: merge_group_record.GroupRecord, main: str, base: str) -> frozenset[str]:
+def _group_scope(batch: _GroupBatch, group: merge_group_record.GroupRecord, main: str, base: str,
+                 gate_rows: tuple[MergeRequest, ...] | None = None) -> frozenset[str]:
     checkout = batch.production.checkout
-    _, gate_rows = batch.test_selection(group, main)
+    if gate_rows is None:
+        _, gate_rows = batch.test_selection(group, main)
     paths = {path for request in gate_rows for path in changed_paths(request, main)}
-    paths.update(good(git(checkout, "diff", "--name-only", main, base), "scope").splitlines())
+    paths.update(good(git(checkout, "diff", "--name-only", "--no-renames", main, base), "scope").splitlines())
     return frozenset(paths)
 
 
@@ -4668,7 +4902,7 @@ def _start_group(batch: _GroupBatch, published: str, claimed: merge_group_record
                 for commit in commits}
     members = _resolve_member_items(batch, members, base)
     pinned = batch.inputs(main, base)
-    scope = _group_scope(batch, claimed, main, base)
+    scope = _group_scope(batch, claimed, main, base, gate_rows)
     return claimed._save(lambda current: replace(  # pyright: ignore[reportPrivateUsage]
         current, members=members, pinned=pinned, base_commit=base, contains=contains, scope=scope,
         upstream_commit=published))
@@ -4844,6 +5078,223 @@ def _group_gate_ref(run_id: str) -> str:
     return f"refs/checkpoint-groups/{run_id}"
 
 
+def _search_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
+    """Give the retained private checkout of one search slot, in the merge unit's folder on /build.
+
+    Slot 0 is the shared checkout where search runs merge and select. A fixture gate root keeps the checkout beside
+    the gate checkout.
+    """
+    gate_checkout = batch.production.checkout
+    name = f"{gate_checkout.name}-search{slot}"
+    path = (gate_checkout.with_name(name) if os.environ.get("MERGE_CHECKPOINT_GATE_ROOT") else build_folders.unit_folder(
+        build_folders.repo_word(batch.production.showrunner.checkout), gate_checkout.parent.name) / name)
+    if not path.exists():
+        _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
+            path, batch.production.showrunner.checkout,
+            build_folders.DetachedWorktreeCommit(base, f"checkpoint-gate-level:{os.urandom(16).hex()}"),
+            allow_empty=True))
+    # A search run that stopped can leave a merge or changed files. The checkout holds nothing else.
+    _ = git(path, "merge", "--abort")
+    _ = good(git(path, "reset", "-q", "--hard"), "search checkout")
+    return path
+
+
+class _SearchFolders:
+    """The checkouts of one group search (List 2714).
+
+    A run merges and selects in the shared slot 0 checkout, one run at a time. It takes a numbered test folder only
+    when the queue admits its first verify step, so memory admission and the /build free space floor bound the
+    folders. A run with no verify step first takes its folder at once.
+    """
+
+    def __init__(self, batch: _GroupBatch) -> None:
+        self.batch: _GroupBatch = batch
+        self.prepare: threading.Lock = threading.Lock()
+        self.leaving: threading.Event = threading.Event()
+        self._lock: threading.Lock = threading.Lock()
+        # Git can refuse two worktree adds of one repository at the same time.
+        self.creating: threading.Lock = threading.Lock()
+        self._taken: set[int] = set()
+
+    @contextmanager
+    def folder(self, tip: str, log: Path) -> Generator[Path]:
+        """Hold the lowest free numbered folder at tip while the run tests in it."""
+        with self._lock:
+            slot = min(set(range(1, len(self._taken) + 2)).difference(self._taken))
+            self._taken.add(slot)
+        try:
+            with self.creating:
+                path = _search_checkout(self.batch, slot, tip)
+            _ = good(git(path, "switch", "--detach", "--no-overwrite-ignore", tip), "search checkout")
+            checkpoint_gate.restore_test_tree(path, tip, log, "Checkout before the search run")
+            yield path
+        finally:
+            with self._lock:
+                self._taken.discard(slot)
+
+
+def _run_search_tree(folders: _SearchFolders, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
+                     commands: tuple[tuple[str, ...], ...], log: Path) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
+    """Merge and select one search run in the shared checkout, then build and test it in its own folder."""
+    def authorize(_tip: str, tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
+        return all(merge_bisect.command_attempts(plan, tree, command) < 2 for command in selected)
+
+    # first_step loads the queue client, which a merge without a search does not need.
+    from scripts.build_queue import admission_protocol as wire, first_step
+
+    with ExitStack() as stack:
+        with folders.prepare:
+            with folders.creating:
+                prepare = _search_checkout(folders.batch, 0, run.base_commit)
+            merged = _merge_group_run(run, prepare, log, plan.row_commits, None)
+            if not isinstance(merged, _MergedRun):
+                return merged
+            selected = _select_group_steps(_tree_production(merged.checkout, merged.log), tuple(sorted(scope)),
+                                           commands, merged.tip, merged.base, log, authorize)
+            if isinstance(selected, merge_bisect.GateResult):
+                return selected
+            first = next(iter(selected.steps.values()), None)
+            held = None
+            if first is not None and isinstance(verify_command(first.command), VerifyCommand):
+                try:
+                    held = stack.enter_context(first_step.held_verify_step(
+                        first.command, first.folder, {placement.MERGE_TEST_RUN_ENV: "1"}))
+                except first_step.FirstStepRefused as error:
+                    return _group_no_verdict(str(error), merged.tip, selected.tree)
+        try:
+            if held is not None:
+                held.wait(folders.leaving.is_set)
+            folder = stack.enter_context(folders.folder(merged.tip, log))
+        except (first_step.FirstStepRefused, wire.AdmissionUnavailable, OSError, ValueError,
+                subprocess.CalledProcessError) as error:
+            return _group_no_verdict(str(error), merged.tip, selected.tree)
+        steps = {command: step._replace(folder=folder / command.cwd) for command, step in selected.steps.items()}
+        if held is not None:
+            _ = stack.enter_context(checkpoint_gate.first_step_handoff(
+                checkpoint_gate.FirstStepHandoff(held.handoff(), held)))
+        return _run_group_steps(_tree_production(folder, log), _SelectedSteps(selected.tree, steps),
+                                merged.tip, log, None)
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchRun:
+    run: merge_bisect.Run
+    number: int
+    log: Path
+    attempt: int
+
+
+def _search_returns_due(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan) -> bool:
+    return any(decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
+                                    merge_bisect.Outcome.HELD_WITH_ANCESTOR)
+               and any(member.outcome is merge_bisect.Outcome.PENDING
+                       for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided)
+
+
+def _record_search_result(batch: _GroupBatch, group: merge_group_record.GroupRecord, live: _SearchRun,
+                          result: merge_bisect.GateResult | merge_bisect.MergeConflict) -> merge_group_record.GroupRecord:
+    """Save one search result with its log and commit ref, then let the planner act on it at once."""
+    plan = group.plan
+    assert plan is not None
+    run_id = group.evidence_id(merge_bisect.next_run_id(plan))
+    if live.log != (final_log := _group_log(group, run_id)) and live.log.is_file():
+        _ = live.log.replace(final_log)
+    evidence = group.evidence
+    required = group.required_failure_items
+    if isinstance(result, merge_bisect.GateResult):
+        if result.commit:
+            _ = good(git(batch.production.checkout, "update-ref", _group_gate_ref(run_id), result.commit), "batch")
+        evidence = (*evidence, merge_group_record.Evidence(run_id, live.run.base_commit, live.run.purpose, result))
+        if live.run.purpose is merge_bisect.Purpose.MAIN:
+            required = (*required, *(merge_group_record.FailureKey(run_id, result.tree, command, name)
+                                     for command, verdict in result.results.items()
+                                     if isinstance(verdict, merge_bisect.Failed) for name in sorted(verdict.names)))
+    return group.update(plan=merge_bisect.observe_search(plan, live.run, result), evidence=evidence,
+                        required_failure_items=required)
+
+
+@contextmanager
+def _leave_on_exit(leaving: threading.Event) -> Generator[None]:
+    try:
+        yield
+    finally:
+        leaving.set()
+
+
+def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord, scope: frozenset[str],
+                      commands: tuple[tuple[str, ...], ...]) -> merge_group_record.GroupRecord:
+    """Start every run of the search level at once, and act on each result when it arrives (List 2714).
+
+    The search has no limit of its own: each run is a merge test, and the machine places of the build queue
+    decide how many run at one time. A change that the planner decides goes back to its owner before the next
+    result. A run that the search no longer needs runs to its end, and its result is dropped.
+    """
+    live: dict[Future[merge_bisect.GateResult | merge_bisect.MergeConflict], _SearchRun] = {}
+    moved = False
+    plan = group.plan
+    assert plan is not None
+    # A level has at most one part for each row, plus the main check, the joint run and the second runs.
+    most = 2 * len(plan.rows) + 2
+    folders = _SearchFolders(batch)
+    with ThreadPoolExecutor(max_workers=most, thread_name_prefix="search") as executor:
+        def start(run: merge_bisect.Run, attempt: int) -> None:
+            plan = group.plan
+            assert plan is not None
+            number = min(set(range(1, most + 1)).difference(entry.number for entry in live.values()))
+            log = _group_log(group, f"{group.evidence_id(merge_bisect.next_run_id(plan))}-live{number}")
+            future = executor.submit(copy_context().run, _run_search_tree, folders, plan, run, scope, commands, log)
+            live[future] = _SearchRun(run, number, log, attempt)
+
+        # A stop makes each run that still waits for admission leave the queue, so the pool can end.
+        with cancellation.deferred_stops(), _leave_on_exit(folders.leaving):
+            while True:
+                cancellation.check()
+                plan = group.plan
+                assert plan is not None
+                if not moved:
+                    running = {entry.run for entry in live.values()}
+                    for run in merge_bisect.search_runs(plan):
+                        cancellation.check()
+                        if run not in running:
+                            start(run, 1)
+                if not live:
+                    break
+                done, _ = cancellation.interruptible(lambda: wait(live, return_when=FIRST_COMPLETED))
+                for future in done:
+                    cancellation.check()
+                    entry = live.pop(future)
+                    plan = group.plan
+                    assert plan is not None
+                    try:
+                        result = future.result()
+                    except (checkpoint_gate.Stop, OSError, ValueError) as error:
+                        print(f"A search run of {len(entry.run.rows)} rows stopped: {error}", file=sys.stderr)
+                        result = _group_no_verdict(str(error))
+                    wanted = not moved and merge_bisect.search_wants(plan, entry.run)
+                    if wanted and isinstance(result, merge_bisect.GateResult) and not result.complete and entry.attempt == 1:
+                        # A run with no verdict runs once more before the planner holds on it.
+                        start(entry.run, 2)
+                        continue
+                    if not wanted:
+                        with suppress(FileNotFoundError):
+                            entry.log.unlink()
+                        continue
+                    group = _record_search_result(batch, group, entry, result)
+                    plan = group.plan
+                    assert plan is not None
+                    if _search_returns_due(group, plan):
+                        try:
+                            with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
+                                group = _return_group_decisions(batch, group)
+                        except _GroupBaseMoved:
+                            moved = True
+    if moved:
+        group = merge_group_record.load(group.group_id)
+        upstream = fetch_gate_base(batch.production, "return")
+        return _resume_group_base(batch, group, upstream, _group_main(batch.production))
+    return group.begin(merge_group_record.Step.PLANNING)
+
+
 def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
     gate_step = group.progress
     assert isinstance(gate_step, merge_group_record.Gating)
@@ -4893,7 +5344,7 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
             report_docs_tests_skipped(docs)
         paths = group.scope if gate_rows or formatted else frozenset[str]()
         if formatted:
-            paths = paths.union(good(git(checkout, "diff", "--name-only", run.base_commit, formatted), "test").splitlines())
+            paths = paths.union(good(git(checkout, "diff", "--name-only", "--no-renames", run.base_commit, formatted), "test").splitlines())
         commands = tuple(dict.fromkeys(command for request in gate_rows for command in request.merge_tests))
         gate_items: dict[CheckpointCommand, list[MergeRequest]] | None = None
         items: dict[str, ItemRecord] = {}
@@ -4914,6 +5365,15 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                 items[request.commit] = _checkpoint_item(request)
             return items[request.commit]
 
+        if plan is not None and not formatted and merge_bisect.searching(plan) and not _initial_gate_needs_verdict(plan, run):
+            with ExitStack() as waits:
+                with cancellation.deferred_stops():
+                    for request in batch.pending(group):
+                        cancellation.check()
+                        if request in gate_rows:
+                            _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
+                                                             request.unit.name, request.commit))
+                return _run_group_search(batch, group, paths, commands)
         with ExitStack() as waits:
             with cancellation.deferred_stops():
                 for request in by_commit.values():
@@ -4921,21 +5381,27 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                     if request in gate_rows:
                         _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
                                                          request.unit.name, request.commit))
-            if formatted:
-                _checkout_group_tip(production, formatted)
-                result = _test_group_tip(production, tuple(sorted(paths)), commands, formatted, run.base_commit, log,
-                                         item_for_step=item_for_step if gate_rows else None, authorize=authorize)
-            else:
-                try:
-                    result = run_tree(run, paths, checkout, merge_tests=commands, log=log,
-                                      row_commits=None if plan is None else plan.row_commits, merge_row=merge_row,
-                                      item_for_step=item_for_step if gate_rows else None, authorize=authorize)
-                except _GroupRowRefused as error:
-                    detail = str(error)
-                    with log.open("a", encoding="utf-8") as output:
-                        _ = output.write(f"{detail}\n")
-                    refusal = merge_group_record.InputRefusal(error.row, detail, run_id)
-                    result = _group_no_verdict(detail)
+            try:
+                with _return_watch(group, group.pending_rows) if plan is None else nullcontext():
+                    if formatted:
+                        _checkout_group_tip(production, formatted)
+                        result = _test_group_tip(production, tuple(sorted(paths)), commands, formatted, run.base_commit, log,
+                                                 item_for_step=item_for_step if gate_rows else None, authorize=authorize)
+                    else:
+                        try:
+                            result = run_tree(run, paths, checkout, merge_tests=commands, log=log,
+                                              row_commits=None if plan is None else plan.row_commits, merge_row=merge_row,
+                                              item_for_step=item_for_step if gate_rows else None, authorize=authorize)
+                        except _GroupRowRefused as error:
+                            detail = str(error)
+                            with log.open("a", encoding="utf-8") as output:
+                                _ = output.write(f"{detail}\n")
+                            refusal = merge_group_record.InputRefusal(error.row, detail, run_id)
+                            result = _group_no_verdict(detail)
+            except _ReturnRequested:
+                # The row leaves at the next step. The other rows gate again without it.
+                print(f"Group {group.group_id}: the line asked for a return, so the first test run stopped.", flush=True)
+                return group
 
     checked = authorization[0] if authorization else run
     if isinstance(checked, merge_bisect.Plan):
@@ -5014,6 +5480,7 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
     _checkout_group_tip(production, action.commit)
     rows = _group_part_merges(batch, group, action)
     shared = rows[0][1]
+    part = frozenset(member.row for member, _, _ in rows)
     group = group.begin(merge_group_record.Step.ADDING_ENTRIES, tip=action.commit)
 
     def before_push(candidate: str) -> None:
@@ -5036,7 +5503,10 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
             group = group.update(hold=hold)
             raise
         _check_group_main(batch, group)
-        group = group.begin(merge_group_record.Step.PUSHING, tip=candidate)
+        with land_queue.publication_without_returns(group, part) as asked:
+            if asked:
+                raise _ReturnRequested()
+            group = group.begin(merge_group_record.Step.PUSHING, tip=candidate)
 
     log_folder = _group_log(group, "push").parent
     try:
@@ -5045,7 +5515,12 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
         if validated.returncode == 0:
             tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push, already_validated=True)
         else:
-            tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push)
+            tip = publish_checkpoint(shared, log_folder, action.commit, before_publish=before_push,
+                                     while_validating=lambda: _return_watch(group, part))
+    except _ReturnRequested:
+        # Nothing is on origin. The next step removes the entries of this part and returns the row.
+        print(f"Group {group.group_id}: the line asked for a return, so the push stopped.", flush=True)
+        return group
     except _ValidationChangedTree as error:
         return _regate_group_part(batch, group, action, error.tip, validated=True)
     except ValidationPushFailed as error:
@@ -5158,6 +5633,7 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
         finish_promotion(shared, published)
         group = group.begin(merge_group_record.Step.PROMOTED, tip=tip)
+    _notify_publish_owners(shared, tip, ((member.title, request, head) for member, request, head in rows))
     # A resumed completion can wake again; the key of the notice collapses the repeat.
     land_queue.wake_published(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)
     group = group.begin(merge_group_record.Step.COMPLETING, tip=tip)
@@ -5169,7 +5645,8 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             record_pushed_merges(request.production, head, request.commit, tip, phase_id=request.phase,
                                  issue=str(checkpoint_plan(request)))
             if not production_checkpoint_step_record(request.production, head, "promotion").exists():
-                docs = docs_only_paths(batch.production.checkout, ((request.commit, group.pinned.main_commit),))
+                docs = docs_only_paths(batch.production.checkout, ((request.commit, group.pinned.main_commit),),
+                                       request.merge_tests)
                 finish_checkpoint(request, head, "no tests" if not isinstance(request.kind, CodeCheckpoint)
                                   else DOCS_TESTS_SKIPPED if docs else "merge tests",
                                   group_id=group.group_id)
@@ -5435,25 +5912,17 @@ def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecor
 
 def _group_return_log(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
                       decision: merge_bisect.RowResult) -> str:
+    """The log of the run that sent the row back: a conflict, or the row alone on the tip with a stable failure."""
     if decision.conflict is not None:
         return str(_group_log(group, group.conflict_run_id(decision.conflict)))
 
-    main_run = merge_bisect._run(  # pyright: ignore[reportPrivateUsage]
-        plan, merge_bisect.Purpose.CONFIRM_MAIN, (decision.row,), on_main=True)
     history = merge_bisect._History(plan)  # pyright: ignore[reportPrivateUsage]
-    isolated = history.complete[plan.main_commit, main_run.rows, plan.scope]
-    if decision.outcome is merge_bisect.Outcome.NEEDS_REBASE:
-        return str(_group_log(group, group.evidence_id(isolated.run_id)))
-
-    tested = isolated.gate
-    if not decision.evidence <= merge_bisect._stable(history, tested):  # pyright: ignore[reportPrivateUsage]
-        # The planner also accepts a failure on the tip that adds only the row's ancestors to pinned main.
-        ancestors = tuple(row for row in main_run.rows if row != decision.row)
-        base = history.complete[plan.main_commit, ancestors, plan.scope].gate.commit
-        tested = next(observation.gate for (tip, rows, scope), observation in history.complete.items()
-                      if tip == base and scope == plan.scope and decision.row in rows
-                      and all(row in main_run.rows for row in rows)
-                      and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
+    merged = frozenset(row.row for row in plan.decided if row.outcome is merge_bisect.Outcome.MERGED)
+    # The search decides a row on a tip that holds no other pending row. Its run can hold rows published since.
+    tested = next(observation.gate for (_, rows, scope), observation in history.complete.items()
+                  if decision.row in rows and frozenset(rows).difference((decision.row,)) <= merged
+                  and scope == plan.scope
+                  and decision.evidence <= merge_bisect._stable(history, observation.gate))  # pyright: ignore[reportPrivateUsage]
     run_id = next(entry.run_id for entry in reversed(group.ledger)
                   if entry.tree == tested.tree and isinstance(entry.result, merge_bisect.Failed)
                   and any(entry.command == command and name in entry.result.names for command, name in decision.evidence))
@@ -5478,14 +5947,70 @@ def _requested_return(group: merge_group_record.GroupRecord) -> land_queue.Batch
     """The first pending member that the line asks the group to return, between two steps (group 8, Dec 12).
 
     A group that stopped at adding_entries also returns it (group 52, Dec 13).
+    A group with no plan returns it before its first test run (List 5821).
     """
-    if group.step not in (merge_group_record.Step.GATING, merge_group_record.Step.PLANNING,
-                          merge_group_record.Step.ADDING_ENTRIES) or group.plan is None:
+    if group.step not in (merge_group_record.Step.CLAIMED, merge_group_record.Step.GATING,
+                          merge_group_record.Step.PLANNING, merge_group_record.Step.ADDING_ENTRIES):
         return None
     rows = land_queue.return_requests(group)
     returned = {entry.row for entry in group.returns}
     return next((member.row for member in group.members if member.row in rows and member.row not in returned
                  and member.outcome is merge_bisect.Outcome.PENDING), None)
+
+
+class _ReturnRequested(BaseException):
+    """The line asked the group to return a row of its first test run or of the part that it pushes (List 5821)."""
+
+
+def _return_poll_seconds() -> float:
+    def positive(value: str) -> float:
+        if re.fullmatch(r"[0-9]+(\.[0-9]+)?", value) is None or float(value) <= 0:
+            raise ValueError("Use a positive number of seconds.")
+        return float(value)
+
+    config = conf.read("merge_groups")
+    if not isinstance(config.settings, dict) and config.settings.missing:
+        return 15.0
+    return config.value("return_poll_seconds", positive, default=15.0)
+
+
+@contextmanager
+def _return_watch(group: merge_group_record.GroupRecord, rows: frozenset[land_queue.BatchCommit]) -> Generator[None]:
+    """Stop the first test run or the push validation when the line asks the group to return one of its rows (List 5821).
+
+    Each of the two covers all its rows together, so its result cannot serve the other rows after one row leaves.
+    A later test run keeps its result: the group returns the row after it. The stop reaches only this process.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    finished = threading.Event()
+    main = threading.main_thread().ident
+    assert main is not None
+
+    def watch() -> None:
+        while not finished.wait(_return_poll_seconds()):
+            try:
+                asked = land_queue.return_requests(group)
+            except (OSError, ValueError):
+                continue
+            if asked & rows:
+                signal.pthread_kill(main, signal.SIGUSR1)
+                return
+
+    def stop(_number: int, _frame: FrameType | None) -> None:
+        cancellation.stop(_ReturnRequested())
+
+    previous = signal.signal(signal.SIGUSR1, stop)
+    watcher = threading.Thread(target=watch, name="return-watch", daemon=True)
+    try:
+        cancellation.start_masked_thread(watcher)
+        yield
+    finally:
+        finished.set()
+        if watcher.is_alive():
+            watcher.join()
+        _ = signal.signal(signal.SIGUSR1, previous)
 
 
 def _return_group_input(batch: _GroupBatch, group: merge_group_record.GroupRecord, entry: merge_group_record.ReturnEntry
@@ -5723,7 +6248,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production), changed_inputs=True)
                 batch = _with_member_items(batch, group)
         plan = group.plan
-        if plan is None and group.counts.pending:
+        if plan is None and group.counts.pending and group.step is not merge_group_record.Step.RETURNING:
             if group.step is not merge_group_record.Step.GATING:
                 group = group.begin(merge_group_record.Step.GATING)
             group = _run_group_gate(batch, group)
@@ -5734,11 +6259,11 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
             group = _publish_group_part(batch, group, action)
             _exec_next_group_part(group.group_id)
             continue
-        if plan is not None and (group.step is merge_group_record.Step.RETURNING or any(
+        if group.step is merge_group_record.Step.RETURNING or plan is not None and any(
                 decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
                                      merge_bisect.Outcome.HELD_WITH_ANCESTOR)
                 and any(member.outcome is merge_bisect.Outcome.PENDING
-                        for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided)):
+                        for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided):
             try:
                 with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
                     input_return = next((entry for entry in group.returns if entry.row == group.row and entry.input_refusal),
@@ -5750,7 +6275,7 @@ def _run_group(batch: _GroupBatch, group: merge_group_record.GroupRecord, upstre
                 upstream = fetch_gate_base(batch.production, "return")
                 group = _resume_group_base(batch, group, upstream, _group_main(batch.production))
                 continue
-            if group.plan != plan:
+            if plan is None or group.plan != plan:
                 continue
         if plan is None or plan.stop is merge_bisect.Hold.DONE:
             if group.counts.pending:
@@ -5798,6 +6323,7 @@ def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupReco
     return restored
 
 
+@_checkout_directories()
 def run_batch(requests: tuple[MergeRequest, ...], *, group_id: str | None = None) -> int:
     """Run a batch under the merge lock. Use the saved group when the queue claims it."""
     try:
@@ -6010,26 +6536,74 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
         print("hand-off ledger: " + str(error).replace("\n", "; "), flush=True)
 
 
-def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str) -> None:
+def _notify_bump_owner(request: MergeRequest, head: str, tip: str) -> None:
+    label = f"{request.unit.name} {request.phase}"
+    try:
+        if row := land_queue.pending_bump(request.production.name):
+            label = row["label"]
+    except (OSError, ValueError, KeyError) as error:
+        print(f"bump notice: cannot read the row label for {label}: {error}", flush=True)
+    _notify_publish_owners(request, tip, ((label, request, head),))
+
+
+def _notify_publish_owners(shared: MergeRequest, tip: str,
+                           rows: Iterable[tuple[str, MergeRequest, str]]) -> None:
+    """Send one urgent notice per owner after the promotion step succeeds."""
+    production = shared.production
+    branch = production.merge_branch
+    location = (f"On main at {tip}." if isinstance(shared.promotion, production_doc.PromoteTo)
+                else f"Published to {branch} at {tip}.")
+    by_owner: dict[str, list[str]] = {}
+    for label, request, head in rows:
+        try:
+            owner = request.parent_production.owner.name
+        except (Refusal, staff.StaffRefused, OSError, ValueError) as error:
+            print(f"publish notice for {label}: {error}", flush=True)
+            continue
+        by_owner.setdefault(owner, []).append(f"{request.unit.name} phase {request.phase}, row {label}, merge {head}")
+
+    for owner, lines in by_owner.items():
+        failure = f"publish notice for {owner}"
+        key = hashlib.sha256(f"{branch}\n{owner}".encode()).hexdigest()
+        message = "\n".join([location, *lines])
+        try:
+            receipt = production_checkpoint_step_record(production, tip, f"owner-notice-{key}")
+            if receipt.exists():
+                continue
+            # Urgent: a normal send was kept 15 min (22:20 to 22:35 +07, Dec 17), which breaks the 5-minute rule of List 3064.
+            if send_showrunner_message(owner, production.name, message, failure, urgent=True):
+                write_text_atomic(receipt, message + "\n")
+        except (checkpoint_gate.Stop, Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print(f"{failure}: {error}", flush=True)
+
+
+def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str, *,
+                            urgent: bool = False) -> bool:
     try:
         script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
         address = child_runner("address", recipient)
         if not address:
             raise Refusal(f"no address for {recipient}")
+        settings = conf.read("send")
+        delivery_seconds = settings.number("delivery_timeout")
+        # The probe took 11.3 s. The group hit the 15 s timeout on Dec 18 at 08:43 +07.
+        process_timeout = delivery_seconds + settings.number("caller_margin_seconds")
         result = subprocess.run(session_send.send_argv("--to", address, "--from", sender,
             "--text", message,
-            "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
-            urgent=False,
-        ), capture_output=True, text=True, check=False, timeout=15)
+            "--timeout", f"{delivery_seconds:g}", send_script=Path(script), python_interpreter=PYTHON,
+            urgent=urgent,
+        ), capture_output=True, text=True, check=False, timeout=process_timeout, env=session_send.notice_environment())
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
+        return True
     except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"{failure_label}: " + " ".join(str(error).splitlines()), flush=True)
+        return False
 
 
 def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
     message = f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}."
-    send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
+    _ = send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
 
 
 def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
@@ -6125,7 +6699,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
         delivery = NotMerged()
     before_merge_tip = ""
     merge_parent = "HEAD" if isinstance(delivery, NotMerged) else f"{delivery.merge_head}^1"
-    docs_paths = docs_only_paths(checkout, ((checkpoint, merge_parent),))
+    docs_paths = docs_only_paths(checkout, ((checkpoint, merge_parent),), request.merge_tests)
     if not docs_paths and isinstance(gate_start, FreshGate):
         require_merge_test_programs(request.merge_tests, checkout)
     if not isinstance(delivery, NotMerged):
@@ -6341,6 +6915,7 @@ def _resume_reloaded_group(reload: str) -> int:
         os.close(merge_fd)
 
 
+@_checkout_directories()
 def main() -> int:
     if reload := os.environ.pop(GROUP_RELOAD_ENV, ""):
         try:
@@ -6366,7 +6941,7 @@ def main() -> int:
                 production = requests[0].production
                 owners = [f"{item.unit.name} {item.phase}" for item in requests]
                 with (merge_lock(production.checkout, production.name),
-                      land_runs.landing([item.commit for item in requests], owners)):
+                      land_runs.landing([item.commit for item in requests], owners, destination=production.name)):
                     return run_batch(requests)
         except (Refusal, staff.StaffRefused, OSError, ValueError, checkpoint_gate.Stop) as error:
             checkpoint_gate.report("input", "failed", str(error))
@@ -6415,7 +6990,7 @@ def main() -> int:
                 if bump is not None:
                     bump.check_target(request.production.name, request.production.merge_branch)
                 with (checkpoint_stop_signal(), merge_lock(request.production.checkout, request.production.name),
-                      land_runs.landing([request.commit], owners)):
+                      land_runs.landing([request.commit], owners, destination=request.production.name)):
                     if bump is None:
                         return run_single(request)
                     status = run_single(request, bump=bump)
@@ -6438,4 +7013,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if GROUP_RELOAD_ENV in os.environ:
+        # The inherited code lock still holds the checkout, so the pin matches the modules imported above.
+        land_queue.pin_group_code()
     raise SystemExit(main())

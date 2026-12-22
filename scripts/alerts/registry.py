@@ -86,6 +86,8 @@ class Missing:
 
 
 BUILT = Built()
+DISKS_REPORT_ALERT = 80
+DISKS_REPORT_CLEARS = "A fresh, valid size report arrives."
 
 
 @dataclass(frozen=True)
@@ -280,11 +282,11 @@ SECTIONS: tuple[Section, ...] = (
         Alert(71, "Mac leftovers", "A Mac cleanup leaves processes that did not end", NONE,
               "unrouted-alerts duty", _fixed("Once per set of processes"), "A person ends them",
               "scripts/mac_test/leftover_alert.py"),
-        Alert(9, "Mac battery", "No alert exists", NONE, "—", NONE, "—", "—",
-              Missing("No program watches the Mac battery.", "A Mac on battery runs down with no notice.",
-                      "Add a battery check with a phone notice to the Mac setup check."), Switch.LOCKED),
     )),
     Section("Disk", (
+        Alert(DISKS_REPORT_ALERT, "Disks size report missing", "The configured report is missing or unreadable",
+              NONE, "Alerts", _fixed("Once per outage"),
+              DISKS_REPORT_CLEARS, "scripts/disks/report_health.py", switch=Switch.ALWAYS),
         Alert(10, "Disk floor", "Free space is below the phone line at a buildlog disk check or after a sweep",
               (Setting("lint", "sweep_phone_floor_gib", Unit.GIB), Setting("lint", "sweep_free_floor_percent", Unit.PERCENT)),
               "Check: machine-outage-alerts duty · Sweep: disk-floor-alerts duty · Phone", _fixed("Once per crossing"),
@@ -312,7 +314,7 @@ SECTIONS: tuple[Section, ...] = (
               "—", NONE, "—", "scripts/lib/build_folders.py",
               Missing("A stuck Mac floor sweep is only printed; nobody gets a notice.",
                       "A Mac run waits with no notice when the Mac cleanup does not end.",
-                      "Send the timeout to builds from scripts/lib/build_folders.py."), Switch.LOCKED),
+                      "Send the timeout to the build-folder-sweep-alerts duty holder from scripts/lib/build_folders.py."), Switch.LOCKED),
     )),
     Section("Builds", (
         Alert(15, "Queue service down", "The build queue service does not answer",
@@ -422,8 +424,6 @@ SECTIONS: tuple[Section, ...] = (
         Alert(30, "Claude weekly quota", "Weekly quota is low and will run out before reset",
               (Setting("showrunners", "claude_expiry.alert_percent", Unit.PERCENT),), "Phone",
               _fixed("Once per account per week"), "Weekly quota resets", "scripts/whoami/quota_alert.py"),
-        Alert(31, "Mac token login", "The Mac fallback token needs a login", NONE, "Phone", NONE, "Login done",
-              "scripts/whoami/token_expiry.py"),
         Alert(32, "Token end dates", "A GitHub runner token end is near",
               (Setting("showrunners", "token_expiry.lead_days", Unit.DAYS),), "Phone", _fixed("Each lead day"),
               "Token renewed", "scripts/whoami/token_expiry.py"),
@@ -446,9 +446,6 @@ SECTIONS: tuple[Section, ...] = (
               "Prompt ends", STALL_WATCH),
         Alert(38, "Idle director", "A unit director is idle", (_minutes("showrunners", "stall_minutes"),),
               "Showrunner", _fixed("Once per stretch"), "Work starts", STALL_WATCH),
-        Alert(39, "Waste watch", "Agents spend usage waiting",
-              (Setting("waste_watch", "alert.max_wait_share", Unit.RATIO),), "Showrunner", _fixed("Per pass"),
-              "Below share", "scripts/usage/waste_watch.py"),
         Alert(40, "Restart failed", "A session restart fails", NONE, "Phone", _fixed("Every 24 h"), "Restart done",
               "scripts/agents/stop_resume.py"),
         Alert(41, "Refused or needs go", "A session is refused or waits for a go", NONE, "Phone",
@@ -458,7 +455,7 @@ SECTIONS: tuple[Section, ...] = (
               "Routed", "scripts/production/unrouted_alert.py"),
         Alert(79, "Save failed", "Review or Studio cannot save, or Review cannot load a source",
               NONE, "save-faults duty",
-              (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while failures continue"),),
+              (Setting("review_links", "save_fault.repeat_minutes", Unit.MINUTES, before="Every ", after=" while failures continue"),),
               "A save succeeds on that page or all failed sources load, disappear or leave Review", "scripts/review_links/review_save_bug.py"),
         Alert(43, "Production backup", "The production backup fails", NONE,
               DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),

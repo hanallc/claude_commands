@@ -1,5 +1,6 @@
 """Shared fixtures for the review page and HTTP server."""
 from __future__ import annotations
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, delivery_state, investigation,
@@ -278,7 +279,7 @@ print("SENT: recorded by the fixture")
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
                     recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                    ) -> Literal["skipped", "pending"] | None:
+                    ) -> Literal["skipped", "pending", "kept"] | None:
         try:
             return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
@@ -523,16 +524,21 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
-                       list_keeper: bool = True) -> ReviewPageFixture:
+                       list_keeper: bool = True, use_git: bool = False) -> ReviewPageFixture:
         case = ReviewPageFixture('runTest')
         case.fixture = test_change_page.ChangePageTests("runTest")
         self.addCleanup(case.doCleanups)
         case.addCleanup(case.fixture.doCleanups)
-        # The fixture list is outside a Git checkout.
-        _ = case.enterContext(patch("scripts.production.change_review._commit"))
+        if not use_git:
+            _ = case.enterContext(patch("scripts.production.change_review._commit"))
         project = 'claude' if feature_project else None
         _ = case.enterContext(patch.object(feature_log, "project_of", return_value=project))
         case.fixture.set_up_review(changes=changes, list_keeper=list_keeper)
+        if use_git:
+            root = case.fixture.review_list.parent
+            for args in (('init', '-q', '-b', 'main'), ('config', 'user.name', 'Review'),
+                         ('config', 'user.email', 'review@example.org')):
+                _ = subprocess.run(['git', '-C', str(root), *args], check=True)
         case.configure_review()
         _ = write_config_fixture(conf.path("review_links"), "review_attachments_root=review-attachments\n")
         return case
@@ -553,7 +559,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def list_keeper_item(self, title: str) -> tuple[staff.StaffRow, list_records.ListItem]:
         """Add an item through a morty row that only a patched staff snapshot names."""
-        morty = staff.StaffRow(staff.StaffId("fixture-morty"), "producer", "morty", staff.StaffRoot(),
+        morty = staff.StaffRow(staff.StaffId("01a00000-0000-7000-8000-0000000000f1"), "producer", "morty", staff.StaffRoot(),
                                current_session=staff.StaffId("fixture-morty-session"))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
@@ -806,7 +812,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(staff, "authority_snapshot", read_staff),
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
-            code = new_item.main(arguments)
+            # A manual retry needs both a lost reply and an unreadable receipt.
+            with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
+                code = new_item.main(arguments)
             self.finish_new_item_posts()
             if fail_retry:
                 self.assertEqual(code, new_item.Outcome.FAILED)
@@ -847,9 +855,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
-        item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
-        label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
-        expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
+        reference = f"List item {item.number}"
+        label = kind.capitalize() if kind in (new_item.ItemType.ENHANCEMENT, new_item.ItemType.FEATURE) else kind.value
+        expected = f"New {kind.value} {reference} from Review." if legacy_notice else f"New {label} {reference}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
         self.assertTrue(notice["urgent"])
@@ -866,7 +874,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         else:
             assert isinstance(item.report, list_records.ListReport)
             mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
-                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+                      if kind in new_item.DESCRIPTION_KINDS else "")
             self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 
@@ -1101,9 +1109,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                failed = self.new_item_http(body, finished=True)
-            self.assertEqual(failed.status, 503, failed.body)
+                response = self.new_item_http(body, finished=True)
+            self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
+            if not stop_before_row:
+                self.assertEqual(json.loads(response.body)["list_number"], before[0].number)
             self.assertEqual(len(before), 0 if stop_before_row else 1)
             self.assertEqual(read_new_item_notices(log), [])
             original, = investigation.records(owner.id)
@@ -1371,7 +1381,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, case.fixture.showrunner_id)
         _ = write_config_fixture(conf.path("review_links"),
-                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=unrouted-alerts\n")
+                                 "unrouted_alert_recipient=unrouted-alerts\n")
         draft = "s1-" + uuid4().hex
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                            "page_recipient": "producer", "request_id": draft, "recipient_id": producer.id,
@@ -1493,7 +1503,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path('accounts'))
         self.save_alerts.clear()
 
-        def capture_alert(message: str) -> str:
+        def capture_alert(message: str, _key: str) -> str:
             self.save_alerts.append(message)
             return "sent to save-holder"
 
@@ -1765,6 +1775,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
         self.assertIn(words, message)
 
+    def assert_closed_studio_question(self, arguments: tuple[object, ...], row: list_page.ListRecord, words: str) -> None:
+        """The owner gets the words of a question that closed before its delivery."""
+        recipient, sender, message = cast(tuple[str, str, str], arguments)
+        self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
+        self.assertIn(words, message)
+        self.assertIn("This question no longer accepts a reply.", message)
+        self.assertNotIn("answer-question", message)
+
     def save_studio_question_for_recovery(self, case: ReviewPageFixture, key: str,
                                           row: list_page.ListRecord, action: Literal["question", "answer"],
                                           words: str) -> change_page.MessageDelivery:
@@ -1779,7 +1797,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def check_studio_ask_recovery(self, mode: Literal["open", "new-alert", "pending-alert"]) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         first_words = "Does the wide layout fit on a laptop?"
         current_words = "Does the compact layout fit on a phone?"
 
@@ -1787,12 +1804,19 @@ class ReviewLinksServerFixture(unittest.TestCase):
         assert isinstance(first.page, change_page.UserQuestionPage)
         first_id = first.page.saved.get("question_id", "")
         self.assertTrue(first_id)
-        alert_error = OSError("The alert write failed.") if mode == "new-alert" else None
-        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
-              patch.object(case.status, "record_studio_failure_locked", wraps=case.status.record_studio_failure_locked,
-                           side_effect=alert_error),
+        def send_first(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> change_page.DeliveryOutcome:
+            self.assertIn(first_words, message)
+            if mode == "open":
+                return change_page.DeliveryUnconfirmed(held=True)
+            if mode == "new-alert":
+                record = update_registration.read_question_record(first.page.review_list)
+                update_registration.write_question_record(replace(record, status="closed"))
+            raise change_page.FinalSendFailure("The owner is offline.")
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send_first) as pending,
               patch.object(change_page, "studio_alert_targets", return_value=())):
-            self.assertIsInstance(change_page.deliver_with_outcome(first, case.status), change_page.DeliveryUnconfirmed)
+            result = change_page.deliver_with_outcome(first, case.status)
+            self.assertIsInstance(result, change_page.DeliveryUnconfirmed if mode == "open" else change_page.FailedDelivery)
         pending.assert_called_once()
         self.assertIn(first_id, cast(str, pending.call_args.args[2]).splitlines()[-1])
         with patch.object(change_page, "send_to_staff", return_value=None) as sent:
@@ -1809,18 +1833,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             sent.reset_mock()
             restarted = change_page.DeliveryStatus(case.status.root)
             if mode == "new-alert":
-                def close_during_send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
-                    self.assertIn(first_words, message)
-                    self.assertEqual(message.splitlines()[-1], change_page.reply_command(key, first_id))
-                    record = update_registration.read_question_record(first.page.review_list)
-                    self.assertEqual(record.status, "open")
-                    update_registration.write_question_record(replace(record, status="closed"))
-                    raise RuntimeError("The owner is offline.")
-
-                with patch.object(change_page, "studio_alert_targets", return_value=()):
-                    sent.side_effect = close_during_send
-                    change_page.recover_question_answers(restarted)
+                change_page.recover_question_answers(restarted)
                 sent.assert_called_once()
+                self.assert_closed_studio_question(sent.call_args.args, row, first_words)
                 alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
                 self.assertIn(first_words, alert["message"])
                 self.assertIn("This question no longer accepts a reply.", alert["message"])
@@ -1829,28 +1844,20 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if mode == "pending-alert":
                 team = fixture_member("showrunner", name="alert-team")
                 with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
-                    sent.side_effect = [None, RuntimeError("The owner is offline.")]
                     change_page.recover_pending(restarted)
-                alert, retry = sent.call_args_list
-                self.assertEqual(alert.args[:2], (team.id, change_page.SENDER))
-                self.assertEqual(alert.kwargs["purpose"], "alert")
-                self.assertEqual(retry.args[:2], (row.item.owner, change_page.SENDER))
-                self.assertEqual(retry.kwargs, pending.call_args.kwargs)
-                for entry in (alert, retry):
-                    message = cast(str, entry.args[2])
-                    self.assertIn(first_words, message)
-                    self.assertIn("This question no longer accepts a reply.", message)
-                    self.assertNotIn("answer-question", message)
+                alert_call, question_call = sent.call_args_list
+                self.assert_closed_studio_question(question_call.args, row, first_words)
+                self.assertEqual(alert_call.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(alert_call.kwargs["purpose"], "alert")
+                message = cast(str, alert_call.args[2])
+                self.assertIn(first_words, message)
+                self.assertIn("This question no longer accepts a reply.", message)
+                self.assertNotIn("answer-question", message)
                 return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        sent.assert_called_once()
-        self.assertEqual(sent.call_args.args[:2], (row.item.owner, change_page.SENDER))
-        self.assertEqual(sent.call_args.kwargs, pending.call_args.kwargs)
-        retry_message = cast(str, sent.call_args.args[2])
-        self.assertIn(first_words, retry_message)
-        self.assertIn("A newer question superseded this question.", retry_message)
-        command = retry_message.splitlines()[-1]
+        sent.assert_not_called()
+        command = cast(str, pending.call_args.args[2]).splitlines()[-1]
         arguments = shlex.split(command)[2:]
         answer = "Yes, it fits."
         arguments[arguments.index("--text") + 1] = answer
@@ -2076,7 +2083,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             send_hold.HOLD_HEADER: list_page.PICTURE_DELETE_HOLD, "Content-Type": "application/x-www-form-urlencoded"})
 
     def open_for_you_browser(self, *, from_navigation: bool = False) -> Callable[[str], None]:
-        """Open the For you frame and return a browser assertion runner."""
+        """Open the Needs me rows of the Studio and return a browser assertion runner."""
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         _ = self.enterContext(patch.object(alerts_page, "nav_alert", return_value={"level": "none", "name": ""}))
         browser = shared_chrome(self)
@@ -2085,26 +2092,31 @@ class ReviewLinksServerFixture(unittest.TestCase):
             reply = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True}, browser.session)
             self.assertNotIn("exceptionDetails", reply, reply)
 
-        browser.navigate(f"http://127.0.0.1:{self.port}/console/?page={'settings' if from_navigation else 'for-you'}")
+        place = "?page=settings" if from_navigation else FOR_YOU_QUERY
+        browser.navigate(f"http://127.0.0.1:{self.port}/console/{place}")
         evaluate(r"""
 (async()=>{
-window.entry=document.querySelector('[data-page=for-you]');
+window.entry=document.querySelector('[data-page=studio]');
+window.badge=entry.querySelector('[data-studio-count]');
+window.badgeCount=()=>badge.hidden ? '0' : badge.textContent;
 window.check=(ok,message)=>{if(!ok) throw new Error(message);};
-window.until=async predicate=>{
- const end=performance.now()+5000;
+window.until=async(predicate,ms=5000)=>{
+ const end=performance.now()+ms;
  while(!predicate()){
   check(performance.now()<end,'The frame did not update.');
   await new Promise(resolve=>requestAnimationFrame(resolve));
  }
 };
-if(!document.querySelector('[data-console-page=for-you]')){
- await until(()=>!entry.hidden);
- window.previousBadgeLabel=entry.getAttribute('aria-label');
- entry.click();
+if(!document.querySelector('[data-console-page=studio]:not([hidden])')){
+ await until(()=>!badge.hidden);
+ window.previousBadgeStale=entry.hasAttribute('data-stale');
+ // The Needs me link opens the Studio at its Needs me rows.
+ document.querySelector('[data-mobile-page=studio]').click();
 }
-window.actionFrame=document.querySelector('[data-console-page=for-you]');
+window.actionFrame=document.querySelector('[data-console-page=studio]');
 window.page=()=>actionFrame.contentDocument;
-await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readyState==='complete');
+window.stops=()=>page().querySelector('[data-stops-now]');
+await until(()=>page()?.readyState==='complete' && page().querySelector('[data-stops-now]'),15000);
 })();
 """)
         return evaluate
@@ -2143,7 +2155,6 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             _ = canonical.write_text(json.dumps({"user_answer": saved, "verdict": {
                 "attempt": attempt, "state": "pending", "recipients": [question.owner],
             }}))
-            _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
             read_fields = delivery_state.read_fields
 
             def read_for_migration(path: Path) -> dict[str, object]:
@@ -2398,7 +2409,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         native = investigation.write_record(owner.id, "Check the menu", "The menu hides a choice.",
                                     waiting_why="The owner checks the menu.")
         report = list_records.ListReport(list_records.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
@@ -2426,7 +2437,6 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         The test client is a loopback address on natedev; a Go from natedev counts (List 1083).
         With waiting, the item waits for nate. With a producer, that row produces the item; else morty does.
         """
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         _ = self.enterContext(patch.object(review_link, "tailscale_ip",
                                           side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__))
         morty, item = self.list_keeper_item("Merge the needsme unit")
@@ -2546,9 +2556,10 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             + "# whole: 1..\ngroup_stop_drain_seconds=10\n"
             + "# whole: 1..\nrate.lookback_minutes=60\n"
             + "# whole: 1..\nrate.last_rise_reach_minutes=15\n"
+            + "# whole: 1..\nrate.restart_usage_report_delay_minutes=5\n"
             + "# whole: 1..\nusage_stale_minutes=10\n"
             + "# whole: 1..\nprofile_publication.peer_timeout_seconds=3\n"
-            + "# range: 0..100\nnext_move_percent=0\n"
+            + "# range: 0..100\nmove.next_percent=0\n"
             + "# whole: 1..\nfault_bug.after_minutes=15\n",
             settings=conf.settings, decimal=conf.decimal)
         _ = (config / "accounts.conf").write_text("\n".join(account_settings) + "\n", encoding="utf-8")
@@ -3411,16 +3422,21 @@ class ReviewPageFixture(unittest.TestCase):
    document.querySelector('[data-review-draft-toggle]').click();
    const button=entry.querySelector('button');
    if(button.disabled) failures.push('Got it remains enabled for the closed Response.');
+   row().querySelector('.list-toggle').click();
+   await until(()=>!row() || !recordIsOpen(row()),'The Response stayed open.');
    const originalReport=reported;
    report=null;
    button.click();
+   if(!button.disabled || !entry.querySelector('p').hidden || entry.getAttribute('aria-busy')!=='true')
+    failures.push('Got it must hide the old failure while delivery starts.');
    await until(()=>retried,'Got it did not retry delivery.');
    if(retried.get('row')!==originalReport.get('row') || retried.get('token')!==originalReport.get('token') ||
     retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
     failures.push('Got it retries the signed delivery without submitting the feedback again.');
    await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!=='Not saved.')
-    failures.push('Clear the old alert when the retry fails.');
+   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!==retryFailure ||
+      entry.querySelector('textarea').value!==words)
+    failures.push('Show the new failure and keep the words before the report arrives.');
    report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
     retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
    await until(()=>!reviewSaveReports.active,'The retry report did not finish.');
@@ -3861,9 +3877,11 @@ STEPS
         steps = r"""
   frameElement.style.width='1440px';frameElement.style.height='800px';
   await nextFrame(2);
-  const pageFetch=window.fetch;
+  const pageFetch=window.fetch,originalRow=row(2);
   window.fetch=async(url,options={})=>{
    if(options.method!=='POST') return pageFetch(url,options);
+   // Hold the reply until the table removes the original row.
+   await until(()=>!originalRow.isConnected,'the original row to leave');
    shown='fresh';
    return Response.json({answer:'saved',words_saved:true,version:snapshots.fresh.version,delivery_pending:false,state:'Waiting',REPLY});
   };
@@ -3879,9 +3897,13 @@ STEPS
   check(log.scrollTop>0,'The log scrolls before the save.');
   form.elements.feedback.value='Check the log.';
   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  let restored=false;
+  window.addEventListener('review-log-restored',event=>{
+   if(event.detail===originalRow.dataset.key) restored=true;
+  });
   form.requestSubmit(form.querySelector('[value="feedback"]'));
-  await until(()=>openLog()?.querySelectorAll('[data-log-index]').length>entries,'the saved log entry');
-  await nextFrame(2);
+  await until(()=>restored && openLog()?.querySelectorAll('[data-log-index]').length>entries,
+   'Review to restore the log position with the saved entry');
   const savedLog=openLog(),entry=savedLog.querySelector('[data-log-index="'+index+'"]');
   const found=entry.getBoundingClientRect().top-savedLog.getBoundingClientRect().top;
   check(savedLog!==log,'The saved detail replaces the log.');

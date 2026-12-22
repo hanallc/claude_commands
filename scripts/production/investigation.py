@@ -57,6 +57,7 @@ class InvestigationPurpose(StrEnum):
     BUG_REPORT = "bug report"
     MOVING_LEGACY_BUG = "moving legacy bug"
     ENHANCEMENT = "enhancement"
+    FEATURE = "feature"
     TASK = "task"
 
 
@@ -137,6 +138,13 @@ class Investigation:
     cli_output: CliFilingOutput = CliFilingOutput.NONE
     list_move: PendingListMove | NoListMove = NoListMove.ABSENT
     review_presence: InvestigationReviewPresence = InvestigationReviewPresence.LISTED
+
+    @property
+    def display_title(self) -> str:
+        destination = self.list_destination
+        if isinstance(self.list_move, PendingListMove) and isinstance(self.list_move.destination, ListDestination):
+            destination = self.list_move.destination
+        return f"List {destination.number} · {self.title}" if isinstance(destination, ListDestination) else self.title
 
     @property
     def belongs_on_list(self) -> bool:
@@ -819,17 +827,21 @@ def _require_review_entry(item: Investigation) -> None:
 
 
 def remove(owner: staff.StaffId, identity: str, *, caller: staff.StaffRow,
-           members: staff.StaffSnapshot) -> None:
+           members: staff.StaffSnapshot) -> Investigation:
     """Remove an investigation from Review and retain its List evidence."""
-    if caller.id not in owner_chain(owner, members):
-        raise InvestigationError(f"{identity}: only the owner or a parent can remove this investigation")
     store = _store(owner)
     with store.locked():
         path = _record_path(store, identity)
         item = _load(store, identity, path)
         _require_review_entry(item)
         _require_no_list_move(item)
-        _ = _save(store, replace(item, review_presence=InvestigationReviewPresence.REMOVED), path)
+        if caller.id not in owner_chain(owner, members):
+            if not isinstance(item.list_destination, ListDestination):
+                raise InvestigationError(f"{identity}: only the owner or a parent can remove this investigation")
+            close_report = cast(Callable[[ListDestination, str, staff.StaffRow], None],
+                                import_module("scripts.production.the_list").close_mistaken_report)
+            close_report(item.list_destination, investigation_record_key(item), caller)
+        return _save(store, replace(item, review_presence=InvestigationReviewPresence.REMOVED), path)
 
 
 def repair_list_source_mockup(owner: staff.StaffId, identity: str, destination: ListDestination,
@@ -1033,11 +1045,15 @@ def main(argv: list[str] | None = None) -> int:
             _ = mark_read(owner, cast(str, args.id))
         elif command == "remove":
             identity = cast(str, args.id)
-            remove(owner, identity, caller=caller, members=record)
-            print(f"removed {identity}")
+            removed = remove(owner, identity, caller=caller, members=record)
+            if caller.id in owner_chain(owner, record):
+                print(f"removed from Review: {removed.display_title}")
+            else:
+                assert isinstance(removed.list_destination, ListDestination)
+                print(f"{removed.id} removed from Review. L{removed.list_destination.number} closed.")
         else:
             for item in records(owner, include_read=cast(bool, args.all)):
-                print(f"{item.id} | {item.state} | {item.title}")
+                print(f"{item.state} | {item.display_title}")
         return 0
     except (ValueError, staff.StaffRefused, OSError, UnicodeError) as error:
         print(f"investigation: {str(error).replace(chr(10), ' ')}", file=sys.stderr)

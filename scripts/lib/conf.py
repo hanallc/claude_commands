@@ -18,7 +18,6 @@ import math
 import os
 from pathlib import Path
 import re
-import socket
 import sys
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
@@ -35,9 +34,15 @@ if TYPE_CHECKING:
 _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
 RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
-_AWS_TARGET_KEY_RENAMES = {
-    "refresh_interval_s": "account_refresh_interval_seconds",
-    "refresh_timeout_s": "account_refresh_timeout_seconds",
+_SETTING_KEY_RENAMES = {
+    "accounts": {
+        "next_move_percent": "move.next_percent",
+        "rate.restart_report_delay_minutes": "rate.restart_usage_report_delay_minutes",
+    },
+    "aws_target": {
+        "refresh_interval_s": "account_refresh_interval_seconds",
+        "refresh_timeout_s": "account_refresh_timeout_seconds",
+    },
 }
 
 
@@ -590,10 +595,13 @@ def _parse(source: str) -> dict[str, Setting]:
 
 def current_setting_key(stem: str, key: str) -> str:
     """Return the current key and keep its host suffix."""
-    if stem != "aws_target":
+    renames = _SETTING_KEY_RENAMES.get(stem)
+    if renames is None:
         return key
-    name, dot, host = key.partition(".")
-    return _AWS_TARGET_KEY_RENAMES.get(name, name) + dot + host
+    for old, current in renames.items():
+        if key == old or key.startswith(old + "."):
+            return current + key[len(old):]
+    return key
 
 
 def may_have_host_override(source: str) -> bool:
@@ -681,6 +689,8 @@ def host_key_name(host_name: str) -> str:
 
 def local_host_key_name() -> str:
     """Return the local host name for configuration keys."""
+    import socket  # Loaded here: most config reads need no host name (L643).
+
     return host_key_name(socket.gethostname())
 
 

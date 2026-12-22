@@ -36,6 +36,9 @@ from unittest.mock import ANY, Mock, call, patch
 from typing import Literal, cast, override
 from urllib.parse import urlencode
 from uuid import uuid4
+from xml.etree import ElementTree
+from scripts.disks import disks_page
+from scripts.lib import session_folder
 from scripts.aws_target import aws_page, quota_amounts
 from scripts.accounts import login_sittings, moves
 from scripts.alerts import aws_reads
@@ -50,7 +53,7 @@ from scripts.review_links import (
     console_tune, page_frame, review_link, studio_cache, accounts_page, change_page, console, image_store, images,
     list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, user_zone
+from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.whoami import agent_accounts, run_out, usage_store
@@ -62,6 +65,223 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
+        from scripts.buildlog import filesystem
+        from scripts.disks import capacity, measure
+
+        drive = str(self.root)
+        published = self.root / "disks"
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={published}\ndrives={drive}\ndrives.natedev={drive}\n" +
+                                 f"tonnage_file.natedev={self.root / 'missing.json'}\ncache_seconds=600\n")
+        path = published / capacity.DATA_FILE
+        device = self.root.stat().st_dev
+        with (patch.object(conf, "local_host_key_name", return_value="mac"),
+              patch.object(measure.ReportSamples, "read") as samples,
+              patch.object(measure.ReportSamples, "last_complete") as cached,
+              patch.object(capacity, "drive_floors", return_value={device: 10}),
+              patch.object(filesystem, "filesystem_usage", side_effect=[
+                  filesystem.FilesystemUsage(used=50, free=40, total=100),
+                  filesystem.FilesystemUsage(used=60, free=30, total=100),
+              ]) as usage):
+            status, _, reply = self.head("/disks/sizes.json")
+            self.assertEqual(status, 404)
+            answer = cast(dict[str, object], json.loads(reply))
+            self.assertIs(answer["size_report_fault"], False)
+            self.assertIsNone(answer["last_report"])
+            samples.assert_not_called()
+            cached.assert_not_called()
+            status, headers, body = self.head("/disks/disks.json")
+            self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+            self.assertEqual(body, path.read_bytes())
+            self.assertEqual(json.loads(body)["drives"],
+                             [{"mount": drive, "total": 100, "used": 50, "free": 40, "floor": 10}])
+            self.assertEqual(self.head("/disks/disks.json")[2], body)
+            usage.assert_called_once_with(drive)
+            os.utime(path, (1, 1))
+            status, _, body = self.head("/disks/disks.json")
+            self.assertEqual(status, 200)
+            self.assertEqual(body, path.read_bytes())
+            self.assertEqual(json.loads(body)["drives"],
+                             [{"mount": drive, "total": 100, "used": 60, "free": 30, "floor": 10}])
+            self.assertEqual(usage.call_count, 2)
+            self.assertEqual(self.head("/other/disks.json")[0], 404)
+
+    def test_the_disks_measure_uses_the_configured_report_and_force(self) -> None:
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\ncache_seconds=600\n")
+        report = measure.read_report(path)
+        fresh: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [], "failures": []}
+        report["publication_ns"] = str(path.stat().st_mtime_ns)
+        requested: measure.RewalkRequest = {"updated_at": report["updated_at"], "roots": [
+            {"path": "/build", "state": "ready", "walked_at": report["roots"][0]["walked_at"], "error": None,
+             "attempt_id": 1},
+        ], "failures": []}
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch("scripts.review_links.serve.time.time", return_value=report["updated_at"] + 60) as clock,
+              patch.object(measure, "rewalk", return_value=requested) as start):
+            status, body = self.post("/disks/measure", "")
+            self.assertEqual((status, json.loads(body)), (200, fresh))
+            self.assertNotEqual(self.post("/other/measure", "")[0], 200)
+            start.assert_not_called()
+            status, body = self.post("/disks/measure", "force=1")
+            self.assertEqual((status, json.loads(body)), (200, requested))
+            start.assert_called_once_with(report, conf.read("disks").whole("measure.timeout_seconds"))
+            clock.return_value = report["updated_at"] + 600
+            self.assertEqual(self.post("/disks/measure", "")[0], 200)
+            self.assertEqual(start.call_count, 2)
+
+    def test_the_disks_sizes_returns_the_report_when_sessions_are_unavailable(self) -> None:
+        from scripts.disks import measure, sessions
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(disks_page, "session_name_registry", return_value={}),
+              patch.object(session_folder, "session_root", return_value=self.root) as session_root,
+              patch.object(sessions, "session_report", side_effect=OSError("The sessions are unavailable."))):
+            self.assertEqual(self.head("/disks/sizes.json")[0], 404)
+            _ = path.write_text('{"version": 1}')
+            self.assertEqual(self.head("/disks/sizes.json")[0], 503)
+            report = measure.read_report(FIXTURES / "additive-fields.json")
+            report["updated_at"] = int(time.time())
+            _ = path.write_text(json.dumps(report))
+            for root in (self.root, None):
+                session_root.return_value = root
+                status, headers, response = self.head("/disks/sizes.json")
+                content = cast(dict[str, object], json.loads(response))
+                self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
+                self.assertEqual(content.pop("sessions"), None)
+                self.assertEqual(content.pop("staff_names"), {})
+                self.assertEqual(content.pop("publication_ns"), str(path.stat().st_mtime_ns))
+                self.assertIsInstance(content.pop("render_seconds"), float)
+                self.assertEqual(content, report)
+            self.assertEqual(self.head("/other/sizes.json")[0], 404)
+
+    def test_the_disks_keep_complete_samples_after_the_server_restarts_during_a_walk(self) -> None:
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        ready = measure.read_report(path)["roots"][0]["folders"]
+        self.assertEqual(self.head("/disks/sizes.json")[0], 200)
+        _ = shutil.copyfile(FIXTURES / "rewalk.json", path)
+        with (patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(change_page, "recover_pending"),
+              patch.object(list_page, "recover_pending"),
+              started_review_server(("127.0.0.1", 0), self.root) as restarted):
+            worker = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            try:
+                with patch.object(self, "port", restarted.server_port):
+                    status, _, body = self.head("/disks/sizes.json")
+            finally:
+                restarted.shutdown()
+                worker.join(TEST_HANG_GUARD_SECS)
+        self.assertEqual(status, 200)
+        report = cast(measure.SizeReport, json.loads(body))
+        root = report["roots"][0]
+        self.assertEqual(root["state"], "walking")
+        self.assertEqual(root["folders"], ready)
+        self.assertEqual(self.head(f"/{measure.COMPLETE_SAMPLES_FILE}")[0], 404)
+
+    def test_disks_sizes_reports_a_fault_and_returns_the_last_complete_sizes(self) -> None:
+        from scripts.alerts import active, registry
+        from scripts.disks import measure
+        from scripts.disks.test_measure import FIXTURES
+
+        path = self.root.parent / "tonnage.json"
+        _ = write_config_fixture(conf.path("disks"),
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        report = measure.read_report(FIXTURES / "ready.json")
+        _ = path.write_text(json.dumps(report))
+        url = "/disks/sizes.json"
+        self.assertEqual(self.head(url)[0], 200)
+        path.unlink()
+        status, _, body = self.head(url)
+        self.assertEqual(status, 404)
+        reply = cast(dict[str, object], json.loads(body))
+        self.assertIs(reply["size_report_fault"], True)
+        saved = cast(measure.SizeReport, reply["last_report"])
+        self.assertEqual(saved["roots"][0]["folders"], report["roots"][0]["folders"])
+        self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
+        report["updated_at"] = int(time.time())
+        _ = path.write_text(json.dumps(report))
+        self.assertEqual(self.head(url)[0], 200)
+        self.assertNotIn(registry.DISKS_REPORT_ALERT, active.active())
+
+    def test_the_disks_refresh_returns_the_role_color_for_a_new_session_folder(self) -> None:
+        from scripts.disks import measure, sessions
+        from scripts.disks.test_measure import FIXTURES
+
+        root = self.root.parent / "sessions"
+        root.mkdir()
+        path = self.root.parent / "tonnage.json"
+        _ = shutil.copyfile(FIXTURES / "ready.json", path)
+        _ = write_config_fixture(conf.path("disks"), f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
+        report = measure.read_report(path)
+        report["publication_ns"] = str(path.stat().st_mtime_ns)
+        folders: sessions.SessionReport = {"root": str(root), "sessions": []}
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))
+        session_report = self.enterContext(patch.object(sessions, "session_report", return_value=folders))
+        scan = self.enterContext(patch.object(session_folder, "session_folders", wraps=session_folder.session_folders))
+        snapshot = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())))
+        status, _, body = self.head("/disks/sizes.json")
+        initial = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, initial["sessions"], initial["staff_names"]), (200, folders, {}))
+
+        name = "report-impl-2"
+        member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
+                                current_session=staff.StaffId("worker-session"))
+        path = root / name
+        path.mkdir()
+        session_folder.write_record(path, {"owner": member.id, "session_id": member.current_session})
+        snapshot.return_value = staff.StaffSnapshot((member,))
+        folders["sessions"].append({"name": name, "size": None, "measured_at": None, "state": "running", "held": []})
+
+        scan.reset_mock()
+        status, _, body = self.head("/disks/sizes.json")
+        answer = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, answer["sessions"]), (200, folders))
+        self.assertEqual(scan.call_count, 1)
+        session_report.assert_called_with(root, [(path, {"owner": member.id, "session_id": member.current_session})], report)
+        names = cast(dict[str, str], answer["staff_names"])
+        span = ElementTree.fromstring(names[name])
+        self.assertEqual((span.tag, span.text, span.get("data-color-text"), span.get("style")),
+                         ("span", name, "role.worker", "color:#ff0404"))
+
+        with patch.object(disks_page, "session_name_registry", side_effect=OSError("The staff names are unavailable.")):
+            status, _, body = self.head("/disks/sizes.json")
+        answer = cast(dict[str, object], json.loads(body))
+        self.assertEqual((status, answer["sessions"], answer["staff_names"]), (200, folders, None))
+
+    def test_missing_proposal_card_opens_the_linked_list_item(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Old proposal", owner=keeper.id, source="nate", changes={})
+        _ = the_list.close(keeper.id, item.id, "Closed and stored", source="nate")
+        key = f"proposal/{self.root}/issues/old proposal.md"
+        _ = the_list.link(keeper.id, item.id, [key], source="morty")
+        destination = studio_page.PAGE_PATH + page_frame.list_item_fragment(keeper.id, item.number) + "&reveal=1"
+        card = review_page.card_url(key)
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
+            for headers in (dict[str, str](), {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}):
+                reply = self.request(card, headers=headers)
+                self.assertEqual((reply.status, reply.headers.get("location")), (303, destination))
+            plain = self.request(card, headers={"Accept": "text/html"})
+            self.assertEqual(plain.status, 200)
+            self.assertIn(f'data-saved-link="{html.escape(destination)}"'.encode(), plain.body)
+            self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
+            self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
 
     def test_quota_clear_changes_the_nav_until_an_escalation_or_reset(self) -> None:
         from scripts.accounts import accounts
@@ -126,7 +346,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [],
+                        "available": True, "count": 0, "entries": [], "go_count": 0, "needs_me_count": 0,
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",
@@ -281,14 +501,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         from scripts.accounts import accounts, role_map
         from scripts.lib import machines
         from scripts.lib.test_models_registry import write_registry
-        from scripts.review_links.test_accounts_page import status_row
 
         registry = self.root / "pilot.conf"
         _ = write_registry(registry, {"roles": {"unit": "claude:opus:high"}},
                            base_text=MODEL_CONFIG_FIXTURE)
-        reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, datetime.now(timezone.utc))
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(accounts, "read_status", side_effect=AssertionError("the move data ran a live status read")),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "notes"))),
+              patch.object(accounts, "codex_status_labels", return_value=frozenset()),
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ())),
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(machines, "this_machine", return_value="registry-fixture"),
@@ -1225,7 +1445,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         from scripts.agents.stop_results import ClaudeStartState
         from scripts.herdr import herdr
 
-        _ = write_config_fixture(self.root.parent / "config" / "shutdown.conf", "move.stuck_seconds=75\n")
+        _ = write_config_fixture(self.root.parent / "config" / "accounts.conf", "move.stuck_seconds=75\n")
         parent = fixture_member("showrunner", name="fixture-production")
         row = fixture_member("unit", name="fixture", parent=parent.id)
         now = datetime.now(timezone.utc)
@@ -1757,7 +1977,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                                               "fixture, worker", "fixture", "worker")
         reference = run.reference
         targets = {reference: target}
-        actions = kill_action.KillActions(self.root, lambda: targets)
+        actions = kill_action.KillActions(self.root, lambda _: targets)
         handle = actions.handle(target)
         form = {"token": token, "reference": reference, "handle": handle, "words": "Use the next slot.",
                 "kill_number": "0"}
@@ -1886,7 +2106,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         run = kill_action.OutsideKillCandidate(17, "123", "check")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                               "fixture, worker", "fixture", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         queued = "a" * 64
         self.publish_kill_rows(queued, outside=(run.reference,))
         form = {"token": self.server.new_item_token, "reference": run.reference,
@@ -1995,7 +2215,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
         path = serve.AWS_IMAGE_READ_PATH
         origin = f"http://127.0.0.1:{self.port}"
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(aws_page, "publish_configured", return_value=0) as publish):
+              patch.object(aws_page, "read_images_now", side_effect=OSError("Private diagnostic")) as publish):
             self.assertEqual(self.request(path).status, 404)
             for sent_origin in ("", "http://wrong.invalid"):
                 with self.subTest(origin=sent_origin):
@@ -2012,17 +2232,44 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     self.assertEqual(status, 400)
             publish.assert_not_called()
             status, response = self.post(path, "read_images=now", origin=origin)
-            self.assertEqual((status, json.loads(response)), (200, {"state": "read"}))
-            publish.assert_called_once_with(force_image_read=True, notice_sender=aws_reads.send_notice)
-            publish.side_effect = OSError("Private diagnostic")
-            status, response = self.post(path, "read_images=now", origin=origin)
-            self.assertEqual((status, json.loads(response)), (503, {"reason": "Image storage could not be read. Try again."}))
+            self.assertEqual((status, json.loads(response)["state"]), (202, "reading"))
+            _ = self.server.image_read.result(TEST_HANG_GUARD_SECS)
+            publish.assert_called_once_with()
+            reply = self.request(path + "?status=1")
+            self.assertEqual(json.loads(reply.body), {"state": "failed", "failed_regions": [], "last_read_at": ""})
+
+    def test_aws_image_read_joins_a_slow_read_and_reports_failed_regions(self) -> None:
+        path = serve.AWS_IMAGE_READ_PATH
+        origin = f"http://127.0.0.1:{self.port}"
+        stamp = "2026-12-01T12:00:00+00:00"
+
+        def slow_read(*_args: object, **_options: object) -> aws_page.ImageStorageData:
+            _ = threading.Event().wait(2)
+            return {"last_read_at": stamp, "last_read_label": stamp, "periods": {}, "rows": [],
+                    "errors": [{"region": region, "text": "Unavailable"} for region in ("us-east-2", "eu-west-1")]}
+
+        with (self.bounded_aws_publish(), patch.object(aws_page, "image_storage", side_effect=slow_read) as read):
+            for _ in range(2):
+                start = time.monotonic()
+                status, body = self.post(path, "read_images=now", origin=origin)
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual((status, json.loads(body)["state"]), (202, "reading"))
+            self.assertEqual(json.loads(self.request(path + "?status=1").body)["state"], "reading")
+            _ = self.server.image_read.result(TEST_HANG_GUARD_SECS)
+            read.assert_called_once()
+            self.assertTrue(read.call_args.kwargs["force"])
+            self.assertEqual(json.loads(self.request(path + "?status=1").body),
+                             {"state": "failed", "last_read_at": stamp, "failed_regions": ["us-east-2", "eu-west-1"]})
 
     def test_aws_read_now_publishes_with_bounded_history_reads(self) -> None:
         origin = f'http://127.0.0.1:{self.port}'
         with self.bounded_aws_publish() as page:
             status, body = self.post(serve.AWS_IMAGE_READ_PATH, 'read_images=now', origin=origin)
-        self.assertEqual((status, json.loads(body)), (200, {'state': 'read'}))
+            self.assertEqual((status, json.loads(body)['state']), (202, 'reading'))
+            result = self.server.image_read.result(TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.state, serve.ImageReadState.DONE)
+            self.assertTrue(result.last_read_at)
+            self.assertIn(result.last_read_at, page.read_text())
         self.assertIn('"code": "AuthFailure"', page.read_text())
 
     def test_aws_quota_save_publishes_with_bounded_history_reads(self) -> None:
@@ -2156,7 +2403,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual((status, json.loads(body)), (503, {"reason": "The setting stays live.", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
                 "--why", "The user confirmed the change with Go on the AWS Machines page.",
-                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page"),
+                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",
+                "--changed-by", tune.ON_THE_CONSOLE),
                 capture_output=True, text=True, check=False)
             publish.side_effect = None
             publish.return_value = subprocess.CompletedProcess(["tune"], 0)
@@ -3194,6 +3442,7 @@ class ServerAddressHealthTests(unittest.TestCase):
         folder = Path(root)
         configuration = folder / "config"
         _ = write_config_fixture(configuration / "review_links.conf", "tailscale_check_seconds=60\n")
+        _ = write_config_fixture(configuration / "disks.conf", "page.poll_seconds=5\n")
         _ = write_config_fixture(configuration / "statusline.conf", f"rebuild.cache={folder / 'rebuilds'}\n")
         staff_file = folder / "staff.json"
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
@@ -3205,6 +3454,7 @@ class ServerAddressHealthTests(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(StringIO()))
         _ = cast(dict[str, str], self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration),
+            "XDG_STATE_HOME": str(folder / "key-state"),
             "REVIEW_LINKS_ROOT": root,
             "STAFF_FILE": str(staff_file),
             "CHANGE_REVIEW_DIR": str(folder / "changes"),
@@ -3975,6 +4225,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.mode = serve.ServerMode.LIVE
         server.next_attachment_retry = 105.0
         server.next_list_projection_check = 500.0
+        server.watch_disks = True
+        server.next_disks_check = 500.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
         server.send_holds = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))
@@ -4033,10 +4285,10 @@ class ReviewLinksConfigTests(unittest.TestCase):
         values = settings.values()
         self.assertEqual(settings.text("unrouted_alert_recipient"), values["unrouted_alert_recipient"])
         for key in ("delivery_tries", "server_port", "snapshot_allocation_tries",
-                    "card_fade_out_ms", "card_fade_in_ms"):
+                    "card_fade_out_ms", "card_fade_in_ms", "save_fault.repeat_minutes"):
             with self.subTest(key=key):
                 self.assertEqual(settings.whole(key), int(values[key]))
-        for key in ("page_refresh_seconds", "delivery_pause_seconds", "unrouted_alert_retry_seconds",
+        for key in ("page_refresh_seconds", "unrouted_alert_retry_seconds",
                     "tailscale_timeout_seconds", "snapshot_retention_seconds", "snapshot_sweep_seconds",
                     "tailscale_check_seconds"):
             with self.subTest(key=key):

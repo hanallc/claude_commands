@@ -12,7 +12,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import target_config
 
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture, TARGETS as TARGETS, RUNNER as RUNNER
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture, TARGETS as TARGETS, RUNNER as RUNNER
 from scripts.lib.shell_test_support import shell_functions
 
 
@@ -52,9 +52,10 @@ printf '%s\n' "$VERIFY_CALL_TEXT"
         self.assertEqual(self.run_shell(script).strip(), "verify final sample --local 'creates a Linux install'")
 
 
-class VerifyStepRoutesTests(VerifyStepRoutesFixture):
+class VerifyStepRoutesTests(StepSequenceFixture):
     def test_verb_list_runs_in_order_with_one_run_identity(self) -> None:
         self.prepare_repository()
+        self.prepare_doc_checkout()
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request
         requests: dict[str, wire.PlacementRequest] = {}
@@ -107,8 +108,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assert_removed()
 
     def test_check_uses_mac_during_hold_and_removes_record(self) -> None:
-        result = self.run_verify("check", "sample")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.verify_placements("check", "sample", ("--keep-going",), ("check",))
         rows = self.mac_rows()
         self.assertEqual(len(rows), 1)
         record = cast(dict[str, object], rows[0]["record"])
@@ -168,6 +168,10 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         self.assertEqual(len(self.mac_rows()), 1)
         self.assertEqual(len(requests), 2, list(requests.values()))
         self.assertEqual(len([event for event in self.fixture.cargo_events() if event["args"][:1] == ["check"]]), 1)
+        events = [cast(dict[str, object], json.loads(line)) for line in self.events.read_text().splitlines()]
+        coverage, = [cast(list[str], row["args"]) for row in events if row["command"] == "natedev-coverage"]
+        self.assertEqual(coverage[coverage.index("--settings") + 1], self.fixture.environment["MAC_TEST_CONFIG"])
+        self.assertEqual(coverage[coverage.index("--package") + 1], "cargo-tonnage")
         mac, local = requests.values()
         self.assertEqual(local.constraints.command, mac.constraints.command)
         self.assertEqual(local.identity.verify, mac.identity.verify)
@@ -238,8 +242,7 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
     def test_linux_only_lint_runs_mend_and_clippy_on_both_machines(self) -> None:
         self.prepare_linux_only_repository()
         self.fixture.environment["TEST_HOLD_AFTER_MEND"] = "1"
-        result = self.run_verify("lint", "cargo-tonnage", "--check", "--no-cache")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.verify_placements("lint", "cargo-tonnage", ("--check", "--no-cache"), ("mend", "clippy"))
         self.assertEqual([cast(list[str], row["args"])[cast(list[str], row["args"]).index("--verb") + 1]
                           for row in self.mac_rows()], ["mend-check", "clippy"])
         self.assertEqual([event["args"][0] for event in self.fixture.cargo_events()
@@ -259,15 +262,15 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
     def test_linux_only_final_runs_check_and_nextest_on_natedev(self) -> None:
         self.prepare_linux_only_repository()
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
-        result = self.run_verify("final", "cargo-tonnage")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.verify_placements("final", "cargo-tonnage", (), ("check", "nextest"))
         self.assertEqual(self.mac_rows(), [])
         commands = [event["args"] for event in self.fixture.cargo_events()]
         self.assertEqual(sum(args[:1] == ["check"] for args in commands), 1)
         self.assertEqual(sum(args[:2] == ["nextest", "run"] and "--no-run" not in args for args in commands), 1, commands)
         self.assert_removed()
 
-    def test_each_verify_verb_sends_its_call_and_step_position(self) -> None:
+    def verify_placements(self, verb: records.VerifyVerb, package: str, flags: tuple[str, ...],
+                          steps: tuple[str, ...]) -> None:
         admission = caller_admission(self.fixture, self.fixture.root, self.fixture.environment)
         previous = admission.server.handle_request
         submitted: list[wire.PlacementRequest] = []
@@ -278,6 +281,30 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
                 submitted.append(request)
             return previous(request, connection)
 
+        with mock.patch.object(admission.server, "handle_request", side_effect=handle):
+            if verb == "doc":
+                # Prepare the doc request before the caller takes its checkout lease.
+                prepared = self.fixture.root / "doc-request.json"
+                with mock.patch.dict(self.fixture.environment, {
+                    "BUILDLOG_FIRST_STEP_REQUEST": str(prepared),
+                    "BUILDLOG_FIRST_STEP_EPISODE": "doc-fixture",
+                    "BUILDLOG_FIRST_STEP_SINCE": "1",
+                }):
+                    result = self.run_verify(verb, package, *flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                request = wire.parse_request(prepared.read_text())
+                assert isinstance(request, wire.PlacementRequest)
+                submitted.append(request)
+            else:
+                result = self.run_verify(verb, package, *flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        seen = list(dict.fromkeys(request.identity.step for request in submitted))
+        self.assertEqual(seen, list(steps))
+        for request in submitted:
+            self.assertEqual(request.identity.verify, records.VerifyCall(
+                verb, " ".join(("verify", verb, package, *flags)), steps.index(request.identity.step) + 1, len(steps)))
+
+    def test_each_verify_verb_sends_its_call_and_step_position(self) -> None:
         metadata = cast(dict[str, object], json.loads(self.fixture.environment["TEST_METADATA"]))
         metadata["target_directory"] = str(self.fixture.root / "target")
         package, = cast(list[dict[str, object]], metadata["packages"])
@@ -287,42 +314,14 @@ class VerifyStepRoutesTests(VerifyStepRoutesFixture):
         targets.append({"name": "sample", "kind": ["bin"], "test": True, "src_path": str(source)})
         self.fixture.environment["TEST_METADATA"] = json.dumps(metadata)
         cases: tuple[tuple[records.VerifyVerb, tuple[str, ...], tuple[str, ...]], ...] = (
-            ("check", ("--keep-going",), ("check",)),
             ("test", ("--no-cache",), ("nextest",)),
-            ("lint", ("--check", "--no-cache"), ("mend", "clippy")),
             ("doc", (), ("doc",)),
             ("example", (), ("clippy",)),
             ("build", ("--release",), ("build",)),
-            ("final", (), ("check", "nextest")),
         )
-        with mock.patch.object(admission.server, "handle_request", side_effect=handle):
-            for verb, flags, steps in cases:
-                with self.subTest(verb=verb):
-                    submitted.clear()
-                    if verb == "final":
-                        (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink(missing_ok=True)
-                    if verb == "doc":
-                        # Prepare the doc request before the caller takes its checkout lease.
-                        prepared = self.fixture.root / "doc-request.json"
-                        with mock.patch.dict(self.fixture.environment, {
-                            "BUILDLOG_FIRST_STEP_REQUEST": str(prepared),
-                            "BUILDLOG_FIRST_STEP_EPISODE": "doc-fixture",
-                            "BUILDLOG_FIRST_STEP_SINCE": "1",
-                        }):
-                            result = self.run_verify(verb, "sample", *flags)
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        request = wire.parse_request(prepared.read_text())
-                        assert isinstance(request, wire.PlacementRequest)
-                        submitted.append(request)
-                    else:
-                        result = self.run_verify(verb, "sample", *flags)
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    seen = list(dict.fromkeys(request.identity.step for request in submitted))
-                    self.assertEqual(seen, list(steps))
-                    for request in submitted:
-                        self.assertEqual(request.identity.verify, records.VerifyCall(
-                            verb, " ".join(("verify", verb, "sample", *flags)),
-                            steps.index(request.identity.step) + 1, len(steps)))
+        for verb, flags, steps in cases:
+            with self.subTest(verb=verb):
+                self.verify_placements(verb, "sample", flags, steps)
 
     def test_unreadable_record_refuses_before_local_or_mac_compile(self) -> None:
         script = Path(self.fixture.environment["BUILD_TARGETS_SCRIPT"])

@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Literal
 
 Outcome = Literal["sent", "skipped", "queued", "failed", "refused", "held", "replaced", "kept", "pending", "retry", "closed", "absent"]
+ONE_COPY_WAITS = "one copy waits"
 SEND_RETRY_EXIT = 6
 SEND_CLOSED_EXIT = 7
 SEND_ABSENT_EXIT = 8
@@ -100,4 +101,5 @@ def delivered_or_kept(returncode: int | None, stdout: str, *, accept_skipped: bo
     if isinstance(outcome, UnconfirmedSendOutcome):
         return False
     result = outcome.header.outcome
-    return result in ("sent", "kept") or (accept_skipped and result == "skipped")
+    return result in ("sent", "kept") or (
+        result == "skipped" and (accept_skipped or handoff_wait(outcome.header) is not None))

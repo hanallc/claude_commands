@@ -38,16 +38,20 @@ from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.accounts import accounts, moves
+from scripts.claude_to_codex.sync import command_for_family
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, session_folder, session_footer, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
-from scripts.agents import code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
+from scripts.agents import worker_lifecycle, code_mode, member_account, member_launch, shutdown_failures, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, IdleRestartBusy, shutdown_state_root
 from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
 from scripts.whoami import agent_accounts
 from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_account_environment
+
+# The step for an error with no known repair.
+UNKNOWN_ERROR_STEP = "Nate sends this error to the top-level showrunner."
 
 if TYPE_CHECKING:
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
@@ -288,7 +292,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     role = base_kind(row.kind)
     if not is_test_kind(row.kind) or role == "session":
         raise ValueError("profile switches require a continuing test role")
-    if isinstance(row.design_claim, staff.DesignWorkerClaim):
+    if isinstance(row.job_binding, staff.DocumentJobBinding):
         raise ValueError("document jobs keep their launch profile")
     if isinstance(row.code_mode, staff.CodeMode) and settings.kind != "claude":
         raise ValueError("the current Code Mode role requires Claude")
@@ -408,8 +412,7 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
         raise herdr_types.HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
     if settings.kind == "claude":
         home = process_account_home(process.environment, "CLAUDE_CONFIG_DIR", "claude")
-        model = claude_account_model(settings.model, home, pane_reader.PROGRAM_TIMEOUT_SECONDS)
-        wanted = session_footer.claude_model_key(model)
+        wanted = claude_account_version(settings.model, home)
         visible = (claude_pane_profile(client, pane, terminal, identity),)
     else:
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
@@ -420,6 +423,11 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
     if not any(current.model == wanted and (not settings.effort or current.effort == settings.effort)
                for current in visible):
         raise ValueError(f"{pane}: the live profile does not match {settings.model}:{settings.effort or 'native effort'}")
+
+
+def claude_account_version(model: str, home: Path) -> str:
+    """Return the model version in the format of the Claude footer."""
+    return session_footer.claude_model_key(claude_account_model(model, home, pane_reader.PROGRAM_TIMEOUT_SECONDS))
 
 
 def claude_account_model(model: str, home: Path, timeout: float) -> str:
@@ -577,11 +585,14 @@ def resume_profile_work(launch: ProfileSwitchLaunch, published: staff.StaffRow, 
     work = export_profile_work(launch)
     command = ""
     if base_kind(published.kind) == "unit":
-        command = f"Resume the unit with {staff.unit_command(published)}."
+        unit = command_for_family(staff.unit_command(published), launch.settings.kind)
+        command = f"Resume the unit with {unit}."
     elif base_kind(published.kind) == "showrunner" and isinstance(published.doc, staff.LiveDoc):
-        command = f"Resume the production with /showrunner:produce {published.doc.path} resume."
+        produce = command_for_family("/showrunner:produce", launch.settings.kind)
+        command = f"Resume the production with {produce} {published.doc.path} resume."
     elif base_kind(published.kind) == "producer":
-        command = "Resume the producer with /producer:produce."
+        produce = command_for_family("/producer:produce", launch.settings.kind)
+        command = f"Resume the producer with {produce}."
     elif work["dispatch_id"]:
         command = f"Continue the saved dispatch {work['dispatch_id']}."
     run = f"Use the saved run at {work['run']}.\n" if work["run"] else ""
@@ -955,7 +966,7 @@ class BulkReport:
     def detached_row_failure(self, key: str, error: BaseException) -> None:
         status = "stopped" if self.command == "agents stop --all" else "back"
         reason = f"Could not confirm the session is {status}. {_error_reason(error)}"
-        self.issues[key] = FollowUp(self.targets[key], reason, "Nate sends this error to the efficiency unit.", operator=True)
+        self.issues[key] = FollowUp(self.targets[key], reason, UNKNOWN_ERROR_STEP, operator=True)
 
     def log_repair_step(self) -> str:
         error = self.log_error
@@ -973,12 +984,12 @@ class BulkReport:
             with suppress(OSError):
                 blocked = next((parent for parent in self.log.parents if parent.is_file()), None)
             if blocked is None:
-                return "Nate sends this error to the efficiency unit."
+                return UNKNOWN_ERROR_STEP
             repair = f"moves the file at {shlex.quote(str(blocked))} and creates a writable folder at that path"
         elif cause == errno.ENOSPC:
             repair = f"frees space on the filesystem that contains {path}"
         else:
-            return "Nate sends this error to the efficiency unit."
+            return UNKNOWN_ERROR_STEP
         return f"Nate {repair}. Then Nate runs {self.retry} again."
 
     def finish(self, key: str) -> None:
@@ -1210,7 +1221,8 @@ def run_command(action: Callable[[], int], command: BulkCommand) -> int:
 
         output = io.StringIO()
         try:
-            with use_report(report), redirect_stdout(output), redirect_stderr(output):
+            with (use_report(report), worker_lifecycle.show_stop_progress(sys.stderr),
+                  redirect_stdout(output), redirect_stderr(output)):
                 code = action()
         except UnknownAccountName as error:
             report.issues[""] = FollowUp(report.command, _error_reason(error), "Nate selects an available account.", operator=True)
@@ -1574,7 +1586,7 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
                        mode: staff.CodeMode | staff.NoCodeMode = pane_record.NORMAL_CLAUDE_RESUME) -> list[str]:
     """Build arguments for a producer from one launch configuration."""
     if settings.kind == "codex":
-        arguments = member_launch.codex_command(settings=settings).arguments
+        arguments = member_launch.codex_command(settings=settings, operation="start").arguments
     else:
         naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
                   else ["--name", name, "--remote-control", name])
@@ -2031,7 +2043,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = {**names.environment(projected), **environment}
         launch_name = row.name
         if isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
-            from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
             from scripts.herdr import worker_panes
 
             parent = record.parent_of(row)
@@ -2039,8 +2050,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError("The worker has no director")
             launch_name = worker_panes.agent_name(parent, row.name)
             source_environment = idle_restart.foreground.process.environment
-            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR", "DESIGN_ROLES_STATE", PRIVATE_DESIGN_ROOT_ENV,
-                        worker_panes.DESIGN_ID_ENV, worker_panes.DESIGN_ROLE_ENV, worker_panes.DESIGN_GENERATION_ENV):
+            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR"):
                 if key in source_environment:
                     environment[key] = source_environment[key]
             if kind == "claude":
@@ -2533,9 +2543,9 @@ def _codex_conversations(client: herdr.Herdr) -> PaneConversations:
                         live[owner.identity] = ()
                         resolved_tabs.add(f"{tab_name} (Codex thread unknown)")
                 continue
-            if identity := pane_reader.pane_session(pane):
-                names[identity] = display
             if pane.get("agent") != "codex":
+                if pane.get("agent") == "claude" and (identity := pane_reader.pane_session(pane)):
+                    names[identity] = display
                 continue
             info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"),
                                      "native pane processes")
@@ -2728,7 +2738,10 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
         return herdr.LiveConversation("codex", tuple(live))
     if unknown:
         return herdr.UnknownConversation(unknown[0])
-    return herdr.StoppedConversation()
+    current = herdr.read_conversation(identity, kind)
+    if isinstance(current, herdr.LiveConversation) and not current.pids:
+        return herdr.UnknownConversation(worker_lifecycle.CODEX_HELD)
+    return current
 
 
 class AfterStop(Enum):
@@ -2778,7 +2791,7 @@ def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: s
             else:
                 report.writer = LogWriter.UNKNOWN
                 reason = detail
-                step = "Nate sends this error to the efficiency unit."
+                step = UNKNOWN_ERROR_STEP
         else:
             if not claimed:
                 report.writer = LogWriter.CHILD
@@ -2806,10 +2819,11 @@ def _restart_one(reference: str, why: str) -> str:
     member = staff.native_id(reference)
     shutdown_settings = conf.read("shutdown")
     record_wait = shutdown_settings.number("restart_record_lock_seconds")
-    deadline = time.monotonic() + (
-        shutdown_settings.number("start_seconds") + shutdown_settings.whole("stop_grace_seconds")
-        + shutdown_settings.whole("kill_grace_seconds") + record_wait
-    )
+    base = time.monotonic() + shutdown_settings.number("start_seconds") + record_wait
+    stop_grace = shutdown_settings.whole("stop_grace_seconds")
+    kill_grace = shutdown_settings.whole("kill_grace_seconds")
+    # Reserve the longest stop until the foreground process proves its identity.
+    deadline = base + worker_lifecycle.stop_budget(stop_grace, kill_grace, daemon_client=True)
     with (operation_deadline.within(deadline), herdr.reboot_lock(), ExitStack() as locks,
           shutdown_record.active_operation(record_lock_seconds=record_wait) as operation):
         record = staff.initial_snapshot()
@@ -2837,7 +2851,9 @@ def _restart_one(reference: str, why: str) -> str:
         live = herdr.read_conversation(identity)
         if isinstance(live, herdr.UnknownConversation):
             raise OSError(live.reason)
-        if not isinstance(live, herdr.LiveConversation) or len(live.pids) != 1:
+        if isinstance(live, herdr.StoppedConversation):
+            raise OSError(f"The session has no unique live process. Run agents resume {shlex.quote(row.name)}")
+        if len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]
         place = pane_reader.herdr_place_of(pid)
@@ -2848,6 +2864,9 @@ def _restart_one(reference: str, why: str) -> str:
         foreground = client.foreground_launch(place.pane, live.kind)
         if foreground.pid != pid or foreground.process.current_identity != identity:
             raise OSError("The pane runs another process or conversation")
+        budget = worker_lifecycle.stop_budget(stop_grace, kill_grace,
+            daemon_client=isinstance(foreground.process.identity, codex_daemon.DaemonThread))
+        locks.enter_context(operation_deadline.within(base + budget))
         source = herdr.IdleRestartSource(client, place.pane, terminal, identity, live.kind, pid,
                                          foreground.process.started)
         source.check_idle()
@@ -2874,7 +2893,8 @@ def restart_one(reference: str, why: str) -> RestartOneExit:
     try:
         if not why:
             raise ValueError("Supply a reason with --why")
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        with (worker_lifecycle.show_stop_progress(sys.stderr),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             detail = _restart_one(reference, why)
     except (herdr.IdleRestartBecameBusy, staff.StaffSlotBusy, herdr.RebootLockBusy) as error:
         code, detail = RestartOneExit.BUSY, _error_reason(error)
@@ -3298,7 +3318,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 step = _record_retry_step(resume_retry([member]))
             else:
                 reason = f"Could not save the restart record. {_error_reason(error)}"
-                step = "Nate sends this error to the efficiency unit."
+                step = UNKNOWN_ERROR_STEP
             issue = report.issues.get(member)
             report.issues[member] = (FollowUp(report.targets[member], reason, step, operator=True) if issue is None else
                 replace(issue, reason=f"{issue.reason.rstrip('.')}. {reason}", step=f"{issue.step} {step}", operator=True))
@@ -3715,7 +3735,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             if code:
                 detail = _error_reason(output.getvalue().strip() or stage).removeprefix("shutdown: ")
                 failure = report.issues.get("") or FollowUp(report.command, detail,
-                    "Nate sends this error to the efficiency unit.", operator=True)
+                    UNKNOWN_ERROR_STEP, operator=True)
             stage = "Could not write the report"
             result_offset = log.tell()
             save_report(log, failure)
@@ -3733,7 +3753,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             stage = f"Could not write the log at {report.log}. The command did not start"
             prefix = "\n"
         if report.stop_plan_recorded or result_offset is not None:
-            step = "Nate sends this error to the efficiency unit."
+            step = UNKNOWN_ERROR_STEP
         failure = FollowUp(report.command, f"{stage}. {detail}", step, operator=True)
         try:
             with io.FileIO(log_fd, "wb", closefd=False) as log:

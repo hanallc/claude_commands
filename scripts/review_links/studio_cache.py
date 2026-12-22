@@ -1,4 +1,4 @@
-"""Keep the current and preceding Studio renders for refresh requests."""
+"""Keep recent Studio renders for refresh requests."""
 
 from __future__ import annotations
 
@@ -16,21 +16,27 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
 from functools import cache, cached_property, lru_cache
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast, final
+from statistics import median
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, final
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
-from scripts.production import record_store
+from scripts.production import record_store, staff, the_list
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import settings_page, studio_page
+from scripts.review_links import page_frame, record_table, settings_page, studio_page
+
+if TYPE_CHECKING:
+    from scripts.review_links.review_items import ReviewItem
+
 
 type ReadStamps = dict[Path, record_store.FileStamp]
 
@@ -377,11 +383,53 @@ class SourceWatcher:
 
 
 # Cached reads can report a source without opening it.
+_PATH_ONLY: int = getattr(os, "O_PATH", 0)
 _READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir", "review_links.source"))
 
 
+@dataclass(frozen=True)
+class ListFolders:
+    """The owners whose List folders the Studio scan can read."""
+
+    root: Path
+    owners: frozenset[tuple[str, int, int]]
+
+    @staticmethod
+    def candidates(root: Path) -> frozenset[Path]:
+        """Watch for a List even if the owner folder appears first."""
+        try:
+            with os.scandir(root) as entries:
+                return frozenset(root / entry.name / "list" for entry in entries if entry.is_dir(follow_symlinks=False))
+        except FileNotFoundError:
+            return frozenset()
+
+    @classmethod
+    def read(cls, root: Path) -> ListFolders:
+        # A List link can point to a different folder with the same owner name.
+        owners: set[tuple[str, int, int]] = set()
+        for path in cls.candidates(root):
+            try:
+                status = path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(status.st_mode):
+                owners.add((path.parent.name, status.st_dev, status.st_ino))
+        return cls(root, frozenset(owners))
+
+
+class StudioSources(the_list.ListProjectionSources):
+    """Keep the file and Review reads of one Studio render."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: StudioInputs | None = None
+        self.root: Path = record_store.state_root()
+        self.folders: ListFolders | None = None
+        self.reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
+
+
 class _ReadCapture(threading.local):
-    stamps: ReadStamps | None = None
+    stamps: StudioSources | None = None
 
 
 _reads = _ReadCapture()
@@ -396,10 +444,10 @@ def _record_read(event: str, args: tuple[object, ...]) -> None:
     if stamps is None or event not in _READ_EVENTS or not args:
         return
     target = args[0]
-    # Skip write-only files such as config read logs.
+    # The write guard uses O_PATH to resolve a path without reading the file.
     if event == "open" and len(args) >= 3:
         flags = args[2]
-        if isinstance(flags, int) and flags & os.O_ACCMODE == os.O_WRONLY:
+        if isinstance(flags, int) and (flags & _PATH_ONLY or flags & os.O_ACCMODE == os.O_WRONLY):
             return
     if not isinstance(target, (str, bytes, os.PathLike)):
         return
@@ -407,6 +455,9 @@ def _record_read(event: str, args: tuple[object, ...]) -> None:
     if path not in stamps:
         try:
             stamps[path] = record_store.file_stamp(path)
+            if path == stamps.root and event in ("os.listdir", "os.scandir"):
+                # Save the stamp first so the nested scan cannot enter this branch again.
+                stamps.folders = ListFolders.read(path)
         except OSError:
             # No file stamp matches this one, so a page with an unreadable source is not kept.
             stamps[path] = _NO_STAMP
@@ -421,20 +472,36 @@ def _install_hook() -> None:
 
 
 @contextmanager
-def recorded_reads() -> Generator[ReadStamps]:
+def recorded_reads(inputs: StudioInputs | None = None) -> Generator[StudioSources]:
     """Record the stamp of each file and folder that this thread reads in the block."""
     _install_hook()
-    stamps: ReadStamps = {}
+    stamps = StudioSources()
+    stamps.inputs = inputs
     _reads.stamps = stamps
     try:
         yield stamps
     finally:
         _reads.stamps = None
+        stamps.inputs = None
 
 
-def source_stamps() -> ReadStamps | None:
+def source_stamps() -> StudioSources | None:
     """Give the active capture for reads that only check a file stamp."""
     return _reads.stamps
+
+
+# StaffNames uses every row for aliases. Ignore only worker dispatch and message bookkeeping.
+_STUDIO_FIELDS = tuple(f.name for f in fields(staff.StaffRow)
+                       if f.name not in {"role", "home", "delivery_receipts", "delivery_settlements", "pending_deliveries"})
+
+
+def _same_staff(first: StaffSnapshot, second: StaffSnapshot) -> bool:
+    if first is second:
+        return True
+    if len(first.rows) != len(second.rows) or replace(first, rows=second.rows) != second:
+        return False
+    return all(left is right or all(getattr(left, key) == getattr(right, key) for key in _STUDIO_FIELDS)
+               for left, right in zip(first.rows, second.rows, strict=True))
 
 
 @dataclass(frozen=True, eq=False)
@@ -442,13 +509,19 @@ class StudioInputs:
     """The render inputs that are not List files."""
     members: StaffSnapshot
     zone: ZoneInfo
-    # The version of the published Review records, or empty while a render reads them from disk.
-    reviews: str
+    revision: str
     theme: settings_page.ThemeChoice
+    publication: Mapping[str, ReviewItem] | None = None
+
+    @cached_property
+    def folders(self) -> ListFolders | None:
+        try:
+            return ListFolders.read(record_store.state_root())
+        except OSError:
+            return None
 
     def same(self, other: StudioInputs) -> bool:
-        # A Review rebuild with no change keeps its version, so it leaves the kept page current.
-        return (self.members == other.members and self.zone == other.zone and self.reviews == other.reviews
+        return (_same_staff(self.members, other.members) and self.zone == other.zone and self.revision == other.revision
                 and self.theme == other.theme)
 
 
@@ -456,6 +529,7 @@ class StudioInputs:
 class PreviousStudioRender:
     etag: str
     body: bytes
+    rendered_at: float = field(default=0.0, compare=False)
 
 
 class NoPreviousStudioRender(Enum):
@@ -474,12 +548,14 @@ class StudioDelta:
 
 class StudioDeltaPayload(TypedDict):
     base: str
+    sameShell: bool
     shell: str
     rows: str
     removed: tuple[str, ...]
     order: NotRequired[tuple[tuple[str, int], ...]]
 
 
+_REFRESH_FACTS = re.compile(r' data-(?:studio-etag|row-search-version|read-at|render-seconds|render-median|render-count)="[^"]*"')
 _ROW_START = re.compile(rb'<tbody data-list-item data-key="([^"]+)"[^>]*>')
 _ROW_END = b'</tbody>'
 _ROW_ORDER = re.compile(rb' data-order="(\d+)"')
@@ -533,6 +609,81 @@ def _list_markup(body: bytes) -> StudioListMarkup | NoStudioDelta:
     return StudioListMarkup((body[start:first] + body[last:end]).decode(), rows)
 
 
+_ROW_TITLE = re.compile(rb'<td data-label="Item">.*?<strong>([^<]*)</strong>', re.DOTALL)
+_ROW_FIELD = re.compile(rb' data-([a-z-]+)="([^"]*)"')
+
+
+@cache
+def _dataset_name(name: bytes) -> str:
+    first, *rest = name.decode().split("-")
+    return first + "".join(part.capitalize() for part in rest)
+
+
+@dataclass(frozen=True)
+class StudioScreen:
+    first: int
+    end: int
+    visible: tuple[tuple[int, int], ...]
+    deferred: tuple[tuple[int, int], ...]
+    index: bytes
+
+    def document(self, body: bytes) -> bytes:
+        rows = b"".join(body[start:stop] for start, stop in self.visible)
+        return (body[:self.first] + rows + b'</table><script type="application/json" data-studio-index>'
+                + self.index + b'</script>' + body[self.end + len(b'</table>'):])
+
+
+def _column(values: list[object]) -> list[object]:
+    """Send a value once when all rows share it."""
+    return values[:1] if values.count(values[0]) == len(values) else values
+
+
+def _row_index(rows: list[dict[str, str]]) -> bytes:
+    """Keep the filter and sort values in columns. Omit signed requests and card details."""
+    sorts = [cast(list[object], json.loads(row.pop("sortValues"))) for row in rows]
+    if all(row["key"].endswith("/L" + row["number"]) for row in rows):
+        for row in rows:
+            row["keeper"] = row.pop("key").rsplit("/", 1)[0]
+    fields = dict.fromkeys(name for row in rows for name in row)
+    columns = {name: _column([row.get(name) for row in rows]) for name in fields}
+    order = [_column(list(column)) for column in zip(*sorts, strict=True)]
+    index = json.dumps((len(rows), columns, order), ensure_ascii=False, separators=(',', ':')).encode()
+    return index.replace(b'<', b'\\u003c')
+
+
+def _screen(body: bytes, limit: int) -> StudioScreen | NoStudioDelta:
+    """Keep the filter and sort values for rows below the first screen."""
+    table = body.find(studio_page.LIST_TABLE_START.encode())
+    header = body.find(b'</thead>', table)
+    end = body.find(b'</table>', header)
+    if min(table, header, end) < 0:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    cursor = header + len(b'</thead>')
+    visible: list[tuple[int, int]] = []
+    deferred: list[tuple[int, int]] = []
+    rows: list[dict[str, str]] = []
+    while cursor < end:
+        start = _ROW_START.match(body, cursor, end)
+        if start is None or (close := body.find(_ROW_END, start.end(), end)) < 0:
+            return NoStudioDelta.ROWS_UNAVAILABLE
+        span = (cursor, close + len(_ROW_END))
+        # The Closed loader owns the other Closed rows. Keep an explicit Closed target with the page.
+        if b' data-state="Closed"' in start[0] or (len(visible) < limit and not start[0].endswith(b' hidden>')):
+            visible.append(span)
+        else:
+            deferred.append(span)
+            rows.append({_dataset_name(match[1]): html.unescape(match[2].decode())
+                         for match in _ROW_FIELD.finditer(start[0])
+                         if match[1] not in (b'title-request', b'title-token', b'list-card-version',
+                                             b'detail-revision', b'list-prose-version')})
+            if title := _ROW_TITLE.search(body, start.end(), close):
+                rows[-1]["displayTitle"] = html.unescape(title[1].decode())
+        cursor = close + len(_ROW_END)
+    if not deferred or len(visible) + len(deferred) <= limit:
+        return NoStudioDelta.ROWS_UNAVAILABLE
+    return StudioScreen(header + len(b'</thead>'), end, tuple(visible), tuple(deferred), _row_index(rows))
+
+
 @dataclass(frozen=True)
 class StudioPage:
     body: bytes
@@ -542,23 +693,48 @@ class StudioPage:
     stamps: Mapping[Path, record_store.FileStamp]
     rendered_at: float
     render_seconds: float
-    previous: PreviousStudioRender | NoPreviousStudioRender
+    screen: StudioScreen | NoStudioDelta = NoStudioDelta.ROWS_UNAVAILABLE
+    history: tuple[PreviousStudioRender, ...] = ()
+    pending: tuple[the_list.PendingListRevision, ...] = ()
+    folders: ListFolders | None = None
+    reviews: Callable[[Mapping[str, ReviewItem]], bool] | None = None
+
+    @property
+    def previous(self) -> PreviousStudioRender | NoPreviousStudioRender:
+        return self.history[0] if self.history else NoPreviousStudioRender.FIRST_RENDER
+
+    def shows_item(self, key: str) -> bool:
+        """Check the full table, including rows that the browser loads after the first paint."""
+        marker = f'<tbody data-list-item data-key="{record_table.identity_attribute(key)}"'.encode()
+        start = self.body.find(marker)
+        if start < 0:
+            return False
+        row = _ROW_START.match(self.body, start)
+        return row is not None and not row[0].endswith(b' hidden>')
 
     def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
-        return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
+        return (self.inputs.same(inputs) and not any(revision.rejected() for revision in self.pending)
+                and (self.reviews is None or inputs.publication is not None and self.reviews(inputs.publication))
+                and (self.folders is None or self.folders == inputs.folders)
+                and all(stamp(path) == saved for path, saved in self.stamps.items()
+                        if self.folders is None or path != self.folders.root))
 
     @property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
         """Prepare the change from the preceding render."""
-        if isinstance(self.previous, NoPreviousStudioRender):
-            return self.previous
-        previous, current = _list_markup(self.previous.body), _list_markup(self.body)
+        base = self.previous
+        return base if isinstance(base, NoPreviousStudioRender) else self.delta_from(base)
+
+    def delta_from(self, base: PreviousStudioRender) -> StudioDelta | NoStudioDelta:
+        """Compare the current rows with the rows that the tab shows."""
+        previous, current = _list_markup(base.body), _list_markup(self.body)
         if isinstance(previous, NoStudioDelta) or isinstance(current, NoStudioDelta):
             return NoStudioDelta.ROWS_UNAVAILABLE
         changed = (row.markup for key, row in current.rows.items()
                    if key not in previous.rows or row.content() != previous.rows[key].content())
         payload: StudioDeltaPayload = {
-            "base": self.previous.etag, "shell": current.shell, "rows": b''.join(changed).decode(),
+            "sameShell": _REFRESH_FACTS.sub("", current.shell) == _REFRESH_FACTS.sub("", previous.shell),
+            "base": base.etag, "shell": current.shell, "rows": b''.join(changed).decode(),
             "removed": tuple(key for key in previous.rows if key not in current.rows),
         }
         order = tuple((key, row.order) for key, row in current.rows.items())
@@ -574,15 +750,15 @@ class _QuerySlot:
     read_sequence: int = 0
     page: StudioPage | None = None
     rendering: Future[StudioPage] | None = None
-    delta: StudioDelta | None = None
+    deltas: dict[str, StudioDelta] = field(default_factory=dict)
 
     def render_bytes(self) -> int:
         if self.page is None:
             return 0
-        previous = self.page.previous
         return (len(self.page.body) + len(self.page.gzip_body)
-                + (len(previous.body) if isinstance(previous, PreviousStudioRender) else 0)
-                + (len(self.delta.body) + len(self.delta.gzip_body) if self.delta is not None else 0))
+                + (len(self.page.screen.index) if isinstance(self.page.screen, StudioScreen) else 0)
+                + sum(len(base.body) for base in self.page.history)
+                + sum(len(delta.body) + len(delta.gzip_body) for delta in self.deltas.values()))
 
 
 @dataclass
@@ -654,6 +830,7 @@ class StudioPageCache:
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     normalize_query: Callable[[str], str] = field(default=str, kw_only=True)
+    _recent_times: deque[float] = field(default_factory=page_frame.recent_render_times, init=False)
     _renders: int = field(default=0, init=False)
     _read_sequence: int = field(default=0, init=False)
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
@@ -735,41 +912,45 @@ class StudioPageCache:
         used = sum(slot.render_bytes() for slot in self._slots.values())
         if used <= limit:
             return
-        by_age = sorted(self._slots, key=lambda key: (key == START_QUERY, self._slots[key].read_sequence))
-        for key in by_age:
-            slot = self._slots[key]
-            page = slot.page
-            if slot.rendering is not None or page is None or isinstance(page.previous, NoPreviousStudioRender):
-                continue
-            before = slot.render_bytes()
-            slot.page = replace(page, previous=NoPreviousStudioRender.FIRST_RENDER)
-            slot.delta = None
-            used -= before - slot.render_bytes()
+        # Each page lists the newest base first. Evict the oldest across all queries.
+        bases = ((base, slot) for slot in self._slots.values() if slot.page is not None
+                 for base in reversed(slot.page.history))
+        for base, slot in sorted(bases, key=lambda pair: pair[0].rendered_at):
+            assert slot.page is not None
+            slot.page = replace(slot.page, history=slot.page.history[:-1])
+            used -= len(base.body)
+            if (delta := slot.deltas.pop(base.etag, None)) is not None:
+                used -= len(delta.body) + len(delta.gzip_body)
             if used <= limit:
                 return
+        by_age = sorted(self._slots, key=lambda key: (key == START_QUERY, self._slots[key].read_sequence))
         for key in by_age:
             slot = self._slots[key]
             if slot.rendering is None:
                 used -= slot.render_bytes()
                 slot.page = None
-                slot.delta = None
+                slot.deltas.clear()
                 if used <= limit:
                     return
 
-    def prepared_delta(self, page: StudioPage) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
-        """Keep a computed delta when the retained renders have room."""
+    def prepared_delta(self, page: StudioPage, etag: str) -> StudioDelta | NoStudioDelta:
+        """Reuse a patch only for the same base and current page."""
+        base = next((base for base in page.history if base.etag == etag), None)
+        if base is None:
+            return NoStudioDelta.ROWS_UNAVAILABLE
         with self._lock:
             for slot in self._slots.values():
-                if slot.page is page and slot.delta is not None:
-                    return slot.delta
-        delta = page.delta
+                if slot.page is page and etag in slot.deltas:
+                    return slot.deltas[etag]
+        delta = page.delta_from(base)
         if isinstance(delta, StudioDelta):
+            limit = render_byte_limit()
             with self._lock:
                 used = sum(slot.render_bytes() for slot in self._slots.values())
-                if used + len(delta.body) + len(delta.gzip_body) <= render_byte_limit():
+                if used + len(delta.body) + len(delta.gzip_body) <= limit:
                     for slot in self._slots.values():
                         if slot.page is page:
-                            slot.delta = delta
+                            slot.deltas[etag] = delta
                             break
         return delta
 
@@ -821,23 +1002,31 @@ class StudioPageCache:
             slot.rendering = owned
         _ = self._publish(slot, query, owned, "clock")
 
+    def render_history(self) -> tuple[float, int]:
+        """Return the median build time and the number of successful renders in the sample."""
+        with self._lock:
+            times = tuple(self._recent_times)
+        return (median(times), len(times)) if times else (0.0, 0)
+
     def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage], cause: str) -> StudioPage:
         slots: int | None = None
         try:
             slots, limit = query_slots(), render_byte_limit()
             inputs = self.inputs()
             started, cpu = time.monotonic(), time.thread_time()
-            with recorded_reads() as stamps:
+            with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
                 body = self.build(query)
             body = settings_page.with_theme(body, inputs.theme)
             etag = f'W/"{uuid4().hex}"'
             marker = f'data-page-facts data-studio-etag="{html.escape(etag, quote=True)}"'
             body = body.replace(b'data-page-facts data-read-at=', f'{marker} data-read-at='.encode(), 1)
-            kept = slot.page
-            previous = (PreviousStudioRender(kept.etag, kept.body) if kept is not None
-                        else NoPreviousStudioRender.FIRST_RENDER)
-            page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag, inputs, stamps,
-                              started, time.monotonic() - started, previous)
+            # A navigation has no measured viewport yet. Use the table's minimum window.
+            screen = _screen(body, record_table.MIN_WINDOW_ROWS)
+            # Keep the selected Review copies without retaining the whole publication.
+            page = StudioPage(body, gzip.compress(body, compresslevel=1, mtime=0), etag,
+                              replace(inputs, publication=None), stamps,
+                              started, time.monotonic() - started, screen, pending=tuple(stamps.pending),
+                              folders=stamps.folders, reviews=stamps.reviews)
             if self.report is not None:
                 cpu_seconds = time.thread_time() - cpu
                 with self._lock:
@@ -855,9 +1044,12 @@ class StudioPageCache:
             raise
         with self._lock:
             slot.rendering = None
-            page = replace(page, stamps=self._shared_stamps(stamps))
+            kept = slot.page
+            history = () if kept is None else (PreviousStudioRender(kept.etag, kept.body, kept.rendered_at), *kept.history)
+            page = replace(page, stamps=self._shared_stamps(stamps), history=history)
             slot.page = page
-            slot.delta = None
+            self._recent_times.append(page.render_seconds)
+            slot.deltas.clear()
             self._trim_slots(slots)
             self._trim_renders(limit)
             page = self._slots.get(query, slot).page or page
@@ -875,16 +1067,22 @@ class StudioPageCache:
         last_failure = ''
         first = self.warm_start
         watched: tuple[str, ...] = ()
+        watched_lists: frozenset[Path] = frozenset()
         while not self._stop.is_set():
             registered = False
             if isinstance(self.watch, SourceWatch):
                 with self._lock:
                     kept = tuple(slot.page for slot in self._slots.values() if slot.page is not None)
                 etags = tuple(page.etag for page in kept)
-                if etags != watched or self.watch.needs_rearm():
+                try:
+                    lists = frozenset(path for root in {page.folders.root for page in kept if page.folders is not None}
+                                      for path in ListFolders.candidates(root))
+                except OSError:
+                    lists = watched_lists
+                if etags != watched or lists != watched_lists or self.watch.needs_rearm():
                     registered = self.watch.follow(
-                        {path: stamp for page in kept for path, stamp in page.stamps.items()}, self.input_paths)
-                    watched = etags
+                        {path: stamp for page in kept for path, stamp in page.stamps.items()}, (*self.input_paths, *lists))
+                    watched, watched_lists = etags, lists
                 del kept
                 if not first and not registered:
                     self.watch.pause(self.interval, max(0, self._next_warm - time.monotonic()))

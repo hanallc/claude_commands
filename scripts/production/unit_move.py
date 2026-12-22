@@ -424,17 +424,33 @@ def prepare_rename(row: staff.StaffRow, destination: Path, branch: str | KeepBra
     target_branch = branch if isinstance(branch, str) else source_branch
     branch_change = isinstance(branch, str) and branch != source_branch
     pending = PendingRename(source, destination, source_branch, target_branch, name, branch_change)
-    write_json(rename_move_path(row.id), {
-        "kind": "rename", "name": name, "source": str(source), "destination": str(destination),
-        "source_branch": source_branch, "branch": target_branch, "branch_change": branch_change})
+    save_rename(row.id, pending)
     return pending
 
 
-def rename_unstarted(record: staff.StaffSnapshot, row: staff.StaffRow, pending: PendingRename) -> bool:
-    """Confirm that the recorded folder and branch move has not started."""
+def save_rename(unit: staff.StaffId, pending: PendingRename) -> None:
+    write_json(rename_move_path(unit), {
+        "kind": "rename", "name": pending.name, "source": str(pending.source), "destination": str(pending.destination),
+        "source_branch": pending.source_branch, "branch": pending.branch, "branch_change": pending.branch_change})
+
+
+def current_rename(row: staff.StaffRow, pending: PendingRename) -> PendingRename:
+    """Use the current staff path after a separate folder move."""
+    if (not isinstance(row.worktree, staff.PresentWorktree) or row.name != pending.name
+            or row.worktree.machine != remote.local_machine()):
+        return pending
+    folder = row.worktree.path.expanduser().resolve()
+    if folder in (pending.source, pending.destination) or not folder.is_dir():
+        return pending
+    return pending._replace(source=folder, destination=folder)
+
+
+def rename_unstarted(record: staff.StaffSnapshot, row: staff.StaffRow, pending: PendingRename,
+                     *, relocated: bool = False) -> bool:
+    """Check the original request or its remaining branch change after a folder move."""
     if (isinstance(row.worktree, staff.WorktreeUnfilled)
             or row.worktree.path.expanduser().resolve() != pending.source
-            or exists(pending.destination)):
+            or not relocated and exists(pending.destination)):
         return False
     checkout = move_checkout(record, row)
     return (checkout == pending.source and checkout.exists()
@@ -811,8 +827,8 @@ def folder_move_runs(row: staff.StaffRow, record: staff.StaffSnapshot) -> Folder
             if member.id in members:
                 unit_runs_owned.add(path.parent)
     runs.update(path.parent for path in dispatches)
-    paths = {path for root in unit_runs.run_roots()
-             for path in root.glob(f"*/{worker_lifecycle.DETACHED_RUNS_DIR}/*.json")}
+    paths = {path for run in unit_runs.run_folders()
+             for path in (run / worker_lifecycle.DETACHED_RUNS_DIR).glob("*.json")}
     paths.update(path for run in runs for path in (run / worker_lifecycle.DETACHED_RUNS_DIR).glob("*.json"))
     return FolderMoveRuns(tuple(sorted(runs)), tuple(sorted(dispatches)), tuple(sorted(paths)), tuple(sorted(unit_runs_owned)))
 
@@ -856,10 +872,44 @@ def _director_move_processes(row: staff.StaffRow) -> DirectorMoveProcesses:
     return DirectorMoveProcesses(roots, frozenset())
 
 
+def _has_children(pid: int) -> bool:
+    if sys.platform == "darwin":
+        return any(process.parent == pid for process in pane_reader.darwin_processes())
+    tasks = pane_reader.proc_root() / str(pid) / "task"
+    return any((task / "children").read_text().split() for task in tasks.iterdir())
+
+
+def _retained_worker_panes(row: staff.StaffRow) -> frozenset[str]:
+    """Read the panes that keep a stopped worker of this unit."""
+    from scripts.herdr import worker_panes
+
+    states = worker_panes.observe_parents([row], staff.snapshot())
+    return frozenset(state.pane for state in states.get(row.id, []) if isinstance(state, worker_panes.StoppedWorker))
+
+
+def _idle_worker_pane_shell(pid: int, panes: Callable[[], frozenset[str]]) -> bool:
+    """Tell if the process is the idle shell of a retained worker pane."""
+    try:
+        place = pane_reader.herdr_place_of(pid)
+        return (isinstance(place, herdr.HerdrPlace) and pane_record.pane_shell_pid(place) == pid
+                and not _has_children(pid) and place.pane in panes())
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+        return False
+
+
+def _process_name(pid: int) -> str:
+    """Name a process and, when it is known, its pane."""
+    try:
+        place = pane_reader.herdr_place_of(pid)
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+        return f"process {pid}"
+    return f"process {pid} in pane {place.pane}" if isinstance(place, herdr.HerdrPlace) else f"process {pid}"
+
+
 def move_processes_inside(row: staff.StaffRow, folder: Path, *,
                           preserved_workers: Iterable[staff.StaffRow] = (),
                           director: DirectorMoveProcesses | DirectorMoveRead = DirectorMoveRead.CURRENT) -> list[int]:
-    """Keep worker trees blocking while excluding the caller and the proved director pane chain."""
+    """Keep worker trees blocking while excluding the caller, the proved director pane chain and idle worker pane shells."""
     processes = processes_inside(folder)
     if not processes:
         return []
@@ -895,6 +945,13 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     pass
                 workers.add(pid)
+    retained: list[frozenset[str]] = []
+
+    def retained_panes() -> frozenset[str]:
+        if not retained:
+            retained.append(_retained_worker_panes(row))
+        return retained[0]
+
     blocking: list[int] = []
     for pid in processes:
         lineage = ancestors(pid)
@@ -903,7 +960,8 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
             continue
         if pid in caller or pid in director.pane_ancestors:
             continue
-        if not director.roots.intersection(lineage):
+        # A stopped worker keeps its pane; the pane shell that runs nothing moves with the folder.
+        if not director.roots.intersection(lineage) and not _idle_worker_pane_shell(pid, retained_panes):
             blocking.append(pid)
     return blocking
 
@@ -954,7 +1012,7 @@ def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
                 continue
             label = str(fields.get("label") or path.stem)
             names.append(" ".join(label.splitlines()))
-    names.extend(f"process {pid}" for pid in processes if pid not in released_launchers)
+    names.extend(_process_name(pid) for pid in processes if pid not in released_launchers)
     return tuple(names)
 
 
@@ -1420,7 +1478,7 @@ def read_showrunner_account(row: staff.StaffRow, launch: SessionLaunch) -> accou
 def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBranch = KeepBranch.CURRENT) -> bool:
     """Defer running work, then move the idle worktree and resume the director."""
     destination = destination.expanduser().resolve()
-    held_source = _unit_move_source(staff.snapshot().by_id(unit), pending_rename(unit))
+    held_source = _unit_move_source(staff.snapshot().by_id(unit), None)
     names = _unit_move_publication_names(held_source, destination)
     with ExitStack() as locks, ExitStack() as timing:
         _ = timing.enter_context(worker_lifecycle.operation_deadline(timeout=_move_timeout("rename_command_timeout_seconds")))
@@ -1432,10 +1490,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
             raise ValueError(f"{unit}: move-folder requires a unit or showrunner")
         pending = pending_rename(unit)
-        current_source = _unit_move_source(row, pending)
+        current_source = _unit_move_source(row, None)
         if current_source != held_source or _unit_move_publication_names(current_source, destination) != names:
             raise RenameRefused(f"{row.name}: the unit location changed during move lock acquisition")
-        if pending is not None:
+        if pending is not None and (base_kind(row.kind) != "unit" or row.name != pending.name):
             raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         location = row.worktree
         showrunner = None
@@ -1453,6 +1511,16 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                 raise ValueError(f"{unit}: run move-folder on {location.machine}")
             source = location.path.expanduser().absolute()
             require_move_destination(record, row, destination)
+        if pending is not None:
+            pending = current_rename(row, pending)
+            if isinstance(branch, str) and branch not in (pending.source_branch, pending.branch):
+                raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
+            if pending.source != pending.destination and not rename_unstarted(record, row, pending):
+                raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
+            if not source.exists() and destination.exists():
+                # require_move_destination verified the staff lock at the new path.
+                pending = pending._replace(destination=destination)
+            _ = rename_observation(record, row, pending)
         old = source.resolve()
         managed = worktree_destination(old, destination)
         if isinstance(managed, ManagedWorktreeDestination) and managed.unit != row.name:
@@ -1474,6 +1542,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             if isinstance(location, staff.RemovedWorktree) and location.path != destination:
                 _check_move_deadline()
                 _ = staff.set_worktree(unit, replace(location, path=destination), expected=location)
+                if pending is not None:
+                    save_rename(unit, pending._replace(source=destination, destination=destination))
                 _check_move_deadline()
                 print(f"anomaly: folder is absent: {destination}", file=sys.stderr)
                 return True
@@ -1722,6 +1792,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         except (OSError, ValueError, staff.StaffRefused) as error:
                             raise OSError(f"staff worktree write failed for {row.name}: {error}") from error
                     if moved_source and folder == destination:
+                        if pending is not None:
+                            save_rename(unit, pending._replace(source=destination, destination=destination))
                         _ = _unlock_move(folder, unit)
                 finally:
                     try:

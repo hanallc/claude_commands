@@ -43,9 +43,8 @@ def names(node: ast.AST) -> set[str]:
     return {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
 
 
-def starts_claude(node: ast.AST) -> bool:
-    parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
-    for child in ast.walk(node):
+def starts_claude(nodes: list[ast.AST], parents: dict[ast.AST, ast.AST]) -> bool:
+    for child in nodes:
         if isinstance(child, ast.Call) and called(child) == "start_agent" and any(
                 key.arg == "kind" and isinstance(key.value, ast.Constant) and key.value.value == "claude"
                 for key in child.keywords):
@@ -75,25 +74,36 @@ def launch_account_violations(source: str, path: str) -> list[str]:
         node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     functions["<module>"] = ast.Module(body=[node for node in tree.body
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[])
-    calls = {name: [node for node in ast.walk(body) if isinstance(node, ast.Call)] for name, body in functions.items()}
-    launchers = {name for name, body in functions.items() if starts_claude(body)
-                 and (path, name) not in EXCEPTIONS}
+    calls: dict[str, list[ast.Call]] = {}
+    callees: dict[str, set[str]] = {}
+    launchers: set[str] = set()
+    for name, body in functions.items():
+        # Include nested functions in each enclosing scan. Only vectors need their parent.
+        children: list[ast.AST] = [body]
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in children:
+            for child in ast.iter_child_nodes(parent):
+                children.append(child)
+                if isinstance(child, (ast.List, ast.Tuple)):
+                    parents[child] = parent
+        calls[name] = [child for child in children if isinstance(child, ast.Call)]
+        callees[name] = {called(call) for call in calls[name]}
+        if starts_claude(children, parents) and (path, name) not in EXCEPTIONS:
+            launchers.add(name)
     # Account selection can live in a helper that returns to a launcher, or in
     # a caller that passes its selection down. Audit both sides of that edge.
     connected = set(launchers)
     while True:
-        expanded = connected | {name for name, nodes in calls.items()
-                                if any(called(node) in connected for node in nodes)}
-        expanded |= {called(node) for name in connected for node in calls.get(name, [])
-                     if called(node) in functions and (path, called(node)) not in EXCEPTIONS}
+        expanded = connected | {name for name, targets in callees.items() if targets & connected}
+        expanded |= {target for name in connected for target in callees[name]
+                     if target in functions and (path, target) not in EXCEPTIONS}
         if expanded == connected:
             break
         connected = expanded
-    resolver_helpers = {name for name, nodes in calls.items()
-                        if any(called(node) in {"account_for_group_launch", "account_for_unscoped_launch"} for node in nodes)}
+    resolvers = {"account_for_group_launch", "account_for_unscoped_launch"}
+    resolver_helpers = {name for name, targets in callees.items() if targets & resolvers}
     while True:
-        expanded = resolver_helpers | {name for name, nodes in calls.items()
-                                       if any(called(node) in resolver_helpers for node in nodes)}
+        expanded = resolver_helpers | {name for name, targets in callees.items() if targets & resolver_helpers}
         if expanded == resolver_helpers:
             break
         resolver_helpers = expanded
@@ -337,9 +347,9 @@ class ExecLaunchShellTests(unittest.TestCase):
                     resolved_environment = environment.copy()
                     if tool == "claude":
                         temporary = Path(resolved_environment.pop("TMPDIR"))
-                        folder = resolved_environment.pop(session_folder.FOLDER_ENV)
-                        self.assertEqual(temporary, session_root / folder)
-                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), temporary)
+                        folder = session_root / resolved_environment.pop(session_folder.FOLDER_ENV)
+                        self.assertEqual(temporary, session_folder.temp_folder(folder))
+                        self.assertEqual(session_folder.folder_for(session_root, str(self.launch_id)), folder)
                     resolve.assert_called_once_with(tool, environment=resolved_environment, override="")
                     self.assertEqual(shell["CLAUDE_CONFIG_DIR"], "wrong")
                     self.assertNotIn("FROM_SHELL", os.environ)
@@ -412,6 +422,19 @@ class ExecLaunchShellTests(unittest.TestCase):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 ensure.assert_called_once_with(self.folder, os.environ)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
+
+    def test_configured_codex_start_disables_the_daemon(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        unit = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        with (patch.object(member_launch, "launch_member", return_value=unit),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_exec("codex2"), (0, "", ""))
+        self.assertEqual(launch.call_args.args[1], ["/fixture/codex", "--no-daemon", "--model", "gpt-test",
+            "-c", 'model_reasoning_effort="high"', "argument with spaces"])
 
     def test_numbered_codex_uses_the_callers_override_before_loading_the_shell(self) -> None:
         default = fixtures.installed_program(self.home, "codex")

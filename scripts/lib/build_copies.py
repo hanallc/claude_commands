@@ -116,9 +116,10 @@ def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: 
         except git_files.NotACheckout:
             pass
     try:
+        # Wait for a short hold of another run on the same checkout (L2887).
         with build_folders.checked_git_child(
             source, () if read_only else (source,), inherited, git_changes=git_changes,
-            read_git=arguments[0] == "ls-tree",
+            read_git=arguments[0] == "ls-tree", wait=True,
         ) as (child, descriptors):
             can_pin = child is not None and not build_folders.git_read_only(arguments) and arguments[0] not in {"worktree", "--git-dir"}
             if can_pin and child is not None:
@@ -1239,9 +1240,10 @@ def _unused_unit_entry(unit: Path, root: Path, copies: set[Path]) -> UnusedBuild
 
 
 def _temporary_folders(root: Path) -> Iterator[Path]:
+    excluded = build_folders.copy_exclusions()
     with suppress(OSError), os.scandir(root) as repositories:
         for repo in repositories:
-            if build_folders.excluded_build_root_child(repo.name) or not repo.is_dir(follow_symlinks=False):
+            if excluded(repo.name) or not repo.is_dir(follow_symlinks=False):
                 continue
             path = Path(repo.path)
             if build_folders.is_temporary_build_folder(path):
@@ -1260,7 +1262,7 @@ def unused_build_folders(root: Path) -> list[UnusedBuildFolder]:
     current = _current_unit_names()
     found: list[UnusedBuildFolder] = []
     units = sorted(path for path in build_folders.copy_unit_folders(
-        root, exclude_root_child=build_folders.excluded_build_root_child) if isinstance(path, Path))
+        root, exclude_root_child=build_folders.copy_exclusions()) if isinstance(path, Path))
     for unit in units:
         if not isinstance(build_folders.parse_resolved_form(unit / "1", root), build_folders.BuildCopy):
             continue

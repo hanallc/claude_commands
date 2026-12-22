@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+import fcntl
+import sqlite3
+from itertools import batched, groupby
+from contextlib import ExitStack, closing, contextmanager
 import json
 import ast
 import math
 import os
 import pickle
+import pickletools
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Literal, cast, override
+from typing import BinaryIO, Callable, Literal, NamedTuple, Protocol, cast, override
 
 from scripts.lib import conf
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
@@ -301,7 +306,8 @@ SHELL_HINTS = (
     "brp_extras/", "brp_extras_", "world.", "bevy/", "hana/", "hana_shot.py",
     "playwright", "grim ", "spectacle ", "screencapture ", "import -",
 )
-NON_SCRIPT_SUFFIXES = {".md", ".rst", ".txt", ".rs", ".ron", ".json", ".toml", ".yaml", ".yml", ".log"}
+HTML_SUFFIXES = {".html", ".htm", ".xhtml"}
+NON_SCRIPT_SUFFIXES = {*HTML_SUFFIXES, ".md", ".rst", ".txt", ".rs", ".ron", ".json", ".toml", ".yaml", ".yml", ".log"}
 CLAUDE_LINE_HINTS = (*SHELL_HINTS, "mcp__brp__", "browser", "take_screenshot")
 CLAUDE_HINT = re.compile(b"|".join(re.escape(hint.encode()) for hint in CLAUDE_LINE_HINTS))
 CODEX_HINT = re.compile(b"|".join(re.escape(hint.encode()) for hint in (*CLAUDE_LINE_HINTS, "apply_patch", "Write", "Edit")))
@@ -376,6 +382,7 @@ class TranscriptScan(list[ToolCall]):
     candidate_file_count: int
     bytes_read: int
 
+    event_records: dict[str, EpisodeEvents]
     invocations: list[InvocationRecord]
     tool_events: list[TranscriptToolEvent]
 
@@ -386,6 +393,7 @@ class TranscriptScan(list[ToolCall]):
         self.candidate_file_count = candidate_file_count
         self.bytes_read = bytes_read
         self.invocations = invocations if invocations is not None else []
+        self.event_records = {}
         self.tool_events = list(tool_events)
 
 
@@ -511,50 +519,384 @@ class CachedScanEvidence:
     scratchpad_roots: tuple[Path, ...]
 
 
-CACHE_FORMAT_VERSION = 7
+CACHE_FORMAT_VERSION = 9
+
+
+@dataclass(frozen=True)
+class LegacyReport:
+    has_calls: bool
+
+
+@dataclass(frozen=True)
+class NoCalls:
+    agent: Agent
+    source_host: str
+
+
+@dataclass(frozen=True)
+class SavedReport:
+    agent: Agent
+    source_host: str
+    evidence: TranscriptEvidence
+
+
+def _checkpoint_report(entry: CachedTranscriptEvidence) -> NoCalls | SavedReport:
+    if not entry.evidence.calls:
+        return NoCalls(entry.agent, entry.source_host)
+    return SavedReport(entry.agent, entry.source_host, replace(entry.evidence, tool_events=[]))
+
+
+@dataclass(frozen=True)
+class TranscriptCheckpoint:
+    device: int
+    inode: int
+    observed_size: int
+    modified_ns: int
+    cursor: int
+    candidate: bool
+    record: str
+    signature: tuple[int, int, int, int]
+    report: LegacyReport | NoCalls | SavedReport
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        # Older indexes lack the agent and host, even if they include calls.
+        if "has_calls" in state:
+            state["report"] = LegacyReport(bool(state.pop("has_calls")))
+        self.__dict__.update(state)
+
+
+@dataclass
+class ScanIndex:
+    format_version: int
+    roots: tuple[str, str]
+    files: dict[str, TranscriptCheckpoint]
+    timings: dict[tuple[str, str], CachedTimingEvidence]
+    scratchpad_roots: tuple[Path, ...]
+
+
+def _record_dir(cache: PersistentScanCache) -> Path:
+    return cache.path.with_name(cache.path.name + ".records")
+
+
+def release_cache_pages(fd: int, length: int = 0) -> None:
+    """Let Linux reuse pages after a sequential cache read or write."""
+    if sys.platform == "linux":
+        try:
+            os.posix_fadvise(fd, 0, length, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+@contextmanager
+def scan_lock(directory: Path) -> Generator[None]:
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "transcript-store.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _time_key(stamp: datetime) -> int:
+    utc = stamp.astimezone(timezone.utc)
+    return ((utc.toordinal() * 86400 + utc.hour * 3600 + utc.minute * 60 + utc.second)
+            * 1_000_000 + utc.microsecond)
+
+
+def _signature(path: Path) -> tuple[int, int, int, int]:
+    state = path.stat()
+    events = path.with_suffix(".events").stat()
+    return state.st_size, state.st_ctime_ns, events.st_size, events.st_ctime_ns
+
+
+def _release_large_write(target: BinaryIO) -> None:
+    if sys.platform == "linux" and target.tell() >= 1024 * 1024:
+        target.flush()
+        os.fdatasync(target.fileno())
+        release_cache_pages(target.fileno())
+
+
+class _RecordWriter:
+    """Keep parser state separate from the ordered event index."""
+
+    def __init__(self, path: Path, db: sqlite3.Connection) -> None:
+        self.path: Path = path
+        self.db: sqlite3.Connection = db
+        self.count: int = 0
+
+    def add(self, event: TranscriptToolEvent) -> None:
+        _ = self.db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?)", (
+            _time_key(event.start), _time_key(event.end), event.name, event.tool_use_id,
+            event.session_id, event.start.isoformat(), event.end.isoformat(),
+            event.category, event.failed, event.unfinished,
+        ))
+        self.count += 1
+        if self.count % 50_000 == 0:
+            self.flush()
+
+    def flush(self) -> None:
+        self.db.commit()
+        with self.path.with_suffix(".events").open("rb") as source:
+            if sys.platform == "linux":
+                os.fdatasync(source.fileno())
+            release_cache_pages(source.fileno())
+
+    def save(self, entry: CachedTranscriptEvidence) -> TranscriptCheckpoint:
+        for script in entry.progress.remembered_scripts.values():
+            script.selected_content.clear()
+        with self.path.open("wb") as target:
+            pickle.dump(replace(entry, evidence=replace(entry.evidence, tool_events=[])), target, protocol=5)
+            _release_large_write(target)
+        self.flush()
+        return TranscriptCheckpoint(entry.device, entry.inode, entry.observed_size, entry.modified_ns,
+                                    entry.cursor, entry.candidate, self.path.name,
+                                    _signature(self.path), _checkpoint_report(entry))
+
+
+@contextmanager
+def _writer(cache: PersistentScanCache, record: str = "") -> Generator[_RecordWriter]:
+    directory = _record_dir(cache)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not record:
+        fd, record = tempfile.mkstemp(dir=directory, prefix="record-")
+        os.close(fd)
+    path = directory / record
+    with closing(sqlite3.connect(path.with_suffix(".events"))) as db:
+        _ = db.execute("PRAGMA cache_size=-1024")
+        _ = db.execute("PRAGMA journal_mode=OFF")
+        _ = db.execute("PRAGMA synchronous=OFF")
+        if not path.stat().st_size:
+            _ = db.executescript("""
+                CREATE TABLE events (begin INTEGER, finish INTEGER, name TEXT, tool TEXT,
+                    session TEXT, start_text TEXT, end_text TEXT, category TEXT, failed INTEGER, pending INTEGER);
+                CREATE INDEX timeline ON events(session, begin, finish, name, tool);
+                CREATE INDEX pending_results ON events(pending) WHERE pending=1;
+            """)
+        else:
+            _ = db.execute("DELETE FROM events WHERE pending=1")
+        yield _RecordWriter(path, db)
+
+
+class _StoredEvent(NamedTuple):
+    begin: int
+    finish: int
+    event: TranscriptToolEvent
+
+
+@dataclass(frozen=True)
+class EpisodeEvents:
+    path: Path
+    transcript: str
+    agent: Agent
+    host: str
+
+    @property
+    def signature(self) -> tuple[int, int, int, int]:
+        return _signature(self.path)
+
+    @contextmanager
+    def windows(self) -> Generator[RecordWindows]:
+        """Read SQLite once. Keep only one record's ordered blocks for overlapping splits."""
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, dir=str(self.path.parent)) as spool:
+            yield RecordWindows(self._read("", ()), spool)
+
+    def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
+        condition = "WHERE session=? AND begin<? AND (finish>? OR pending=1)"
+        for row in self._read(condition, (session, _time_key(end), _time_key(start))):
+            yield row.event
+
+    def all_events(self) -> Iterator[TranscriptToolEvent]:
+        for row in self._read("", ()):
+            yield row.event
+
+    def _read(self, condition: str, params: tuple[object, ...]) -> Iterator[_StoredEvent]:
+        path = self.path.with_suffix(".events")
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            query = ("SELECT begin,finish,start_text,end_text,session,name,category,failed,tool,pending FROM events "
+                     + condition + " ORDER BY session,begin,finish,name,tool")
+            rows = cast(Iterable[tuple[int, int, str, str, str, str, ParsedToolEventCategory, int, str, int]],
+                        db.execute(query, params))
+            for begin, finish, start, end, session, name, category, failed, tool, pending in rows:
+                event = TranscriptToolEvent(datetime.fromisoformat(start), datetime.fromisoformat(end),
+                                            session, self.transcript, self.agent, name, category, bool(failed),
+                                            self.host, tool, bool(pending))
+                yield _StoredEvent(begin, finish, event)
+        with path.open("rb") as source:
+            release_cache_pages(source.fileno())
+
+
+@dataclass(frozen=True)
+class _EventBlock:
+    first: int
+    latest_end: int
+    offset: int
+
+
+class RecordWindows:
+    """Index bounded blocks by session. A pending event can affect every later window."""
+
+    def __init__(self, events: Iterator[_StoredEvent], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
+        self.spool: tempfile.SpooledTemporaryFile[bytes] = spool
+        self.sessions: dict[str, list[_EventBlock]] = {}
+        for session, group in groupby(events, key=lambda row: row.event.session_id):
+            blocks = self.sessions[session] = []
+            for batch in batched(group, 512):
+                latest = max(sys.maxsize if row.event.unfinished else row.finish for row in batch)
+                blocks.append(_EventBlock(batch[0].begin, latest, spool.tell()))
+                pickle.dump(batch, spool, protocol=5)
+
+    def between(self, session: str, start: datetime, end: datetime) -> Iterator[TranscriptToolEvent]:
+        lower, upper = _time_key(start), _time_key(end)
+        for block in self.sessions.get(session, ()):
+            if block.first >= upper:
+                break
+            if block.latest_end <= lower:
+                continue
+            _ = self.spool.seek(block.offset)
+            batch = cast(tuple[_StoredEvent, ...], pickle.load(self.spool))
+            for row in batch:
+                if row.begin >= upper:
+                    return
+                if row.event.unfinished or row.finish > lower:
+                    yield row.event
+
+
+def _restore(path: Path) -> CachedTranscriptEvidence:
+    with path.open("rb") as source:
+        entry = cast(CachedTranscriptEvidence, pickle.load(source))
+        release_cache_pages(source.fileno())
+        return entry
+
+
+class _LegacyReader(Protocol):
+    dispatch: dict[int, Callable[[_LegacyReader], None]]
+    memo: dict[int, object]
+    stack: list[object]
+
+    def load(self) -> object: ...
+
+
+class _BlockMemo(dict[int, object]):
+    """Keep the pickle slot numbers when we release a block of objects."""
+
+    block_size: int = 100_000
+    count: int = 0
+
+    def __init__(self, shared: set[int]) -> None:
+        super().__init__()
+        self.shared: set[int] = shared
+        self.retained: dict[int, object] = {}
+
+    @override
+    def __len__(self) -> int:
+        return self.count
+
+    @override
+    def __setitem__(self, key: int, value: object) -> None:
+        if key != self.count:
+            raise pickle.UnpicklingError("Expected consecutive memo slots")
+        if key % self.block_size == 0:
+            self.clear()
+            self.update(self.retained)
+        if key in self.shared:
+            self.retained[key] = value
+        super().__setitem__(key, value)
+        self.count += 1
+
+
+def _migrate(cache: PersistentScanCache, source: BinaryIO) -> ScanIndex:
+    # Protocols 4 and 5 use MEMOIZE. Find references across blocks before we release any objects.
+    shared: set[int] = set()
+    count = 0
+    interval = 16 * 1024 * 1024
+    next_release = interval
+    for opcode, arg, position in pickletools.genops(source):
+        if position is not None and position >= next_release:
+            release_cache_pages(source.fileno(), position)
+            next_release = position + interval
+        if opcode.name == "MEMOIZE":
+            count += 1
+        elif opcode.name in ("BINGET", "LONG_BINGET") and isinstance(arg, int):
+            if arg // _BlockMemo.block_size < (count - 1) // _BlockMemo.block_size:
+                shared.add(arg)
+    release_cache_pages(source.fileno())
+    _ = source.seek(0)
+    # The C reader keeps all objects. The Python reader lets us replace each completed transcript.
+    reader = cast(Callable[[BinaryIO], _LegacyReader], getattr(pickle, "_Unpickler"))(source)
+    reader.memo = _BlockMemo(shared)
+    build = reader.dispatch[pickle.BUILD[0]]
+
+    next_release = interval
+    records = ExitStack()
+    writers: list[_RecordWriter] = []
+
+    def writer() -> _RecordWriter:
+        if not writers:
+            writers.append(records.enter_context(_writer(cache)))
+        return writers[0]
+
+    def finish(state: _LegacyReader) -> None:
+        nonlocal next_release
+        build(state)
+        entry = state.stack[-1]
+        if isinstance(entry, CachedTranscriptEvidence):
+            _refresh_script_uses(entry)
+            state.stack[-1] = writer().save(entry)
+            records.close()
+            writers.clear()
+            position = source.tell()
+            if position >= next_release:
+                release_cache_pages(source.fileno(), position)
+                next_release = position + interval
+
+    def append_batch(state: _LegacyReader, *, opcode: int) -> None:
+        original[opcode](state)
+        batch = state.stack[-1]
+        if isinstance(batch, list) and batch and isinstance(batch[0], TranscriptToolEvent):
+            for event in cast(list[TranscriptToolEvent], batch):
+                writer().add(event)
+            batch.clear()
+
+    original = reader.dispatch
+    reader.dispatch = {**original, pickle.BUILD[0]: finish,
+                       pickle.APPEND[0]: partial(append_batch, opcode=pickle.APPEND[0]),
+                       pickle.APPENDS[0]: partial(append_batch, opcode=pickle.APPENDS[0])}
+    with records:
+        legacy = reader.load()
+    release_cache_pages(source.fileno())
+    if not isinstance(legacy, CachedScanEvidence) or legacy.format_version != 7:
+        raise pickle.UnpicklingError("Unknown transcript cache")
+    files = cast(dict[str, TranscriptCheckpoint], cast(object, legacy.files))
+    return ScanIndex(CACHE_FORMAT_VERSION, legacy.roots, files, legacy.timings,
+                     getattr(legacy, "scratchpad_roots", DEFAULT_SCRATCHPAD_ROOTS))
 
 
 def _load_cache(cache: PersistentScanCache, roots: tuple[str, str],
-                scratchpad_roots: tuple[Path, ...]) -> CachedScanEvidence:
+                scratchpad_roots: tuple[Path, ...]) -> ScanIndex:
     try:
         with cache.path.open("rb") as source:
-            value = cast(object, pickle.load(source))
-        if (isinstance(value, CachedScanEvidence) and value.format_version == CACHE_FORMAT_VERSION
-                and value.roots == roots):
-            if not hasattr(value, "scratchpad_roots"):
-                value.scratchpad_roots = DEFAULT_SCRATCHPAD_ROOTS
-            if value.scratchpad_roots == scratchpad_roots:
-                return value
-    except Exception:
+            legacy = b"CachedScanEvidence" in source.peek(128)[:128]
+            value = _migrate(cache, source) if legacy else cast(object, pickle.load(source))
+            release_cache_pages(source.fileno())
+        if (isinstance(value, ScanIndex) and value.format_version == CACHE_FORMAT_VERSION
+                and value.roots == roots and value.scratchpad_roots == scratchpad_roots):
+            if legacy:
+                _save_cache(cache, value)
+            return value
+    except (EOFError, pickle.UnpicklingError, ValueError, AttributeError, ImportError, IndexError, FileNotFoundError):
         pass
-    return CachedScanEvidence(CACHE_FORMAT_VERSION, roots, {}, {}, scratchpad_roots)
+    return ScanIndex(CACHE_FORMAT_VERSION, roots, {}, {}, scratchpad_roots)
 
 
-def _save_cache(cache: PersistentScanCache, evidence: CachedScanEvidence) -> None:
-    for transcript in evidence.files.values():
-        _share_tool_event_context_strings(transcript.evidence.tool_events)
-        for script in transcript.progress.remembered_scripts.values():
-            script.selected_content.clear()
+def _save_cache(cache: PersistentScanCache, evidence: ScanIndex) -> None:
     cache.path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{cache.path.name}.", dir=cache.path.parent)
     try:
         with os.fdopen(descriptor, "wb") as target:
             pickle.dump(evidence, target, protocol=pickle.HIGHEST_PROTOCOL)
+            _release_large_write(target)
         os.replace(name, cache.path)
     finally:
         if os.path.exists(name):
             os.unlink(name)
-
-
-def _share_tool_event_context_strings(events: list[TranscriptToolEvent]) -> None:
-    """Keep one path and session string object per cached transcript."""
-    paths: dict[str, str] = {}
-    sessions: dict[str, str] = {}
-    for index, event in enumerate(events):
-        shared_path = paths.setdefault(event.transcript_path, event.transcript_path)
-        shared_session = sessions.setdefault(event.session_id, event.session_id)
-        if event.transcript_path is not shared_path or event.session_id is not shared_session:
-            events[index] = replace(event, transcript_path=shared_path, session_id=shared_session)
 
 
 def _object(value: object) -> dict[str, object]:
@@ -1124,10 +1466,10 @@ def _script_path(path: str, cwd: str) -> str:
 
 
 def _remember(path: str, content: str, scripts: dict[str, RememberedScript]) -> None:
-    content = _without_inline_image_data(content)
     if Path(path).suffix.lower() in NON_SCRIPT_SUFFIXES:
         _ = scripts.pop(path, None)
         return
+    content = _without_inline_image_data(content)
     old = scripts.get(path)
     if old is not None and old.source:
         previous_calls = tuple(line for line in old.content.splitlines() if any(hint in line for hint in SHELL_HINTS))
@@ -1666,6 +2008,57 @@ def _linked_run(command: str, cwd: str, scripts: dict[str, RememberedScript]) ->
                      tuple(path for run in matches for path in run.paths))
 
 
+def _classify_use(name: str, value: object, command: str, cwd: str,
+                  scripts: dict[str, RememberedScript], script_names: tuple[str, ...],
+                  ) -> tuple[tuple[CallKind, str, str] | None, ScriptRun | None]:
+    linked = _linked_run(command, cwd, scripts) if command and any(n in command for n in script_names) else None
+    classified = _classify(name, value)
+    if linked is not None and (classified is None or linked.kind == "shot" and classified[0] != "shot"):
+        classified = (linked.kind, linked.source, command)
+    return classified, linked
+
+
+def _refresh_script_uses(entry: CachedTranscriptEvidence) -> None:
+    scripts = entry.progress.remembered_scripts
+    excluded = {name for name in scripts if Path(name).suffix.lower() in NON_SCRIPT_SUFFIXES}
+    for name in excluded:
+        del scripts[name]
+    progress = entry.progress
+    if isinstance(progress, ClaudeTranscriptProgress):
+        _refresh_pending(progress, progress.pending_uses, excluded)
+    else:
+        _refresh_pending(progress, progress.pending_uses, excluded)
+    # Only the original transcript has the script versions at the time of each completed call.
+    if any(Path(path).suffix.lower() in NON_SCRIPT_SUFFIXES for call in entry.evidence.calls
+           for path in (call.script_path, *call.script_paths)):
+        entry.inode = -1
+
+
+def _refresh_pending[Use: (ClaudeToolUseAwaitingResult, CodexToolUseAwaitingResult)](
+    progress: TranscriptProgress, pending: dict[str, Use], excluded: set[str],
+) -> None:
+    scripts = progress.remembered_scripts
+    names = tuple(os.path.basename(path) for path in scripts)
+    for key, use in list(pending.items()):
+        if not use.script_path:
+            continue
+        if not excluded and not any(Path(path).suffix.lower() in NON_SCRIPT_SUFFIXES
+                                    for path in (use.script_path, *use.script_paths)):
+            continue
+        event = progress.pending_tool_events.get(key)
+        command = event.command if event is not None else use.command
+        name = event.name if event is not None else "Bash"
+        classified, linked = _classify_use(name, {"command": command}, command, use.cwd, scripts, names)
+        if classified is None:
+            del pending[key]
+            continue
+        kind, source, command = classified
+        pending[key] = replace(use, kind=kind, source=source, command=command,
+                               script_path=linked.path if linked else "",
+                               script_calls=linked.screenshot_calls if linked else 0,
+                               script_paths=linked.paths if linked else ())
+
+
 def _result_text(value: object) -> str:
     if isinstance(value, str):
         return value
@@ -1815,7 +2208,12 @@ def _read_json(line: str) -> dict[str, object]:
 
 def _matching_lines(path: Path, markers: tuple[bytes, ...]) -> Iterator[bytes]:
     with open_transcript(path) as source:
+        consumed = 0
         for line in source:
+            consumed += len(line)
+            if consumed >= 16 * 1024 * 1024:
+                release_cache_pages(source.fileno(), source.tell())
+                consumed = 0
             if any(marker in line for marker in markers):
                 yield line.rstrip(b"\n")
 
@@ -1823,7 +2221,7 @@ def _matching_lines(path: Path, markers: tuple[bytes, ...]) -> Iterator[bytes]:
 def _claude_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]],
                   matched_lines: Iterable[bytes] | None = None,
                   progress: ClaudeTranscriptProgress | None = None, *,
-                  scratchpad_roots: tuple[Path, ...]) -> TranscriptEvidence:
+                  scratchpad_roots: tuple[Path, ...], writer: _RecordWriter | None = None) -> TranscriptEvidence:
     state = progress if progress is not None else ClaudeTranscriptProgress()
     pending = state.pending_uses
     pending_writes = state.pending_writes
@@ -1833,6 +2231,7 @@ def _claude_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]
     calls: list[ToolCall] = []
     citations: list[ImageCitation] = []
     tool_events: list[TranscriptToolEvent] = []
+    emit = tool_events.append if writer is None else writer.add
     pending_citation_writes = state.pending_citations
     pending_tool_events = state.pending_tool_events
     lines = matched_lines if matched_lines is not None else _matching_lines(path, (b'"tool_use"', b'"tool_result"', b'.png'))
@@ -1885,10 +2284,7 @@ def _claude_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]
                     cwd = _string(row.get("cwd"))
                     if cwd and "scratchpad" not in cwd:
                         known_cwds.add(cwd)
-                    linked = _linked_run(command, cwd, scripts) if command and any(name in command for name in script_names_text) else None
-                    classified = _classify(name, value)
-                    if linked is not None and (classified is None or linked.kind == "shot" and classified[0] != "shot"):
-                        classified = (linked.kind, linked.source, command)
+                    classified, linked = _classify_use(name, value, command, cwd, scripts, script_names_text)
                     use_id = _string(part.get("id"))
                     pending_tool_events[use_id] = ClaudeToolEventAwaitingResult(
                         stamp, _string(row.get("sessionId")) or path.stem, name,
@@ -1920,7 +2316,7 @@ def _claude_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]
                     use_id = _string(part.get("tool_use_id"))
                     tool_event = pending_tool_events.pop(use_id, None)
                     if tool_event is not None:
-                        tool_events.append(TranscriptToolEvent(
+                        emit(TranscriptToolEvent(
                             tool_event.start, stamp, tool_event.session, str(path), "Claude",
                             tool_event.name, parsed_tool_event_category(tool_event.name, tool_event.command),
                             part.get("is_error") is True,
@@ -1943,18 +2339,19 @@ def _claude_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]
                         _paths(part.get("content")) if use.kind == "shot" else (), (), position,
                         tool_use_id=use_id,
                     ))
-    tool_events.extend(TranscriptToolEvent(
-        event.start, event.start, event.session, str(path), "Claude", event.name,
-        parsed_tool_event_category(event.name, event.command), False,
-        tool_use_id=use_id, unfinished=True,
-    ) for use_id, event in pending_tool_events.items())
+    for use_id, event in pending_tool_events.items():
+        emit(TranscriptToolEvent(
+            event.start, event.start, event.session, str(path), "Claude", event.name,
+            parsed_tool_event_category(event.name, event.command), False,
+            tool_use_id=use_id, unfinished=True,
+        ))
     return TranscriptEvidence(calls, citations, tool_events)
 
 
 def _codex_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]],
                  matched_lines: Iterable[bytes] | None = None,
                  progress: CodexTranscriptProgress | None = None, *,
-                 scratchpad_roots: tuple[Path, ...]) -> TranscriptEvidence:
+                 scratchpad_roots: tuple[Path, ...], writer: _RecordWriter | None = None) -> TranscriptEvidence:
     thread_suffix = CODEX_THREAD_SUFFIX.search(path.stem)
     fallback_session = thread_suffix.group(1) if thread_suffix is not None else path.stem
     state = progress if progress is not None else CodexTranscriptProgress(fallback_session, path.parent.name)
@@ -1964,6 +2361,7 @@ def _codex_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]]
     calls: list[ToolCall] = []
     citations: list[ImageCitation] = []
     tool_events: list[TranscriptToolEvent] = []
+    emit = tool_events.append if writer is None else writer.add
     pending_citation_writes = state.pending_citations
     pending_tool_events = state.pending_tool_events
     session = state.session
@@ -2022,10 +2420,7 @@ def _codex_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]]
                     outgoing = _outgoing_tool_message(name, raw_input, command)
                     if outgoing:
                         _cite(citations, position, outgoing)
-                linked = _linked_run(command, call_cwd, scripts) if command and any(name in command for name in script_names_text) else None
-                classified = _classify(name, raw_input)
-                if linked is not None and (classified is None or linked.kind == "shot" and classified[0] != "shot"):
-                    classified = (linked.kind, linked.source, command)
+                classified, linked = _classify_use(name, raw_input, command, call_cwd, scripts, script_names_text)
                 _remember_tool(name, raw_input, call_cwd, scripts)
                 written = _write_text(name, raw_input) if b'.png' in line else ""
                 references = _citation_paths(written) if written else ()
@@ -2046,7 +2441,7 @@ def _codex_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]]
                 use_id = _string(payload.get("call_id"))
                 tool_event = pending_tool_events.pop(use_id, None)
                 if tool_event is not None:
-                    tool_events.append(TranscriptToolEvent(
+                    emit(TranscriptToolEvent(
                         tool_event.start, stamp, session, str(path), "Codex", tool_event.name,
                         parsed_tool_event_category(tool_event.name, tool_event.command),
                         payload.get("is_error") is True, tool_use_id=use_id,
@@ -2064,11 +2459,12 @@ def _codex_calls(path: Path, projects: dict[str, tuple[str, ProjectAttribution]]
                     _paths(payload.get("output")) if use.kind == "shot" else (), (), position,
                     tool_use_id=use_id,
                 ))
-    tool_events.extend(TranscriptToolEvent(
-        event.start, event.start, session, str(path), "Codex", event.name,
-        parsed_tool_event_category(event.name, event.command), False,
-        tool_use_id=use_id, unfinished=True,
-    ) for use_id, event in pending_tool_events.items())
+    for use_id, event in pending_tool_events.items():
+        emit(TranscriptToolEvent(
+            event.start, event.start, session, str(path), "Codex", event.name,
+            parsed_tool_event_category(event.name, event.command), False,
+            tool_use_id=use_id, unfinished=True,
+        ))
     return TranscriptEvidence(calls, citations, tool_events)
 
 
@@ -2106,13 +2502,14 @@ def _new_progress(agent: Agent, path: Path) -> TranscriptProgress:
 
 
 def _parse_lines(path: Path, agent: Agent, lines: Iterable[bytes],
-                 progress: TranscriptProgress, scratchpad_roots: tuple[Path, ...]) -> TranscriptEvidence:
+                 progress: TranscriptProgress, scratchpad_roots: tuple[Path, ...],
+                 writer: _RecordWriter) -> TranscriptEvidence:
     path = uncompressed_path(path)
     projects: dict[str, tuple[str, ProjectAttribution]] = {}
     if agent == "Claude" and isinstance(progress, ClaudeTranscriptProgress):
-        return _claude_calls(path, projects, lines, progress, scratchpad_roots=scratchpad_roots)
+        return _claude_calls(path, projects, lines, progress, scratchpad_roots=scratchpad_roots, writer=writer)
     if agent == "Codex" and isinstance(progress, CodexTranscriptProgress):
-        return _codex_calls(path, projects, lines, progress, scratchpad_roots=scratchpad_roots)
+        return _codex_calls(path, projects, lines, progress, scratchpad_roots=scratchpad_roots, writer=writer)
     raise ValueError("Transcript agent and parser progress disagree")
 
 
@@ -2127,7 +2524,11 @@ def _appended_lines(path: Path, agent: Agent, read: TranscriptContentRead) -> It
     markers = _markers(agent)
     with open_transcript(path) as source:
         _ = source.seek(read.cursor)
+        next_release = read.cursor + 16 * 1024 * 1024
         while line := source.readline():
+            if source.tell() >= next_release:
+                release_cache_pages(source.fileno(), source.tell())
+                next_release = source.tell() + 16 * 1024 * 1024
             read.content_bytes += len(line)
             if not line.endswith(b"\n"):
                 break
@@ -2140,7 +2541,11 @@ def _appended_lines(path: Path, agent: Agent, read: TranscriptContentRead) -> It
 def _appended_candidate(path: Path, agent: Agent, read: TranscriptContentRead) -> bool:
     with open_transcript(path) as source:
         _ = source.seek(read.cursor)
+        next_release = read.cursor + 16 * 1024 * 1024
         while line := source.readline():
+            if source.tell() >= next_release:
+                release_cache_pages(source.fileno(), source.tell())
+                next_release = source.tell() + 16 * 1024 * 1024
             read.content_bytes += len(line)
             if line.endswith(b"\n"):
                 read.cursor = source.tell()
@@ -2164,7 +2569,7 @@ def _complete_cursor(path: Path, size: int) -> int:
 
 
 def _new_file_evidence(file: tuple[Agent, Path, str], scratchpad_roots: tuple[Path, ...],
-                       candidate: bool = True) -> CachedTranscriptEvidence:
+                       writer: _RecordWriter, candidate: bool = True) -> CachedTranscriptEvidence:
     agent, path, source_host = file
     stat = path.stat()
     progress = _new_progress(agent, path)
@@ -2175,30 +2580,26 @@ def _new_file_evidence(file: tuple[Agent, Path, str], scratchpad_roots: tuple[Pa
     complete = _complete_cursor(path, stat.st_size)
     if complete == stat.st_size and path.suffix != ".zst":
         lines = _matching_lines(path, _markers(agent))
-        evidence = _parse_lines(path, agent, lines, progress, scratchpad_roots)
+        evidence = _parse_lines(path, agent, lines, progress, scratchpad_roots, writer)
         cursor = stat.st_size
     else:
         read = TranscriptContentRead(0)
-        evidence = _parse_lines(path, agent, _appended_lines(path, agent, read), progress, scratchpad_roots)
+        evidence = _parse_lines(path, agent, _appended_lines(path, agent, read), progress, scratchpad_roots, writer)
         cursor = read.cursor
     evidence = TranscriptEvidence(
         [replace(call, source_host=source_host) for call in evidence.calls], evidence.citations,
-        [replace(event, source_host=source_host) for event in evidence.tool_events],
+        [],
     )
     return CachedTranscriptEvidence(agent, source_host, stat.st_dev, stat.st_ino, cursor, stat.st_size,
                                     stat.st_mtime_ns, evidence, progress, True)
 
 
 def _append_file_evidence(prior: CachedTranscriptEvidence, path: Path, stat: os.stat_result,
-                          scratchpad_roots: tuple[Path, ...]) -> int:
+                          scratchpad_roots: tuple[Path, ...], writer: _RecordWriter) -> int:
     read = TranscriptContentRead(prior.cursor)
-    fresh = _parse_lines(path, prior.agent, _appended_lines(path, prior.agent, read), prior.progress, scratchpad_roots)
+    fresh = _parse_lines(path, prior.agent, _appended_lines(path, prior.agent, read), prior.progress, scratchpad_roots, writer)
     prior.evidence.calls.extend(replace(call, source_host=prior.source_host) for call in fresh.calls)
     prior.evidence.citations.extend(fresh.citations)
-    fresh_event_ids = {event.tool_use_id for event in fresh.tool_events}
-    prior.evidence.tool_events[:] = [event for event in prior.evidence.tool_events
-                                     if event.tool_use_id not in fresh_event_ids]
-    prior.evidence.tool_events.extend(replace(event, source_host=prior.source_host) for event in fresh.tool_events)
     prior.device, prior.inode = stat.st_dev, stat.st_ino
     prior.cursor, prior.observed_size, prior.modified_ns = read.cursor, stat.st_size, stat.st_mtime_ns
     prior.candidate = prior.candidate or read.has_matching_line
@@ -2277,36 +2678,45 @@ def _should_scan_in_parallel(total_bytes: int) -> bool:
         return False
 
 
+def _new_checkpoint(task: tuple[Agent, Path, str], scratchpad_roots: tuple[Path, ...],
+                    cache: PersistentScanCache, candidate: bool = True) -> TranscriptCheckpoint:
+    with _writer(cache) as writer:
+        return writer.save(_new_file_evidence(task, scratchpad_roots, writer, candidate))
+
+
 def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSource,
-                 cache: PersistentScanCache, source_host: str, scratchpad_roots: tuple[Path, ...]) -> TranscriptScan:
+                 cache: PersistentScanCache, source_host: str, scratchpad_roots: tuple[Path, ...],
+                 defer_events: bool) -> TranscriptScan:
     roots = (str(claude_root), str(codex_root))
     saved = _load_cache(cache, roots, scratchpad_roots)
     inventory = _file_inventory(claude_root, codex_root)
+    directory = _record_dir(cache)
+    previous = {item.record for item in saved.files.values()}
     initial = not saved.files
     candidates: set[str] = ({str(path) for path in (*_candidate_files(claude_root), *_codex_candidate_files(codex_root))}
                             if initial else set())
-    initial_results: dict[str, CachedTranscriptEvidence] = {}
+    initial_results: dict[str, TranscriptCheckpoint] = {}
     if candidates:
         tasks: list[tuple[Agent, Path, str]] = [(inventory[name][0], inventory[name][1], source_host)
                                                 for name in candidates if name in inventory]
         tasks.sort(key=lambda item: inventory[str(item[1])][2].st_size, reverse=True)
         if _should_scan_in_parallel(sum(inventory[str(path)][2].st_size for _, path, _ in tasks)):
             with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as workers:
-                parse_file = partial(_new_file_evidence, scratchpad_roots=scratchpad_roots)
+                parse_file = partial(_new_checkpoint, scratchpad_roots=scratchpad_roots, cache=cache)
                 initial_results = dict(zip((str(path) for _, path, _ in tasks), workers.map(parse_file, tasks)))
         else:
-            initial_results = {str(task[1]): _new_file_evidence(task, scratchpad_roots) for task in tasks}
+            initial_results = {str(task[1]): _new_checkpoint(task, scratchpad_roots, cache) for task in tasks}
     renamed: dict[str, str] = {}
     for name, (_, path, stat) in inventory.items():
         if path.suffix != ".zst" or name in saved.files:
             continue
         logical = str(uncompressed_path(path))
         prior = saved.files.get(logical)
-        if (prior is not None and prior.modified_ns == stat.st_mtime_ns
+        if (prior is not None and prior.inode != -1 and prior.modified_ns == stat.st_mtime_ns
                 and prior.cursor == prior.observed_size
                 and _archive_content_size_matches(path, prior.observed_size)):
-            prior.device, prior.inode = stat.st_dev, stat.st_ino
-            prior.observed_size, prior.modified_ns = stat.st_size, stat.st_mtime_ns
+            saved.files[logical] = replace(prior, device=stat.st_dev, inode=stat.st_ino,
+                                           observed_size=stat.st_size, modified_ns=stat.st_mtime_ns)
             renamed[logical] = name
     if renamed:
         saved.files = {renamed.get(name, name): prior for name, prior in saved.files.items()}
@@ -2319,29 +2729,45 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
         changed = True
     for name, (agent, path, stat) in inventory.items():
         prior = saved.files.get(name)
-        if prior is not None and (prior.device, prior.inode, prior.observed_size, prior.modified_ns) == (
-            stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        if prior is not None:
+            try:
+                if _signature(directory / prior.record) != prior.signature:
+                    prior = None
+            except OSError:
+                prior = None
+        if prior is not None and (prior.device, prior.inode, prior.observed_size) == (
+            stat.st_dev, stat.st_ino, stat.st_size
         ):
-            continue
+            if prior.modified_ns == stat.st_mtime_ns:
+                continue
+            if path.suffix != ".zst":
+                saved.files[name] = replace(prior, modified_ns=stat.st_mtime_ns)
+                changed = True
+                continue
         if (prior is not None and path.suffix != ".zst"
                 and prior.device == stat.st_dev and prior.inode == stat.st_ino
                 and stat.st_size > prior.observed_size):
             if prior.candidate:
-                bytes_read += _append_file_evidence(prior, path, stat, scratchpad_roots)
+                entry = _restore(directory / prior.record)
+                with _writer(cache, prior.record) as writer:
+                    bytes_read += _append_file_evidence(entry, path, stat, scratchpad_roots, writer)
+                    saved.files[name] = writer.save(entry)
+                del entry
             else:
                 read = TranscriptContentRead(prior.cursor)
                 if _appended_candidate(path, agent, read):
-                    saved.files[name] = _new_file_evidence((agent, path, source_host), scratchpad_roots)
+                    saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache)
                     bytes_read += stat.st_size
                 else:
-                    prior.cursor, prior.observed_size, prior.modified_ns = read.cursor, stat.st_size, stat.st_mtime_ns
+                    saved.files[name] = replace(prior, cursor=read.cursor, observed_size=stat.st_size,
+                                                modified_ns=stat.st_mtime_ns)
                     bytes_read += read.content_bytes
         elif name in initial_results:
             saved.files[name] = initial_results[name]
         elif initial:
-            saved.files[name] = _new_file_evidence((agent, path, source_host), scratchpad_roots, False)
+            saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache, False)
         else:
-            saved.files[name] = _new_file_evidence((agent, path, source_host), scratchpad_roots,
+            saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache,
                                                    _whole_file_candidate(path, agent))
             bytes_read += stat.st_size
         changed = True
@@ -2362,17 +2788,42 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
                 bytes_read += count
                 changed = True
     records = [record for timing in saved.timings.values() for record in timing.records]
+    evidence: list[TranscriptEvidence] = []
+    event_records: dict[str, EpisodeEvents] = {}
+    for name, item in saved.files.items():
+        saved_report = item.report
+        if defer_events or not item.candidate:
+            if isinstance(saved_report, NoCalls) or (isinstance(saved_report, LegacyReport) and not saved_report.has_calls):
+                continue
+        record = directory / item.record
+        if isinstance(saved_report, LegacyReport):
+            saved_report = _checkpoint_report(_restore(record))
+            saved.files[name] = replace(item, report=saved_report)
+            changed = True
+        report = saved_report.evidence if isinstance(saved_report, SavedReport) else TranscriptEvidence([], [])
+        logical = str(uncompressed_path(Path(name)))
+        events = EpisodeEvents(record, logical, saved_report.agent, saved_report.source_host)
+        if defer_events:
+            event_records[logical] = events
+        else:
+            report = replace(report, tool_events=list(events.all_events()))
+        evidence.append(report)
     if changed:
         _save_cache(cache, saved)
-    evidence = [item.evidence for item in saved.files.values()]
+        for obsolete in previous - {item.record for item in saved.files.values()}:
+            (directory / obsolete).unlink(missing_ok=True)
+            (directory / obsolete).with_suffix(".events").unlink(missing_ok=True)
     calls = _joined_calls(evidence, records)
     candidate_count = sum(item.candidate for item in saved.files.values())
-    return TranscriptScan(calls, candidate_count, bytes_read, records, _joined_tool_events(evidence))
+    result = TranscriptScan(calls, candidate_count, bytes_read, records, _joined_tool_events(evidence))
+    result.event_records = event_records
+    return result
 
 
 def scan_calls(claude_root: Path, codex_root: Path, timings_path: Path | TimingSource = NO_TIMING_SOURCE,
                cache: ScanCache = NO_SCAN_CACHE, source_host: str = "local",
-               scratchpad_roots: tuple[Path, ...] = DEFAULT_SCRATCHPAD_ROOTS) -> TranscriptScan:
+               scratchpad_roots: tuple[Path, ...] = DEFAULT_SCRATCHPAD_ROOTS,
+               *, defer_events: bool = False) -> TranscriptScan:
     """Read transcript evidence; a persistent cache reads only appended content.
 
     scratchpad_roots are the parents of Claude's per-user temporary folders.
@@ -2380,7 +2831,11 @@ def scan_calls(claude_root: Path, codex_root: Path, timings_path: Path | TimingS
     timing_source = (AvailableTimingSource(timings_path, source_host) if isinstance(timings_path, Path)
                      else timings_path)
     if isinstance(cache, PersistentScanCache):
-        return _cached_scan(claude_root, codex_root, timing_source, cache, source_host, scratchpad_roots)
+        if defer_events:
+            # The report owns the lock until it finishes reading the event streams.
+            return _cached_scan(claude_root, codex_root, timing_source, cache, source_host, scratchpad_roots, True)
+        with scan_lock(cache.path.parent):
+            return _cached_scan(claude_root, codex_root, timing_source, cache, source_host, scratchpad_roots, False)
     claude_files = _candidate_files(claude_root)
     codex_files = _codex_candidate_files(codex_root)
     files: list[tuple[Agent, Path]] = [*(('Claude', path) for path in claude_files), *(('Codex', path) for path in codex_files)]

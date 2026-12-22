@@ -65,7 +65,9 @@ def _typed_entry(item: list_records.ListItem, sent: list_records.PageFeedback) -
 def _list_answers(item: list_records.ListItem, picture_text: Callable[[str], str]) -> Iterator[tuple[NateWords, str]]:
     for event in item.log:
         if isinstance(event, list_records.ImageAnswerChange):
-            yield NateWords(event.what, event.time), picture_text(event.key)
+            # Legacy delivery messages include generated picture details.
+            if re.match(rf"Image {image_store.IDENTITY.pattern}: ", event.what):
+                yield NateWords(event.what, event.time), picture_text(event.key)
         elif (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
                 and event.what.action == "tell" and event.what.state == "sent"
                 and (typed := _typed_entry(item, event.what)) is not None):

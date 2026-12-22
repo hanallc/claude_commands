@@ -139,7 +139,8 @@ SCRIPT = r'''
   return {button,city,words,initials,joined:withoutSpaces(city)};
  });
  const formatters=new Map();
- let visible=[], active, toast, saving=false;
+ let visible=[], active, toast, saving=false, choice=0;
+ let confirmed=[picker.dataset.zone,picker.querySelector('time span:last-child').textContent];
  function clock(button,now){
   const name=button.dataset.zone;
   if(!formatters.has(name)){
@@ -216,27 +217,41 @@ SCRIPT = r'''
   close(true);
   saving=true;
   showActionFailure(error);
+  const id=++choice;
+  toast?.close();
+  toast=undefined;
+  select(button.dataset.zone,button.querySelector('time span:last-child').textContent);
   const body=new URLSearchParams({zone:button.dataset.zone,token:form.elements.token.value});
   try{
    const started=performance.now();
    const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(!response.ok) throw new Error(result.reason || 'The time zone could not be saved.');
-   toast?.close();
-   select(result.zone,result.label);
+   const result=await pageSaveReply(response);
+   noteSaveSuccess('Settings');
+   const city=confirmed=[result.zone,result.label];
+   select(...confirmed);
    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
    const remaining=result.remaining_seconds-transit;
    const saved=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-    seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change'});
-   saved.done.then(undone=>{
-    if(undone && toast===saved){
+    seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change',
+    onUndo(){
+     toast=undefined;
      select(result.previous,result.previous_label);
+     return ()=>{if(choice===id) select(...confirmed);};
+    }});
+   saved.done.then(undone=>{
+    if(!undone || confirmed!==city) return;
+    confirmed=[result.previous,result.previous_label];
+    if(!saving) select(...confirmed);
+    if(choice===id){
      toast=heldFetch.showSaved({hold:'',seconds:3,reason:'Restored. The Mac gets it when it is on.'});
     }
    }).catch(failure=>{
-    if(toast===saved) showActionFailure(error,failure.message);
+    if(choice===id) showActionFailure(error,failure.message);
    });
-  }catch(failure){showActionFailure(error,failure.message || 'The time zone could not be saved.');}
+  }catch(failure){
+   select(...confirmed);
+   showSaveFailure(error,'Settings',failure);
+  }
   finally{saving=false;}
  }
  form.addEventListener('submit',event=>event.preventDefault());

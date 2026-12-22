@@ -3,7 +3,7 @@
 lookups and add_showrunner's start: nothing real stops or starts. Git runs in temporary repositories."""
 from __future__ import annotations
 
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, use_test_tree
 from scripts.herdr import herdr_types
 from scripts.lib import models_registry
 from scripts.lib.atomic_file import write_text_atomic
@@ -85,8 +85,10 @@ def commit_all(path: Path) -> None:
 @final
 class PromoteShowrunnerTests(unittest.TestCase):
     def test_promotion_retains_a_bound_run_by_staff_kind(self) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
         from scripts.direct import phase_reservation
 
+        set_fixture_test_route(self.root, claude=self.unit_account.label)
         unit = self.staff_unit()
         record = staff.snapshot()
         parent = record.parent_of(unit)
@@ -832,6 +834,21 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assert_nothing_stopped()
         self.assertFalse(accounts.groups_file().exists())
 
+    def test_test_unit_uses_the_test_account_for_check_and_restart(self) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        _ = use_test_tree(self.staff_unit())
+        target = self.ready_showrunner_account()
+        set_fixture_test_route(self.root, claude=target.label)
+        self.started = 1
+        with mock.patch.object(add_showrunner, "checked") as check:
+            code, output, error = self.run_main()
+        self.assertEqual(code, 1, output + error)
+        self.assertEqual(check.call_args.kwargs["config_dir"], target.dir)
+        pending = promote_showrunner.promotion_record(read_production("parent"), "demo")
+        self.assertEqual(json.loads(pending.read_text())["target"], str(target.dir))
+        self.assertIn("--config-dir " + str(target.dir), next(event for event in self.events if event.startswith("start ")))
+
     def test_promotion_uses_showrunners_group_instead_of_retained_unit_account(self) -> None:
         selected = self.ready_showrunner_account()
         directory = selected.dir
@@ -1005,7 +1022,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("demo is stopped and did not start as a showrunner.", out)
         self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production "
-                      + f"parent demo --unit-type direct --plan docs/demo.md --resume {SESSION} --cwd {self.worktree}", out)
+                      + f"parent demo --unit-type direct --resume {SESSION} --cwd {self.worktree}", out)
 
     def child_with_open_tabs(self, panes: list[pane_reader.PaneIdentity]) -> ProductionDocument:
         child_doc = self.worktree / "builds-production.md"

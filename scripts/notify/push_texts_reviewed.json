@@ -27,81 +27,6 @@
       "time": "2026-11-01T12:00:00-05:00"
     }
   },
-  "auto_mode.refused": {
-    "file_change_no_waits": {
-      "objections": [
-        {
-          "quote": "demo: 1 command refused",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "Go: run the refused command",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "On natedev, in the demo pane, type: Go: run the refused command",
-          "rule": "first-150-stand-alone"
-        },
-        {
-          "quote": "demo: 1 command refused",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Go: run the refused command",
-          "rule": "every-choice-says-what-it-does"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 07:37 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "c07b24e4659b8175b6c821238f4322d37409f84fce571386a69782f46a46437e",
-      "time": "2026-11-24T10:44:42.577252-05:00"
-    },
-    "one_with_rule": {
-      "objections": [
-        {
-          "quote": "messaging: 1 command refused; its work waits",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "the refused command",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "Go: run the refused command",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "On natedev, in the messaging pane, type: Go: run the refused command",
-          "rule": "first-150-stand-alone"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 07:37 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "c07b24e4659b8175b6c821238f4322d37409f84fce571386a69782f46a46437e",
-      "time": "2026-11-24T10:44:34.809793-05:00"
-    },
-    "typical": {
-      "objections": [
-        {
-          "quote": "modules: 2 commands refused; its build waits",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "modules: 2 commands refused; its build waits",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "modules: 2 commands refused; its build waits",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Go: run the refused commands",
-          "rule": "every-choice-says-what-it-does"
-        }
-      ],
-      "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 07:37 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "c07b24e4659b8175b6c821238f4322d37409f84fce571386a69782f46a46437e",
-      "time": "2026-11-24T10:44:26.572994-05:00"
-    }
-  },
   "aws.snapshot_failed": {
     "permission": {
       "objections": [
@@ -114,7 +39,7 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: nate via morty and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate via producer 01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
       "sha256": "723b36bdc09af416bf385e4090f4049e3f018715847a47e507ee24b0cf4924f8",
       "time": "2026-12-03T21:27:57.959194-05:00"
     },
@@ -133,7 +58,7 @@
           "rule": "what-happened-why-what-you-do"
         }
       ],
-      "reviewer": "user-spec: nate via morty and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate via producer 01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a and sdlc 21:19, item 2286 point 3; reviewer: claude-opus-5-5",
       "sha256": "723b36bdc09af416bf385e4090f4049e3f018715847a47e507ee24b0cf4924f8",
       "time": "2026-12-03T21:28:07.339746-05:00"
     }
@@ -849,31 +774,6 @@
       "time": "2026-11-22T21:28:41.382725-05:00"
     }
   },
-  "quota.mac_token_login": {
-    "refused": {
-      "objections": [
-        {
-          "quote": "Read the Accounts page.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "Read the Accounts page.",
-          "rule": "say-where-to-act"
-        },
-        {
-          "quote": "Mac token login failed Sat 11-21 10:07 EST",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "Read the Accounts page.",
-          "rule": "push-only-what-the-user-must-do"
-        }
-      ],
-      "reviewer": "user-spec: nate typed 'record quota.token_expiry and quota.mac_token_login' in the accounts session, 2026-11-22; reviewer: claude-opus-5-5",
-      "sha256": "642e0e25d02d4faf40934e4b4e546f1fc877d40cb0273767ea7d7608c306c1fb",
-      "time": "2026-11-22T10:01:54.575715-05:00"
-    }
-  },
   "quota.paid_credits": {
     "from_session": {
       "objections": [
@@ -1268,7 +1168,7 @@
           "rule": "first-150-stand-alone"
         }
       ],
-      "reviewer": "user-spec: nate, brain adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate, producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
       "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
       "time": "2026-11-24T16:23:49.297665-05:00"
     },
@@ -1291,7 +1191,7 @@
           "rule": "push-one-action"
         }
       ],
-      "reviewer": "user-spec: nate, brain adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate, producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
       "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
       "time": "2026-11-24T16:23:42.738478-05:00"
     },
@@ -1314,7 +1214,7 @@
           "rule": "first-150-stand-alone"
         }
       ],
-      "reviewer": "user-spec: nate, brain adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
+      "reviewer": "user-spec: nate, producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
       "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
       "time": "2026-11-24T16:23:56.264699-05:00"
     }
@@ -1437,7 +1337,7 @@
   "stall_watch.top_priority_refused": {
     "typical": {
       "objections": [],
-      "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. Bob gave GO with the working title.",
+      "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. Producer a898cb38-dbac-4751-b72b-d0b14ab9c38d gave GO with the working title.",
       "sha256": "4a2e488a487ad6d09b6d031ffdf209cbd24f607cd7821862654e1ded50021195",
       "time": "2026-12-16T09:00:00+07:00"
     }

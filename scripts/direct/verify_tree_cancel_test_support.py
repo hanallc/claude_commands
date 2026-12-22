@@ -253,17 +253,24 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
+from scripts.message import review_hold, send
+from scripts.agents.staff_record import StaffId
 
 if sys.argv[1] == "launch-command":
     with Path(sys.argv[2]).with_suffix(".log").open("ab", buffering=0) as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.main(["deliver", str(path)])
+def queue(identity: StaffId, run_id: str, text: str, *, after_stop: bool = False,
+          result_details: str = "",
+          result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
+    del identity, run_id, result_details, result_pass
+    if after_stop:
+        raise AssertionError("This run started before cancellation.")
+    Path(sys.argv[2]).with_suffix(".result").write_text(text)
 
-with (patch.object(detached_runs, "deliver", return_value="private fixture"),
-      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result),
+with (patch.object(send, "queue_run_result", side_effect=queue),
+      patch.object(review_hold, "request_kept_delivery"),
       patch.object(detached_runs.staff, "local_snapshot", return_value=detached_runs.staff.StaffSnapshot(()))):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """

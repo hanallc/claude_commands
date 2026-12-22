@@ -79,6 +79,33 @@ def validate_paired_result(row: dict[str, object], request: dict[str, object], i
         raise ValueError('The paired result has no verdict')
 
 
+def validate_cargo_result(row: dict[str, object], task: dict[str, object]) -> None:
+    from scripts.aws_target import ledger
+    from scripts.aws_target.gpu_command_policy import nextest_allows_empty
+    from scripts.aws_target.gpu_trial_records import string_list
+    for key in ('attempt', 'commit', 'tree', 'cargo_commit', 'cargo_tree', 'arguments', 'nextest_version'):
+        if row.get(key) != task[key]:
+            raise ValueError('The Cargo result differs from ' + key)
+    for key in ('preparation_s', 'build_s', 'test_s', 'gate_s', 'memory_peak_bytes'):
+        value = row[key]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise ValueError('Invalid Cargo measurement for ' + key)
+    crates = ledger.mapping(row['crates'])
+    for key in ('passed', 'failed', 'skipped'):
+        counts = [ledger.mapping(item)[key] for item in crates.values()]
+        if (any(type(count) is not int or count < 0 for count in counts)
+                or type(row[key]) is not int or sum(cast(list[int], counts)) != row[key]):
+            raise ValueError('Invalid Cargo count for ' + key)
+    code = row['exit_code']
+    if type(code) is int:
+        if row['verdict'] == 'pass' and code == 0 and not row['failed'] and (
+                row['passed'] or nextest_allows_empty(string_list(task['arguments']))):
+            return
+        if row['verdict'] == 'fail' and (code == 101 or (code == 100 and row['failed'])):
+            return
+    raise ValueError('The Cargo result has no consistent verdict')
+
+
 # The candidate supplies the supervisor for both tested trees.
 PAIRED_GUEST = r'''from pathlib import Path
 import math, signal, tempfile
@@ -379,8 +406,7 @@ try:
         timings = json.loads((root / 'module_seconds.json').read_text())
     result['tools_ready_at'] = time.time()
     result['module_time_limit_s'] = links['module_time_limit_s']
-    result['max_running_jobs'] = os.cpu_count() or 1
-    result['vcpus'] = result['max_running_jobs']
+    result['vcpus'] = os.cpu_count() or 1
     sample_memory()
     memory_thread = threading.Thread(target=monitor_memory, args=(memory_stop,), daemon=True)
     cancellation.start_masked_thread(memory_thread)
@@ -391,7 +417,7 @@ try:
             output.write(f'gate_pid={os.getpid()}\n')
     except OSError:
         pass
-    # bob, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
+    # The producer, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
     suite_location = gate_runner.GateBoxParent(build_folders.configured_gate_root())
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
@@ -422,6 +448,7 @@ try:
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
+                                        fail_fast=gate_request.get('fail_fast') is True,
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(deadline_s),
                                         module_time_limit_s=links['module_time_limit_s'],
@@ -439,6 +466,7 @@ try:
             gate = gate_runner.run_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
+        result['max_running_jobs'] = getattr(gate, 'max_jobs', result['vcpus'])
         if links.get('production'):
             result['record'] = completion_record(gate, links['attempt'], links['commit'], links['tree'], os.uname().nodename,
                                                  result['gate_started_at'], time.time(), links['mode'],
@@ -1056,7 +1084,7 @@ def wait_for_metadata(root: Path) -> None:
 
 
 # The live bootstrap verifies the tree before it calls the candidate entry point.
-GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback
+GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
 os.environ.pop('box_dir', None)
 links = json.loads((root / 'links.json').read_text())
@@ -1098,6 +1126,16 @@ def finish_timing_process(process):
         with suppress(ProcessLookupError):
             process.kill()
         process.wait()
+
+def prepare_result():
+    # Leave the JSON object open for the final transfer times.
+    body = safe_gate_record(json.dumps(result).encode()).rstrip()[:-1]
+    if links.get('transfer_version') == '2':
+        encoder = zlib.compressobj(1, wbits=31)
+        prefix = encoder.compress(body)
+        return lambda tail: prefix + encoder.compress(tail) + encoder.flush()
+    return lambda tail: body + tail
+
 try:
     if not (links.get('production') and gate_request.get('task') == 'paired'):
         result['tools'] = {}
@@ -1180,7 +1218,11 @@ try:
         if timing_get is not None and timing_get.wait() == 0:
             # Keep the candidate's existing timing read and JSON check.
             links['module_seconds'] = timing_path.as_uri()
-        entry(root, links, result)
+        if gate_request.get('task') == 'cargo':
+            from scripts.aws_target import cargo_box
+            result.update(cargo_box.run_guest(root, gate_request, links, get))
+        else:
+            entry(root, links, result)
 except Exception as error:
     source_copy_reply(cancel=True)
     timing_transfer.close()
@@ -1201,14 +1243,13 @@ finally:
     paired = links.get('production') and gate_request.get('task') == 'paired'
     log_box_end(root, fallback=paired)
     timing_transfer.close()
+    prepared = None
+    log_times = {}
     if not paired:
         try:
             wait_for_metadata(root)
             with tempfile.TemporaryFile(dir=root) as filtered:
                 with timed(result, 'log_collection'):
-                    if links.get('production'):
-                        with log.open('a') as output:
-                            output.write('Cloud gate: uploading\n')
                     footer = b''
                     try:
                         snapshot = subprocess.run(['ps', '--ppid', '2', '-p', '2', '--deselect', '-o', 'etimes,pcpu,rss,args', '--sort=-etimes'],
@@ -1218,18 +1259,24 @@ finally:
                         footer = ('\n' + '\n'.join(lines) + '\n').encode()
                     except (OSError, subprocess.SubprocessError):
                         pass
+                    # Only the final PUT carries this line. The periodic uploader reads the files.
+                    if links.get('production'):
+                        footer += b'\nCloud gate: uploading\n'
                     footer += time.strftime('\nUTC: %Y-%m-%dT%H:%M:%SZ\n', time.gmtime()).encode()
                     collect_gate_log(filtered, footer)
-                with timed(result, 'log_put'):
-                    put('log', source=filtered)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    if not boot_rejection:
+                        prepared = pool.submit(prepare_result)
+                    with timed(log_times, 'log_put'):
+                        put('log', source=filtered)
         except Exception as error:
             result['log_error'] = str(error)
+            prepared = None
     if not boot_rejection:
         stage('result upload')
-        # Encode and filter the result before it gets the upload start time.
-        payload = safe_gate_record(json.dumps(result).encode()).rstrip()
-        started = time.time()
-        payload = payload[:-1] + f', "result_put_started_at": {started}}}'.encode()
+        finish_result = prepared.result() if prepared is not None else prepare_result()
+        log_times['result_put_started_at'] = time.time()
+        payload = finish_result(b', ' + json.dumps(log_times).encode()[1:])
         name = 'result' if links['step'] == 'size' else 'ready-' + links['boot']
         transfer('PUT', name, ['--max-time', '30', '-X', 'PUT', '--data-binary', '@-', '-o', '/dev/null'],
                  content=payload)
@@ -1258,6 +1305,11 @@ SHELL_CURL = r'''gate_curl() {
 '''
 
 
+# The log push keeps the first 60 process rows.
+# awk reads all its input, so the record filter never writes to a closed pipe.
+PROCESS_LIST_AWK = '!/curl/ && n < 60 {n++; print substr($0,1,200)}'
+
+
 def log_upload(*, retry: bool = True) -> str:
     retries = shlex.join(BOX_CURL_RETRY) + ' ' if retry else ''
     return f'''(
@@ -1265,7 +1317,7 @@ def log_upload(*, retry: bool = True) -> str:
     trap 'rm -f "$filtered_log"' EXIT
     {{ cat "${{box_dir:-/var/lib/gate-trial}}/boot.log" "${{box_dir:-/var/lib/gate-trial}}/gate.log" "${{box_dir:-/var/lib/gate-trial}}/timeline.log" 2>/dev/null || :
         ps --ppid 2 -p 2 --deselect -o etimes,pcpu,rss,args --sort=-etimes 2>/dev/null | safe_gate_record |
-            awk '!/curl/ {{print substr($0,1,200); if (++n==60) exit}}' || :
+            awk {shlex.quote(PROCESS_LIST_AWK)} || :
         printf '\\n'
         date --utc '+UTC: %Y-%m-%dT%H:%M:%SZ'
     }} | safe_gate_record > "$filtered_log" &&
@@ -1277,6 +1329,19 @@ def log_upload(*, retry: bool = True) -> str:
 MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {printf "%.0f", (total-available)*1024}'
 # The share of the last 10 s in which a task waited for disk; a box made from a snapshot reads each block from S3 at first use.
 IO_WAIT_AWK = '/^some / {sub(/^avg10=/, "", $2); print $2; exit}'
+
+CPU_MHZ_AWK = '''/^cpu MHz[[:space:]]*:/ {
+    sub(/^[^:]*:[[:space:]]*/, "")
+    if (NF != 1 || $1 !~ /^[0-9]+([.][0-9]+)?$/) next
+    value = $1 + 0
+    for (i = ++n; i > 1 && mhz[i-1] > value; i--) mhz[i] = mhz[i-1]
+    mhz[i] = value
+}
+END {
+    if (!n) {print "unavailable"; exit}
+    median = (mhz[int((n+1)/2)] + mhz[int(n/2)+1]) / 2
+    printf "min=%.3f median=%.3f", mhz[1], median
+}'''
 
 
 # AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
@@ -1312,7 +1377,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {unlock_if_measuring}set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
-        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
+        printf '%s loadavg=%s %s processes=%s cpu_mhz=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(CPU_MHZ_AWK)} /proc/cpuinfo 2>/dev/null || echo unavailable)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
         {'read_spot_notice' + chr(10) + '        ' if notice else ''}{log_upload()}
         flock -u 9
     done
@@ -1414,7 +1479,10 @@ fi
                 f'--max-time 60 -o "$box_dir/{name}"\n')
     downloads = download('guest', 'guest.py')
     if 'request' in links:
-        downloads += download('request', 'request.json')
+        downloads = (downloads.rstrip() + ' &\nguest_pid=$!\nrequest_status=0\n'
+                     + download('request', 'request.json').rstrip() + ' || request_status=$?\n'
+                     + 'wait "$guest_pid" || exit $?\n'
+                     + '[ "$request_status" -eq 0 ] || exit "$request_status"\n')
     production = bool(links.get('production'))
     overlap_source = (production and links['step'] == 'size' and 'request' in links
                       and 'source_sha256' not in links and 'paired' not in links)
@@ -1466,7 +1534,8 @@ done
     printf '</fontconfig>\\n'
 } > "$box_dir/fonts.conf"
 '''
-    profile = f'''ln -sf "$(command -v bash)" /bin/bash
+    cargo_id = 'ln -sf "$(command -v id)" /usr/bin/id\n' if 'cargo_source' in links else ''
+    profile = f'''{cargo_id}ln -sf "$(command -v bash)" /bin/bash
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"
@@ -1708,7 +1777,8 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
             'ended_at': datetime.fromtimestamp(ended, UTC).isoformat(), 'wall_s': value.seconds,
             'hold_wait_s': 0, 'selection': completion_selection(mode, split=split),
             'reason': 'time limit' if value.time_limit_report else 'cloud gate',
-            'vcpus': os.cpu_count() or 1, 'status': int(not value.passed), 'max_jobs': os.cpu_count() or 1,
+            'vcpus': os.cpu_count() or 1, 'status': int(not value.passed),
+            'max_jobs': getattr(value, 'max_jobs', os.cpu_count() or 1),
             'peak_mib': value.peak_memory_mib, 'cap_mib': 0, 'checkout': '/var/lib/gate-trial/repo',
             'branch': 'HEAD', 'sha': commit, 'tree': tree, 'source': store.CLOUD_GATE_SOURCE, 'step': mode,
             'aborted': False, 'dirty': False, 'dirty_paths': [], 'dirty_path_count': 0,

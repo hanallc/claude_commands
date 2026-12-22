@@ -24,8 +24,9 @@ if TYPE_CHECKING:
 ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
-FOR_YOU_QUERY = "?page=for-you"
-PRICE_READ_REQUESTER = "aws-unit"
+# The For you actions show in the Needs me list of the Studio (List 3193).
+FOR_YOU_QUERY = "?" + urlencode({"page": "studio", "at.studio": "/console/studio.html#show=needs-me"})
+PRICE_READ_REQUESTER = "aws-price-read"
 SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
 _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
 _TAB_DIRECTIONS = re.compile(
@@ -271,6 +272,10 @@ class ActionStore:
     def _write(self, record: UserAction) -> UserAction:
         path = self.folder / f"{action_id(record.key)}.json"
         atomic_file.write_text_atomic(path, json.dumps(record.record_fields(), indent=2) + "\n", new_file_mode=0o600)
+        if record.status == "open" and record.dedupe_key == "github-access":
+            from scripts.whoami import github_unlock
+
+            github_unlock.request_check(record.machine)
         return record
 
     def _refile_open(self, existing: UserAction, request: UserAction) -> UserAction:

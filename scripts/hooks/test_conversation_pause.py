@@ -23,7 +23,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 from scripts.herdr import pane_reader, herdr
 from scripts.message import review_hold, send
 from scripts.message.relay_identity import relay_session_name
-from scripts.message.test_review_hold import use_local_timer
+from scripts.message.test_review_hold import held_release_inbox, use_local_timer
 from scripts.production.unit_lookup import Place
 from scripts.hooks import hook_dispatch
 from scripts.lib import script_prompts, test_hang_guard
@@ -297,7 +297,8 @@ class ConversationPauseTests(ConversationPauseFixture):
         owner = fixture_member("showrunner", name="timer-owner")
         timer = self.create_instance(f"showrunner-{owner.id}", session_id=owner.id)
         current = staff.native_id(fixture_runtime_id("timer-owner-cleared"))
-        _ = staff.update_current_session(owner.current_session, current)
+        with held_release_inbox(self.root):
+            _ = staff.update_current_session(owner.current_session, current)
         unit = self.create_instance("unit-native", session_id=current)
         with patch.dict(os.environ, self.environment):
             self.assertEqual(conversation_pause.session_reports(current), [
@@ -334,6 +335,14 @@ class ConversationPauseTests(ConversationPauseFixture):
                 self.assertFalse(conversation_pause.is_return_question(prompt))
         self.assertTrue(conversation_pause.is_return_question(
             cross_session(relay_session_name(conversation_pause.WATCHER), QUESTION)))
+
+    def test_claude_notice_keeps_the_wrapped_message_source(self) -> None:
+        for sender, expected in (("send.py in linus", conversation_pause.PromptSource.PEER),
+                                 ("stall-watch", conversation_pause.PromptSource.SCHEDULED)):
+            with self.subTest(sender=sender):
+                envelope = cross_session(relay_session_name(sender), "Go.")
+                prompt = f"Another Claude session sent a message:\n{envelope}\n\nThis came from another Claude session."
+                self.assertIs(conversation_pause.prompt_source(prompt, frozenset, tuple), expected)
 
     def test_prompt_source_rows(self) -> None:
         def unexpected_sender_read() -> frozenset[str]:

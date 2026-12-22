@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 
 from scripts.agents import detached_run_record, worker_lifecycle
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_records, admission_wire as wire
 from scripts.build_queue import placement
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
@@ -36,7 +36,7 @@ CODEX_PROCESS_PREFIX = "codex"
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
 NIGHTLY_SERVICE = f"{NIGHTLY_UNIT}.service"
-# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (bob 17:00).
+# The full cgroup of the nightly run: a unit of this user's manager, the user the queue runs as (producer 17:00).
 NIGHTLY_CGROUP = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{NIGHTLY_SERVICE}"
 # The full cgroup of the folder sweep: a system unit; its Mac command needs macOS by its job (List 2602).
 FOLDER_SWEEP_CGROUP = "/system.slice/build-folder-sweep.service"
@@ -55,17 +55,19 @@ class NotProducer:
 
     member_id names the caller's staff row when the chain proves one; a producer permission can be held by it (List 2602).
     mac_job is true when the caller is in the full cgroup of a service with a Mac job: the nightly run or the folder sweep.
-    The full path is compared, so a unit of the same name in another tree is not a Mac job (bob 17:00).
+    The full path is compared, so a unit of the same name in another tree is not a Mac job (producer 17:00).
     Root sets the system cgroup of the folder sweep. The user can start a unit in its own tree, so the nightly proof
     holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
-    The Mac smoke has no such service, so it needs a producer's permission (bob, 16:20).
+    The Mac smoke has no such service, so it needs a producer's permission (producer, 16:20).
     session_id is the current session of that staff row, read from the staff record and not from the request.
+    member_id is the permission holder of the row (a worker's unit); staff_id is the row itself (L3152).
     """
 
     reason: str
     member_id: str = ""
     mac_job: bool = False
     session_id: str = ""
+    staff_id: str = ""
 
 
 def permission_holder(row: staff.StaffRow) -> str:
@@ -89,7 +91,7 @@ class _ProcessStat:
 # Each placement request sends its command kind (List 2760).
 NO_COMMAND_KIND = f"{wire.NAMED_MACHINES_RULE} The request sends no command kind, and the queue reads no kind from a step name."
 
-# A Mac copy that the queue cannot bind to a test step of the caller's own run (bob 00:54, point 5).
+# A Mac copy that the queue cannot bind to a test step of the caller's own run (producer 00:54, point 5).
 COPY_REFUSAL = (f"{wire.NAMED_MACHINES_RULE} The queue cannot prove this copy: it is not the nextest command of a live "
                 + "test step of the caller's own run.")
 
@@ -98,7 +100,7 @@ def request_fact(request: wire.PlacementRequest) -> target_config.StepFact | Non
     """The step fact that the request's facts field claims (List 2760).
 
     macos sends the step to the one macOS target, so the queue proves it. linux-only keeps the step on the Linux
-    machines and names none of them, so it needs no proof (L2602 part a, bob 11:22).
+    machines and names none of them, so it needs no proof (L2602 part a, producer 11:22).
     """
     facts = request.identity.facts
     if "macos" in facts:
@@ -115,12 +117,18 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
+    if request.constraints.command_kind == placement.HAND_MADE_KIND and isinstance(request.route, target_config.LocalRequired):
+        # hand_made sends a local route when its checks found that no other machine can take the run (L5798).
+        return request.route
     candidates = request.constraints.candidates
     if ("linux-only" in request.identity.facts and candidates
             and all(candidate.destination.provider == "local" for candidate in candidates)):
         # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
         # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
         return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
+    if admit_only(request):
+        # An admit shows the route that an AdmitRequest shows: no new text (L5641).
+        return admission_records.DIRECT_CARGO
     if writes_tree(request):
         return target_config.WRITES_TREE
     if "macos" in request.identity.facts:
@@ -130,7 +138,7 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
 
 
 def unreadable_step(request: wire.PlacementRequest) -> str:
-    """Why the queue cannot read the step's configuration from the request, or empty when it can (bob 22:29, K3).
+    """Why the queue cannot read the step's configuration from the request, or empty when it can (producer 22:29, K3).
 
     The queue reads the configuration from the step's repository and command kind. Without them the request keeps
     the caller's own exclusions, so a caller could leave out a machine. A read error of the queue's own files is not here.
@@ -151,6 +159,16 @@ def unreadable_refusal(why: str, role: NotProducer) -> str:
 def writes_tree(request: wire.PlacementRequest) -> bool:
     """True when the step writes the tree (cargo fmt, a --fix repair): it runs on natedev, also in a pinned run."""
     return "tree-write" in request.identity.facts and target_config.command_writes_tree(request.constraints.command)
+
+
+def admit_only(request: wire.PlacementRequest) -> bool:
+    """True for the check-once admit of a cargo wrapper step: an admit is a request of a process on its own machine.
+
+    The wait of the step can run only a local grant, as for the AdmitRequest that it replaces (L5641). No caller names
+    a machine: the request kind gives the local machine.
+    """
+    return (isinstance(request.local, wire.LocalAdmissionContext) and request.local.admit_only
+            and request.identity.gate_targets is None)
 
 
 def local_machine() -> str:
@@ -198,7 +216,7 @@ def copy_of(copy: Sequence[str], parent: Sequence[str]) -> bool:
 
 
 def run_on_chain(run: wire.RunIdentity, peer: int, *, proc: Path) -> bool:
-    """True when the run's process is the peer or a parent of it (bob 15:01, point 5).
+    """True when the run's process is the peer or a parent of it (producer 15:01, point 5).
 
     The run identity is a field the caller sends; a --run of another run proves nothing for this caller.
     """
@@ -245,7 +263,8 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session))
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session),
+                           staff_id=str(row.id))
     return ProducerCaller(row.name)
 
 
@@ -278,7 +297,7 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
 
 
 def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
-    """True when the record is in the detached runs folder of the row's open run (bob 15:01, point 4).
+    """True when the record is in the detached runs folder of the row's open run (producer 15:01, point 4).
 
     The environment value is the caller's own; only a record that the row's run keeps names that row.
     A worker's detached run keeps its record in the run folder of its unit, the row it reports to (List 2762).

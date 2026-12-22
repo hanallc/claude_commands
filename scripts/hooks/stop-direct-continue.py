@@ -8,6 +8,7 @@ A pending CLI background task permits a stop for every director.
 The hook wakes above the threshold only when the final line differs from the last wake.
 A unit stops without a wake when its work records show no work.
 For a direct unit, also check the open phases, the plan, and the work queue.
+An open phase is work only when no open wait names it and it had an event in the last work_folder.keep_days days.
 Own detached runs supply later notices and do not count as merge work.
 Unknown work state permits the stop and reports one anomaly line.
 A director can stop while only its own detached runs remain live.
@@ -24,6 +25,7 @@ except FileNotFoundError:
 import json
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -42,6 +44,7 @@ from scripts.hooks.direct_run import active_run
 from scripts.hooks.conversation_pause import DirectorTurn, director_turn
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs import report_anomaly
+from scripts.message import review_hold
 from scripts.production import staff
 from scripts.production.stall_watch_config import watch_config
 
@@ -84,7 +87,8 @@ type UnitWorkState = UnitWorkFound | UnitIdle | UnitWorkUnknown
 
 def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
     """Check the work queue and the records of the run."""
-    from scripts.direct import pass_record, plan_history, recorder_state
+    from scripts.direct import pass_record, plan_history, progress_history, recorder_state
+    from scripts.lint import ended_work
     from scripts.production import unit_queue
 
     errors: list[str] = []
@@ -98,7 +102,9 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
     path = session_dir / recorder_state.STATE_FILENAME
     try:
         state = recorder_state.read_state(path)
-        if recorder_state.open_phases(state):
+        if not state.get("working_dir"):
+            pass_record.staff_paths(state, row)
+        if progress_history.phases_at_work(state, time.time() - ended_work.keep_seconds()):
             return UnitWorkFound(f"{path}: open phase")
         raw_passes = state.get("pass", {})
         if pass_record.open_passes(state):
@@ -106,7 +112,7 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
         if not isinstance(raw_passes, dict):
             errors.append(f"{path}: invalid dispatch records")
         raw_phases = state.get(recorder_state.OPEN_PHASES_KEY)
-        if not isinstance(raw_phases, list) or raw_phases:
+        if not isinstance(raw_phases, list):
             errors.append(f"{path}: invalid open phases")
         plan = state.get("project_plan_doc") or state.get("plan_doc")
         if isinstance(plan, str) and plan:
@@ -114,7 +120,7 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
             if not working_dir.is_absolute() and not Path(plan).expanduser().is_absolute():
                 raise ValueError("The plan has no recorded worktree.")
             plan_path = plan_history.resolve_plan_path(working_dir, plan)
-            if any(not phase["done"] for phase in plan_history.plan_phases(plan_path)):
+            if plan_path.is_file() and any(not phase["done"] for phase in plan_history.plan_phases(plan_path)):
                 return UnitWorkFound(f"{plan_path}: pending phase")
     except (OSError, ValueError, recorder_state.OldRecorderState) as error:
         errors.append(f"{path}: {error}")
@@ -219,6 +225,7 @@ def main() -> None:
         return
     if director_turn(session_id) is DirectorTurn.HOLD:
         return
+    review_hold.wake_kept_at_turn_end("session:" + session_id)
     session_dir = active_run(session_id)
     if session_dir is None:
         return

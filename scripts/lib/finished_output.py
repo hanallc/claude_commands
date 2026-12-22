@@ -711,6 +711,9 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
 
     with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
+        if isinstance(lease, build_folders.FixedFolderRemovalLeaseRefused):
+            yield lease.reason
+            return
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
             return
@@ -1294,7 +1297,7 @@ def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.Pro
 
     if ignore_unreadable and sys.platform == "linux" and isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return ""
-    failure = tmp_sweep.removal_process_scan_failure(uses)
+    failure = tmp_sweep.process_scan_failure(uses)
     if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return failure
     unreadable = {
@@ -1467,7 +1470,8 @@ def ignore_kept_checkout(_path: Path, _reason: checkout_safety.WorktreeKeepReaso
 
 def scoped_build_units(root: Path, scope: RepositorySweep) -> Iterator[Path]:
     repository = root / scope.word
-    if (repository.name in build_folders.BUILD_ROOT_EXCEPTIONS or repository.name in removal_guard.PROTECTED_TOP
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan(removal_guard.PROTECTED_TOP.fixed)
+    if (excluded(repository.name)
             or repository.name.startswith("old-") or not removal_guard.is_real_directory(repository)):
         return
     yield from (entry for entry in sorted(repository.iterdir()) if removal_guard.is_real_directory(entry))
@@ -1518,9 +1522,9 @@ def fixed_build_folders(root: Path) -> tuple[Path, ...]:
         print(f"no per-repository build folders read: {removal_guard.single_line(error)}", file=sys.stderr)
         return ()
     found: list[Path] = []
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan(removal_guard.PROTECTED_TOP.fixed)
     for repo in sorted(_folder_children(root)):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
-                or repo.name.startswith("old-")):
+        if excluded(repo.name) or repo.name.startswith("old-"):
             continue
         found.extend(repo / machine for machine in sorted(machines) if removal_guard.is_real_directory(repo / machine))
     return tuple(found)

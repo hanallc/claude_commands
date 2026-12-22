@@ -7,7 +7,6 @@ from scripts.production.staff_test_support import (
 )
 from scripts.production import staff
 import shlex
-import shutil
 import unittest
 from contextlib import nullcontext
 from unittest import mock
@@ -15,9 +14,12 @@ from pathlib import Path
 from typing import final
 from scripts.direct import phase_reservation
 from scripts.production import showrunners
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 @final
@@ -42,24 +44,28 @@ class MergeCheckpointTests(CheckpointMergeFixture):
     def assert_second_origin_branch(self, *outcomes: str) -> None:
         """The checkpoint on a second origin branch merges, and the branch is named or cleaned for each outcome."""
         suffix_ref = "refs/heads/archive/refs/heads/alpha-phase"
+        branches: dict[bool, tuple[Path, str, str]] = {}
         for outcome in outcomes:
             with self.subTest(outcome=outcome):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
+                direct_main = outcome in ("direct-main", "direct-extra")
                 target = self.checkout
                 promote = self.promote
-                direct_main = outcome in ("direct-main", "direct-extra")
-                if direct_main:
-                    _ = self.git("switch", "--detach", "main", cwd=promote)
-                    _ = self.git("switch", "main")
-                    _ = self.doc.write_text(self.doc.read_text().replace(
-                        "- **Merge branch:** `production`", "- **Merge branch:** `main`") + "\n- **Promote:** none\n")
-                _ = self.git("checkout", "-b", "alpha-phase", cwd=self.unit)
-                sha = self.checkpoint(push=False)
-                # The request can name a commit before the branch tip.
-                later = self.checkpoint("outside.txt", "later work\n", push=False)
-                _ = self.git("push", "origin", "alpha-phase", cwd=self.unit)
+                if direct_main in branches:
+                    snapshot, sha, later = branches[direct_main]
+                    self.restore_fixture(snapshot)
+                else:
+                    self.restore_fixture(self.fixture_snapshot)
+                    if direct_main:
+                        _ = self.git("switch", "--detach", "main", cwd=promote)
+                        _ = self.git("switch", "main")
+                        _ = self.doc.write_text(self.doc.read_text().replace(
+                            "- **Merge branch:** `production`", "- **Merge branch:** `main`") + "\n- **Promote:** none\n")
+                    _ = self.git("checkout", "-b", "alpha-phase", cwd=self.unit)
+                    sha = self.checkpoint(push=False)
+                    # The request can name a commit before the branch tip.
+                    later = self.checkpoint("outside.txt", "later work\n", push=False)
+                    _ = self.git("push", "origin", "alpha-phase", cwd=self.unit)
+                    branches[direct_main] = self.save_fixture("phase"), sha, later
                 self.record_cleanup_branch("alpha-phase")
                 if outcome not in ("equal-patch", "unlanded", "direct-extra"):
                     _ = self.git("update-ref", "refs/heads/alpha-phase", sha, cwd=self.origin)

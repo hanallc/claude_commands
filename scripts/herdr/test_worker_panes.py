@@ -40,8 +40,10 @@ from scripts.production.staff_test_support import (
     FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
     fixture_session, fixture_worker,
 )
+from scripts.lib import conf as lib_conf
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import models_registry, process_start, unit_runs
+from scripts.lib.probe_session import PROBE_ENV
+from scripts.lib import file_lock, models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.message import sessions
@@ -51,7 +53,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, pane_starts, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -179,12 +181,13 @@ class PaneWorld(herdr.Herdr):
                           + "# range: 0.01..600\nworker_publish_lock_seconds=15\n"
                           + "# range: 1..600\npane_agent_start_seconds=90\n")
         _ = write_config_fixture(config / "shutdown.conf",
-            "stop_grace_seconds=2\nkill_grace_seconds=2\nmove_stop_margin_seconds=2\nworker.stop_attempts=2\n")
+            "stop_grace_seconds=2\nkill_grace_seconds=2\nworker.stop_attempts=2\n")
         _ = write_config_fixture(config / "production.conf", "worker.history_bytes=65536\n")
         _ = write_config_fixture(config / "codex_daemon.conf", "# range: 0.001..\ntimeout_seconds=1\n"
                           + "agents_slice=app-agents.slice\n")
         _ = write_config_fixture(config / "script_prompts.conf", "# whole: 1..\nmax_records=4096\n")
-        for name in ("accounts.conf", "detached_runs.conf", "postmaster.conf", "staff.conf", "user_zone.conf"):
+        _ = write_config_fixture(config / "accounts.conf", "move.stop_margin_seconds=2\n")
+        for name in ("detached_runs.conf", "postmaster.conf", "staff.conf", "user_zone.conf"):
             _ = write_config_fixture(config / name)
         _ = write_registry(config / "models.conf")
         codex_home = Path.home() / ".codex1"
@@ -619,8 +622,6 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(world.binary, MISSING_HERDR_BIN)
 
     def test_ordinary_worker_start_refuses_a_live_document_job(self) -> None:
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
-        _ = write_config_fixture(configuration, "new_open=false\n")
         job_id = "a" * 64
         _ = staff.reserve_document_job_host(self.parent, job_id, "b" * 64, "natedev")
         name = staff.WorkerName.parse("document-review")
@@ -630,7 +631,7 @@ class WorkerPaneTests(StaffTestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             result = worker_panes.start_or_resume(self.parent.id, name, "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
 
     @property
     def parent(self) -> staff.StaffRow:
@@ -1231,6 +1232,196 @@ class WorkerPaneTests(StaffTestCase):
                 expected = (worker_panes.CloseAllowed() if status in ("idle", "done")
                             else worker_panes.Kept(f"agent state is {status}"))
                 self.assertEqual(worker_panes.can_close(observed, run=worker_panes.DispatchRun(run)), expected)
+
+    def test_held_pass_ends_only_when_the_worker_turn_ended_and_its_process_is_gone(self) -> None:
+        from scripts.production import worker
+
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        rows = {family: self.worker(f"held-{family}", family=family) for family in ("codex", "claude")}
+        for row in rows.values():
+            dispatch = progress_history.begin_dispatch(run, slot=row.name, phase="earlier", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+            progress_history.save_dispatch_delivery(run, dispatch,
+                pass_recorder.DispatchDelivery(line, dispatch, str(run / f"{row.name}-reply.md")))
+        codex = rows["codex"]
+        ended = worker_panes.TranscriptTurnEvent(time.time(), "")
+        running = worker_panes.TranscriptTurnEvent(time.time(), None)
+        stopped = herdr.StoppedConversation()
+        live = herdr.LiveConversation("codex", (os.getpid(),))
+        waiting = "submitted pass awaits completion"
+        cases = ((codex, waiting, ended, stopped, True),
+                 (codex, worker_panes.CompletionRecovery.WAITING_ON_REPLY, ended, stopped, True),
+                 (codex, waiting, running, stopped, False),
+                 (codex, waiting, None, stopped, False),
+                 (codex, waiting, ended, live, False),
+                 (codex, worker_panes.CompletionRecovery.WAITING_ON_RUNS, ended, stopped, False),
+                 (codex, waiting, ended, herdr.UnknownConversation("unknown process"), False),
+                 (rows["claude"], waiting, ended, stopped, False))
+        for row, reason, events, observed, released in cases:
+            with (self.subTest(row=row.name, reason=reason, events=events, observed=type(observed).__name__),
+                  patch.object(worker, "pass_reply_evidence", return_value=worker_panes.Kept(reason)),
+                  patch.object(worker_panes, "last_transcript_turn_event", return_value=events),
+                  patch.object(herdr, "read_conversation", return_value=observed) as process):
+                state = worker_panes.worker_dispatch_state(row, run)
+                self.assertEqual(state, worker_panes.ReleasedWorkerPass.WORKER_ENDED if released
+                                 else worker_panes.DispatchHoldsWorker(reason))
+                # The process is read only after the cheap transcript tail shows a turn end.
+                self.assertEqual(process.called, row is codex and events is ended
+                                 and reason is not worker_panes.CompletionRecovery.WAITING_ON_RUNS)
+
+    def test_reverse_transcript_lines_keep_byte_offsets_across_blocks(self) -> None:
+        data = "α\n\nlong record\ntorn".encode()
+        for size in (1, 3, 7, 64):
+            with self.subTest(size=size), patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", size):
+                self.assertEqual(list(worker_panes.reverse_transcript_lines(io.BytesIO(data))),
+                                 [(4, b"long record"), (3, b""), (0, "α".encode())])
+
+    def test_result_cursor_uses_only_the_line_and_its_end_offset(self) -> None:
+        source = self.root / "results.jsonl"
+        line = b'{"type":"user","message":{"content":"Detached run: test"}}\n'
+        before = b'{"type":"user","message":{"content":"Work."}}\n'
+        _ = source.write_bytes(b'{}\n' + before + line)
+        with patch.object(json, "dumps", side_effect=AssertionError("The reader serialized a transcript record.")):
+            full = list(worker_panes.transcript_record_cursors(source, "test", lambda _: worker_panes.PromptMatch.NONE))
+            tail = list(worker_panes.transcript_record_cursors(source, "test", lambda text:
+                worker_panes.PromptMatch.CURRENT if text == "Work." else worker_panes.PromptMatch.NONE))
+        self.assertEqual(tail, full[1:])
+        self.assertEqual(tail[-1][1], worker_panes.TranscriptCursor("test", source.stat().st_size, sha256(line).hexdigest()))
+        old = {"stream": "test", "position": 3, "prefix": "a" * 64}
+        self.assertEqual(worker_panes.TranscriptCursor.from_json(old), worker_panes.NoTranscriptTurn.UNRECORDED)
+
+    def test_cursor_keeps_the_same_position_before_and_after_the_newline(self) -> None:
+        source = self.root / "last.jsonl"
+        line = b'{"type":"user","message":{"content":"Work."}}'
+        expected = worker_panes.TranscriptCursor("test", len(line) + 1, sha256(line + b"\n").hexdigest())
+        for match in (worker_panes.PromptMatch.CURRENT, worker_panes.PromptMatch.NONE):
+            for ending in (b"", b"\n"):
+                _ = source.write_bytes(line + ending)
+                records = worker_panes.transcript_record_cursors(source, "test", lambda _: match)
+                self.assertEqual(next(records)[1], expected)
+                records.close()
+
+    def test_last_transcript_turn_event_reads_back_only_to_the_last_turn_event(self) -> None:
+        source = self.root / "rollout-held.jsonl"
+        start = datetime(2026, 12, 18, tzinfo=timezone.utc)
+
+        def record(seconds: int, kind: str) -> str:
+            stamp = (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+            return json.dumps({"timestamp": stamp, "type": "event_msg", "payload": {"type": kind}}) + "\n"
+
+        cases = (((record(1, "task_started"), record(2, "task_complete"), record(3, "token_count")), 0, ""),
+                 ((record(1, "task_started"), record(2, "task_complete"), record(3, "task_started")), 0, None),
+                 ((record(1, "task_started"), record(2, "turn_aborted")), 0, ""),
+                 ((record(1, "task_started"), record(2, "task_complete")), 5, "none"),
+                 ((record(1, "task_started"), record(2, "task_complete")[:-1]), 0, "none"))
+        for lines, since, error in cases:
+            with self.subTest(lines=lines, since=since), patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", 7):
+                write_text_atomic(source, "".join(lines))
+                found = worker_panes.last_transcript_turn_event(
+                    source, file_lock.device_key(source), start.timestamp() + since)
+                if error == "none":
+                    self.assertIsNone(found)
+                else:
+                    assert found is not None
+                    self.assertEqual(found.error, error)
+
+    def test_interrupted_pass_with_a_held_result_releases_the_worker(self) -> None:
+        from scripts.message import send
+        from scripts.production import worker
+
+        row = self.worker()
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        dispatch = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+        progress_history.save_dispatch_delivery(run, dispatch,
+            pass_recorder.DispatchDelivery(line, dispatch, str(run / "reply.md")))
+        self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
+        held = worker_panes.Kept(worker_panes.CompletionRecovery.WAITING_ON_REPLY)
+        with patch.object(worker, "pass_reply_evidence", return_value=held) as evidence:
+            dispatch_state = worker_panes.worker_dispatch_state(row, run)
+        self.assertEqual(dispatch_state, worker_panes.ReleasedWorkerPass.ENDED)
+        evidence.assert_not_called()
+
+        _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "message-state"))
+        _ = write_config_fixture(self.root / "conf/send.conf", "# range: 0.001..\nsession_batch_minutes=15\n")
+        _ = write_config_fixture(self.root / "conf/direct.conf", "# range: 1..600\nworker_settle_seconds=1\n")
+        cases = ("closed", "stopped", "idle", "live", "working", "late", "queued", "turn")
+        for index, state in enumerate(cases, start=2):
+            with self.subTest(state=state):
+                member = self.worker(f"test{index}", family="codex")
+                pane = f"w1:p{index}"
+                if state != "closed":
+                    self.world.add(member, pane, family="codex", live=state != "stopped")
+                self.world.first_turn_timeout = state == "working"
+                if state == "working":
+                    self.world.locations[pane]["agent_status"] = "working"
+                instance = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+                    worker_name=member.name, worker_id=member.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+                reply = run / f"{member.name}.md"
+                progress_history.save_dispatch_delivery(run, instance,
+                    pass_recorder.DispatchDelivery(line, instance, str(reply)))
+                messages = [("user_message", line)]
+                for number in (1, 2):
+                    identity = f"{member.name}-{number}"
+                    path = run / "detached_runs" / f"{identity}.json"
+                    record: detached_runs.RunRecord = {
+                        "run_id": identity, "status": "finished", "worker": member.name, "staff_id": member.id,
+                        "session_dir": str(run), "director_dir": str(run), "done_message_file": "", "command": [],
+                        "log": str(path.with_suffix(".log")), "label": "verification", "started_at": time.time(),
+                        "pid": 0, "exit_code": 0, "pane_dispatch_id": instance, "delivery": f"sent: worker {member.name} at {pane}"}
+                    write_text_atomic(path, json.dumps(record))
+                    if state == "queued" and number == 2:
+                        send.queue_run_result(member.id, identity, "Result: PASS", result_pass=send.LinkedResultPass(instance))
+                    else:
+                        messages.append(("user_message", f"Detached run: {identity}\nResult: PASS"))
+                backend = staff.backend(member)
+                assert isinstance(backend, staff.CodexBackend)
+                entries = [json.dumps({"type": "event_msg", "payload": {"type": kind, "message": text}})
+                           for kind, text in messages]
+                # The next result can start a turn before the pane reports it.
+                entries.insert(2 if state == "turn" else len(entries), json.dumps({"type": "event_msg", "payload": {"type": "task_complete",
+                    "last_agent_message": None, "error": {"message": "Turn failed."}}}))
+                if state == "turn":
+                    entries.append(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
+                        "type": "event_msg", "payload": {"type": "task_started"}}))
+                if state == "late":
+                    entries.append(json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
+                        "message": f"Verified.\nDONE {instance}"}}))
+                write_text_atomic(worker_admission.transcript_source(member, backend), "\n".join(entries) + "\n")
+                self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
+                with (patch.object(send, "send", return_value=send.Result("sent", "fixture director")) as notice,
+                      redirect_stderr(io.StringIO()) as errors,
+                      live_detached_run(run, member) if state == "live" else nullcontext()):
+                    with redirect_stderr(io.StringIO()) as admission_errors:
+                        selection = worker.admit_dispatch(self.parent.id, staff.WorkerName.parse(member.name),
+                            "impl", run / "next.md", session_dir=run, slot="impl", phase="earlier",
+                            launcher_command=["assign.sh"], work=progress_history.DispatchWork("impl", "", 0),
+                            prompt_source=b"Next assignment.", record=staff.snapshot())
+                    code = worker.restore(self.parent.id, only=frozenset({member.id}),
+                        runs={str(self.parent.current_session): [str(run)]})
+                if state in ("live", "working", "queued", "turn"):
+                    self.assertEqual(selection, worker.ExitCode.BUSY, admission_errors.getvalue())
+                    if state == "live":
+                        self.assertIn(worker.CompletionRecovery.WAITING_ON_RUNS.value, errors.getvalue())
+                    else:
+                        self.assertEqual(code, worker.ExitCode.UNCERTAIN, errors.getvalue())
+                    self.assertIn(pane, self.world.locations)
+                    continue
+                self.assertIsInstance(selection, pass_recorder.DispatchSelection, admission_errors.getvalue())
+                self.assertEqual(code, worker.ExitCode.OK, errors.getvalue())
+                self.assertNotIn("awaits a matching DONE", errors.getvalue())
+                self.assertNotIn(pane, self.world.locations)
+                if state == "late":
+                    self.assertIn(f"DONE {instance}", reply.with_name(f"{reply.stem}_late_{instance}.md").read_text())
+                else:
+                    notice.assert_not_called()
 
     def test_pass_end_and_restore_close_an_interrupted_worker_without_a_reply_and_keep_a_live_turn(self) -> None:
         from scripts.message import send
@@ -2933,7 +3124,7 @@ worker.{row.id}=320000
                       patch.object(shutdown_record, "read", return_value=[]),
                       patch.object(worker_panes, "worker_dispatch_state",
                                    return_value=worker_panes.DispatchHoldsWorker("submitted pass awaits completion"))):
-                    outcome = pane_end.close_ended("agents", pane, "")
+                    outcome = pane_end.close_ended("agents", pane, "", lock_seconds=5)
                 if moving:
                     self.assertEqual(outcome, "kept: an account move owns the worker")
                     self.assertIn(pane, self.world.locations)
@@ -2951,11 +3142,107 @@ worker.{row.id}=320000
                       patch.object(self.world, "pane_row", return_value=row, create=True),
                       patch.object(self.world, "pane_activity", return_value=activity, create=True),
                       patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
-                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9"), outcome)
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9", lock_seconds=5), outcome)
                 if outcome == "closed":
                     close.assert_called_once_with("w1:p9", terminal="terminal-9")
                 else:
                     close.assert_not_called()
+
+    def test_the_pane_sweep_checks_each_launched_pane_with_no_agent(self) -> None:
+        rows: list[dict[str, object]] = [
+            {"pane_id": "w1:p1", "agent": None, "terminal_id": "t1"},
+            {"pane_id": "w1:p2", "agent": "codex", "terminal_id": "t2"},
+            {"pane_id": "w1:p3", "agent": None, "terminal_id": "t3"},
+            {"pane_id": "w1:p4", "agent": None, "terminal_id": "t4"},
+        ]
+
+        @final
+        class Client:
+            def listed(self, _kind: str) -> list[dict[str, object]]:
+                return rows
+
+        outcomes = {"w1:p1": "closed", "w1:p3": "closed", "w1:p4": "kept: a restart resumes the worker"}
+
+        def check(_session: str, pane: str, _terminal: str, *, lock_seconds: float) -> str:
+            self.assertEqual(lock_seconds, lib_conf.read("shutdown").number("upkeep_row_wait_seconds"))
+            return outcomes[pane]
+
+        def unrecorded(_session: str, pane: str, _terminal: str, _label: str, *, lock_seconds: float,
+                       started: pane_starts.PaneStart | None = None) -> str:
+            del started
+            return check(_session, pane, _terminal, lock_seconds=lock_seconds)
+
+        with (patch.object(herdr, "Herdr", return_value=Client()),
+              patch.object(pane_launch, "read", return_value={"w1:p1": {}, "w1:p2": {}, "w1:p4": {}}),
+              patch.object(pane_starts, "read", return_value={"w1:p3": pane_starts.PaneStart("x", 1.0), "w1:gone": pane_starts.PaneStart("y", 1.0)}),
+              patch.object(pane_starts, "forget") as forget,
+              patch.object(pane_end, "close_unrecorded", side_effect=unrecorded) as unrecorded_check,
+              patch.object(pane_end, "close_ended", side_effect=check) as checked):
+            self.assertEqual(pane_end.sweep("agents"), ["pane w1:p1: closed", "pane w1:p3: closed"])
+        self.assertEqual([item.args for item in checked.call_args_list], [("agents", "w1:p1", "t1"), ("agents", "w1:p4", "t4")])
+        self.assertEqual([item.args for item in unrecorded_check.call_args_list], [("agents", "w1:p3", "t3", "")])
+        self.assertEqual(unrecorded_check.call_args.kwargs["started"], pane_starts.PaneStart("x", 1.0))
+        forget.assert_called_once_with("agents", "w1:gone")
+
+    def test_a_start_record_proves_a_failed_start_after_its_deadline(self) -> None:
+        row = {"pane_id": "w1:p6", "label": "", "terminal_id": "terminal-6"}
+        cases = ((pane_starts.PaneStart("astra-review", time.time() + 600), "kept: the agent start is under way"),
+                 (pane_starts.PaneStart("astra-review", time.time() - 1), "closed"))
+        for started, outcome in cases:
+            with self.subTest(outcome=outcome):
+                with (patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_unrecorded("agents", "w1:p6", "terminal-6", "", lock_seconds=5,
+                                                               started=started), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_the_ended_process_check_closes_the_pane_of_a_worker_that_left_staff(self) -> None:
+        entry = {"staff_id": "01a00000-0000-7000-8000-000000000000"}
+        row = {"pane_id": "w1:p5", "label": "gone", "terminal_id": "terminal-5"}
+        with (patch.object(pane_launch, "read", return_value={"w1:p5": entry}),
+              patch.object(self.world, "pane_row", return_value=row, create=True),
+              patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+              patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+            self.assertEqual(pane_end.close_ended("agents", "w1:p5", "terminal-5", lock_seconds=5), "closed")
+        close.assert_called_once_with("w1:p5", terminal="terminal-5")
+
+    def test_the_ended_process_check_closes_an_ended_probe_pane_only_at_its_shell(self) -> None:
+        entry = {"session_id": "probe-session", "name": "", "environment": {PROBE_ENV: "1"}}
+        row = {"pane_id": "w1:p8", "label": "cc353test-6e", "terminal_id": "terminal-8"}
+        for activity, outcome in ((herdr.PaneAtShell(), "closed"),
+                                  (herdr.PaneRunning(("claude",)), "kept: the probe pane has foreground work")):
+            with self.subTest(outcome=outcome):
+                with (patch.object(pane_launch, "read", return_value={"w1:p8": entry}),
+                      patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=activity, create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p8", "terminal-8", lock_seconds=5), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_a_pane_with_no_launch_record_closes_only_when_its_label_proves_a_worker_start(self) -> None:
+        worker = self.worker("failedstart")
+        label = worker_panes.agent_name(self.parent, worker.name)
+        cases = ((label, "closed"), (worker_panes.agent_name(self.parent, "goneworker"), "closed"),
+                 ("", "kept: the pane has no launch record"), ("notes", "kept: the pane has no launch record"))
+        for pane_label, outcome in cases:
+            with self.subTest(label=pane_label):
+                row = {"pane_id": "w1:p7", "label": pane_label, "terminal_id": "terminal-7"}
+                with (patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=herdr.PaneAtShell(), create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_unrecorded("agents", "w1:p7", "terminal-7", pane_label,
+                                                               lock_seconds=5), outcome)
+                self.assertEqual(close.call_count, 1 if outcome == "closed" else 0)
+
+    def test_the_ended_process_check_writes_its_outcome_to_the_log(self) -> None:
+        with TemporaryDirectory() as folder, ExitStack() as stack:
+            _ = stack.enter_context(patch.object(pane_launch, "record_directory", return_value=Path(folder)))
+            _ = stack.enter_context(patch.object(pane_end, "close_ended", return_value="kept: the pane holds no worker"))
+            _ = stack.enter_context(redirect_stdout(io.StringIO()))
+            self.assertEqual(pane_end.main(["--session", "agents", "--pane", "w1:p5"]), 0)
+            line, = (Path(folder) / "pane_end.log").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(line.endswith(" pane w1:p5: kept: the pane holds no worker"), line)
 
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")
@@ -4987,6 +5274,8 @@ worker.{row.id}=320000
         self.assertIsInstance(found[absent.id], worker_panes.UncertainWorker)
 
     def test_starting_pane_keeps_worker_absence_unproved_without_a_warning(self) -> None:
+        from scripts.production import worker
+
         row = self.worker(family="codex")
         pane = "w1:p9"
         self.world.add(row, pane, live=False, family="codex", label="starting")
@@ -5003,13 +5292,31 @@ worker.{row.id}=320000
                 row, f"{pane}: Codex has no current session identity; absence is unproved"))
             self.assertEqual(errors.getvalue(), "")
 
+            with redirect_stderr(io.StringIO()) as direct:
+                self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(len(direct.getvalue().splitlines()), 1)
+            self.assertIn("Codex has no current session identity", direct.getvalue())
+
             self.world.add(self.parent, "w1:p8", live=False, label="unreadable")
             self.world.unknown["w1:p8"] = "process permission denied"
             self.assertIsInstance(self.observation(row), worker_panes.UncertainWorker)
+            incomplete = self.observation(row)
+            assert isinstance(incomplete, worker_panes.UncertainWorker)
+            self.assertFalse(detached_runs.retry_pane_change(incomplete.reason, time.monotonic()))
             self.assertIn("pane evidence is unknown: process permission denied", errors.getvalue())
             self.assertIn("pane evidence is incomplete; absence is unproved", errors.getvalue())
 
-        self.world.remove_pane("w1:p8")
+            self.world.remove_pane("w1:p8")
+            self.world.record(row, pane, family="codex")
+            starting = self.observation(row)
+            assert isinstance(starting, worker_panes.ProcessUnknownWorker)
+            self.assertTrue(detached_runs.retry_pane_change(starting.reason, time.monotonic()))
+            self.world.unknown[pane] = "process permission denied"
+            with redirect_stderr(io.StringIO()) as unreadable:
+                self.assertEqual(worker.restore(self.parent.id), worker.ExitCode.UNCERTAIN)
+            self.assertEqual(unreadable.getvalue().count("process permission denied"), 1)
+            del self.world.unknown[pane]
+
         self.world.processes[pid] = process
         with redirect_stderr(io.StringIO()) as errors:
             self.assertIsInstance(self.observation(row), worker_panes.OpenWorker)

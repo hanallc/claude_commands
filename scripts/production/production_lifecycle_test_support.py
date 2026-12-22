@@ -115,6 +115,9 @@ class LifecycleFixture(unittest.TestCase):
     fixture_root: ClassVar[Path]
     fixture_snapshot: ClassVar[Path]
     running_snapshot: ClassVar[Path]
+    local_merges: ClassVar[Path]
+    pushed_merges: ClassVar[Path]
+    unit_tips: ClassVar[tuple[str, str]]
     fixture_env: ClassVar[dict[str, str]]
 
     @classmethod
@@ -126,13 +129,21 @@ class LifecycleFixture(unittest.TestCase):
         cls.fixture_root.mkdir()
         cls.fixture_snapshot = cls.fixture_root.with_name("snapshot")
         cls.running_snapshot = cls.fixture_root.with_name("running")
+        cls.local_merges = cls.fixture_root.with_name("local-merges")
+        cls.pushed_merges = cls.fixture_root.with_name("pushed-merges")
         builder = cls()
         builder.root = cls.fixture_root
         builder.build_fixture()
         cls.fixture_env = builder.env.copy()
         _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
         builder.build_running_repository()
-        _ = shutil.copytree(cls.fixture_root, cls.running_snapshot)
+        builder.save_repository(cls.running_snapshot)
+        alpha, _ = builder.side_commit(builder.alpha, "alpha-branch", "alpha", "1")
+        beta, _ = builder.side_commit(builder.beta, "beta-branch", "beta", "1")
+        cls.unit_tips = alpha, beta
+        builder.save_repository(cls.local_merges)
+        _ = builder.git("push", "origin", "production")
+        builder.save_repository(cls.pushed_merges)
         shutil.rmtree(cls.fixture_root)
 
     @override
@@ -209,6 +220,7 @@ class LifecycleFixture(unittest.TestCase):
         self.checkout.mkdir()
         _ = self.git("init", "--bare", str(self.origin), cwd=self.root)
         _ = self.git("init", "-b", "main", cwd=self.checkout)
+        (self.checkout / ".git" / "cargo-berth").mkdir()
         _ = self.git("config", "user.name", "Lifecycle Test")
         _ = self.git("config", "user.email", "lifecycle@example.invalid")
         _ = self.git("remote", "add", "origin", str(self.origin))
@@ -271,12 +283,33 @@ class LifecycleFixture(unittest.TestCase):
                 _ = unit_config.write(worktree, unit_config.UnitConfig(
                     unit_config.PlanFile(Path(f"docs/plans/{name}.md")), unit_config.NoAppPort(), ()))
 
+        common_dir = Path(self.git("rev-parse", "--git-common-dir"))
+        with (self.checkout / common_dir / "info/exclude").open("a", encoding="utf-8") as output:
+            _ = output.write("production.log\n")
+        self.write(self.log, "# Production log — example\n\n### STATE\nold state\n")
+
+    def save_case_state(self, snapshot: Path) -> None:
+        # The subtest restores its own repository after it restores this state.
+        def skip_repository(folder: str, _names: list[str]) -> set[str]:
+            if Path(folder) != self.root:
+                return set()
+            return {self.origin.name, self.checkout.name, self.alpha.name, self.beta.name}
+
+        _ = shutil.copytree(self.root, snapshot, ignore=skip_repository)
+
+    def save_repository(self, snapshot: Path) -> None:
+        for directory in (self.origin, self.checkout, self.alpha, self.beta):
+            _ = shutil.copytree(directory, snapshot / directory.name)
+
     def running(self) -> None:
-        # Keep the per-test state and the fixed paths in Git worktree links.
+        self.restore_repository(self.running_snapshot)
+
+    def restore_repository(self, snapshot: Path) -> None:
+        # Git stores absolute paths. Restore each directory at its original path.
         for directory in (self.origin, self.checkout, self.alpha, self.beta):
             if directory.exists():
                 shutil.rmtree(directory)
-            _ = shutil.copytree(self.running_snapshot / directory.name, directory)
+            _ = shutil.copytree(snapshot / directory.name, directory)
         runner = fixture_member("showrunner", name="example",
                               doc=staff.LiveDoc(remote.local_machine(), self.doc))
         for name, worktree in (("alpha", self.alpha), ("beta", self.beta)):
@@ -286,10 +319,6 @@ class LifecycleFixture(unittest.TestCase):
                 "SHOWRUNNER_UNIT": "example", "SHOWRUNNER_UNIT_ID": name,
             })
             _ = self.staff.session_transcript(row.id, worktree, home=self.home)
-        common_dir = Path(self.git("rev-parse", "--git-common-dir"))
-        with (self.checkout / common_dir / "info/exclude").open("a", encoding="utf-8") as output:
-            _ = output.write("production.log\n")
-        self.write(self.log, "# Production log — example\n\n### STATE\nold state\n")
 
     def park_fixture_unit(self, name: str, worktree: Path, branch: str) -> None:
         row = next(row for row in staff.find(kind="unit") if row.name == name)
@@ -381,11 +410,13 @@ class LifecycleFixture(unittest.TestCase):
             return []
         return [cast(list[str], json.loads(line)) for line in path.read_text(encoding="utf-8").splitlines()]
 
+    def local_unit_merges(self) -> tuple[str, str]:
+        """Both unit branches reached origin. The production merges remain local."""
+        self.restore_repository(self.local_merges)
+        return self.unit_tips
+
     def merged_units(self) -> None:
-        self.running()
-        _ = self.side_commit(self.alpha, "alpha-branch", "alpha", "1")
-        _ = self.side_commit(self.beta, "beta-branch", "beta", "1")
-        _ = self.git("push", "origin", "production")
+        self.restore_repository(self.pushed_merges)
 
     def calls(self) -> str:
         return (self.state / "calls").read_text() if (self.state / "calls").exists() else ""

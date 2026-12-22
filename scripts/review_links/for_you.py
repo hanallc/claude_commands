@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
@@ -27,7 +27,7 @@ from scripts.for_you.action import (
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.lib.user_zone import user_zone
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import (
     change_routing, list_exchange, record_store, refused_actions, staff, update_registration,
 )
@@ -35,13 +35,12 @@ from scripts.rebuild import need
 from scripts.review_links import page_frame, refusal_answer_index, review_items
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
-    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest,
+    CardKind, ForYouRow as ForYouRow, RebuildRequest, Requesters, requester_chain as requester_chain,
 )
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
 
 if TYPE_CHECKING:
-    from scripts.production.producer_map import ProducerMapSnapshot
     from scripts.review_links.change_page import DeliveryStatus
 
 
@@ -239,7 +238,7 @@ def _watch_completed_requests(watch: need.SourceWatch) -> None:
         watch.mark_incomplete()
 
 
-def action_row(record: UserAction, requester: str) -> ForYouRow:
+def action_row(record: UserAction, requester: str, *, requesters: Requesters | None = None) -> ForYouRow:
     """Show the stored action with the close line for its kind."""
     kind = action_card_kind(record)
     service = bool(kind.check)
@@ -249,37 +248,27 @@ def action_row(record: UserAction, requester: str) -> ForYouRow:
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
                      decision=None if service else record.decision, tab="" if service else record.tab,
-                     item=record.item)
+                     item=record.item, requesters=requesters)
 
 
-def requester_chain(requester: staff.StaffRow, members: staff.StaffSnapshot, *,
-                    producers: ProducerMapSnapshot | None = None) -> tuple[ActionRequesterName, ...]:
-    """Start a worker's action card at its unit."""
-    holder = requester
-    if requester.kind == "worker":
-        from scripts.production import investigation
+OLD_REQUEST_AGE = timedelta(days=1)
 
-        unit = next((member for identity in investigation.owner_chain(requester.id, members)
-                     if (member := members.by_id(identity)) is not None and member.kind == "unit"), None)
-        if unit is None:
-            return ()
-        holder = unit
-    chain = [holder]
-    if holder.kind in ("unit", "showrunner"):
-        from scripts.production import producer_map
 
-        showrunner = producer_map.showrunner_of(holder, members)
-        if showrunner.id != holder.id:
-            chain.append(showrunner)
-        try:
-            snapshot = producer_map.read_rows() if producers is None else producers
-            producer = snapshot.producer_for(holder.id, members)
-        except conf.Unusable:
-            pass
-        else:
-            if isinstance(producer, producer_map.MappedProducer):
-                chain.append(producer.producer)
-    return tuple(ActionRequesterName(member.id, member.kind, member.name) for member in chain)
+@dataclass(frozen=True)
+class RequestTime:
+    moment: datetime
+    label: str
+
+
+def requested_at(row: ForYouRow, zone: tzinfo) -> RequestTime | None:
+    """Use the original request time even after an update."""
+    moment = row.request_time(zone)
+    if moment is None:
+        return None
+    try:
+        return RequestTime(moment, shown_time(moment, zone, labeled=True))
+    except OverflowError:
+        return None
 
 
 def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> review_items.ReviewItem:
@@ -292,7 +281,7 @@ def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo 
         member = members.resolve_member_reference(requester)
         if isinstance(member, staff.StaffRow):
             owner = member.id
-            row = replace(row, requester_chain=requester_chain(member, members))
+            row = replace(row, requesters=Requesters(members))
     elif row.requester_reference:
         member = members.by_member_reference(row.requester_reference)
         if member is not None:
@@ -476,14 +465,23 @@ def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.Ques
     return deliveries
 
 
+def _unreadable_studio_item(identity: str, error: Exception) -> UnavailableSource:
+    """Name the List item and the damage, with no file path."""
+    if isinstance(error, OSError):
+        detail = error.strerror or ""
+    else:
+        first_line = str(error).partition("\n")[0]
+        detail = re.sub(rf"^{re.escape(identity)}: (?:invalid [^:]+: )?", "", first_line).rstrip(".")
+    source = f"Studio: List item {identity} could not be read"
+    return UnavailableSource(f"{source}: {detail}" if detail else source, str(error), partial=True)
+
+
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
-                           question_headers_only: bool = False) -> list[ForYouRow]:
-    from scripts.production import the_list
-
+                           requesters: Requesters | None, question_headers_only: bool = False) -> list[ForYouRow]:
     rows: list[ForYouRow] = []
     closed: dict[Path, update_registration.QuestionRecord] = {}
-    now = the_list.now()
+    now = None
     for path in _refusal_question_paths(sources, unavailable):
         try:
             owner = "" if update_registration.list_question_path(path) else path.parent.parent.name
@@ -492,7 +490,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                         # TEMPORARY: removed in List 2973 phase 4
                         if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
-            unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
+            unavailable.append(
+                _unreadable_studio_item(path.stem, error)
+                if path.stem.startswith("L") and update_registration.list_question_path(path)
+                else UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
             continue
         if "permission_refusals" not in question.item:
             continue
@@ -502,6 +503,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         if question.status != "open":
             continue
+        from scripts.production import the_list
+
+        if now is None:
+            now = the_list.now()
         key = update_registration.staff_question_source_key(question)
         episode = update_registration.staff_question_exchange_id(question.item)
         href = ""
@@ -509,8 +514,14 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         if stored := question.item.get("studio_filing_error", ""):
             reason = (update_registration.StudioFilingReason(stored) if stored in update_registration.StudioFilingReason
                       else update_registration.StudioFilingReason.SAVE_ITEM)
+        identity = ""
         try:
+            route = the_list.exchange_reservation(key)
+            if isinstance(route, the_list.ExchangeDestination):
+                identity = f"L{route.destination.number}"
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
+            # A later failure is in the filing receipt, not in the item.
+            identity = ""
             if saved is not None:
                 destination, item = saved
                 if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
@@ -525,11 +536,13 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                         destination.keeper, destination.number, only_item=True)
         except (OSError, ValueError) as error:
             reason = update_registration.studio_filing_reason(error, reading=True)
-            unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
+            unavailable.append(_unreadable_studio_item(identity, error) if identity
+                               else UnavailableSource("Studio", "The question link could not be read."))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, question_href=href, studio_filing_error=reason,
+                              requesters=requesters, requester_reference=question.asker, question_href=href,
+                              studio_filing_error=reason,
                               refusal=update_registration.refusal_card(question.item), refusal_episode=episode,
                               filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources)))
     if closed:
@@ -538,8 +551,18 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             rows.append(ForYouRow(update_registration.staff_question_source_key(question), "action", question.item["text"],
                                   "", "", "", names.get(question.asker, question.asker), question.item.get("question", ""),
                                   "", question.item["since"], "open", "automatic", "", requester_reference=question.asker,
-                                  refusal=update_registration.refusal_card(question.item), refusal_delivery=delivery))
+                                  requesters=requesters, refusal=update_registration.refusal_card(question.item),
+                                  refusal_delivery=delivery))
     return rows
+
+
+def comparison_path(actions: Path, machine: str) -> Path:
+    """Keep existing generations. New comparisons must not create the watched action folder."""
+    name = f"{machine}-occurrence"
+    previous = actions / "cleared-rebuilds" / name
+    if previous.is_file():
+        return previous
+    return actions.with_name(actions.name + "-rebuilds") / name
 
 
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
@@ -551,7 +574,9 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
         _ = _refusal_question_paths(questions, [])
     except OSError:
         pass
-    paths = (actions, actions / "cleared-rebuilds", needs, completed, config, *questions)
+    cleared = actions / "cleared-rebuilds"
+    occurrences = (comparison_path(actions, machine) for machine in rebuild_row.MACHINES)
+    paths = (actions, cleared, *occurrences, needs, completed, config, *questions)
     try:
         cache = rebuild_row.cache_path(config)
         return (*paths, cache, rebuild_row.changes_path(cache))
@@ -712,30 +737,67 @@ def rebuild_occurrence(machine: str, records: tuple[need.NeedRecord, ...]) -> st
     return f"rebuild/{machine}/{hashlib.sha256(facts.encode()).hexdigest()}"
 
 
-def comparison_occurrence(machine: str, expected_path: str, *, closed: bool,
-                          watch: need.SourceWatch | None = None) -> str:
-    """Keep the comparison card ID until a probe confirms closure."""
-    initial = rebuild_occurrence(machine, ())
-    folder = ActionStore().folder / "cleared-rebuilds"
-    generation = folder / f"{machine}-occurrence"
+@dataclass(frozen=True)
+class RebuildOccurrence:
+    card_id: str
+    found_at: str = ""
 
-    def current() -> str:
+
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool,
+                          watch: need.SourceWatch | None = None) -> RebuildOccurrence:
+    """Keep the first detection time with the comparison card until the need ends."""
+    generation = comparison_path(ActionStore().folder, machine)
+
+    def current() -> tuple[str, RebuildOccurrence]:
         try:
-            return generation.read_text(encoding="utf-8").strip()
+            saved = generation.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
-            return initial
+            saved = rebuild_occurrence(machine, ())
+        # The first line alone gives the generation in older records and after closure.
+        stamp, _, detection = saved.partition("\n")
+        digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
+        card_id = f"rebuild/{machine}/{digest}"
+        previous, _, found_at = detection.partition("\n")
+        if closed and previous:
+            return stamp, RebuildOccurrence(previous, found_at)
+        return stamp, RebuildOccurrence(card_id, found_at if previous == card_id else "")
 
-    if watch is not None:
-        watch.watch(generation)
-    stamp = current()
-    digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
-    card_id = f"rebuild/{machine}/{digest}"
-    receipt = rebuild_clear_path(card_id)
-    if closed and receipt is not None and receipt.is_file():
-        with file_lock.exclusive(generation.with_suffix(".lock")):
-            if current() == stamp:
-                atomic_file.write_text_atomic(generation, card_id + "\n", new_file_mode=0o600)
-    return card_id
+    if read_only:
+        if watch is not None:
+            watch.watch(generation)
+        return current()[1]
+
+    def needs_save(card: RebuildOccurrence) -> bool:
+        if not closed:
+            return not card.found_at
+        if card.found_at:
+            return True
+        receipt = rebuild_clear_path(card.card_id)
+        return receipt is not None and receipt.is_file()
+
+    # Avoid a lock file for an idle machine. A page can reuse an open card without a lock.
+    if closed or watch is None:
+        _, card = current()
+        if not needs_save(card):
+            if watch is not None:
+                watch.watch(generation)
+            return card
+
+    generation.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(generation.with_suffix(".lock")):
+        stamp, card = current()
+        if needs_save(card):
+            if closed:
+                atomic_file.write_text_atomic(generation, card.card_id + "\n", new_file_mode=0o600)
+                card = RebuildOccurrence(card.card_id)
+            else:
+                found_at = datetime.now(timezone.utc).isoformat()
+                atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
+                card = RebuildOccurrence(card.card_id, found_at)
+        # Record the version that the status line uses before another writer can change it.
+        if watch is not None:
+            watch.watch(generation)
+        return card
 
 
 def read(config: Path | None = None, *,
@@ -790,11 +852,13 @@ def read(config: Path | None = None, *,
 
     records, actions_count = _read_actions(watch, unavailable, skipped_action,
                                           for_console=for_console, read_only=read_only)
-    rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
+    senders = Requesters(members) if for_console and include_running_revision else None
+    rows = [action_row(record, names.get(record.requested_by, record.requested_by), requesters=senders)
+            for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
     refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
-                                         question_headers_only=question_headers_only)
+                                         requesters=senders, question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:
@@ -828,11 +892,11 @@ def read(config: Path | None = None, *,
 
     machines = {request.machine for request in pending} | compared
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
-    occurrences: dict[str, str] = {}
+    occurrences: dict[str, RebuildOccurrence] = {}
     cleared: set[str] = set()
     for machine in rebuild_row.MACHINES:
         if machine in records_by_machine:
-            occurrences[machine] = rebuild_occurrence(machine, records_by_machine[machine])
+            occurrences[machine] = RebuildOccurrence(rebuild_occurrence(machine, records_by_machine[machine]))
         else:
             comparison = rebuild_row.machine_rebuild_need(answer, machine)
             closed = (not read_only and isinstance(requests_count, CurrentCountPart)
@@ -843,12 +907,13 @@ def read(config: Path | None = None, *,
             if not expected_path and (saved := answer.evaluated_system_paths.get(machine)) is not None:
                 expected_path = saved.path
             try:
-                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed, watch=watch)
+                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed,
+                                                             read_only=read_only, watch=watch)
             except (OSError, ValueError) as error:
                 unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
                 continue
         try:
-            receipt = rebuild_clear_path(occurrences[machine])
+            receipt = rebuild_clear_path(occurrences[machine].card_id)
         except (OSError, ValueError) as error:
             unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
             continue
@@ -872,6 +937,7 @@ def read(config: Path | None = None, *,
     visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
     rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
+        occurrence = occurrences.get(machine, RebuildOccurrence(""))
         active = tuple(sorted((request for request in pending if request.machine == machine),
                               key=lambda request: need.request_time(request.created_at)))
         requesters = {request.requester_reference for request in active if request.requester_reference}
@@ -885,10 +951,10 @@ def read(config: Path | None = None, *,
             f"rebuild/{machine}", "rebuild", f"Rebuild {machine}", "rebuild", machine, working_directories.get(machine, ""),
             ", ".join(dict.fromkeys(request.requested_by for request in active if request.requested_by)),
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
-            active[0].created_at if active else "", "open", "automatic", "", active,
+            active[0].created_at if active else occurrence.found_at, "open", "automatic", "", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
-            running_revision=running_revision, card_kind=REBUILD_CARD,
-            occurrence=occurrences.get(machine, "")))
+            requesters=senders, running_revision=running_revision, card_kind=REBUILD_CARD,
+            occurrence=occurrence.card_id))
     uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):

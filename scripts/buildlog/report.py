@@ -769,7 +769,7 @@ def nextest_rebuild_lines(steps: Sequence[KnownCrateStep]) -> list[str]:
 
 def rebuild_package(argv: str) -> str:
     matched = PACKAGE_PATTERN.search(argv)
-    return matched.group(1) if matched else "(unknown)"
+    return matched.group(1).removeprefix("=") if matched else "(unknown)"
 
 
 def package_rebuild_rows(steps: Sequence[KnownCrateStep], classes: RebuildClasses) -> list[list[str]]:
@@ -1402,16 +1402,16 @@ def rate_text(value: float | moments.RateUnavailable, row: moments.RateRow) -> s
 
 
 def rate_with_baseline(value: float | moments.RateUnavailable, row: moments.RateRow,
-                       baseline: moments.SdlcBaseline | moments.NoSdlcBaseline,
+                       baseline: moments.QuotedBaseline | moments.NoQuotedBaseline,
                        side: moments.ComparisonSide, days: float) -> str:
     text = rate_text(value, row)
-    if isinstance(value, moments.RateUnavailable) or isinstance(baseline, moments.NoSdlcBaseline):
+    if isinstance(value, moments.RateUnavailable) or isinstance(baseline, moments.NoQuotedBaseline):
         return text
     for figure in baseline.figures:
         if figure.key != row.key or figure.side != side:
             continue
         divisor = days if figure.basis == "total" else 1.0
-        if isinstance(figure.value, moments.SdlcRange):
+        if isinstance(figure.value, moments.QuotedRange):
             low, high = figure.value.low / divisor, figure.value.high / divisor
             different = value < low * 0.95 or value > high * 1.05
             quoted = f"{low:.1f}–{high:.1f}"
@@ -1420,7 +1420,7 @@ def rate_with_baseline(value: float | moments.RateUnavailable, row: moments.Rate
             different = abs(value - expected) > abs(expected) * 0.05
             quoted = f"{expected:.1f}"
         if different:
-            return f"{text} (sdlc {quoted})"
+            return f"{text} (baseline {quoted})"
     return text
 
 
@@ -1440,7 +1440,7 @@ def moment_rate_table(before: moments.WindowRates, after: moments.WindowRates,
                       moment: moments.BuildMoment) -> list[str]:
     body: list[list[str]] = []
     # Compare Moment 1's quoted baseline with the full week below.
-    baseline = (moments.NoSdlcBaseline() if isinstance(moment.baseline, moments.SdlcBaseline)
+    baseline = (moments.NoQuotedBaseline() if isinstance(moment.baseline, moments.QuotedBaseline)
                 and moment.baseline.window == "week" else moment.baseline)
     for row in moments.RATE_ROWS:
         if moment.scope == "hana" and row.scope != "hana":
@@ -1657,7 +1657,7 @@ def moments_section(connection: sqlite3.Connection, day: str, classes: RebuildCl
                                   grouped(moment.at, window.after_end, moment.scope == "hana"))
         before, after = measured(window.before_start, moment.at), measured(moment.at, window.after_end)
         lines += moment_rate_table(before, after, moment)
-        if isinstance(moment.baseline, moments.SdlcBaseline):
+        if isinstance(moment.baseline, moments.QuotedBaseline):
             if moment.baseline.window == "week":
                 week = measured(moment.at - timedelta(days=7), moment.at)
                 body = [[row.label, rate_with_baseline(

@@ -9,18 +9,20 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from scripts.agents import detached_runs
 from scripts.agents.remote import local_machine
 from scripts.lib import unit_runs
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import checkpoint_store, staff, stranded_checkpoints
+from scripts.production import checkpoint_store, staff, stall_watch, stranded_checkpoints
 from scripts.production.staff_test_support import StaffTestCase
 from scripts.worktree import worktree_records, worktrees
 
@@ -69,6 +71,95 @@ class StrandedCheckpointTests(StaffTestCase):
         self.git(checkout, "remote", "add", "origin", "../origin")
         self.git(checkout, "push", "origin", "main")
         return checkout, main
+
+    def test_published_branch_carries_checkpoints_until_main_has_them(self) -> None:
+        checkout, main = self.checkout_with_origin()
+        checkpoint = commit_repository(checkout, "Checkpoint", allow_empty=True)
+        tip = commit_repository(checkout, "Group merge", allow_empty=True)
+        self.git(checkout, "push", "origin", "HEAD:refs/heads/staging")
+        other = commit_repository(checkout, "Outside the group", allow_empty=True)
+        state = self.root / "watch"
+        gate = self.root / "gate"
+        gate.mkdir()
+        _ = (gate / "land_queue.json").write_text("[]")
+        runner = replace(self.unit(self.root / "show"), kind="showrunner")
+        unit = replace(self.unit(self.root / "unit"), parent=staff.ReportsTo(runner.id))
+        members = staff.StaffSnapshot((runner, unit))
+        publisher = replace(self.unit(self.root / "publisher"), kind="showrunner")
+        production = Mock(checkout=checkout, merge_branch="staging")
+        parent_production = Mock(checkout=checkout, merge_branch="main")
+
+        time_left = stranded_checkpoints.time_left
+        expire_next = False
+        publisher_reads = 0
+        expire_at = 0
+
+        def remaining_time(deadline: float) -> float:
+            nonlocal expire_next
+            if expire_next:
+                expire_next = False
+                raise TimeoutError("checkpoint deadline expired")
+            return time_left(deadline)
+
+        def destination(owner: staff.StaffRow, **_options: object) -> Mock:
+            nonlocal publisher_reads, expire_next
+            if owner.id != publisher.id:
+                return parent_production
+            publisher_reads += 1
+            expire_next = publisher_reads == expire_at
+            return production
+
+        self.git(checkout, "update-ref", "refs/remotes/origin/staging", main)
+        with (patch.dict(os.environ, {"GATE_STATE_DIR": str(gate)}),
+              patch.object(stall_watch, "STATE_DIR", state),
+              patch.object(stranded_checkpoints, "time_left", side_effect=remaining_time),
+              patch.object(staff, "snapshot", return_value=members) as snapshot,
+              patch.object(stall_watch, "read_production", return_value=production) as read,
+              patch.object(detached_runs, "unit_gate_activity", return_value=detached_runs.GateActivity())):
+            for commit in (checkpoint, other):
+                record = checkpoint_store.Checkpoint("unit", "phase", commit, 1, checkout, commit)
+                self.assertTrue(checkpoint_store.save(state, record))
+            for now, expected, remaining in ((600, [], [checkpoint, other]), (660, [other], [checkpoint, other]),
+                                             (720, [other], [checkpoint, other]), (780, [], [checkpoint, other]),
+                                             (840, [], [checkpoint, other]), (900, [], [checkpoint, other]),
+                                             (960, [checkpoint, other], [checkpoint, other]), (1020, [other], [other]),
+                                             (1080, [], [other])):
+                with self.subTest(now=now):
+                    publisher_reads = 0
+                    # The first read precedes repository lookup. The second precedes fetch.
+                    expire_at = {780: 1, 840: 2}.get(now, 0)
+                    if expire_at:
+                        # Check the outside commit first. Then staging must carry the other commit.
+                        path = checkpoint_store.checkpoint_path(state, "unit", "phase", checkpoint)
+                        _ = (state / "checkpoint.cursor").write_text(path.name)
+                    if now == 720:
+                        snapshot.return_value = staff.StaffSnapshot((runner, unit, publisher))
+                        read.side_effect = destination
+                    if now == 900:
+                        self.git(checkout, "remote", "set-url", "origin", "../unavailable")
+                    if now == 960:
+                        self.git(checkout, "remote", "set-url", "origin", "../origin")
+                        self.git(self.root / "origin", "update-ref", "-d", "refs/heads/staging")
+                        self.git(checkout, "update-ref", "refs/remotes/origin/staging", tip)
+                    if now == 1020:
+                        self.git(self.root / "origin", "update-ref", "refs/heads/staging", tip)
+                        self.git(checkout, "push", "origin", f"{tip}:main")
+                        self.git(checkout, "update-ref", stranded_checkpoints.MAIN_REF, main)
+                    if now == 1080:
+                        snapshot.side_effect = OSError("staff unavailable")
+                    with redirect_stderr(io.StringIO()) as errors:
+                        deliveries = stall_watch.checkpoint_deliveries(
+                            now, 1, deadline=time.monotonic() + TEST_HANG_GUARD_SECS)
+                    if expire_at:
+                        self.assertEqual(errors.getvalue(), "")
+                        self.assertEqual(publisher_reads, 3 if now == 780 else 2)
+                    if now == 900:
+                        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
+                        self.assertIn("unavailable", errors.getvalue())
+                    self.assertCountEqual([item.commit for item in deliveries], expected)
+                    records, problems = checkpoint_store.read_all(state)
+                    self.assertEqual(problems, [])
+                    self.assertCountEqual([item.commit for item in records], remaining)
 
     def test_legacy_checkpoint_loads_without_gate_fields(self) -> None:
         state = self.root / "stall-watch"

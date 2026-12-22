@@ -7,7 +7,10 @@ from scripts.build_queue import (
 )
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
+import ctypes
 import functools
+import gc
+from hashlib import sha256
 import json
 import io
 import os
@@ -27,6 +30,7 @@ import sys
 import textwrap
 import tempfile
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Literal, cast, override
 from unittest import mock
@@ -198,6 +202,37 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(configuration.history_days, 11)
         self.assertEqual(configuration.swap_rows, 4)
         self.assertEqual(configuration.report_refresh_seconds, 600)
+
+    def test_refresh_releases_chart_rows_and_keeps_the_published_report(self) -> None:
+        sections: list[weakref.ReferenceType[memory_feed.ReportSections]] = []
+
+        def report(days: int) -> memory_feed.ReportSections:
+            result = memory_feed.ReportSections(days, (), "start", "end", 1, "UTC")
+            sections.append(weakref.ref(result))
+            return result
+
+        def first_sleep(_seconds: float) -> None:
+            self.assertIsNone(sections[0]())
+            raise FeedStopped
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                return_value=fixture_published_view(captured_reading())),
+              mock.patch.object(memory_feed, "report_reading", new=report),
+              mock.patch.object(memory_feed, "release_refresh_memory", wraps=memory_feed.release_refresh_memory) as trim,
+              mock.patch.object(time, "sleep", side_effect=first_sleep),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+        trim.assert_called_once()
+        self.assertIsNone(sections[0]())
+        text = (self.output / memory_feed.REPORT_NAME).read_bytes()
+        page = cast(dict[str, object], json.loads((self.output / "memory.json").read_bytes()))
+        self.assertEqual(page["report_version"], sha256(text).hexdigest()[:memory_feed.REPORT_VERSION_LENGTH])
+
+    def test_refresh_without_malloc_trim_still_collects_cycles(self) -> None:
+        with (mock.patch.object(ctypes, "CDLL", return_value=object()),
+              mock.patch.object(gc, "collect") as collect):
+            memory_feed.release_refresh_memory()
+        collect.assert_called_once()
 
     def test_report_reads_follow_the_configured_refresh_window(self) -> None:
         for request_refresh, expected in ((False, [1, 1, 2]), (True, [1, 2, 2])):
@@ -1430,6 +1465,64 @@ class MemoryFeedTests(MemoryFeedFixture):
                     with self.subTest(pid=row["pid"]):
                         self.assertTrue(row["name"].strip())
                         self.assertNotIn(row["name"], {"run", "Build step", "Between steps", "Unknown program"})
+
+    def test_move_progress_uses_only_the_top_level_bump_record(self) -> None:
+        fixture = self.bump_fixture()
+        expected = person_actions.bump_progress(fixture.state_dir)
+        state = fixture.state_dir / "state.json"
+        data = cast(dict[str, object], json.loads(state.read_bytes()))
+        data["ledger"] = {"unrelated": "large" * 100000, "bumps": {}}
+        _ = state.write_text(json.dumps(data, separators=(",", ":")))
+        self.assertTrue(expected.refusals)
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
+
+    def test_move_progress_rejects_a_null_last_duplicate_move_time(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        data = cast(dict[str, object], json.loads(path.read_bytes()))
+        bumps = cast(dict[str, object], data["bumps"])
+        move = person_actions.AppliedBump("step", fixture.fixture_owner(200, "200"), 1.0, "user", 2, 1, 3.0)
+        bumps["moves"] = {"step": codec.snapshot_value(move)}
+        valid = json.dumps(data, separators=(",", ":"))
+        self.assertIn('"at":3.0', valid)
+        _ = path.write_text(valid.replace('"at":3.0', '"at":3,"at":null'))
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+
+    def test_move_progress_rejects_a_5000_digit_ledger_integer(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        valid = path.read_bytes()
+        self.assertTrue(valid.startswith(b"{"))
+        _ = path.write_bytes(b'{"large":' + b"9" * 5000 + b"," + valid[1:])
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+
+    def test_move_progress_accepts_utf16_state(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        expected = person_actions.bump_progress(fixture.state_dir)
+        self.assertTrue(expected.refusals)
+        _ = path.write_bytes(path.read_text().encode("utf-16"))
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
+
+    def test_move_progress_rejects_corrupt_json_outside_bumps(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        valid = path.read_bytes()
+        self.assertTrue(memory_feed.move_progress(fixture.state_dir).refusals)
+        _ = path.write_bytes(valid.replace(b'"ledger":', b'"ledger":!,', 1))
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), person_actions.BumpProgress())
+
+    def test_move_progress_discards_large_move_history(self) -> None:
+        fixture = self.bump_fixture()
+        path = fixture.state_dir / "state.json"
+        data = cast(dict[str, object], json.loads(path.read_bytes()))
+        bumps = cast(dict[str, object], data["bumps"])
+        expected = person_actions.bump_progress(fixture.state_dir)
+        move = person_actions.AppliedBump("step", fixture.fixture_owner(200, "200"), 1.0, "user", 2, 1, 3.0)
+        bumps["moves"] = dict.fromkeys(map(str, range(10000)), codec.snapshot_value(move))
+        _ = path.write_text(json.dumps(data, separators=(",", ":")))
+        self.assertEqual(len(person_actions.bump_progress(fixture.state_dir).moves), 10000)
+        self.assertEqual(memory_feed.move_progress(fixture.state_dir), replace(expected, moves={}))
 
     def test_bump_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
         fixture = self.bump_fixture()
@@ -2911,14 +3004,14 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual(list(stops), [group.group_id])
         view = memory_feed._merge_group_view(group, {}, waiting=True)  # pyright: ignore[reportPrivateUsage]
         self.assertEqual([
-            state(group, view, running=True, line=line({}, "", 0)),
-            state(held, view, running=False, line=line(stops, "", 0)),
-            state(group, view, running=False, line=line(stops, "linus x", 63)),
-            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, "", 0)),
-            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, "", 0)),
-            state(group, view, running=False, line=line({}, "linus x", 63)),
-            state(group, view, running=False, line=line({}, "", 63)),
-            state(group, view, running=False, line=line({}, "", 0))], [
+            state(group, view, running=True, line=line({}, {}, 0)),
+            state(held, view, running=False, line=line(stops, {}, 0)),
+            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
+            state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
+            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
+            state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
             "held, because a test run gave no result. Waits for the merge unit to send the merge group again",
             "stopped, because the copy to the Mac failed at the last step",

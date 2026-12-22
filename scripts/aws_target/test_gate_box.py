@@ -61,6 +61,17 @@ class GateBoxTests(unittest.TestCase):
                                 input=queries[-1][8:], stdout=subprocess.PIPE, check=True, timeout=3)
         self.assertEqual(sha256(result.stdout).digest(), sha256(expected).digest())
 
+    def test_the_process_list_keeps_60_rows_and_the_filter_writes_its_whole_input(self) -> None:
+        secrets = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'transfer-secrets'
+        _ = secrets.write_text('')
+        # The box ignores SIGPIPE, so a reader that stops early makes the filter report a write error.
+        script = "trap '' PIPE; perl -e \"$1\" \"$2\" - | awk \"$3\""
+        result = subprocess.run(['bash', '-c', script, 'log-push', gate_box.GATE_RECORD_FILTER, str(secrets),
+                                 gate_box.PROCESS_LIST_AWK], input='process row\n' * 20000, capture_output=True,
+                                text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), ['process row'] * 60)
+        self.assertEqual(result.stderr, '')
+
     def test_boot_carries_the_controller_source_and_guest_payload_identity(self) -> None:
         links = {"step": "size", "production": "1", "expires": "2000000000"}
         source = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gate_box.py"
@@ -564,6 +575,11 @@ curl() {
             script = gate_box.user_data(links, 'fixture-revision', 20, 5, 1800)
         self.assertLessEqual(len(script.encode()), 16384)
         _, script = unpack_boot_script(script)
+        cargo = gate_box.user_data({**links, 'cargo_source': 'https://fixture.invalid/source/cargo.pack',
+                                    'source_sha256': 'a' * 64, 'cargo_sha256': 'b' * 64, 'image_tools': 'true'},
+                                   'fixture-revision', 20, 5, 1800)
+        self.assertLessEqual(len(cargo.encode()), 16384)
+        self.assertIn('ln -sf "$(command -v id)" /usr/bin/id', unpack_boot_script(cargo)[1])
         self.assertIn('--on-calendar=@1800000000', script)
         self.assertIn('shutdown -h now', script)
         self.assertRegex(script, r'while sleep 5(?:;| &&)')
@@ -783,6 +799,10 @@ curl() {
                                     'overlap timing 503', 'saved guest', 'old summary',
                                     'image tools', 'image bwrap unavailable', 'image overlap'))
 
+    def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
+        self.production_boot_stubs(('', 'final log upload'), compressed=True)
+        self.production_boot_stubs(('',), candidate_change='old transfer', compressed=True)
+
     def test_transfer_failures_remove_signed_urls_from_boot_and_result(self) -> None:
         self.production_boot_stubs(('source download', 'timings download', 'final log upload',
                                     'paired request download'))
@@ -858,7 +878,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
         self.assertEqual(reply.returncode, 0, reply.stdout + reply.stderr)
 
     def production_boot_stubs(self, failures: tuple[str, ...], *, candidate_change: str = '',
-                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '') -> None:
+                              mode: gate.SuiteMode = gate.SuiteMode.GATE, deadline_stop: str = '',
+                              compressed: bool = False) -> None:
         stages = ['boot', 'tool preparation', 'tools ready', 'bwrap ready', 'tools checked',
                   'source ready', 'tests start', 'result upload']
         boot_errors = {
@@ -1073,7 +1094,12 @@ if name == 'curl':
             body = pathlib.Path(source).read_text()
         else:
             source = args[args.index('--data-binary') + 1]
-            body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
+            if destination.endswith('/result.json') and os.environ['EXPECT_GZIP'] == '1':
+                import gzip
+                assert source == '@-'
+                body = gzip.decompress(sys.stdin.buffer.read()).decode()
+            else:
+                body = sys.stdin.read() if source == '@-' else pathlib.Path(source[1:]).read_text()
         if destination.endswith('/boot-error.json') and os.environ['FAIL_STAGE'] == 'source rejection upload':
             box = root / 'box'
             assert json.loads(body)['error'] in (box / 'gate.log').read_text()
@@ -1202,6 +1228,8 @@ esac
                          'log': 'https://fixture.invalid/artifacts/attempt/gate.log',
                          'result': 'https://fixture.invalid/artifacts/attempt/result.json',
                          'boot_error': 'https://fixture.invalid/artifacts/attempt/boot-error.json'}
+                if compressed:
+                    links['transfer_version'] = '2'
                 if failure == 'paired request download':
                     links['paired'] = 'true'
                 if failure == 'transient result upload' or deadline_stop == 'request lifetime':
@@ -1286,6 +1314,7 @@ esac
                             link.symlink_to(tool)
                 reply = subprocess.run(['bash', '-x', str(boot_script)], text=True, capture_output=True, check=False,
                     timeout=TEST_HANG_GUARD_SECS, cwd=root, env={**environment, 'FIXTURE': str(root),
+                    'EXPECT_GZIP': '1' if compressed else '0',
                     'GATE_BOX_DIR': str(box), 'FAIL_STAGE': failure, 'FIXTURE_SIGNED_LINK': signed['log'],
                     'PATH': os.pathsep.join([str(tools), *inherited_path, *map(str, store_tools[:1])])})
                 log = (box / 'boot.log').read_text()
@@ -1307,6 +1336,7 @@ esac
                     self.assertIn('box_start cpu_work_load_before=', final_log)
                     self.assertIn('box_start cpu_work_load_after=', final_log)
                     self.assertIn('box_end cpu_ticks=', final_log)
+                    self.assertIn('\nCloud gate: uploading\n\nUTC: ', final_log)
                     self.assertIn('box_end swap_total_kib=', final_log)
                 if image_tools:
                     self.assertNotIn('nix', trace)
@@ -1536,6 +1566,12 @@ esac
                     run, "attempt", "commit", "tree", "remote-host", 9, 15, mode, split=True)
                 self.assertEqual(record["selection"], "subset")
 
+        for jobs in (16, 24, 32):
+            with self.subTest(jobs=jobs), mock.patch.object(os, "cpu_count", return_value=16):
+                suite = gate.GateSuiteRun((job,), 2, 0, max_jobs=jobs)
+                record = gate_box.completion_record(suite, "attempt", "commit", "tree", "remote-host", 9, 15, "gate")
+                self.assertEqual((record["vcpus"], record["max_jobs"]), (16, jobs))
+
     def test_controller_reclassifies_an_older_guest_record_before_import(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -1655,6 +1691,18 @@ esac
         self.assertEqual(waited.stdout, '41.27\n')
         self.assertEqual(int(used.stdout), (131072000 - 100000000) * 1024)
         loop = gate_box.log_push_loop({}, 5)
+        self.assertIn('processes=%s cpu_mhz=%s io_some_avg10=%s', loop)
+        self.assertEqual(loop.count('/proc/cpuinfo'), 1)
+        self.assertIn(f'"$(awk {shlex.quote(gate_box.CPU_MHZ_AWK)} /proc/cpuinfo 2>/dev/null || echo unavailable)"', loop)
+        for cpuinfo, expected in (
+            ('cpu MHz\t\t: 2800.500\ncpu MHz : 2600.250\n', 'min=2600.250 median=2700.375'),
+            ('cpu MHz : 3100\ncpu MHz : 2500\ncpu MHz : 2700\n', 'min=2500.000 median=2700.000'),
+            ('processor : 0\ncpu MHz : unknown\n', 'unavailable'),
+            ('cpu MHz : 2700 invalid\n', 'unavailable'),
+        ):
+            with self.subTest(cpuinfo=cpuinfo):
+                clock = subprocess.run(['awk', gate_box.CPU_MHZ_AWK], input=cpuinfo, capture_output=True, text=True, check=True)
+                self.assertEqual(clock.stdout.strip(), expected)
         self.assertIn('io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)"', loop)
         self.assertIn(f'"$(awk {shlex.quote(gate_box.MEMORY_USED_AWK)} /proc/meminfo)"', loop)

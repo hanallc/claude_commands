@@ -41,6 +41,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -50,7 +51,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum, StrEnum
-from functools import cache, cached_property, lru_cache
+from functools import cache, cached_property
 from hashlib import sha256
 from importlib import import_module
 from itertools import accumulate, combinations
@@ -545,11 +546,12 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
                                 record: staff.StaffSnapshot | None = None) -> dict[Path, str]:
     """Keep each production document with its origin merge ref."""
     try:
-        common = common_git_directory(repo)
         available = set(_git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/").splitlines())
         docs = tuple(productions())
     except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
         return {}
+    # Only compare repositories for branches that the fresh ref list contains.
+    directory = cache(common_git_directory)
     refs: dict[Path, str] = {}
     for doc in docs:
         try:
@@ -557,10 +559,8 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
                 continue
             lines = doc.read_text(encoding="utf-8").splitlines()
             location = session_staff.production_merge_git(doc, lines)
-            if common_git_directory(location.repository) != common:
-                continue
             branch = location.branch
-            if f"refs/remotes/origin/{branch}" in available:
+            if f"refs/remotes/origin/{branch}" in available and directory(repo) == directory(location.repository):
                 refs[doc] = f"origin/{branch}"
         except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
             continue
@@ -576,18 +576,25 @@ def unit_commits(repo: Path, checkpoint: str, previous: str, merge_branch: str,
                  productions: Callable[[], Iterable[Path]] = registered_productions) -> list[Commit]:
     """The unit's commits, excluding origin merge branches that already write review rows."""
     excluded = list(dict.fromkeys([f"origin/{merge_branch}", *reviewed_merge_refs(repo, productions)]))
-    records = _git(repo, "log", "--topo-order", "-z", "--format=%H %ct %P%n%B", checkpoint, f"^{previous}",
-                   *(f"^{ref}" for ref in excluded), "--").split("\0")
+    # A leading NUL and the previous record's final NUL separate commits. Git prefixes the first path with LF.
+    records = _git(repo, "log", "--topo-order", "-z", "--format=%x00%H %ct %P%n%B",
+                   "--name-only", "--no-renames", "--no-diff-merges", checkpoint, f"^{previous}",
+                   *(f"^{ref}" for ref in excluded), "--")
     commits: list[Commit] = []
     ancestry: dict[str, tuple[str, ...]] = {}
-    for record in filter(str.strip, records):
-        header, message = record.split("\n", 1)
+    for record in records.removeprefix("\0").removesuffix("\0").split("\0\0"):
+        if not record:
+            continue
+        body, _, paths = record.partition("\0")
+        header, message = body.split("\n", 1)
         sha, stamp, *parents = header.split()
         ancestry[sha] = tuple(parents)
         if int(stamp) < checked_from:
             continue
         if len(parents) < 2:
-            commits.append(Commit(sha, message.partition("\n")[0], message, _files(repo, sha), int(stamp), ancestry))
+            # As with diff-tree without --root, a root commit has no paths.
+            files = tuple(paths.removeprefix("\n").split("\0")) if parents and paths else ()
+            commits.append(Commit(sha, message.partition("\n")[0], message, files, int(stamp), ancestry))
         elif reason := merge_review_problem(message, is_merge=True):
             raise MergeLinesRefused(f"{sha[:SHORT]}: {reason}. Make the merge again without the lines")
     return commits
@@ -1060,6 +1067,10 @@ def _stamp(path: Path, lines: list[str], production: Path, day: date) -> None:
     _set_key(lines, end, PRODUCTIONS, [f"{PRODUCTIONS}:\n", *(f'  - "{item}"\n' for item in [*listed, _shown(production)])])
 
 
+class ListCommitDeferred(str):
+    """Git did not commit the saved list."""
+
+
 def _print_warning(message: str) -> None:
     print(message, file=sys.stderr)
 
@@ -1229,7 +1240,8 @@ def _commit(paths: Sequence[Path], what: str, *, report_warning: Callable[[str],
     except (ChangeReviewError, OSError, UnicodeError) as error:
         reason = next(iter(str(error).splitlines()), type(error).__name__)
         if readiness is None:
-            report_warning(f"change review: {paths[0]} written but not committed: {reason}; the next write commits it")
+            report_warning(ListCommitDeferred(
+                f"change review: {paths[0]} written but not committed: {reason}; the next write commits it"))
         else:
             readiness.failures[paths[0]] = reason
 
@@ -3378,10 +3390,16 @@ def backfill(path: Path, tree: Tree, write: bool) -> tuple[dict[str, str], dict[
 
     `tree` holds the productions the list belongs to (`list_tree`); a row traces only to one of them.
     """
+    return _backfill_production(path, tree, write, pending(path))
+
+
+def _backfill_production(path: Path, tree: Tree, write: bool,
+                         rows: Sequence[dict[str, str]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Use the same rows for the report and the Production cells."""
     filled: dict[str, str] = {}
     untraced: dict[str, str] = {}
     owners: dict[str, Path] = {}
-    for row in pending(path):
+    for row in rows:
         if row.get(PRODUCTION, "").strip():
             continue
         found = trace(row, tree)
@@ -3959,8 +3977,8 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
             choice = links.propose(path, row, repos)
             title = _change_item_title(row)
             verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
-            target = f"{choice.identity} ({choice.source})" if choice.identity else f"new item: {title}"
-            report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
+            target = f"List {choice.identity[1:]} ({choice.source})" if choice.identity else "new item"
+            report.append(f"{_owner(path)} | {title} | {verdict} | {target}")
     return report
 
 
@@ -4524,7 +4542,7 @@ def _publish_backfill_list(updates: Mapping[Path, bytes | None]) -> None:
 def _write_backfill(backup: _BackfillBackup, journal_path: Path, tables: _BackfillTables) -> list[_BackfillRow]:
     keeper = _list_items_api().change_backfill_keeper()
     if keeper != backup["keeper"]:
-        raise ChangeReviewError("The List keeper changed after backup. Create a new backup.")
+        raise ChangeReviewError("The List producer changed after backup. Create a new backup.")
     tables.require_unique()
     records = _BackfillListRecords.read()
     if journal_path.exists():
@@ -4773,8 +4791,27 @@ def _image_reference_lock() -> Generator[None]:
             _held_review_locks.reset(token)
 
 
+def change_heading(row: Mapping[str, str]) -> str:
+    """Use the List number and title, or only the title for a change without a List item."""
+    item = row.get(ITEM, "").strip()
+    title = row.get("Change", "").strip() or "Untitled change"
+    return f"List {item[1:]} — {title}" if re.fullmatch(r"L[1-9][0-9]*", item) else title
+
+
+def _target_heading(target: ReviewRowTarget) -> str:
+    for row in review_rows(target.path):
+        if row["#"] == target.row:
+            return change_heading(row)
+    raise RowNotListed("The change is not on a review list.")
+
+
+def with_reply_row(description: str, row: str) -> str:
+    """Keep the agent's reply argument separate from the change description."""
+    return f"{description}\n  --row {row}"
+
+
 def describe(row: dict[str, str], *, record: staff.StaffSnapshot | None = None) -> str:
-    """One row in plain lines: its id and change, how to check it, then each other column that has a value."""
+    """Describe the change and the check without the reply key."""
     record = staff.initial_snapshot() if record is None else record
     shown = dict(row)
     member = record.by_id(staff.StaffId(row.get(PRODUCTION, "")))
@@ -4784,9 +4821,12 @@ def describe(row: dict[str, str], *, record: staff.StaffSnapshot | None = None) 
     producer = record.by_id(staff.StaffId(row.get(PRODUCER, "")))
     if producer is not None:
         shown[PRODUCER] = producer.name
+    if URGENCY in shown:
+        shown[URGENCY] = ", ".join(part.strip() for part in shown[URGENCY].split(",")
+                                   if not part.strip().startswith("after "))
     rest = [f"  {column}: {value}" for column, value in shown.items()
-            if column not in ("#", "Change", CHECK, SAVED_BLANKS) and value]
-    return "\n".join([f"{row.get('#', '')} {row.get('Change', '')}", f"  {CHECK}: {row.get(CHECK, '')}", *rest])
+            if column not in ("#", "Change", CHECK, ITEM, SAVED_BLANKS) and value]
+    return "\n".join([change_heading(row), f"  {CHECK}: {row.get(CHECK, '')}", *rest])
 
 
 def lands(verdict: str) -> bool:
@@ -5165,12 +5205,12 @@ def record_verdict(
     path: Path, row: str, verdict: str, day: date, production: Path, *,
     report_warning: Callable[[str], None] = _print_warning,
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
-    commit_warning: Callable[[str], None] | None = None, file_linked_report: bool = False,
+    file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once. Remove unused images from unlinked rows."""
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
-                   report_warning=commit_warning or report_warning, publish=publish)
+                   report_warning=report_warning, publish=publish)
     try:
         change.after()
     except Exception as error:
@@ -5446,7 +5486,7 @@ type PreparedReviewedRanges = dict[Path, PreparedReviewedList]
 _prepared_reviewed_ranges: ContextVar[PreparedReviewedRanges] = ContextVar('prepared_reviewed_ranges')
 
 
-@lru_cache(maxsize=128)
+@record_store.newest_revision
 def _prepare_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges:
     ranges = _saved_reviewed_ranges(path, stamp)
     if isinstance(ranges, ReviewedRanges):
@@ -6061,7 +6101,7 @@ def end_try_folder(path: Path, row: str) -> list[str]:
 
 
 class VerdictDurabilityUnconfirmed(RuntimeError):
-    """The visible verdict needs a directory sync or a Git commit."""
+    """The visible verdict needs a directory sync or its linked List write."""
 
     def __init__(self, cleanup: PendingVerdictCleanup, reason: str) -> None:
         super().__init__(f"{cleanup.path} {cleanup.row}: {reason}")
@@ -6117,6 +6157,41 @@ class LinkedVerdictTarget:
         _list_items_api().apply_linked_change_fault(self.keeper, self.item, key, self.attempt, self.fault_words)
 
 
+class VerdictWork(StrEnum):
+    CLOSEOUT = "closeout"
+    SCRATCH = "scratch"
+    COMMIT = "commit"
+    COMMIT_AND_SCRATCH = "commit_and_scratch"
+
+
+# A List close can save Works outside the HTTP request handler.
+_commit_lock = threading.Lock()
+_verdict_commits: set[Path] = set()
+
+
+def deferred_verdict_commits(root: Path) -> tuple[Path, ...]:
+    with _commit_lock:
+        return tuple(intent for intent in _verdict_commits if intent.parent == root)
+
+
+def retry_verdict_commits(root: Path, *, stopping: Callable[[], bool]) -> None:
+    """Retry Git alone. The scratch lock protects the remaining work in each intent."""
+    for intent in deferred_verdict_commits(root):
+        if stopping():
+            return
+        try:
+            with file_lock.exclusive(root/'.review-link-scratch.lock'), review_delivery_lock(root):
+                if intent.exists():
+                    cleanup = PendingVerdictCleanup.load(intent)
+                    with _list_lock(cleanup.path):
+                        cleanup.retry_commit()
+                else:
+                    with _commit_lock:
+                        _verdict_commits.discard(intent)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ChangeReviewError) as error:
+            _print_warning(f"Verdict commit retry failed for {intent}: {error}")
+
+
 @dataclass(frozen=True)
 class PendingVerdictCleanup:
     """Remove the saved row's scratch folders after the response."""
@@ -6128,8 +6203,8 @@ class PendingVerdictCleanup:
     feature_review: str = ''
     superseded_wait: str = ''
     wait_log: WaitSupersessionDestination | NoSavedWaitLogDestination = NO_SAVED_WAIT_LOG_DESTINATION
-    require_git_commit: bool = True
     list_target: LinkedVerdictTarget | None = None
+    work: VerdictWork = VerdictWork.CLOSEOUT
 
     @classmethod
     def for_row(cls, root: Path, path: Path, row: str) -> PendingVerdictCleanup:
@@ -6149,10 +6224,10 @@ class PendingVerdictCleanup:
         if path != review_list_source(path) or (expected_directory is not None and path.parent != expected_directory):
             raise ChangeReviewError(f"{intent}: invalid scratch cleanup source")
         cleanup = replace(cls.for_row(intent.parent, path, row),
+                          work=VerdictWork(fields.get('work', VerdictWork.CLOSEOUT)),
                           verdict=_words('verdict', cast(str, fields['verdict'])),
                           feature_review=cast(str, fields.get('feature_review', '')),
-                          superseded_wait=cast(str, fields.get('superseded_wait', '')),
-                          require_git_commit=fields.get('require_git_commit') is not False)
+                          superseded_wait=cast(str, fields.get('superseded_wait', '')))
         if cleanup.intent != intent:
             raise ChangeReviewError(f"{intent}: invalid scratch cleanup source")
         if 'wait_log' in fields:
@@ -6175,9 +6250,6 @@ class PendingVerdictCleanup:
                 target.get('validation_attempt', ''), target.get('fault_words', cleanup.verdict.partition(': ')[2])))
         return cleanup
 
-    def commit_failed(self, reason: str) -> None:
-        raise VerdictDurabilityUnconfirmed(self, reason)
-
     def sync(self) -> None:
         try:
             sync_folder(self.path.parent)
@@ -6187,15 +6259,32 @@ class PendingVerdictCleanup:
     def confirm_durability(self) -> None:
         """Confirm the visible verdict before recovery performs its closeout."""
         self.sync()
-        _commit([self.path], f'{_owner(self.path)} verdict {self.row}',
-                report_warning=self.commit_failed if self.require_git_commit else _print_warning)
+        self.retry_commit()
+
+    def retry_commit(self) -> None:
+        warnings: list[str] = []
+        _commit([self.path], f'{_owner(self.path)} verdict {self.row}', report_warning=warnings.append)
+        if warnings:
+            with _commit_lock:
+                first = self.intent not in _verdict_commits
+                _verdict_commits.add(self.intent)
+            # The timed retry runs every few seconds. Report a busy lock once.
+            if first:
+                _print_warning(warnings[0])
+            return
+        if self.work is VerdictWork.COMMIT:
+            self.intent.unlink(missing_ok=True)
+        elif self.work is VerdictWork.COMMIT_AND_SCRATCH:
+            replace(self, work=VerdictWork.SCRATCH).save()
+        with _commit_lock:
+            _verdict_commits.discard(self.intent)
 
     def save(self) -> None:
         fields: dict[str, object] = {
             'list':str(self.path.resolve()), 'row':self.row, 'verdict':self.verdict,
             'feature_review':self.feature_review, 'superseded_wait':self.superseded_wait}
-        if not self.require_git_commit:
-            fields['require_git_commit'] = False
+        if self.work is not VerdictWork.CLOSEOUT:
+            fields['work'] = self.work
         if isinstance(self.wait_log, WaitSupersessionDestination):
             fields['wait_log'] = self.wait_log.fields()
         if self.list_target is not None:
@@ -6210,9 +6299,20 @@ class PendingVerdictCleanup:
             with file_lock.exclusive(self.intent.parent/'.review-link-scratch.lock'):
                 if not self.intent.exists():
                     return []
-                closeout(self.load(self.intent, self.path.parent.resolve()))
+                current = self.load(self.intent, self.path.parent.resolve())
+                if current.work is VerdictWork.COMMIT:
+                    return []
+                if current.work is VerdictWork.CLOSEOUT:
+                    closeout(current)
                 lines = end_row_scratch(self.path, self.row)
-                if not any(line.startswith(RETRY_PREFIXES) for line in lines):
+                scratch = any(line.startswith(RETRY_PREFIXES) for line in lines)
+                with _commit_lock:
+                    pending = self.intent in _verdict_commits
+                if pending:
+                    replace(current, work=VerdictWork.COMMIT_AND_SCRATCH if scratch else VerdictWork.COMMIT).save()
+                elif scratch:
+                    replace(current, work=VerdictWork.SCRATCH).save()
+                else:
                     self.intent.unlink(missing_ok=True)
                 return lines
         except Exception as error:
@@ -6355,19 +6455,73 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             result = _edit(path, production, day,
                            lambda lines: _write_linked_verdict(path, lines, local_row, verdict, day, attempt),
                            lambda _: f'verdict {local_row}', publish=publish,
-                           report_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                           report_warning=warnings.append)
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
                                     file_linked_report=file_linked_report)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report,
-                                    commit_warning=cleanup.commit_failed if cleanup.require_git_commit else warnings.append)
+                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report)
+        if not isinstance(result, VerdictConflict) and any(isinstance(w, ListCommitDeferred) for w in warnings):
+            pending = cleanup
+            if isinstance(pending, NoVerdictCleanup):
+                pending = replace(PendingVerdictCleanup.for_row(root, path, local_row),
+                                  verdict=verdict, work=VerdictWork.COMMIT)
+                if not pending.intent.exists():
+                    pending.save()
+            with _commit_lock:
+                _verdict_commits.add(pending.intent)
         if linked and not isinstance(result, VerdictConflict):
             with clear_change_later(path, local_row):
                 write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,
                                                                completed_attempt=validation_id if lands(verdict) else ''))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
+
+
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+    """Record Works for active changes without a verdict after the List saves a close."""
+    for key in reviews:
+        parts = split_row_key(key)
+        if parts is None:
+            continue
+        try:
+            owner, number = parts
+            path = list_file(owner)
+            if not path.parent.is_dir():
+                continue
+            root = change_routing.review_root()
+            root.mkdir(parents=True, exist_ok=True)
+            with review_delivery_lock(root), _list_lock(path):
+                target = resolve_row(number, review_list=path)
+                path, number = target.path, target.row
+                snapshot = review_snapshot(path, include_reviewed=False)
+                row = next((entry for entry in snapshot.pending if entry["#"] == number), None)
+                if (row is None or row.get(ITEM) != identity or _withdrawn(row)
+                        or current_verdict(row).kind is not ChangeVerdictKind.NONE):
+                    continue
+                routing = _routing_from_snapshots({path: snapshot})
+                production = routing.owner_and_production(path, row).production
+                if isinstance(production, change_routing.UnavailableProduction):
+                    raise ChangeReviewError(production.reason)
+                delivery = change_routing.delivery_path(root, path, number)
+                slots = change_routing.delivery_slots(delivery, strict=True)
+                validation = slots.validation
+                attempt = "" if isinstance(validation, delivery_state.NoDelivery) else validation.attempt
+                verdict = ChangeVerdictKind.WORKS.value
+                cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
+                                  list_target=LinkedVerdictTarget(keeper, identity, uuid4().hex, attempt))
+                cleanup.save()
+                result = save_verdict(path, number, verdict, production, cleanup=cleanup)
+                if isinstance(result, VerdictRefused):
+                    cleanup.intent.unlink(missing_ok=True)
+                    raise ChangeReviewError(result.reason)
+                if slots.validation_requested:
+                    with clear_change_later(path, number):
+                        write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
+            for warning in (*result.warnings, *cleanup.finish(lambda _: None)):
+                _print_warning(warning)
+        except (ChangeReviewError, OSError, ValueError, VerdictDurabilityUnconfirmed) as error:
+            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {error}")
 
 
 def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
@@ -7112,11 +7266,6 @@ def _changes(text: str) -> list[dict[str, str]]:
     return found
 
 
-def _files(repo: Path, sha: str) -> tuple[str, ...]:
-    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
-    return tuple(filter(None, paths.split("\0")))
-
-
 class CommandLine(argparse.Namespace):
     action: str = ""
     repo: str = "."
@@ -7284,7 +7433,7 @@ def resolve_row(value: str, *, production: str = "", review_list: Path | None = 
         raise ChangeReviewError(f"--row {value} differs from --list {path}; no matching row belongs to that showrunner")
     if moved := _joined_target(list_file(name), row):
         return moved
-    raise RowNotListed(f"{value} is not on a review list")
+    raise RowNotListed("The change is not on a review list.")
 
 
 def _joined_target(path: Path, row: str) -> ReviewRowTarget | None:
@@ -7664,7 +7813,7 @@ def _run(options: CommandLine) -> int:
             separate = _work_item(options.from_name, "--from")
             work = _work_item(options.item, "--item")
             _move_item(target, separate, work)
-            print(f"{_owner(target.path)}/{target.row} -> {work.identity}")
+            print(f"Moved change from List {separate.identity[1:]} to List {work.identity[1:]}")
         case "producer-move":
             try:
                 previous = staff.native_id(_words("from", options.from_name))
@@ -7695,8 +7844,8 @@ def _run(options: CommandLine) -> int:
                 target = _row_option(options)
                 selected = next((row for row in review_rows(target.path) if row["#"] == target.row), None)
                 if selected is None:
-                    raise RowNotListed(f"{options.row} is not on the list to review")
-                print(describe(selected | {"#": row_display_id(target.path, target.row)}))
+                    raise RowNotListed("The change is not on a review list.")
+                print(with_reply_row(describe(selected), row_display_id(target.path, target.row)))
                 return 0
             # One row only: the user asks for the next one when they want it (user, 2026-10-20).
             if options.list and not options.production:
@@ -7706,8 +7855,12 @@ def _run(options: CommandLine) -> int:
                 path = Path(options.list).expanduser() if options.list else scope_list(doc)
                 waiting = change_queue(path, doc)
             shown = urgency.top(waiting.entries, waiting.name)
-            print(describe(shown.item) + (f"\n\n{len(waiting.entries) - 1} more to review" if len(waiting.entries) > 1 else "")
-                  if shown is not None else "nothing to review")
+            if shown is None:
+                print("nothing to review")
+            else:
+                print(with_reply_row(describe(shown.item), shown.item["#"]))
+                if len(waiting.entries) > 1:
+                    print(f"\n{len(waiting.entries) - 1} more to review")
         case "mark-important":
             target = _row_option(options)
             marked_at = datetime.now(user_zone()).replace(tzinfo=None)
@@ -7735,7 +7888,7 @@ def _run(options: CommandLine) -> int:
                 return 1
         case "withdraw":
             target = _row_option(options)
-            shown = row_display_id(target.path, target.row)
+            shown = _target_heading(target)
             written = withdraw_row(target.path, target.row, options.reason, now(), production_doc(options.production),
                                    off_item=options.off_item)
             print(f"{shown} withdrawn" if written else f"{shown} already withdrawn")
@@ -7744,11 +7897,11 @@ def _run(options: CommandLine) -> int:
         case "reopen":
             target = _row_option(options)
             reopen_row(target.path, target.row, options.reason, now(), production_doc(options.production))
-            print(f"{row_display_id(target.path, target.row)} reopened")
+            print(f"{_target_heading(target)} reopened")
         case "correct-withdraw-who":
             target = _row_option(options)
             correct_withdraw_who(target.path, target.row, options.at, options.who, production_doc(options.production))
-            print(f"{row_display_id(target.path, target.row)} withdrawal author set to {options.who.strip()}")
+            print(f"{_target_heading(target)} withdrawal author set to {options.who.strip()}")
         case "list-path":
             print(production_list(options.production))
         case "showrunner":
@@ -7756,13 +7909,15 @@ def _run(options: CommandLine) -> int:
         case "backfill-production":
             docs, lists = _backfill_targets(options)
             for path in lists:
-                filled, untraced = backfill(path, list_tree(path, docs), options.write)
+                candidates = pending(path)
+                filled, untraced = _backfill_production(path, list_tree(path, docs), options.write, candidates)
                 print(f"{path.name}: {len(filled)} {'filled' if options.write else 'to fill'}, "
                       + f"{len(untraced)} untraced")
+                headings = {row["#"]: change_heading(row) for row in candidates}
                 for row, name in filled.items():
-                    print(f"  {row}: {name}")
+                    print(f"  {headings[row]}: {name}")
                 for row, why in untraced.items():
-                    print(f"  {row}: untraced, {why}")
+                    print(f"  {headings[row]}: untraced, {why}")
         case "backfill-items":
             _run_backfill_items(options)
 

@@ -25,7 +25,9 @@ else:
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import copies
-from scripts.mac_test.offload_test_support import HANA, hold_fixture_offload_folder, split_mac_run_command
+from scripts.mac_test.offload_test_support import (
+    HANA, hold_fixture_offload_folder, split_mac_run_command,
+)
 from scripts.mac_test.test_floor_sweep import install_floor_sweep_stub
 from scripts.mac_test.offload_command_test_support import MacCommandFixture
 
@@ -197,6 +199,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.assertNotIn("pmset", offload.probe_script(eligibility.KnownRepository("hana")))
         self.fixture["probe_lines"] = ["power=battery", "free_gib=120", "host=Mac", "rc=0"]
         self.sync_fixture()
+        self.use_fixture_probe()
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")

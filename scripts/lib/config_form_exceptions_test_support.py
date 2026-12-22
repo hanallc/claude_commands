@@ -84,8 +84,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("designer.md",),
-        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
+        "scripts/production/document_job.py", ("designer.md",),
+        "Read config/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
@@ -142,6 +142,10 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
+    InternalLiteral(
+        "scripts/production/fast_track.py", "CHECK_LIMIT_STATUS",
+        "The check-gate child and its fast-track parent share this exit status for the time limit.",
+    ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
         "Bound the process walk that identifies a pane.",
@@ -279,6 +283,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
     ExternalLiteral(
+        "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
+        "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
+    ),
+    ExternalLiteral(
         "scripts/notify/phone_footer.py", "MESSAGE_MAX",
         "The Pushover Message API sets the message character limit.",
     ),
@@ -295,10 +303,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Copy command output in fixed chunks.",
     ),
     InternalLiteral(
-        "scripts/production/merge_bisect.py", "SUBSET_CANDIDATE_LIMIT",
-        "Cap the subset candidates checked. The subset run limit awaits Nate's approval of merge_groups.subset_run_limit.",
-    ),
-    InternalLiteral(
         "scripts/production/merge_checkpoint.py", "BATCH_RESUME_MAX_BYTES",
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
@@ -313,6 +317,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
+    ),
+    InternalLiteral(
+        "scripts/review_links/record_table.py", "MAX_WINDOW_ROWS",
+        "The page and the server share the row limit for one Studio batch request.",
     ),
     InternalLiteral(
         "scripts/review_links/reply_tokens.py", "KEY_BYTES",
@@ -377,9 +385,18 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "The registry omits cargo-aws until Nate enables the lane.", ExceptionLifetime.NO_REMOVAL_PHASE, (
+            "enabled.cargo-aws",
+            "kind.cargo-aws",
+            "platform.cargo-aws",
+            "settings.cargo-aws",
+        )),
         ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "cap.cargo-aws.cargo-liner",
+            "lanes.cargo-aws.cargo-liner",
             "lanes.mac.cargo-liner",
             "lanes.natedev.cargo-liner",
+            "needs.cargo-aws.cargo-liner",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
             "peak_hold_seconds.test-affected",
@@ -491,8 +508,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "model.claude-opus-5-5",
             "model.gpt-6.2-astra",
             "model.gpt-6.2-sol",
-            "role.astra-designer",
-            "role.astra-reviewer",
             "role.unit-director",
         )),
     )

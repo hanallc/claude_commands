@@ -193,7 +193,7 @@ class CodexCommand:
 
 
 def codex_command(arguments: Sequence[str] = (), *,
-                  operation: Literal["start", "resume", "fork", "interactive", "exec"] = "start",
+                  operation: Literal["options", "start", "resume", "fork", "interactive", "exec"] = "options",
                   identity: str = "", program: str = "codex",
                   settings: models_registry.LaunchSettings | ConfiguredLaunch | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   sandbox: str = "", trust_folder: Path | str = "",
@@ -228,8 +228,14 @@ def codex_command(arguments: Sequence[str] = (), *,
     if operation == "exec":
         options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]
     else:
-        if sandbox:
-            options.insert(0, "--no-daemon")
+        # A saved policy can also supply options to a noninteractive command.
+        if operation in ("start", "interactive") or sandbox:
+            from scripts.herdr.pane_reader import interactive_codex
+
+            flags = options[:options.index("--")] if "--" in options else options
+            if "--no-daemon" not in flags and interactive_codex(options) and not set(flags).intersection(
+                    {"--version", "-V", "--help", "-h"}):
+                options.insert(0, "--no-daemon")
         if operation in ("resume", "fork"):
             options[:0] = [operation, identity]
     env = dict(environment)
@@ -346,6 +352,7 @@ def launch_member(family: Family, arguments: Sequence[str], environment: Mapping
 def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Literal["assigned"] = "assigned",
                       configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration =
                       models_registry.FRESH_LAUNCH_CONFIGURATION,
+                      resume_family: Literal["codex", "assigned"] = "assigned",
                       intent: UnitLaunchIntent | NoUnitLaunchIntent = NO_UNIT_LAUNCH_INTENT) -> ConfiguredLaunch:
     """Read the member's launch settings without inspecting the current session."""
     name = str(staff_id)
@@ -363,7 +370,8 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
             return intent.launch()
         if isinstance(configuration, models_registry.FreshLaunchConfiguration):
             configuration = models_registry.current_launch_snapshot()
-        settings = staff_launch_settings(row, record, configuration, worker_family=worker_family)
+        settings = staff_launch_settings(row, record, configuration, worker_family=worker_family,
+                                         resume_family=resume_family)
         tier = settings.service_tier
         group = moves.member_group(row)
         pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group,
@@ -378,7 +386,8 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
 
 def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
                           configuration: models_registry.LaunchModelConfiguration, *,
-                          worker_family: Family | Literal["assigned"] = "assigned") -> models_registry.LaunchSettings:
+                          worker_family: Family | Literal["assigned"] = "assigned",
+                          resume_family: Literal["codex", "assigned"] = "assigned") -> models_registry.LaunchSettings:
     """Resolve the current settings for a continuing staff member."""
     kind = base_kind(row.kind)
     if kind == "producer":
@@ -396,10 +405,10 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
         if not is_test_kind(row.kind) or not any(
                 item.section == "roles" and models_registry.is_named_profile_key(item.key, kind)
                 for item in configuration.rows):
-            return director_launch_settings(kind, configuration)
+            return director_launch_settings(kind, configuration, requested_family=resume_family)
     if kind in ("showrunner", "unit"):
         owner = models_registry.resolve_profile_owner(kind, row.id, record)
-        return models_registry.resolve_owned_profile(owner, configuration).settings
+        return models_registry.resolve_owned_profile(owner, configuration, requested_family=resume_family).settings
     raise LaunchConfigurationRefused("the session has no configured role")
 
 
@@ -485,10 +494,11 @@ def producer_launch(name: str, *,
         raise LaunchConfigurationRefused(f"{name}: {' '.join(str(error).splitlines())}") from error
 
 
-def director_launch_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration
+def director_launch_settings(role: DirectorRole, configuration: models_registry.LaunchModelConfiguration, *,
+                             requested_family: Literal["codex", "assigned"] = "assigned"
                             ) -> models_registry.LaunchSettings:
     """Resolve the settings for a director launch."""
-    return models_registry.resolve_profile(role, "", "", "", "", configuration).settings
+    return models_registry.resolve_profile(role, "", "", "", "", configuration, requested_family=requested_family).settings
 
 
 def _launch_settings(settings: models_registry.LaunchSettings, routes: role_map.RoleMap,

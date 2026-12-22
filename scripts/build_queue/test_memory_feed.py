@@ -75,13 +75,14 @@ from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.mac_test.claim_state import RepositoryScope
+from scripts.build_queue.test_memory_feed_render import page_proof_fixture
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_GUEST_START_LIMIT, FIXTURE_MACHINE, FeedStopped, GatePlacementStep,
     GatePlacementWaiter, MemoryFeedFixture, UNIT_LABELS_FOR, MergeFeedRows as _MergeFeedRows, captured_reading as captured_reading,
     fixture_published_view as fixture_published_view, gate_candidates, icons_as_names as icons_as_names,
-    leftover_step, node_executable as node_executable, page_proof_fixture, queued_reading as queued_reading,
+    leftover_step, node_executable as node_executable, queued_reading as queued_reading,
     report_fixture, reservation_reading as reservation_reading, setUpModule as setUpModule,
-    shared_chrome_debugger as shared_chrome_debugger, with_queue_priority, with_wait_reason,
+    with_queue_priority, with_wait_reason,
     write_outside_queue_fixture, write_user_slices,
 )
 
@@ -181,7 +182,7 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(staff, "snapshot", return_value=members),
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             self.assertEqual(memory_feed.outside_queue_processes(memory_feed.outside_queue_inputs(reading),
                              memory_feed.FeedStaff(members), for_table=True), [])
 
@@ -326,22 +327,22 @@ class MemoryFeedTests(MemoryFeedFixture):
             row, = memory_feed.reading()["outside_queue"]
             self.assertEqual(row["pid"], 8102)
             reference = row.get("kill_ref", "")
-            (target,) = memory_feed.live_outside_kill_targets().values()
+            (target,) = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual((target.candidate.reference, target.recipient_name), (reference, "test"))
             self.assertEqual(target.route, route)
             resolve_stop.assert_called_once_with(target.candidate, target.recipient)
             resolve_stop.return_value = kill_action.NoStopRoute()
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             resolve_stop.return_value = route
             for current in (waiting, admitted):
                 snapshot.return_value = fixture_published_view(current)
                 live.return_value = current
                 self.assertEqual(memory_feed.reading()["outside_queue"], [])
-                self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+                self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             write_scope(scope, members=(*original_members, *extra))
             expected = [pid for pid, (_, is_test) in zip(extra, commands, strict=True) if is_test]
             self.assertEqual([row["pid"] for row in memory_feed.reading()["outside_queue"]], expected)
-            test_targets = memory_feed.live_outside_kill_targets().values()
+            test_targets = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual({target.candidate.row_pid: target.route for target in test_targets},
                              dict.fromkeys(expected, route))
 
@@ -467,7 +468,7 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            targets = memory_feed.live_outside_kill_targets()
+            targets = memory_feed.live_outside_kill_targets(kill_action.LiveReads())
             self.assertEqual({target.candidate.row_pid: target.recipient for target in targets.values()},
                              {8102: staff.StaffId("test-worker"), 8200: staff.StaffId("queue")})
             rows = memory_feed.outside_queue_processes(reading.explanation.decided_from,
@@ -491,12 +492,12 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            target, = memory_feed.live_outside_kill_targets().values()
+            target, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual(target.recipient, inner.id)
             _ = inner_command.write_text("/bin/codex\0")
             set_outside_cpu(self.root, 8101, (200, 0, 0, 0), parent=1)
             (self.root / "proc/8100/stat").unlink()
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
 
     def test_outside_kill_refuses_a_codex_launch_that_disagrees_with_the_pane(self) -> None:
         members = write_outside_queue_fixture(self.root)
@@ -513,7 +514,7 @@ class MemoryFeedTests(MemoryFeedFixture):
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
               mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.OutsideCommandTree())):
-            self.assertEqual(memory_feed.live_outside_kill_targets(), {})
+            self.assertEqual(memory_feed.live_outside_kill_targets(kill_action.LiveReads()), {})
             inputs = reading.explanation.decided_from
             owners = memory_feed.FeedStaff(members)
             scan = memory_feed.OutsideQueueScan(inputs, memory_feed.outside_process_table(), owners,
@@ -524,7 +525,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row["pid"], 8102)
             self.assertNotIn("kill_ref", row)
             pane["session_id"] = worker.current_session
-            target, = memory_feed.live_outside_kill_targets().values()
+            target, = memory_feed.live_outside_kill_targets(kill_action.LiveReads()).values()
             self.assertEqual(target.recipient, worker.id)
 
     def test_outside_kill_caches_an_unreadable_codex_environment(self) -> None:
@@ -1304,8 +1305,8 @@ document.getElementById("result").textContent =
                       eligibility=placement.TemporaryExclusion("daily_limit"))
         page = self.placement_wait_page("/fixture/claude_commands", (local, guest, aws))
         row, = page["waiters"]
-        self.assertIn("claude-aws: the daily spending limit is reached", row.get("candidate_reasons", ""))
-        self.assertIn("aws: the daily spending limit is reached", row.get("because", ""))
+        self.assertIn("claude-aws: the daily spending limit has no room for this gate now", row.get("candidate_reasons", ""))
+        self.assertIn("aws: the daily spending limit has no room for this gate now", row.get("because", ""))
 
     def test_running_gate_reasons_use_saved_eligibility_and_the_actual_machine(self) -> None:
         local, guest, scaler = gate_candidates(placement.AllowedHost())
@@ -1328,7 +1329,7 @@ document.getElementById("result").textContent =
             page = memory_feed.reading()
         assert isinstance(step.run, LiveBuildRun)
         row = next(row for row in page["walk"] if row["pid"] == step.run.pid)
-        self.assertEqual(row.get("because"), "mac-linux: the target is busy · aws: the daily spending limit is reached")
+        self.assertEqual(row.get("because"), "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now")
         cloud_rows = [row for row in (*page["walk"], *page["waiters"]) if row.get("kind") == "cloud"]
         self.assertEqual(len(cloud_rows), 2)
         for cloud in cloud_rows:
@@ -1389,8 +1390,8 @@ document.getElementById("result").textContent =
     def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
         aws = placement.TemporaryExclusion("daily_limit")
         for guest, because in ((placement.TemporaryExclusion("busy"),
-                                "mac-linux: the target is busy · aws: the daily spending limit is reached"),
-                               (placement.AllowedHost(), "aws: the daily spending limit is reached")):
+                                "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now"),
+                               (placement.AllowedHost(), "aws: the daily spending limit has no room for this gate now")):
             with self.subTest(guest=guest):
                 candidates = tuple(replace(candidate, eligibility=aws) if candidate.destination.target == "hana-gpu"
                                    else candidate for candidate in gate_candidates(guest))
@@ -3871,7 +3872,7 @@ document.getElementById("result").textContent =
         # The holder outlives SIGTERM, so a group SIGTERM shows whether Chrome is in its group.
         holder_source = textwrap.dedent("""
             import signal, sys, unittest
-            from scripts.build_queue.test_memory_feed import shared_chrome_debugger
+            from scripts.build_queue.test_memory_feed_render import shared_chrome_debugger
             class Holder(unittest.TestCase):
                 pass
             address = shared_chrome_debugger(Holder)
@@ -4181,10 +4182,63 @@ class BuildsMergeGroupTests(unittest.TestCase):
         self.assertEqual(self.evaluate(browser, """(() => {
           const icon = document.querySelector('#walk .merge-group-icon');
           const tip = document.getElementById('tip');
+          const paragraph = tip.querySelector('dd.long.wide:has(+ dd.merge-tree)');
           return [icon.dataset.tip.startsWith('merge:row:'), tip.classList.contains('on'),
+            getComputedStyle(paragraph).marginTop,
             tip.textContent.trim().startsWith('Merge group for the tools in ~/.claude'),
-            tip.textContent.includes('Test run 3 runs now. It tests 2 of the 3 waiting changes to find the change that fails.')];
-        })()"""), [True, True, True, True])
+            tip.textContent.includes('This row tests changes 1 to 2 together.')];
+        })()"""), [True, True, "8px", True, True])
+
+    def test_row_and_icon_show_the_full_tree_with_the_chip_on_the_label_line(self) -> None:
+        browser = self.merge_group_browser()
+        points = cast(list[list[float]], self.evaluate(browser, """(() => {
+          const icon = document.querySelector('#walk .merge-group-icon');
+          const row = icon.closest('tr');
+          const group = stepRow(row.dataset.tip, latest).merge_group;
+          group.tests = ['All 3 changes', 'Changes 1 to 2', 'Change 1, L5655',
+            'L5655 alone, after the merges', 'L5655 alone, on the original main'].map((label, i) => ({
+              label, parent: i ? i - 1 : null, current: i === 4, state: i === 4 ? 'in test' : 'failed',
+              description: 'This row tests L5655, one more time, alone on the original main.'
+            }));
+          row.scrollIntoView({block: 'center'});
+          const bounds = row.getBoundingClientRect(), y = bounds.y + bounds.height / 2;
+          const button = icon.getBoundingClientRect();
+          const x = [...row.cells].map(cell => cell.getBoundingClientRect())
+            .map(rect => rect.x + rect.width / 2)
+            .find(x => document.elementFromPoint(x, y)?.closest('[data-tip]') === row);
+          return [[x, y], [button.x + button.width / 2, y]];
+        })()"""))
+        for target, (x, y) in zip(("row", "icon"), points, strict=True):
+            with self.subTest(target=target):
+                _ = browser.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, browser.session)
+                self.assertEqual(self.evaluate(browser, """(() => {
+                  const tree = document.querySelector('#tip.on .merge-tree');
+                  const label = tree.querySelector('[aria-current] .test-label');
+                  const range = document.createRange();
+                  range.selectNodeContents(label.firstChild);
+                  const text = range.getBoundingClientRect();
+                  const chip = label.querySelector('.this-row').getBoundingClientRect();
+                  return [tips.key().startsWith('merge:') ? 'icon' : 'row', tree.querySelectorAll('.merge-node').length,
+                    tree.offsetWidth === tree.previousElementSibling.offsetWidth,
+                    range.getClientRects().length, chip.top < text.bottom && chip.bottom > text.top,
+                    tree.scrollWidth <= tree.clientWidth];
+                })()"""), [target, 5, True, 1, True, True])
+
+    def test_the_merge_tree_marks_only_the_current_subset(self) -> None:
+        browser = self.merge_group_browser()
+        self.assertEqual(self.evaluate(browser, """(() => {
+          const row = fixtureReading.walk.find(row => row.merge_group);
+          const box = document.createElement('div');
+          box.innerHTML = tipRowsHtml(mergeGroupFields(row.merge_group, fixtureReading.read_at));
+          return [box.querySelector('.merge-tree strong').textContent,
+            [...box.querySelectorAll('.merge-node')].map(node => [
+              node.querySelector('.test-label').firstChild.textContent, node.querySelector('.test-state').textContent,
+              node.querySelector('.test-mark').classList[1], !!node.closest('ul ul')]),
+            box.querySelectorAll('.this-row').length, box.querySelector('[aria-current] .this-row').textContent,
+            box.querySelector('dd:last-child').textContent];
+        })()"""), ["Search for the change that fails",
+                    [["All 3 changes", "failed", "fail", False], ["main, without the changes", "passed", "pass", True],
+                     ["Changes 1 to 2", "in test", "run", True]], 1, "this row", "No action is needed from you."])
 
     def test_the_merge_group_hover_has_one_form_for_each_state(self) -> None:
         browser = self.merge_group_browser()
@@ -4209,6 +4263,7 @@ class BuildsMergeGroupTests(unittest.TestCase):
         self.assertEqual(self.evaluate(browser, """(async () => {
           const group = {...fixtureReading.walk.find(row => row.merge_group).merge_group, id: "g-waiting", changes: 63,
             merged: 34, sent_back: 0, pending: 29, active: 0, waiting: true, part: "preparing", hold: "", round: 52,
+            tests: [{label: "All 63 changes", state: "failed", parent: null, current: false}],
             since: fixtureReading.read_at - 90000, now: "stopped, because the copy to the Mac failed at the last step"};
           const state = group.now;
           const row = {...fixtureReading.waiters[0], key: "land-group:g-waiting", place: 0,
@@ -4220,10 +4275,11 @@ class BuildsMergeGroupTests(unittest.TestCase):
           await pageRefresh.refresh(true);
           const label = document.querySelector('.wrow[data-tip="wait:land-group:g-waiting"]');
           return [label.textContent.trim(), label.querySelector('[data-inline-wait-reason]') === null,
-            tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value]).slice(-3)];
+            tooltipRows("wait:land-group:g-waiting", fixtureReading).map(line => [line.label, line.value]).slice(-5)];
         })()"""), ["natemergelinus", True,
                    [["Started", "1d 1h ago"], ["Last test run", "52"],
-                    ["", "Stopped, because the copy to the Mac failed at the last step"]]])
+                    ["", "Stopped, because the copy to the Mac failed at the last step"],
+                    ["Search for the change that fails", "All 63 changes failed"], ["", "No action is needed from you."]]])
 
 
     def test_refresh_keeps_focus_on_the_member_when_two_changes_share_a_commit(self) -> None:

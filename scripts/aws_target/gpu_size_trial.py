@@ -52,14 +52,14 @@ from scripts.aws_target.gpu_trial_records import (
     host_trial_folder, mapping, online_gpu_attempt_id, read_json, string_list, trial_lock_directory,
     CLOSURE_CACHE,
 )
-from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, ledger, machines, run_cost, s3_presign
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, key_refusal, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_box import BOX_CURL_RETRY, MEMORY_USED_AWK
-from scripts.aws_target.gpu_command_policy import nextest_allows_empty, nextest_name_filters
+from scripts.aws_target.gpu_command_policy import PACKAGE_UNION, nextest_allows_empty, nextest_name_filters
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
@@ -507,7 +507,7 @@ def require_standard_nextest_filter(arguments: tuple[str, ...]) -> None:
             filters.append('')
 
     # Filtersets form a union. Require one expression in the form that Verify uses.
-    package = r'package\([\w-]+\)'
+    package = rf'(?:package\([\w-]+\)|{PACKAGE_UNION})'
     test = r'test\([A-Za-z0-9_:]+\)'
     selection = rf'(?:{package} & )?(?:(?:{test}|\({test}(?: \| {test})+\)) & )?'
     exclusion = re.escape(f'not ({groups.value})')
@@ -521,7 +521,7 @@ def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> No
     started: set[str] = set()
     passed: set[str] = set()
     reported = 0
-    for line in stdout.splitlines():
+    for line in stdout.removesuffix('\n').split('\n') if stdout else ():
         event = mapping(cast(object, json.loads(line)))
         kind, status = event.get('type'), event.get('event')
         if kind == 'test' and status in ('started', 'ok'):
@@ -1890,6 +1890,8 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:
         directory = target_config.ssh_target_state_directory('aws')
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            return
         with idle_gpu_worker(assigned_gpu_controller_lock(directory, trial)):
             rows = read_assigned_gpu_bookings(directory, trial)
         now = int(time.time())
@@ -1922,6 +1924,8 @@ def stop_assigned_gpu_service(trial: str) -> int:
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
                   execute: Callable[[Sequence[str]], int], *, assigned: bool = False) -> int:
+    if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+        raise ValueError(key_refusal.REFUSED_REASON)
     folder = host_trial_folder(folder)
     with held_trial(folder):
         prepared = validate_prepared(folder)
@@ -2251,6 +2255,14 @@ def wait_for_measured_cargo(process: subprocess.Popen[bytes], root: Path, links:
         reporter.join()
 
 
+def nextest_options(arguments: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
+    build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
+    locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
+    offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
+    empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
+    return locked, offline, empty_policy
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
                      environment: dict[str, str], steps: dict[str, float], *, deadline: float = math.inf,
                      require_hardware_vulkan: bool = True) -> dict[str, object]:
@@ -2261,9 +2273,7 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
     verb = str(request.get('hana_cargo', ''))
     is_archive = request.get(HANA_ARCHIVE) is True
     is_archive_run = HANA_ARCHIVE_RUN in request
-    build_options = arguments[:arguments.index('--')] if '--' in arguments else arguments
-    locked = [] if '--locked' in build_options or '--frozen' in build_options else ['--locked']
-    offline = [] if '--offline' in build_options or '--frozen' in build_options else ['--offline']
+    locked, offline, empty_policy = nextest_options(arguments)
     target = root / 'target'
     if not is_archive_run:
         target.mkdir()
@@ -2294,7 +2304,6 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, verb, *locked, *offline, '--color', 'never', *arguments]
     else:
         environment.update(read_test_environment(request.get(HANA_TEST_ENVIRONMENT, {})))
-        empty_policy = [] if '--no-tests=warn' in build_options else ['--no-tests', 'fail']
         if is_archive_run:
             location = ['--archive-file', str(archive), '--workspace-remap', str(source), '--extract-to', str(root)]
         else:
@@ -2573,7 +2582,7 @@ def _verified_guest_definitions() -> str:
              'GpuCargoProgress', 'upload_final_gpu_progress',
              'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
              'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
-             'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
+             'upload_hana_archive', 'wait_for_measured_cargo', 'nextest_options', 'run_hana_nextest')
     return '\n'.join([*(records[name] for name in record_names), *(gpu[name] for name in names),
                       *(signals[function.__name__] for function in functions)])
 
@@ -5642,6 +5651,8 @@ def online_main(arguments: Sequence[str]) -> int:
     cleanup = cast(Path | None, args.cleanup)
     folder = cleanup if cleanup is not None else cast(Path, args.worker)
     try:
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            raise ValueError(key_refusal.REFUSED_REASON)
         folder = host_trial_folder(folder)
     except ValueError as error:
         print('GPU size trial refused: ' + str(error), file=sys.stderr)

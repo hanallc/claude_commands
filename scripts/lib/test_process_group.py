@@ -24,6 +24,7 @@ import unittest
 from typing import cast, override
 from unittest.mock import MagicMock, patch
 
+from scripts.lib.ast_walk import walk_nodes
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_group, process_start
 from scripts.lib.process_supervisor import launch
@@ -161,10 +162,10 @@ def group_signal_findings(path: Path, relative: Path, source: str, tree: ast.Mod
                                    or shell_group_kills(line)):
                 lines.add(number)
     if relative == Path("lib/process_group.py"):
-        allowed = next((node for node in ast.walk(tree if tree is not None else ast.parse(source))
+        allowed = next((node for node in walk_nodes(tree if tree is not None else ast.parse(source))
                         if isinstance(node, ast.FunctionDef) and node.name == "_send_checked_group"), None)
         if allowed is not None:
-            send_line = next((node.lineno for node in ast.walk(allowed)
+            send_line = next((node.lineno for node in walk_nodes(allowed)
                               if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                               and isinstance(node.func.value, ast.Name)
                               and node.func.value.id == "os" and node.func.attr == "killpg"), 0)

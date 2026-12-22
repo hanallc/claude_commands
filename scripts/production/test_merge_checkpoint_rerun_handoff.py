@@ -1,10 +1,14 @@
 """A killed checkpoint resumes unfinished work using its own merge evidence."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import cast, final
 from unittest.mock import patch
 import json
+import subprocess
+import sys
 import unittest
 
 from scripts.production import change_review, checkpoint_gate, merge_checkpoint, staff, unit_lookup
@@ -100,12 +104,15 @@ class CheckpointRerunTests(CheckpointRerunFixture):
             _ = self.run_checkpoint(checkpoint)
         merge = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), merge)
-        with self.review_publisher("""\
-with patch.object(change_review, "publication_changes", side_effect=staff.StaffUnreadable("invalid staff JSON")):
-    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
-"""):
+
+        def unreadable_staff() -> AbstractContextManager[object]:
+            error = staff.StaffUnreadable("invalid staff JSON")
+            return patch.object(change_review, "publication_changes", side_effect=error)
+
+        with self.review_publisher(unreadable_staff):
             result = self.run_checkpoint(checkpoint).process
         # A list that was not written fails the run, so the merge cannot finish without its entries (astra P1-1).
+        self.assertIn("invalid staff JSON", result.stdout)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("change review: failed", result.stdout)
         self.assertIn("retry after the repair", result.stdout)
@@ -116,34 +123,34 @@ with patch.object(change_review, "publication_changes", side_effect=staff.StaffU
     def test_a_scan_fetch_failure_fails_the_merge_run(self) -> None:
         # astra round 3 P1-1 (List 2467 rule 1): a scan that cannot fetch main adds no entry, so the run fails.
         _, checkpoint = self.review_checkpoint("A change | Open it | Result")
-        with self.review_publisher("""\
-import subprocess
-real = subprocess.run
 
-def run(command, *args, **options):
-    if list(command)[-3:] == ["fetch", "origin", "main"]:
-        return subprocess.CompletedProcess(command, 1, "", "fetch refused")
-    return real(command, *args, **options)
+        def refuse_fetch() -> AbstractContextManager[object]:
+            real = cast(Callable[..., object], subprocess.run)
 
-with patch.object(subprocess, "run", side_effect=run):
-    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
-"""):
+            def run(command: list[str], *args: object, **options: object) -> object:
+                if list(command)[-3:] == ["fetch", "origin", "main"]:
+                    return subprocess.CompletedProcess(command, 1, "", "fetch refused")
+                return real(command, *args, **options)
+
+            return patch.object(subprocess, "run", side_effect=run)
+
+        with self.review_publisher(refuse_fetch):
             result = self.run_checkpoint(checkpoint).process
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("git fetch origin main failed; retry after the repair", result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_a_list_write_failure_fails_the_merge_run(self) -> None:
         # astra round 2 P1-1 (List 2467): the publisher exit status carries a list that was not written.
         _, checkpoint = self.review_checkpoint("A change | Open it | Result")
-        with self.review_publisher("""\
-from pathlib import Path
-failed = change_review.ReviewListWriteFailed(Path(sys.argv[3]), [], OSError("disk full"))
-with patch.object(change_review, "list_ready_rows", side_effect=failed):
-    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
-"""):
+
+        def disk_full() -> AbstractContextManager[object]:
+            failed = change_review.ReviewListWriteFailed(Path(sys.argv[3]), [], OSError("disk full"))
+            return patch.object(change_review, "list_ready_rows", side_effect=failed)
+
+        with self.review_publisher(disk_full):
             result = self.run_checkpoint(checkpoint).process
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("not written: disk full", result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("publication exited 1", result.stdout + result.stderr)
 
     def test_handoff_reports_the_review_list_when_publication_fails(self) -> None:

@@ -77,10 +77,10 @@ elif [ -z "${status+x}" ]; then
     status=$stopped
 fi
 eval "exec $release<&- $report>&-"
-tmp=${record%.json}.exit.$$
 umask 077
-set -C
-printf '%s\n' "$status" > "$tmp" || exit 1
+# The shell writes the status itself. A program here, such as mv, would add its memory to the finisher's.
+# A reader treats an empty file as no saved status.
+printf '%s\n' "$status" > "${record%.json}.exit" || exit 1
 
 # Start the machine launcher after the waiter exits.
 waiter=$$
@@ -90,7 +90,7 @@ waiter=$$
     eval "exec $watch<&-"
     while kill -0 "$waiter" 2>/dev/null; do
         if [ -r "/proc/$waiter/stat" ]; then
-            IFS= read -r row < "/proc/$waiter/stat" || break
+            { IFS= read -r row < "/proc/$waiter/stat"; } 2>/dev/null || break
             case ${row##*) } in Z\ *) break ;; esac
         fi
         sleep "$delay"
@@ -99,7 +99,12 @@ waiter=$$
         unset) unset LC_ALL ;;
         set:*) LC_ALL=${locale#set:} ;;
     esac
-    eval "exec $finish"
+    # Retry FINISH_RETRY once. The first attempt releases its locks before the delay.
+    eval "set -- $finish"
+    "$@"
+    status=$?
+    if [ "$status" -ne 75 ]; then exit "$status"; fi
+    sleep "$delay"
+    exec "$@"
 ) &
-eval "exec $watch<&-"
-exec mv -f "$tmp" "${record%.json}.exit"
+exit 0

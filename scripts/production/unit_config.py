@@ -48,17 +48,6 @@ class PermanentPlan:
     pass
 
 
-def plan_arguments(plan: PlanFile | StandbyPlan | PermanentPlan) -> list[str]:
-    """The add_unit launch mode for a plan."""
-    match plan:
-        case PlanFile(path):
-            return ["--plan", str(path)]
-        case StandbyPlan():
-            return ["--standby"]
-        case PermanentPlan():
-            return ["--permanent"]
-
-
 @dataclass(frozen=True)
 class AppPort:
     number: int
@@ -144,7 +133,7 @@ def parse_port_cell(raw: str) -> AppPort | NoAppPort:
 
 @dataclass(frozen=True)
 class NoFormattingWorktree:
-    """The formatter uses its temporary directory."""
+    """Taplo has no worktree directory for formatting."""
 
 
 @dataclass(frozen=True)
@@ -372,31 +361,40 @@ def repository_formatting(worktree: Path) -> RepositoryTaploConfig | DefaultTapl
     return DefaultTaploConfig()
 
 
+@contextmanager
+def _taplo_inputs(worktree: Path | NoFormattingWorktree,
+                  formatting: RepositoryTaploConfig | DefaultTaploConfig) -> Generator[tuple[Path, tuple[str, ...], tuple[int, ...]]]:
+    """Keep the folder lease until Taplo finishes with the saved settings."""
+    if isinstance(worktree, Path) and not worktree.is_dir():
+        worktree = NoFormattingWorktree()
+    if isinstance(formatting, DefaultTaploConfig):
+        # Taplo reads stdin without automatic configuration. It only needs an existing directory.
+        yield worktree if isinstance(worktree, Path) else Path("/"), (), ()
+        return
+    if isinstance(worktree, Path):
+        for name in (".taplo.toml", "taplo.toml"):
+            candidate = worktree / name
+            if candidate.is_file() and candidate.read_text(encoding="utf-8") == formatting.text:
+                yield worktree, ("--config", str(candidate)), ()
+                return
+    with build_folders.tool_folder("unit-taplo") as directory:
+        settings = directory / "taplo.toml"
+        atomic_file.write_text_atomic(settings, formatting.text)
+        yield directory, ("--config", str(settings)), (build_folders.build_folder_lock_fd(directory),)
+
+
 def _formatted(config: UnitConfig, worktree: Path | NoFormattingWorktree,
                formatting: RepositoryTaploConfig | DefaultTaploConfig) -> bytes:
     """Run taplo with explicit configuration and a repository-relative input path."""
     try:
-        with build_folders.tool_folder("unit-taplo") as directory:
-            root = worktree if isinstance(worktree, Path) and worktree.is_dir() else Path(directory)
-            options: list[str] = []
-            if isinstance(formatting, RepositoryTaploConfig):
-                settings = Path(directory) / "taplo.toml"
-                for name in (".taplo.toml", "taplo.toml"):
-                    candidate = root / name
-                    if candidate.is_file() and candidate.read_text(encoding="utf-8") == formatting.text:
-                        settings = candidate
-                        break
-                if settings.parent == Path(directory):
-                    root = Path(directory)
-                    atomic_file.write_text_atomic(settings, formatting.text)
-                options.extend(("--config", str(settings)))
+        with _taplo_inputs(worktree, formatting) as (root, options, pass_fds):
             command = ["taplo", "fmt", "--no-auto-config", *options,
                        "--stdin-filepath", str(root / ".unit.toml"), "-"]
             environment = dict(os.environ)
             _ = environment.pop("TAPLO_CONFIG", None)
             result = run_taplo(command, input=_text(config).encode("utf-8"),
                                capture_output=True, check=False, cwd=root, env=environment,
-                               pass_fds=(build_folders.build_folder_lock_fd(directory),))
+                               pass_fds=pass_fds)
     except (OSError, UnicodeError) as error:
         raise ConfigRefused(f"{worktree}: cannot format configuration with taplo: {error}") from error
     if result.returncode:

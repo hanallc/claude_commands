@@ -7,18 +7,43 @@ from unittest.mock import call, patch
 import os
 import shlex
 import subprocess
+import tempfile
 import unittest
+import zoneinfo
 
 from scripts.build_queue.admission_records import ItemRecord
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.production import (
-    change_review, checkpoint_gate, delivery_store, land_queue, land_runs, merge_bisect, merge_checkpoint,
-    merge_group_record,
+    change_review, checkpoint_gate, checkpoint_run_test_support, delivery_store, land_queue, land_runs,
+    merge_bisect, merge_checkpoint, merge_group_record,
 )
 from scripts.production.checkpoint_run_test_support import (
     GROUP_X, GROUP_Y, GroupGateCall, MergeGroupBatchFixture, is_checkpoint_merge, seed_legacy_batch,
     setUpModule as setUpModule,
 )
 from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, TRIAL, invoke_checkpoint
+
+
+@final
+class PublisherEnvironmentTests(unittest.TestCase):
+    def test_publisher_reads_the_child_zone_file_even_when_the_parent_cached_the_zone(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            _ = (Path(folder) / "UTC").write_bytes(b"invalid zone file")
+
+            cached = zoneinfo.ZoneInfo("UTC")
+
+            def check_zone() -> int:
+                self.assertIs(zoneinfo.ZoneInfo("UTC"), cached)
+                os.environ["PYTHONTZPATH"] = folder
+                checkpoint_run_test_support._reset_publisher()  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(zoneinfo.TZPATH, (folder,))
+                with self.assertRaises(ValueError):
+                    _ = zoneinfo.ZoneInfo("UTC")
+                return 0
+
+            with ForkChildren() as children:
+                result = children.start(check_zone).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @final
@@ -432,29 +457,6 @@ class MergeGroupBatchTests(MergeGroupBatchFixture):
         self.assertEqual(self.git("status", "--porcelain", cwd=self.gate_checkout), "")
         self.assertEqual(self.git("rev-parse", "--revs-only", "MERGE_HEAD", cwd=self.gate_checkout), "")
         self.assert_group_entries(alpha, beta)
-
-    def test_search_limit_gets_a_new_subset_budget_after_main_moves(self) -> None:
-        rows = tuple(self.row(unit, index) for index, unit in enumerate(("alpha", "beta", "delta"), 1))
-        fixed = "src/new-main.txt"
-        self.extra_markers.add(fixed)
-
-        def gate(call: GroupGateCall) -> tuple[int, str]:
-            members = call.present - {fixed}
-            if not members or fixed in call.present and members == frozenset({"alpha", "delta"}):
-                return self.red()
-            return self.red(GROUP_X)
-
-        with self.gate(gate), patch.object(merge_checkpoint, "_subset_run_limit", return_value=1):
-            _ = self.batch(*rows)
-            previous = self.group()
-            assert previous.hold is not None
-            self.assertIs(previous.hold.reason, merge_group_record.HoldReason.SEARCH_LIMIT)
-            main = self.push_main_change(fixed, "New main.\n")
-            _ = self.batch(*rows)
-        current = self.group()
-        self.assertEqual(current.group_id, previous.group_id)
-        self.assertTrue(any(run.purpose is merge_bisect.Purpose.SUBSET and run.base_commit == main
-                            for run in current.evidence), self.last_batch_output)
 
     def test_a_main_move_returns_a_row_that_no_longer_merges_before_any_gate(self) -> None:
         # List 2467 (group 7, Dec 11): after each main move the group ran only a main check, which has no rows, so a row

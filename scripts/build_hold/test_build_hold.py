@@ -1181,9 +1181,14 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
             (3, build_hold.ReleaseSendFailed("send.py: stderr: recipient refused")),
         ):
             with self.subTest(code=code):
-                result = subprocess.CompletedProcess([], code, "", "recipient refused")
+                result = subprocess.CompletedProcess([], code, "QUEUED: waiting" if code == 1 else "", "recipient refused")
                 with mock.patch.object(subprocess, "run", return_value=result):
                     self.assertEqual(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE), expected)
+        for output in ("", "FAILED: error", "SENT: delivered"):
+            result = subprocess.CompletedProcess([], 1, output, "unexpected error")
+            with self.subTest(output=output), mock.patch.object(subprocess, "run", return_value=result):
+                self.assertIsInstance(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE),
+                                      build_hold.ReleaseSendFailed)
         with mock.patch.object(subprocess, "run", side_effect=OSError("send unavailable")):
             self.assertEqual(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE),
                              build_hold.ReleaseSendFailed("send unavailable"))
@@ -1204,7 +1209,7 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
                     with mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientLive("/worker/socket")) as lookup, \
                          mock.patch.object(build_hold, "send_release_broadcast"), \
                          mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                             [], code, "", "recipient refused")) as send, redirect_stderr(io.StringIO()) as errors:
+                             [], code, "QUEUED: waiting" if code == 1 else "", "recipient refused")) as send, redirect_stderr(io.StringIO()) as errors:
                         _ = build_hold.release_cycle(folder, "holder")
                         cycle = build_hold.read_cycle()
                         assert not isinstance(cycle, build_hold.NoCycle)

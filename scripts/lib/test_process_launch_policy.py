@@ -3,10 +3,16 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
-import os
+from io import BytesIO
 from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
 from typing import NamedTuple
+import unicodedata
 import unittest
+
+from scripts.lib.ast_walk import child_nodes, walk_nodes
+from scripts.lib.source_scan_test_support import parse_module, selected_nodes
 
 
 class LaunchSite(NamedTuple):
@@ -53,6 +59,18 @@ ALLOWED_LAUNCHES = (
                     "The child leads its own session so the pty is its controlling terminal and its hangup is SIGHUP."),
     LaunchException(LaunchSite("lib/fork_test_support.py", "forked_main", "os.fork"),
                     "The helper runs the test child in the warm interpreter and kills and reaps it at the deadline."),
+    LaunchException(LaunchSite("lib/fork_test_support.py", "_fork_session", "os.fork"),
+                    "_fork_session kills and reaps the child if startup fails. "
+                    + "run_with_descendant_cleanup stops and reaps survivors at the module deadline or exit."),
+    LaunchException(LaunchSite("lib/fork_test_support.py", "_fork_session", "os.setsid"),
+                    "_fork_session kills and reaps the child if session setup fails. "
+                    + "run_with_descendant_cleanup adopts, stops and reaps survivors across sessions."),
+    LaunchException(LaunchSite("lib/test_fork_test_support.py", "test_failed_session_start_reaps_the_child_and_closes_the_pipe",
+                               "fork_test_support.GroupStreams"),
+                    "_fork_session kills and reaps each failed start. The test checks that no child remains."),
+    LaunchException(LaunchSite("production/checkpoint_run_test_support.py", "Popen", "GroupStreams"),
+                    "stop_bump_gates stops and reaps recorded live gates. "
+                    + "run_with_descendant_cleanup stops and reaps survivors even before the fixture records a gate."),
     LaunchException(LaunchSite("lib/test_hang_guard_behavior.py", "test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree", "subprocess.Popen"),
                     "The tree under test needs this process as the direct parent of the group leader."),
     LaunchException(LaunchSite("lib/test_hang_guard_behavior.py", "test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree", "subprocess.run"),
@@ -75,21 +93,21 @@ ALLOWED_LAUNCHES = (
 
 
 def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
-    nodes = list(ast.walk(tree))
-    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    calls: list[ast.Call] = []
     os_modules = {"os"}
     os_calls: dict[str, str] = {}
-    for node in nodes:
-        if isinstance(node, ast.Import):
+    for node in selected_nodes(tree, {ast.Call, ast.Import, ast.ImportFrom}):
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        elif isinstance(node, ast.Import):
             os_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "os")
         elif isinstance(node, ast.ImportFrom) and node.module == "os":
             os_calls.update((alias.asname or alias.name, alias.name) for alias in node.names
                             if alias.name in {"fork", "setsid"})
 
     launches: list[tuple[LaunchSite, int]] = []
-    for call in nodes:
-        if not isinstance(call, ast.Call):
-            continue
+    parents: dict[ast.AST, ast.AST] | None = None
+    for call in calls:
         function = call.func
         os_call = ""
         if isinstance(function, ast.Name):
@@ -113,6 +131,8 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
         else:
             continue
 
+        if parents is None:
+            parents = {child: node for node in walk_nodes(tree) for child in child_nodes(node)}
         scope: ast.AST = call
         while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope = parents[scope]
@@ -121,27 +141,90 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
     return launches
 
 
+# A keyword can have a comment or a line continuation before its equals sign.
+LAUNCH_MARKER = re.compile(r"\b(?:fork|setsid)\b|\b(?:process_group|start_new_session)\s*[=#\\]")
+
+
+def scans_test_launches(path: Path) -> bool:
+    name = path.name
+    return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test_support.py")
+
+
+def file_launches(path: Path, relative: str, source: bytes | None = None,
+                  tree: ast.Module | None = None) -> list[tuple[LaunchSite, int]]:
+    if source is None:
+        source = path.read_bytes()
+    # A coding declaration can change the meaning of the shared UTF-8 text.
+    lines = BytesIO(source)
+    declared = b"coding" in lines.readline() + lines.readline()
+    if tree is None or declared:
+        tree = parse_module(source, str(path))
+    if not declared:
+        # Python normalizes identifiers before it builds the syntax tree.
+        text = unicodedata.normalize("NFKC", source.decode("utf-8"))
+        if not any(word in text for word in ("fork", "setsid", "process_group", "start_new_session")):
+            return []
+        if not LAUNCH_MARKER.search(text):
+            return []
+    return bare_launches(relative, tree)
+
+
+class LaunchScannerTests(unittest.TestCase):
+    def test_launch_exceptions_match_exactly_once(self) -> None:
+        launches = [(entry.site, 1) for entry in ALLOWED_LAUNCHES]
+        self.assertEqual(launch_failures(launches), [])
+        self.assertEqual(len(launch_failures(launches[:-1])), 1)
+        self.assertEqual(len(launch_failures(launches + launches[:1])), 1)
+
+    def test_launch_spellings_and_invalid_source(self) -> None:
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "test_launch.py"
+            for call, expected in (
+                ("from os import fork as start; start()", "os.fork"),
+                ("import os as system; system.setsid()", "os.setsid"),
+                ("os.ｆｏｒｋ()", "os.fork"),
+                ("launch(ｐrocess_group=0)", "launch"),
+                ("launch(process_group=0)", "launch"),
+                ("launch(process_group # group\n =0)", "launch"),
+                ("launch(start_new_session \\\n =True)", "launch"),
+                ("launch(start_new_session=True)", "launch"),
+            ):
+                with self.subTest(call=call):
+                    _ = path.write_text(call, encoding="utf-8")
+                    self.assertEqual(file_launches(path, path.name), [(LaunchSite(path.name, "<module>", expected), 1)])
+            _ = path.write_bytes(b"#!/usr/bin/python\n# coding: utf-7\nos.+AGY-ork()")
+            self.assertEqual(file_launches(path, path.name), [(LaunchSite(path.name, "<module>", "os.fork"), 3)])
+            _ = path.write_text("pass", encoding="utf-8")
+            self.assertEqual(file_launches(path, path.name), [])
+            _ = path.write_text("if", encoding="utf-8")
+            with self.assertRaises(SyntaxError):
+                _ = file_launches(path, path.name)
+
+
 class ProcessLaunchPolicyTests(unittest.TestCase):
-    def test_isolated_test_launches_have_a_guardian(self) -> None:
-        scripts = Path(__file__).resolve().parents[1]
-        allowed = Counter(entry.site for entry in ALLOWED_LAUNCHES)
-        failures: list[str] = []
-        for directory, _, names in os.walk(scripts):
-            for name in names:
-                if not (name.startswith("test_") and name.endswith(".py") or name.endswith("_test_support.py")):
-                    continue
-                path = Path(directory) / name
-                relative = path.relative_to(scripts).as_posix()
-                for site, line in bare_launches(relative, ast.parse(path.read_bytes(), filename=str(path))):
-                    if allowed[site]:
-                        allowed[site] -= 1
-                    else:
-                        failures.append(f"scripts/{relative}:{line}: {site.call} starts an unowned process. "
-                                        + "Use scripts.lib.process_supervisor.launch in a managed scope.")
-        for site, remaining in allowed.items():
-            if remaining:
-                failures.append(f"scripts/{site.path}: remove the unused exception for {site.scope}: {site.call}.")
-        self.assertFalse(failures, "\n".join(sorted(failures)))
+    def test_aliases_in_nested_functions(self) -> None:
+        tree = ast.parse("def outer():\n    async def inner():\n        spawn()\n        system.setsid()\n"
+                         + "from os import fork as spawn\nimport os as system")
+        self.assertEqual(bare_launches("fixture.py", tree), [
+            (LaunchSite("fixture.py", "inner", "os.fork"), 3),
+            (LaunchSite("fixture.py", "inner", "os.setsid"), 4),
+        ])
+
+
+def launch_failures(launches: list[tuple[LaunchSite, int]]) -> list[str]:
+    """Consume one exception per site and report every unused exception."""
+    allowed = Counter(entry.site for entry in ALLOWED_LAUNCHES)
+    failures: list[str] = []
+    for site, line in launches:
+        if allowed[site]:
+            allowed[site] -= 1
+        else:
+            failures.append(f"scripts/{site.path}:{line}: {site.call} starts an unowned process. "
+                            + "Use scripts.lib.process_supervisor.launch in a managed scope.")
+    for site, remaining in allowed.items():
+        if remaining:
+            failures.append(f"scripts/{site.path}: remove the unused exception for {site.scope}: {site.call}.")
+    return failures
 
 
 if __name__ == "__main__":

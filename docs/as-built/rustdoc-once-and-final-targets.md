@@ -152,7 +152,7 @@ It never writes state or prunes records. `--tree` requires `--saved`.
 ### The example scan
 
 `verify_metadata.py` answers `untested-examples:<scope>` from the call's saved metadata before the cache lookup and any build.
-It runs for `final` and `verify.sh test [<package>]`, with or without `--features`.
+It runs for `final` and `verify.sh test [<package>[,<package>...]]`, with or without `--features`.
 It does not run for `--filter` or `--test <name>`.
 For each example, it scans for source lines that start with `#[cfg(test)]` or `#[...test]`, with optional `path::` segments.
 For a directory example (`examples/<name>/main.rs`), it scans every `.rs` file in that folder.
@@ -164,8 +164,9 @@ Each violation gets two stderr lines, a reason and a correction:
 
 One example can get both refusals; the test refusal comes first. Offenders follow metadata order: package, then target. A blank line separates two offenders. Any offender gives exit 2.
 
-The `test-targets` answer in `verify_metadata.py` selects targets for `verify.sh test [<package>]`.
-`take_test_targets` reads that answer into `TEST_SELECTION`.
+`verify_metadata.py` selects targets with `test-targets` for `verify.sh test [<package>[,<package>...]]`.
+For a package list, verify combines the target flags for all named packages and removes duplicates.
+`take_test_targets` reads the flags into `TEST_SELECTION`.
 Without a package, it reads every workspace member.
 For a named package, it selects `--lib` when present, binaries, and test-enabled `test` and `bench` targets.
 It never selects examples.

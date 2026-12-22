@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, list_destination, list_records, old_changes, staff, the_list
+from scripts.production import change_review, list_destination, list_records, old_changes, producer_names, staff, the_list
 from scripts.review_links import list_page
 
 
@@ -37,20 +39,33 @@ def _item(*, title: str = "Bug: the page stops", done_when: str = "", closing_wo
 class RowTextTest(unittest.TestCase):
     def test_a_check_with_the_words_of_the_change_says_no_check(self) -> None:
         item = _item(done_when="A test run starts again.")
-        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "", ""), "sdlc")  # pyright: ignore[reportPrivateUsage]
+        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "", ""), "sdlc", frozenset())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((row.change, row.check), ("A test run starts again.", old_changes.NO_CHECK))
 
     def test_a_subject_row_takes_the_done_when_line_as_its_check(self) -> None:
         item = _item(done_when="A test run starts again.")
-        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "Cost read", ""), "sdlc")  # pyright: ignore[reportPrivateUsage]
+        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "Cost read", ""), "sdlc", frozenset())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((row.change, row.check), ("Cost read", "A test run starts again."))
 
     def test_a_whole_item_never_shows_the_bare_fault_title(self) -> None:
-        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio.")),
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio."), frozenset()),
                          "Repaired: the page stops")
         self.assertEqual(old_changes.whole_item_change(_item(title="Bring the tool up to date",
-                                                             item_type=list_records.ItemType.TASK)),
+                                                             item_type=list_records.ItemType.TASK), frozenset()),
                          "Done: Bring the tool up to date")
+
+    def test_a_close_note_from_a_renamed_producer_is_a_note_by_either_name(self) -> None:
+        owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
+        producer = staff.StaffRow(owner, "producer", "ada", staff.StaffRoot(), current_session=owner, former_names=("morty",))
+        unit = staff.StaffRow(staff.StaffId("unit-id"), "unit", "grace", staff.ReportsTo(owner), current_session=owner)
+        names = producer_names.producer_names(staff.StaffSnapshot((producer, unit)))
+        self.assertEqual(names, frozenset(("ada", "morty")))
+        for note in ("Ada closed it after the check.", "morty: delivered on the Studio page."):
+            self.assertEqual(old_changes.whole_item_change(_item(closing_words=note), names), "Repaired: the page stops")
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Grace kept the order."), names),
+                         "Grace kept the order.")
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Adapters keep the order."), names),
+                         "Adapters keep the order.")
 
 
 class NamedItemsTest(unittest.TestCase):
@@ -117,6 +132,41 @@ class MergeItemsTest(unittest.TestCase):
         self.assertEqual([text.before for text in found["8"].values()], [False])
 
 
+class PlannedTest(unittest.TestCase):
+    def test_an_item_with_only_later_merges_and_no_row_gets_a_whole_item_row(self) -> None:
+        # List 2929: add-entries ties a merge to an item only by its item line. A hana merge names its item only in
+        # its subject, so a Dec 11 hana merge left its item with no row.
+        later = replace(_item(done_when="The prompt is centred."), number=2579)
+        proposal = replace(_item(item_type=list_records.ItemType.PROPOSAL), number=2580)
+        merges = {"2579": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")},
+                  "2580": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")}}
+        with mock.patch.object(the_list, "records", return_value=[later, proposal]), \
+                mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
+                mock.patch.object(old_changes, "merge_items", return_value=merges):
+            plan = old_changes.planned([], old_changes.ListNames({Path("/repo"): "sdlc"}, "sdlc"))
+        self.assertEqual([(row.item, row.merge, row.change) for row in plan.rows],
+                         [("2579", "", "The prompt is centred.")])
+        self.assertEqual(plan.skipped, {"no change: the item was a proposal": 1})
+
+    def test_a_whole_item_row_from_dec_16_on_is_a_normal_row_and_a_never_started_item_gets_its_reason(self) -> None:
+        # morty, List 2929: "before Dec 16, no check" must be true on each row; item 2992 never started.
+        def delivered(number: int, at: datetime) -> list_records.ListItem:
+            change = list_records.ItemChange(at, list_records.FieldChange(
+                "Updated", {"state": list_records.ItemState.DELIVERED}), "unit")
+            return replace(_item(done_when="The page loads."), number=number, log=(change,))
+        early = delivered(2651, datetime(2026, 12, 12, 11, 59, tzinfo=timezone.utc))
+        late = delivered(283, datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc))
+        never = replace(_item(), number=2992, state=list_records.ItemState.CLOSED, closing_words="Close 2992",
+                        latest_status="Not started, and no work is ordered.")
+        with mock.patch.object(the_list, "records", return_value=[early, late, never]), \
+                mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
+                mock.patch.object(old_changes, "merge_items", return_value={}):
+            plan = old_changes.planned([], old_changes.ListNames({Path("/repo"): "sdlc"}, "sdlc"))
+        self.assertEqual([(row.item, row.finished) for row in plan.rows],
+                         [("283", datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc)), ("2651", None)])
+        self.assertEqual(plan.skipped, {"no change: the item closed with no work": 1})
+
+
 class WriteRowsTest(unittest.TestCase):
     def test_the_rehearsal_writes_closed_rows_to_the_copy_only(self) -> None:
         with tempfile.TemporaryDirectory() as lists, tempfile.TemporaryDirectory() as copies:
@@ -135,6 +185,21 @@ class WriteRowsTest(unittest.TestCase):
                          {change_review.ChangeVerdictKind.BACKFILL_CLOSED})
         self.assertEqual(sorted(row["Merged"] for row in saved), ["863ad4a4", old_changes.WHOLE_ITEM])
         self.assertEqual(pending, [])
+
+    def test_a_row_with_a_finish_time_goes_to_to_review_with_that_time(self) -> None:
+        with tempfile.TemporaryDirectory() as lists, tempfile.TemporaryDirectory() as copies:
+            path = Path(lists) / f"{change_review.PREFIX}sdlc.md"
+            finished = datetime(2026, 12, 16, 20, 30, tzinfo=timezone.utc)
+            rows = [old_changes.OldChange("283", "", "A hover shows the email.", old_changes.NO_CHECK, "sdlc",
+                                          finished, "01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")]
+            with mock.patch.object(change_review, "lists_directory", return_value=Path(lists)):
+                rehearsal = change_review.ListRehearsal(Path(copies))
+                _ = old_changes.write_rows(path, rows, Path(lists), date(2026, 12, 17), rehearsal)
+                saved = change_review.review_rows(rehearsal.copy(path))
+                pending = change_review.pending(rehearsal.copy(path))
+        self.assertEqual([row.get("Verdict", "") for row in saved], [""])
+        self.assertEqual([(row["Merged"], row[change_review.ITEM], row[change_review.PRODUCER]) for row in pending],
+                         [(f"2026-12-16 20:30 · {old_changes.WHOLE_ITEM}", "L283", "01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")])
 
 
 class LinkRowsTest(unittest.TestCase):
@@ -155,6 +220,28 @@ class OnMainCellTest(unittest.TestCase):
         main = change_review.MainReader()
         with mock.patch.object(change_review.MainReader, "on_main", side_effect=AssertionError("read main")):
             self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.ON_MAIN)
+            self.assertEqual(list_page.on_main_cell(f"2026-12-16 20:30 · {old_changes.WHOLE_ITEM}", main),
+                             list_page.ON_MAIN)
+
+
+
+class OptionsTest(unittest.TestCase):
+    def test_the_repositories_and_the_default_list_come_from_the_options(self) -> None:
+        with mock.patch.object(old_changes, "run", return_value=[]) as run:
+            status = old_changes.main(["--production", "doc.md", "--repository", "~/one=alpha",
+                                       "--repository", "/two=beta", "--default-list", "gamma"])
+        self.assertEqual(status, 0)
+        self.assertEqual(run.call_args.args, (Path("doc.md"), old_changes.ListNames(
+            {Path("~/one").expanduser(): "alpha", Path("/two"): "beta"}, "gamma")))
+
+    def test_a_missing_option_or_a_pair_with_no_list_is_refused(self) -> None:
+        for arguments in (["--default-list", "gamma"], ["--repository", "/two=beta"],
+                          ["--repository", "/two", "--default-list", "gamma"]):
+            with (self.subTest(arguments=arguments), mock.patch.object(old_changes, "run") as run,
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped):
+                _ = old_changes.main(["--production", "doc.md", *arguments])
+            self.assertEqual(stopped.exception.code, 2)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

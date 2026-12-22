@@ -112,7 +112,71 @@ PARAMETER_CHANGES = (
      "fn label(checkout_info: usize) {\n    map(|g| g + 1)\n}\n", True),
 )
 
+LINT_RUN = """fn run(status: LintRunStatus) -> LintRun {
+    LintRun {
+        run_id: 1,
+        status,
+        commands: Vec::new(),
+        archive_bytes: 0,
+    }
+}
+"""
+RENAMED_LINT_RUN = """fn run(lint_run_status: LintRunStatus) -> LintRun {
+    LintRun {
+        run_id:        1,
+        status:        lint_run_status,
+        commands:      Vec::new(),
+        archive_bytes: 0,
+    }
+}
+"""
+
+
 class AppliedCheckTests(unittest.TestCase):
+    def test_lint_run_shorthand_with_companion(self) -> None:
+        companion = "fn test_run() { let completed = run(done); consume(completed); }\n"
+        source = LINT_RUN + companion
+        edited = RENAMED_LINT_RUN + companion.replace("completed", "completed_lint_run")
+        pairs = (BindingRename(1, source.splitlines()[0], "status", "lint_run_status"),
+                 BindingRename(9, companion.strip(), "completed", "completed_lint_run"))
+        proof = binding_rename_check("usage.rs", source, edited, pairs)
+        self.assertTrue(proof.explained)
+        self.assertEqual(proof.checks, {pair: AppliedInCode() for pair in pairs})
+        self.assertEqual(approved_renames.binding_admission_check(source, pairs, proof, current=edited), proof)
+
+    def test_lint_run_refuses_unapproved_shorthand_edits(self) -> None:
+        pair = BindingRename(1, LINT_RUN.splitlines()[0], "status", "lint_run_status")
+        for field, reason in (
+            ("status:        other_status,", "finding text is absent"),
+            ("lint_run_status,", "current rename's own edits cannot be identified exactly"),
+        ):
+            with self.subTest(field=field):
+                edited = RENAMED_LINT_RUN.replace("status:        lint_run_status,", field)
+                proof = binding_rename_check("usage.rs", LINT_RUN, edited, (pair,))
+                self.assertNotIsInstance(proof.checks[pair], AppliedInCode)
+                self.assertFalse(proof.explained)
+                result = approved_renames.current_rename_admission(edited, pair, LINT_RUN)
+                self.assertIsInstance(result, approved_renames.OuterBindingUnproved)
+                assert isinstance(result, approved_renames.OuterBindingUnproved)
+                self.assertEqual(result.reason, reason)
+                admitted = approved_renames.binding_admission_check(LINT_RUN, (pair,), proof, current=edited)
+                self.assertNotIsInstance(admitted.checks[pair], AppliedInCode)
+
+    def test_shorthand_pattern_maps_to_the_binding(self) -> None:
+        source = "fn f() {\n    let Foo { old } = input;\n    consume(old);\n}\n"
+        edited = source.replace("{ old }", "{ old: fresh }").replace("consume(old)", "consume(fresh)")
+        pair = BindingRename(2, source.splitlines()[1], "old", "fresh")
+        anchor = approved_renames.AnchoredRenameSource("base", "lib.rs", 2, source)
+        result = approved_renames.admit_anchored_rename(anchor, "row", pair, "lib.rs", edited)
+        self.assertIsInstance(result, approved_renames.AdmittedLocalRename)
+        assert isinstance(result, approved_renames.AdmittedLocalRename)
+        self.assertIn((source.index("old"), edited.index("fresh")), result.edit_mapping)
+        pending = approved_renames.admit_anchored_rename(
+            anchor, "row", pair, "lib.rs", edited, purpose=approved_renames.RenameAdmissionPurpose.EXECUTE_PENDING_EDIT)
+        self.assertIsInstance(pending, approved_renames.OuterBindingUnproved)
+        assert isinstance(pending, approved_renames.OuterBindingUnproved)
+        self.assertEqual(pending.reason, "recorded declaration no longer has the old name")
+
     def test_only_current_parameters_can_block_an_anchored_local_rename(self) -> None:
         for label, source, current, blocked in PARAMETER_CHANGES:
             for applied in (False, True):
@@ -381,6 +445,26 @@ class AppliedCheckTests(unittest.TestCase):
             rename = BindingRename(line, source.splitlines()[line - 1], "g", "checkout_info")
             with self.subTest(form=label):
                 self.assertIsInstance(approved_renames.rename_admission(source, rename), expected)
+
+    def test_rename_with_include_field_and_nested_vec(self) -> None:
+        for field, value in (("include", 'vec!["~/rust/cargo-port_report"]'),
+                             ("exclude", 'vec!["~/rust/cargo-port_report"]'),
+                             ("include", "expected")):
+            with self.subTest(field=field, value=value):
+                source = ('fn lint_commands_parse() {\n    let dir = tempfile::tempdir().unwrap();\n'
+                          '    let path = dir.path();\n'
+                          f'    assert_eq!(cargo_port_config.lint.{field}, {value});\n}}\n')
+                rename = BindingRename(2, source.splitlines()[1], "dir", "temp_dir")
+                self.assertIsInstance(approved_renames.rename_admission(source, rename), RenameDeclaration)
+
+    def test_rename_refuses_unresolved_macros_inside_assert_eq(self) -> None:
+        for value in ("custom!()", "other::vec![1]", 'include!("items.rs")',
+                      "{ macro_rules! make { () => { 1 } } make!() }", "{ let temp_dir = 1; temp_dir }"):
+            with self.subTest(value=value):
+                source = ("fn f() {\n    let dir = make_dir();\n"
+                          f"    assert_eq!(config.lint.exclude, {value});\n}}\n")
+                rename = BindingRename(2, source.splitlines()[1], "dir", "temp_dir")
+                self.assertNotIsInstance(approved_renames.rename_admission(source, rename), RenameDeclaration)
 
     def test_preceding_enclosing_macro_cannot_hide_a_binding(self) -> None:
         source = "fn label() { introduce!(checkout_info);\n    map(|g| g + 1)\n}\n"
@@ -832,13 +916,56 @@ class FileRenameTests(unittest.TestCase):
 class BindingRenameTests(unittest.TestCase):
     def test_resolution_candidate_does_not_relax_the_ledger_proof(self) -> None:
         for header, cause in (("type old = usize;", "old name also occurs as an item or type"),
-                              ("fn g() { let fresh = 2; }", "new name already occurs in file")):
+                              ("const fresh: usize = 2;", "new name already occurs in file")):
             source = header + "\nfn f() {\n let old = 1;\n let _ = old + 1;\n}\n"
             rename = BindingRename(3, source.splitlines()[2], "old", "fresh")
             self.assertEqual(binding_scope(source, rename), NoBindingScope(cause))
             self.assertIsInstance(resolution_scope(source, rename), BindingScope)
             proof = binding_rename_check("src/lib.rs", source, source.replace("let old", "let fresh"), (rename,))
             self.assertEqual(proof.refusals[rename], cause)
+            self.assertFalse(proof.explained)
+
+    def test_local_names_in_other_functions_allow_a_complete_rename(self) -> None:
+        for header in ("fn g() { let fresh = 2; }", "fn g(fresh: usize) { consume(fresh); }",
+                       "fn g() { let fresh = 2; consume(fresh); } fn h() { let fresh = 3; }"):
+            with self.subTest(header=header):
+                source = header + "\nfn f() {\n let old = 1;\n let _ = old + 1;\n}\n"
+                rename = BindingRename(3, source.splitlines()[2], "old", "fresh")
+                self.assertIsInstance(binding_scope(source, rename), BindingScope)
+                proof = binding_rename_check("src/lib.rs", source, source.replace("old", "fresh"), (rename,))
+                self.assertEqual(proof.checks[rename], AppliedInCode())
+                self.assertTrue(proof.explained)
+
+    def test_only_proven_locals_in_other_functions_can_share_the_name(self) -> None:
+        for header in ("fn fresh() {}", "static fresh: usize = 2;", "type fresh = usize;", "mod fresh {}",
+                       "use x::fresh;", "macro_rules! fresh { () => {} }", "macro_rules! m { () => { let fresh = 2; } }",
+                       "fn g() { let r#fresh = 2; }", "fn g() { consume(fresh); let fresh = 2; }",
+                       "fn g() { let fresh = 2; capture!(fresh); }", "fn g() { let fresh = 2; data.fresh(); }",
+                       "fn g() { let fresh = 2; let x: fresh = value; }", "fn g() { let fresh = 2; fn h() { use_it(fresh); } }",
+                       "fn g() { let fresh = 2; } static fresh: usize = 1;", "fn g() { let fresh = 2;"):
+            with self.subTest(header=header):
+                source = header + "\nfn f() {\n let old = 1;\n consume(old);\n}\n"
+                rename = BindingRename(3, source.splitlines()[2], "old", "fresh")
+                cause = "new name already occurs in file"
+                self.assertEqual(binding_scope(source, rename), NoBindingScope(cause))
+                proof = binding_rename_check("src/lib.rs", source, source.replace("old", "fresh"), (rename,))
+                self.assertEqual(proof.refusals[rename], cause)
+                self.assertFalse(proof.explained)
+
+    def test_enclosing_function_cannot_share_the_name(self) -> None:
+        source = "fn g() { let fresh = 2; fn f() {\n let old = 1;\n consume(old); } }\n"
+        rename = BindingRename(2, source.splitlines()[1], "old", "fresh")
+        cause = "new name already occurs in file"
+        self.assertEqual(binding_scope(source, rename), NoBindingScope(cause))
+        proof = binding_rename_check("src/lib.rs", source, source.replace("old", "fresh"), (rename,))
+        self.assertEqual(proof.refusals[rename], cause)
+        self.assertFalse(proof.explained)
+
+    def test_other_local_does_not_explain_missed_uses_or_extra_edits(self) -> None:
+        source = "fn g() { let fresh = 2; let old = 3; }\nfn f() {\n let old = 1;\n consume(old);\n}\n"
+        rename = BindingRename(3, source.splitlines()[2], "old", "fresh")
+        for edited in (source.replace("old = 1", "fresh = 1"), source.replace("old", "fresh")):
+            proof = binding_rename_check("src/lib.rs", source, edited, (rename,))
             self.assertFalse(proof.explained)
 
     def test_resolution_candidate_keeps_a_glob_hidden_by_the_new_name_refusal(self) -> None:
@@ -915,6 +1042,42 @@ class BindingRenameTests(unittest.TestCase):
         self.accepted(source, source.replace("(old, other)", "(fresh, other)").replace("{ consume(old)",
                                                                                    "{ consume(fresh)"), "for")
 
+    def test_dispatched_trigger_now(self) -> None:
+        source = """impl DispatchedTrigger {
+    /// Stamp a trigger when it is sent. A watcher event is sent after the
+    /// change it reports.
+    pub(super) fn now(event: LintTriggerEvent) -> Self {
+        Self {
+            event,
+            requested_at: Local::now().fixed_offset(),
+        }
+    }
+}
+"""
+        rename = BindingRename(4, source.splitlines()[3], "event", "lint_trigger_event")
+        edited = source.replace("now(event:", "now(lint_trigger_event:").replace("event,", "event: lint_trigger_event,")
+        proof = binding_rename_check("handle.rs", source, edited, (rename,))
+        admitted = approved_renames.binding_admission_check(source, (rename,), proof, current=edited)
+        self.assertEqual(admitted.checks[rename], AppliedInCode(), admitted.refusals)
+        self.assertTrue(admitted.explained)
+
+    def test_missed_parameter_use_is_not_applied(self) -> None:
+        source = "fn now(event: LintTriggerEvent) { inspect(&event); consume(event); }\n"
+        edited = source.replace("event", "lint_trigger_event", 2)
+        rename = BindingRename(1, source.strip(), "event", "lint_trigger_event")
+        proof = binding_rename_check("handle.rs", source, edited, (rename,))
+        admitted = approved_renames.binding_admission_check(source, (rename,), proof, current=edited)
+        self.assertEqual(admitted.checks[rename], RenameNotApplied("handle.rs"))
+        self.assertFalse(admitted.explained)
+
+    def test_missed_local_use_is_not_applied(self) -> None:
+        source = "fn f() {\n    let old = input;\n    consume(old); consume(old);\n}\n"
+        edited = source.replace("let old", "let fresh").replace("consume(old); consume(old);", "consume(fresh); consume(old);")
+        proof = self.prove(source, edited)
+        self.assertEqual(tuple(proof.checks.values()), (RenameNotApplied("src/lib.rs"),))
+        self.assertTrue(proof.refusals)
+        self.assertFalse(proof.explained)
+
     def test_shorthand_expands_in_expressions_and_patterns(self) -> None:
         source = "fn f() {\n    let old = input;\n    consume(Foo { old });\n}\n"
         self.accepted(source, source.replace("let old", "let fresh").replace("Foo { old }", "Foo { old: fresh }"), "let")
@@ -952,6 +1115,7 @@ class BindingRenameTests(unittest.TestCase):
 
     def test_old_item_or_type_refuses_the_entire_file(self) -> None:
         for header, body in (("type old = u8; type wide = u16;", "let value: old = 0; consume(old);"),
+                             ("struct Record { field: old }", "consume(old);"),
                              ("struct old;", "consume(old);"), ("fn old() {}", "consume(old);"),
                              ("use provider::old;", "consume(old);"),
                              ("use provider::{old as another};", "consume(old);"),
@@ -1070,7 +1234,6 @@ class BindingRenameTests(unittest.TestCase):
                                   ("concat!(old);", "concat!(fresh);"),
                                   ("macro_rules! local { () => { old } }", "macro_rules! local { () => { fresh } }"),
                                   ("let fresh = input; consume(old);", "let fresh = input; consume(fresh);"),
-                                  ("consume(old); consume(old);", "consume(fresh); consume(old);"),
                                   ("Foo { old };", "Foo { fresh };"),
                                   ('println!("{fresh}"); consume(old);', 'println!("{fresh}"); consume(fresh);')):
             source = f"fn f() {{\n    let old = input;\n    {tail}\n}}\n"
@@ -1161,6 +1324,17 @@ class BindingRenameTests(unittest.TestCase):
             source = f"/// Use `old` and [old].\n{prefix}fn f(old: T) {{ consume(old); }}\n"
             line = next(i for i, text in enumerate(source.splitlines(), 1) if "fn f" in text)
             self.accepted(source, source.replace("old", "fresh"), "fn parameter", line)
+
+    def test_unchanged_comments_strings_and_fields_are_not_binding_uses(self) -> None:
+        source = """/// Keep the old value.
+fn f(old: T) {
+    // Keep the old value.
+    /* old */ inspect("old", r#"old"#, record.old);
+    consume(Record { old: old });
+}
+"""
+        edited = source.replace("f(old:", "f(fresh:").replace("old: old", "old: fresh")
+        self.accepted(source, edited, "fn parameter")
 
     def test_stale_comment_mentions_fail_the_binding_check(self) -> None:
         for comment in ("// `old`", "/// [old]", "/** [value](old) */", "/* `old` */"):

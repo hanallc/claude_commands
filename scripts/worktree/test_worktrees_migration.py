@@ -716,6 +716,22 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertFalse((retired_checkout / "target").is_symlink())
         self.assertFalse((self.root / "build/origin/former-unit").exists())
 
+    def test_migration_takes_the_home_branch_from_the_staff_row(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        home = self.add_linked_tree(main, self.trees / "origin/cables/physical", "cables")
+        probe = self.add_linked_tree(main, self.trees / "origin/cables/probe", "cables-probe")
+        # No staff row names this folder as a home, so its bare unit branch is off the rule.
+        stray = self.add_linked_tree(main, self.trees / "origin/drums/stray", "drums")
+        self.migration_unit("cables", staff.PresentWorktree(remote.local_machine(), home))
+        dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        for folder in (home, probe):
+            self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        self.assertIn(f"keep {stray}: unit unknown", dry.stdout)
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=True), "cables")
+        self.assertEqual(worktrees.unit_rule_branch("cables", "physical", home=False), "cables-physical")
+
     def test_migration_uses_producer_model_paths_and_checks_the_branch_suffix(self) -> None:
         self.layout_fixture()
         main = self.migration_main()
@@ -732,8 +748,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        # The folder name "worktree" does not mark a home; only a staff row does.
+        self.assertIn(f"keep {home}: unit unknown", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
         self.assertIn(f"keep {unknown}: unit unknown", dry.stdout)
@@ -1794,10 +1812,8 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.layout_fixture()
         config = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
         foreign_store = git_files.at(self.repository).common_dir
-        cases = product(("valid", "foreign", "missing"), (False, True), ("move.old", "source_key"))
-        for state, history_first, source_field in cases:
-            with (self.subTest(state=state, history_first=history_first, source_field=source_field),
-                  tempfile.TemporaryDirectory(dir=self.root) as folder):
+        for state in ("valid", "foreign", "missing"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory(dir=self.root) as folder:
                 root = Path(folder)
                 build = root / "build"
                 _ = write_config_fixture(config, f"roots.workspace={root}/trees\nroots.build={build}\n"
@@ -1813,13 +1829,15 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                     current = worktrees.read_move(worktrees.move_file(old))
                 self.assertEqual(current.stage, worktrees.MoveStage.FINISHED)
                 other_source = root / "earlier-source"
-                move_old, record_source = (member, other_source) if source_field == "move.old" else (other_source, member)
                 earlier_identity = worktrees.FolderIdentity.read(clone)
-                history = replace(current, source=earlier_identity, destination=earlier_identity,
-                                  move=replace(current.move, old=move_old, new=member.with_name("historical")),
-                                  record_source=record_source)
-                self.assertNotEqual(current.destination, history.destination)
-                journals = (history, current) if history_first else (current, history)
+
+                def journal_view(history_first: bool, source_field: str) -> worktrees.MigrationJournalView:
+                    move_old, record_source = (member, other_source) if source_field == "move.old" else (other_source, member)
+                    history = replace(current, source=earlier_identity, destination=earlier_identity,
+                                      move=replace(current.move, old=move_old, new=member.with_name("historical")),
+                                      record_source=record_source)
+                    self.assertNotEqual(current.destination, history.destination)
+                    return worktrees.MigrationJournalView((history, current) if history_first else (current, history), {})
 
                 checkout = git_files.at(member)
                 registration = checkout.git_dir / "gitdir"
@@ -1832,10 +1850,24 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 clone_new = member.with_name("clone")
                 list_file = root / "list"
                 _ = list_file.write_text(f"{clone} fixture-unit clone\n{member} fixture-unit moved-member\n")
+                plan = worktrees.plan_worktree_migration
+
+                def compare_plans(selection: worktrees.MigrationSelection, snapshot: staff.StaffSnapshot,
+                                  folders: worktrees.MigrationFolders, journals: worktrees.MigrationJournalView,
+                                  locations: worktrees.MigrationLocations) -> worktrees.WorktreeMigration:
+                    expected = plan(selection, snapshot, folders, journals, locations)
+                    for history_first, source_field in product((False, True), ("move.old", "source_key")):
+                        if not history_first and source_field == "move.old":
+                            continue
+                        with self.subTest(history_first=history_first, source_field=source_field):
+                            view = journal_view(history_first, source_field)
+                            self.assertEqual(plan(selection, snapshot, folders, view, locations), expected)
+                    return expected
+
                 with (patch.dict(os.environ, environment, clear=True),
-                      patch.object(worktrees, "_migration_journals",
-                                   return_value=worktrees.MigrationJournalView(journals, {}))):
-                    with redirect_stdout(dry := StringIO()):
+                      patch.object(worktrees, "_migration_journals", return_value=journal_view(False, "move.old"))):
+                    with (redirect_stdout(dry := StringIO()),
+                          patch.object(worktrees, "plan_worktree_migration", compare_plans)):
                         self.assertEqual(worktrees.migrate_worktrees(list_file, scope=ALL_WORKTREES, dry_run=True), 0)
                     self.assertFalse(clone_new.exists())
                     self.assertEqual(registration.read_bytes(), registration_before)

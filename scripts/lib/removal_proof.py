@@ -1,7 +1,7 @@
 """The proof record that lets a new sweep rule remove (List 2828).
 
-A new rule lists its rows in report mode first. After its bubblewrap tests are on main and testcut passed three
-report runs in a row, run `sweep.py prove <rule> <list> <list> <list>`. The record of the rule names those
+A new rule lists its rows in report mode first. After its bubblewrap tests are on main and three report runs in a row
+passed, run `sweep.py prove <rule> <list> <list> <list>`. The record of the rule names those
 three removal lists. Without the record, the rule removes nothing in remove mode, as the Mac rows wait for the
 macOS sandbox proof.
 """
@@ -19,7 +19,7 @@ from scripts.lib import cargo_output, removal_guard
 from scripts.lib.atomic_file import write_bytes_atomic
 
 PROOF_RUNS = 3
-LIST_NAME = re.compile(r"[a-z]+-[0-9a-f]+\.jsonl")
+LIST_NAME = re.compile(r"(?:[a-z]+|tmp_sweep)-[0-9a-f]+\.jsonl")
 
 
 @dataclass(frozen=True)

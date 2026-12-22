@@ -157,7 +157,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.list(), before)
 
     def test_cli_keeps_a_service_key_when_a_staff_name_matches(self) -> None:
-        service_key = "aws-unit"
+        service_key = action.PRICE_READ_REQUESTER
         member = replace(self.requester, name=service_key)
         service = self.add(service_key)
         with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
@@ -177,7 +177,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.get(staff_key).status, "open")
 
     def test_cli_withdraws_an_exact_key_without_reading_staff(self) -> None:
-        for requester in ("aws-unit", self.requester.id):
+        for requester in (action.PRICE_READ_REQUESTER, self.requester.id):
             with self.subTest(requester=requester):
                 existing = self.add(requester)
                 errors = io.StringIO()
@@ -611,13 +611,13 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(run_documented("withdraw").strip(), key)
         self.assertEqual(self.store.get(key).status, "withdrawn")
 
-    def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
+    def test_card_url_uses_existing_origin_and_opens_needs_me(self) -> None:
         from scripts.review_links import review_link
 
         with patch.object(review_link, "review_root", return_value=self.folder), \
                 patch.dict(os.environ, {"REVIEW_LINKS_HOST": "fixture.invalid"}):
             url = action.card_url()
-        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=for-you$")
+        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=studio&at\.studio=%2Fconsole%2Fstudio\.html%23show%3Dneeds-me$")
         self.assertFalse(self.folder.exists())
 
 

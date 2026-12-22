@@ -1112,10 +1112,11 @@ class ConsoleLineReview:
     lines: tuple[str, ...] = ()
     passed: frozenset[int] = frozenset()
     title_to_recheck: str = ""
+    held_rules: dict[int, list[str]] = field(default_factory=dict)
 
     @classmethod
-    def from_record(cls, value: object, rules: str) -> ConsoleLineReview:
-        record = _object(value)
+    def from_record(cls, saved: Mapping[str, object], rules: str) -> ConsoleLineReview:
+        record = _object(saved.get("line_review", {}))
         if record.get("rules") != rules:
             return cls()
         lines = tuple(_strings(record.get("lines"), "lines"))
@@ -1133,10 +1134,22 @@ class ConsoleLineReview:
             if index in passed_lines:
                 passed_sentences.update(range(len(sentences), len(sentences) + len(spans)))
             sentences.extend(span.text for span in spans)
-        return cls(tuple(sentences), frozenset(passed_sentences))
+        held_rules: dict[int, list[str]]
+        if "held_rules" in record:
+            held = _object(record["held_rules"])
+            held_rules = {int(index): _strings(names, "held_rules") for index, names in held.items()}
+        else:
+            # Older records kept the rule names only in the verdicts.
+            held_rules = {}
+            body = "\n".join(lines)
+            spans = draft_sentences(body)
+            for failure in saved_console_failures(saved):
+                for index in quoted_lines(body, spans, failure.quote) - passed_sentences:
+                    held_rules.setdefault(index, []).append(failure.rule)
+        return cls(tuple(sentences), frozenset(passed_sentences), held_rules=held_rules)
 
     def record(self, rules: str) -> dict[str, object]:
-        return {"rules": rules, "lines": self.lines, "passed": sorted(self.passed)}
+        return {"rules": rules, "lines": self.lines, "passed": sorted(self.passed), "held_rules": self.held_rules}
 
     def starts_with_title(self, title: str) -> bool:
         if self.lines[:1] == (f"## {title}",):
@@ -1147,30 +1160,52 @@ class ConsoleLineReview:
     def reopen_title(self, title: str) -> ConsoleLineReview:
         return replace(self, title_to_recheck=title)
 
-    def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
-        # Keep each passed sentence, so that a change to one sentence reopens only that sentence (List 2237).
-        lines = draft_sentences(body)
-        text = tuple(line.text for line in lines)
-        previous = {line for index, line in enumerate(line_occurrences(self.lines)) if index in self.passed}
-        passed_before = {index for index, line in enumerate(line_occurrences(text)) if line in previous}
+    def unchanged(self, body: str, lines: Sequence[ConsoleDraftLine]) -> dict[int, int]:
+        """Match each sentence to its occurrence in the last review."""
+        previous = {line: index for index, line in enumerate(line_occurrences(self.lines))}
+        current = line_occurrences([line.text for line in lines])
+        matches = {index: previous[line] for index, line in enumerate(current) if line in previous}
         if self.title_to_recheck:
             start = 0
             for raw in body.splitlines(keepends=True):
                 end = start + len(raw)
                 if raw.splitlines()[0].removeprefix("## ") == self.title_to_recheck:
-                    passed_before -= {index for index in passed_before if start <= lines[index].start
-                                      and lines[index].end <= end}
+                    for index, line in enumerate(lines):
+                        if start <= line.start and line.end <= end:
+                            _ = matches.pop(index, None)
                 start = end
+        return matches
+
+    def revision_scope(self, body: str) -> list[dict[str, object]]:
+        lines = draft_sentences(body)
+        matches = self.unchanged(body, lines)
+        scope: list[dict[str, object]] = []
+        for index, line in enumerate(lines):
+            if index not in matches:
+                scope.append({"sentence": line.text, "check": "all rules"})
+            elif matches[index] not in self.passed:
+                scope.append({"sentence": line.text, "held_rules": self.held_rules.get(matches[index], [])})
+        return scope
+
+    def apply(self, body: str, verdict: QuestionPartVerdict) -> tuple[QuestionPartVerdict, ConsoleLineReview]:
+        lines = draft_sentences(body)
+        text = tuple(line.text for line in lines)
+        matches = self.unchanged(body, lines)
+        passed_before = {index for index, old in matches.items() if old in self.passed}
+        held_rules: dict[int, list[str]] = {}
         passed_now = set(range(len(lines)))
         failures: list[RuleFailure] = []
         for failure in verdict.failures:
             overlap = quoted_lines(body, lines, failure.quote)
             if failure.rule not in CODE_RULES and overlap:
-                overlap.difference_update(passed_before)
+                overlap = {index for index in overlap - passed_before
+                           if index not in matches or failure.rule in self.held_rules.get(matches[index], [])}
                 if not overlap:
                     continue
             failures.append(failure)
             passed_now.difference_update(overlap)
+            for index in overlap:
+                held_rules.setdefault(index, []).append(failure.rule)
         questions: list[ConsoleReviewQuestion] = []
         for question in verdict.questions:
             overlap = quoted_lines(body, lines, question.quote)
@@ -1178,7 +1213,8 @@ class ConsoleLineReview:
                 continue
             questions.append(question)
             passed_now.difference_update(overlap - passed_before)
-        return QuestionPartVerdict(tuple(questions), tuple(failures)), ConsoleLineReview(text, frozenset(passed_now))
+        reviewed = ConsoleLineReview(text, frozenset(passed_now), held_rules=held_rules)
+        return QuestionPartVerdict(tuple(questions), tuple(failures)), reviewed
 
 
 def line_occurrences(lines: Sequence[str]) -> Generator[tuple[str, int]]:
@@ -1369,6 +1405,10 @@ def saved_console_failures(saved: Mapping[str, object]) -> tuple[RuleFailure, ..
     reset_at = saved.get("filing_failures_reset_at")
     if isinstance(reset_at, (int, float)):
         cutoff = max(cutoff, reset_at)
+    # All parts of one review share a timestamp. An older review cannot add a rule.
+    cutoff = max((cast(float, entry["saved_at"]) for value in saved.values()
+                  if recent_verdict_record(value, cutoff) and "failed_rules" in (entry := _object(value))),
+                 default=cutoff)
     failures: dict[RuleFailure, None] = {}
     for entry in saved.values():
         if recent_verdict_record(entry, cutoff):
@@ -1433,10 +1473,18 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                 if key.console_filing:
                     clear_console_filing_failures(path, saved)
                 return Approved(draft, metadata())
-            line_record = saved.get("line_review", {})
-            line_review = ConsoleLineReview.from_record(line_record, line_rules)
-            prior_failures = (saved_console_failures(saved)
-                              if key.console_filing and _object(line_record).get("rules") == line_rules else ())
+            if isinstance(context, ConsoleRewriteCheck):
+                # Check every fact. Only the original draft can limit the sentence review.
+                source = key
+                if key == QuestionKey(context.console_kind, ""):
+                    source = replace(key, text=context.original.full_text)
+                original_path = console_verdict_path(source, context.console_kind)
+                line_review = ConsoleLineReview.from_record(read_console_verdicts(original_path), line_rules)
+                if line_review.lines != tuple(line.text for line in draft_sentences(context.original.full_text)):
+                    line_review = ConsoleLineReview()
+            else:
+                line_review = ConsoleLineReview.from_record(saved, line_rules)
+            prior_failures = saved_console_failures(saved) if key.console_filing and line_review.lines else ()
             if title := key.console_title:
                 if "console_title" in saved:
                     same_title = saved["console_title"] == title
@@ -1484,6 +1532,15 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             pending = {number: part for number, part in enumerate(parts, 1)
                        if number not in reused or fingerprints[number] in open_questions}
             quote_instructions = QUESTION_QUOTE_INSTRUCTIONS
+            scope = line_review.revision_scope(draft.body) if line_review.lines else []
+            if line_review.lines:
+                quote_instructions += (
+                    " On this revision, review only the sentences in review_scope. Use all other text only as context."
+                    " For unchanged sentences, check only held_rules and unresolved questions."
+                    " These limits apply to both the full draft and its parts."
+                )
+                if whole:
+                    draft_prompt = "review_scope: " + json.dumps(scope, ensure_ascii=False) + "\n" + draft_prompt
             if not whole:
                 request_parts: dict[int, Mapping[str, object]] = dict(pending)
                 title_part = pending.get(1)
@@ -1491,7 +1548,10 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
                         and title_part["text"] == draft.body.partition("\n")[0]):
                     request_parts[1] = {"role": "title", "text": ""}
                     quote_instructions += " For a title part with empty text, use the first line of draft."
-                fields = json.dumps({"draft": draft.body, "parts": request_parts}, ensure_ascii=False)
+                request: dict[str, object] = {"draft": draft.body, "parts": request_parts}
+                if line_review.lines:
+                    request["review_scope"] = scope
+                fields = json.dumps(request, ensure_ascii=False)
                 draft_prompt = f"{review_date_and_zone}\nConsole text kind: question\n{fields}"
             schema: Mapping[str, object] = CONSOLE_VERDICT_SCHEMA if whole else CONSOLE_PART_REVIEW_SCHEMA
             if isinstance(context, ConsoleRewriteCheck):
@@ -2537,7 +2597,7 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
     approvals: dict[str, dict[str, TextApproval]] = {}
     if approve and push_texts.REVIEWED_FILE.exists():
         approvals = text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
-    failed = False
+    failed = sample_missing = False
     timeout_seconds: float | None = None
     for entry in entries:
         if ids and entry.id not in ids:
@@ -2557,7 +2617,14 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 print(f"{entry.id} approved with the words {response.words!r}.")
                 continue
         for example in entry.examples:
-            rendered = push_texts.render_entry(entry, push_samples.example_values(example))
+            # A typed approval above builds no example, so only an example reads the sample agent name.
+            try:
+                values = push_samples.example_values(example)
+            except push_samples.SampleAgentMissing as error:
+                print(f"review: {error}", file=sys.stderr)
+                sample_missing = True
+                break
+            rendered = push_texts.render_entry(entry, values)
             draft = Draft(rendered.sender, {"note": "0", "decision": "1", "blocked": "2"}[rendered.need],
                           rendered.posted_title, rendered.action, rendered.posted_body, False, rendered.session)
             if timeout_seconds is None:
@@ -2576,11 +2643,14 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                                                for failure in outcome.failures]
                                               if not isinstance(outcome, Approved) else [])
                 approvals.setdefault(entry.id, {})[example.name] = approval
+        if sample_missing:
+            break
+    # A missing sample holder stops the reviews; the approvals before it are saved, so a printed "approved" is kept.
     if approve:
         scratch = push_texts.REVIEWED_FILE.with_suffix(".tmp")
         _ = scratch.write_text(json.dumps(approvals, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _ = scratch.replace(push_texts.REVIEWED_FILE)
-    return int(failed)
+    return 2 if sample_missing else int(failed)
 
 
 def ask_text(text_id: str) -> int:

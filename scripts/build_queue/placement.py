@@ -11,7 +11,7 @@ from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpin
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_targets.target_config import CLOUD_GATE_OFF_REASON as CLOUD_GATE_OFF_REASON, MacSwitchCheck
-from scripts.mac_test.claim_state import ClaimScope, RepositoryScope
+from scripts.mac_test.claim_scope import ClaimScope, RepositoryScope
 from scripts.build_targets.target_config import AnyEligibleTarget, LocalRequired, StepRoute
 
 SubmittingSession = OwningSession | NoOwningSession
@@ -684,8 +684,8 @@ PLACEMENT_REASON_TEXT = {
     "linux_only": "this step runs only on Linux",
     "offload_exclude": "the target excludes this step",
 }
-GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit is reached",
-                         "monthly_limit": "the monthly spending limit is reached"}
+GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit has no room for this gate now",
+                         "monthly_limit": "the monthly spending limit has no room for this gate now"}
 
 
 def candidate_reason_words(reason: str) -> str:
@@ -753,6 +753,8 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
+    if destination.target == "cargo-aws":
+        return DoNotRetry(reason)
     if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
         return DoNotRetry(reason)
     if kind == "run_ends":

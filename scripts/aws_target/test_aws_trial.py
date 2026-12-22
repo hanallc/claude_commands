@@ -32,7 +32,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cargo_box, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
@@ -85,13 +85,45 @@ def unpack_boot_script(script: str) -> tuple[str, str]:
 
 
 @final
+class HostRevisionTests(unittest.TestCase):
+    def revision(self, output: str, status: int = 0) -> str:
+        command = ['/run/current-system/sw/bin/nixos-version', '--json']
+        result = subprocess.CompletedProcess(command, status, stdout=output)
+        with mock.patch.object(subprocess, 'run', return_value=result) as run:
+            revision = trial.host_nixpkgs_revision()
+        run.assert_called_once_with(command, capture_output=True, text=True)
+        return revision
+
+    def test_running_system_revision(self) -> None:
+        revision = '0123456789abcdef0123456789abcdef01234567'
+        self.assertEqual(self.revision(json.dumps({'nixpkgsRevision': revision})), revision)
+
+    def test_failed_command(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('{"nixpkgsRevision":"unused"}', status=1)
+
+    def test_invalid_json(self) -> None:
+        with self.assertRaises(ValueError):
+            _ = self.revision('invalid JSON')
+
+    def test_missing_or_empty_revision(self) -> None:
+        for output in ('{}', '{"nixpkgsRevision":""}', '{"nixpkgsRevision":null}'):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                _ = self.revision(output)
+
+    def test_missing_program(self) -> None:
+        with mock.patch.object(subprocess, 'run', side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
+            _ = trial.host_nixpkgs_revision()
+
+
+@final
 class GuestTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
         install_aws_fixture_settings(root)
         write_guest_config(root)
-        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\n')
+        _ = write_config_fixture(root / 'gate.conf', 'gate_time_limit_factor=1.5\nwhole_machine_jobs_per_cpu=1.0\n')
         _ = (root / 'buildlog.conf').write_text(
             '# whole: 1..\nindex_spill_pages=65536\n')
         _ = (root / 'build_folders.conf').write_text(
@@ -1264,6 +1296,22 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
         self.assertEqual(request['source_form'], gate_source.SOURCE_FORM)
         self.assertTrue((path.parent / gate_source.SOURCE_ARCHIVE).is_file())
 
+        cargo = [*arguments[:-3], '--nextest', '--workspace']
+        with (mock.patch.object(trial, 'paired_service', return_value=0),
+              mock.patch.object(cargo_box, 'request', return_value={'task': 'cargo'}) as make_request):
+            self.assertEqual(trial.main(cargo, self.settings, self.state), 0)
+            make_request.assert_called_once_with(self.repo, commit, mock.ANY, ['--workspace'], {})
+            cargo_request, = (cloud_gate.read(item) for item in (self.state / 'paired-trials').glob('*/*/request.json')
+                              if item != path)
+            self.assertEqual(cargo_request['cpu_trial_id'], request['cpu_trial_id'])
+            self.assertEqual(cargo_request['cpu_trial_type'], request['cpu_trial_type'])
+            exact = ['--', '--exact', 'my_test']
+            self.assertEqual(trial.main([*cargo, *exact], self.settings, self.state), 0)
+            make_request.assert_called_with(self.repo, commit, mock.ANY, ['--workspace', *exact], {})
+            for mixed in ([*arguments, '--nextest', '--workspace'], [*cargo, '--modules', 'fixture/test_sample.py']):
+                with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                    _ = trial.paired_main(mixed, self.state)
+
     def test_cpu_trial_stops_before_a_launch_that_exceeds_the_total_limit(self) -> None:
         book = ledger.CostLedger(self.state)
         now = int(time.time())
@@ -1280,14 +1328,18 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
             finally:
                 connection.close()
 
-        for name, trial_id, expected in (('over-limit', 'list2484', 'abort'),
+        cargo = ledger.GateReservation('cargo-earlier', now, now + 1800, Decimal(0), Decimal('1.80'),
+                                       mode=trial.cpu_trial_scope('list5845'))
+        self.assertIsInstance(book.reserve_gate(self.settings, cargo), ledger.GateReserved)
+        for name, trial_id, expected in (('cargo', 'list5845', 'abort'), ('over-limit', 'list2484', 'abort'),
                                          ('stopped', 'list2484', 'abort'), ('other', 'separate', 'launch')):
             with self.subTest(name=name):
                 cohort = self.state / 'paired-trials' / name
                 path = cohort / name
                 path.mkdir(parents=True)
                 cloud_gate.save(path / 'request.json', {'attempt': name, 'expires': now + 1200,
-                    trial.CPU_TRIAL_TYPE: 'c7a.large', trial.CPU_TRIAL_ID: trial_id})
+                    trial.CPU_TRIAL_TYPE: 'c7a.large', trial.CPU_TRIAL_ID: trial_id,
+                    **({'task': 'cargo'} if name == 'cargo' else {})})
                 errors = StringIO()
                 with (mock.patch.object(trial, 'paired_module', new=module),
                       mock.patch.object(trial, 'sweep_trial_resources'),
@@ -1300,7 +1352,10 @@ os.execv({git_path!r}, [{git_path!r}, *sys.argv[1:]])
                 self.assertEqual((path / 'decision').read_text(), expected)
                 rows = book.read_snapshot().gate_reservations
                 self.assertEqual(any(row.attempt == name for row in rows), expected == 'launch')
-                if name == 'over-limit':
+                if name == 'cargo':
+                    self.assertIn('would exceed the $2 CPU trial spend limit', errors.getvalue())
+                    book.resolve_gate('cargo-earlier', ledger.GateAbsent(now))
+                elif name == 'over-limit':
                     self.assertIn('would exceed the $2 CPU trial spend limit', errors.getvalue())
                     book.resolve_gate('earlier', ledger.GateAbsent(now))
                 elif name == 'stopped':

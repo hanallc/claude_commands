@@ -37,14 +37,15 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import change_review, investigation, next_item, production_admission, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, unrouted_alert, update_registration
+from scripts.production.admission_test_support import write_legacy_receipt
+from scripts.production import change_review, investigation, next_item, production_lifecycle, proposal_issue, proposals_folder, record_store, session_staff, showrunners, staff, tidy_wrapped, unrouted_alert, update_registration
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
 
 OWNER = staff.StaffId("builds-staff")
-PRODUCER = staff.StaffId("producer-staff")
+PRODUCER = staff.StaffId("01a00000-0000-7000-8000-0000000000f6")
 PNG = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAHUlEQVQ4y2O0bH/6n4ECwESJ5lEDRg0YNWAwGQAA9/QCxAu8SdgAAAAASUVORK5CYII="
 IMAGE = submissions.PastedImage("image/png", PNG)
 EVIDENCE = submissions.BuildStepEvidence(
@@ -154,7 +155,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"),
-            "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
+            "review_attachments_root=attachments\n"
             + "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=5\n")
         root = self.root / "review"
         draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
@@ -191,6 +192,17 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(f"The assignment notice to {PRODUCER} could not be delivered.", message)
         self.assertIn(f"Pass the notice on to {PRODUCER}.", message)
 
+    def test_superseded_question_log_uses_the_list_number_or_title(self) -> None:
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        item = review_items.submission_item(saved, self.members)
+        scope = read_production(OWNER, self.members)
+        with patch.object(update_registration, "append_log") as log:
+            review_actions.log_superseded(item, "Changed.", scope=scope)
+            log.assert_called_once_with(scope, f"Review {item.title}: Changed.", None, False)
+            filed = replace(item, moved_report=list_destination.ListDestination(PRODUCER, 42))
+            review_actions.log_superseded(filed, "Changed.", scope=scope)
+            log.assert_called_with(scope, "Review List item 42: Changed.", None, False)
+
     def test_answered_new_item_projects_one_response_from_the_same_question(self) -> None:
         payload = request(submissions.SubmissionKind.QUESTION)
         saved = submissions.submit(payload)
@@ -209,6 +221,19 @@ class ReviewSubmissionTests(unittest.TestCase):
                                                         review_items.ReviewState.OPEN))
         self.assertEqual(row.log[-1].words, 'Answer: '+answer)
         self.assertEqual(row.response, submissions.QuestionResponse(payload.words, answer, row.log[-1].time))
+
+    def test_scoped_question_reply_holds_the_exchange_lock(self) -> None:
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(saved.reply_token)))
+        path = question_record.lock_path(saved.path, reference)
+
+        def save() -> bool:
+            with file_lock.exclusive(path, wait=False) as lock:
+                self.assertIs(lock, file_lock.LockResult.BUSY)
+            return False
+
+        with patch.object(update_registration, "prepare_submission_reply", return_value=save):
+            self.assertFalse(submissions.answer(saved.key, "Use the desktop layout.", saved.reply_token))
 
     def test_scoped_review_replies_release_recipient_locks_and_recheck_the_record(self) -> None:
         words = "Use the desktop layout."
@@ -437,7 +462,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         folder = submissions.image_folder(filed).parent
         index = folder.with_name(f"r4-{filed.payload_hash}")
         # Use the request ID saved by the former Review writer.
-        legacy_id = "r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-producer-staff"
+        legacy_id = f"r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-{PRODUCER}"
         review_key = save_former_request(filed, legacy_id)
         binding, = index.glob("binding-*")
         recipient = index / f"recipient-{PRODUCER}"
@@ -464,7 +489,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         binding.unlink()
         recipient.unlink(missing_ok=True)
         builds = submissions.submit(replace(formerly_review, page=""))
-        builds_id = "r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-producer-staff"
+        builds_id = f"r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-{PRODUCER}"
         builds_key = save_former_request(builds, builds_id)
         recipient.unlink()
         _ = (index / "page-review").write_text(legacy_id + "\n")
@@ -487,7 +512,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             list_item = submissions.submit(list_draft)
             list_folder = submissions.image_folder(list_item).parent
             list_index = list_folder.with_name(f"r4-{list_item.payload_hash}")
-            list_id = "r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-producer-staff"
+            list_id = f"r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-{PRODUCER}"
             list_key = save_former_request(list_item, list_id)
             for marker in (".indexed", f"recipient-{PRODUCER}", f"binding-owner-{PRODUCER}"):
                 (list_index / marker).unlink()
@@ -1531,6 +1556,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         status = change_page.DeliveryStatus(self.root / "review")
         delivery = review_actions.prepare_submission_delivery(saved, saved.words, status)
         assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertEqual(delivery.message.splitlines()[0], 'New proposal “Check <result>” from Review.')
         token = submissions.submit(payload).reply_token
         self.assertTrue(token != original)
         self.assertTrue(change_page.reply_command(saved.key, token) in change_page.outbound_review_message(delivery).text)
@@ -1731,7 +1757,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         active = staff.StaffSnapshot((row,))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=active))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=active))
-        _ = production_admission.capture_rollout_inventory([identity])
+        write_legacy_receipt(identity)
         production = read_production(row)
         native_folder = proposals_folder.issues_folder(active_doc)
         assert native_folder is not None

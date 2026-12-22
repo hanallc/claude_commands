@@ -1126,8 +1126,7 @@ class HoldEnforcerTests(unittest.TestCase):
                       mock.patch.object(process_stop, "_term_slice", side_effect=send_term),
                       mock.patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 5.0)),
                       mock.patch.object(waiter_fixture, "run_command", side_effect=run),
-                      mock.patch.object(detached_runs, "_complete_stopped_run", return_value="sent: private fixture"),
-                      mock.patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
+                      mock.patch.object(detached_runs, "_send_result")):
                     self.assertEqual(waiter_fixture.run_and_finish(record), 0)
 
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
@@ -1174,7 +1173,6 @@ class HoldEnforcerTests(unittest.TestCase):
               mock.patch.object(process_stop, "supported", return_value=True),
               mock.patch("scripts.agents.detached_run_process.supervises", return_value=False),
               mock.patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
-              mock.patch.object(detached_runs, "_complete_stopped_run", return_value="sent: private fixture"),
               mock.patch.object(process_stop, "_term_slice", side_effect=send_term) as term):
             with (mock.patch.object(process_stop, "stop_slice", side_effect=SystemExit("enforcer exited")),
                   self.assertRaisesRegex(SystemExit, "enforcer exited")):

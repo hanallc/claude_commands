@@ -32,8 +32,7 @@ from scripts.lib import conf
 from scripts.lib.atomic_file import (
     AtomicDurabilityUnconfirmed, TEMPORARY_NAME, remove_abandoned_temporary_file, write_text_atomic,
 )
-from scripts.lib.build_folder_lock import USER_REMOVAL_ROOTS
-from scripts.production import staff
+from scripts.lib.build_folder_lock import ProtectedBuildNames, USER_REMOVAL_ROOTS
 
 OWNER_MARKER = ".build-folder-owner.json"
 
@@ -41,7 +40,7 @@ PATH_TEMPLATES_KEY = "removal.path_templates"
 CARGO_TAG = "CACHEDIR.TAG"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 LEGACY_TOP = frozenset(("cargo", "paths", "hana-ci", "session"))
-PROTECTED_TOP = LEGACY_TOP | USER_REMOVAL_ROOTS
+PROTECTED_TOP = ProtectedBuildNames(LEGACY_TOP | USER_REMOVAL_ROOTS)
 RESERVED_UNIT_NAMES = frozenset(("main", "ci", "scratch"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # A part name can start with a dot (.fingerprint); "." and ".." never match.
@@ -190,6 +189,7 @@ class _MainCheckoutReader(Protocol):
 
 def known_names() -> KnownNames:
     from importlib import import_module
+    from scripts.production import staff
 
     try:
         rows = staff.snapshot().all_rows

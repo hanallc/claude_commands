@@ -11,9 +11,10 @@ import tempfile
 from pathlib import Path
 from dataclasses import replace
 from typing import override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
-from scripts.lib import session_folder, unit_runs  # noqa: E402
+from scripts.hooks import direct_run
+from scripts.lib import build_folders, session_folder, unit_runs  # noqa: E402
 from scripts.lib.session_folder import Member
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs_test_support import bind_private_run_roots, start_new_command
@@ -33,11 +34,28 @@ class UnitRunsTest(StaffTestCase):
             row = fixture_member("showrunner", name=f"owner-{session}", runtime_id=session)
         _ = staff.set_run(row.id, staff.OpenRun(path))
 
+    def assert_run_start_refused(self, sessions: Path, director: str) -> None:
+        environment = {session_folder.ROOT_ENV: str(sessions), "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director}
+        with (patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            status = build_folders.main(["stable", "--unit-root", "--name", "run-1"])
+        created = [root / "run-1" for root in (unit_runs.RUN_ROOT, unit_runs.FORMER_RUN_ROOT) if (root / "run-1").exists()]
+        self.assertEqual((status, output.getvalue(), created), (2, "", []))
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertRegex(errors.getvalue(), r"(?i)session (folder|root|id|identity)")
+
+    def test_run_start_refuses_a_missing_session_root(self) -> None:
+        self.assert_run_start_refused(self.root / "missing-sessions", "director")
+
+    def test_run_start_refuses_a_missing_director_identity(self) -> None:
+        sessions = self.root / "session"
+        sessions.mkdir()
+        self.assert_run_start_refused(sessions, "")
+
     def test_a_new_run_goes_in_the_directors_session_folder(self) -> None:
         sessions = self.root / "session"
         environment = {session_folder.ROOT_ENV: str(sessions), "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "director"}
         with patch.dict(os.environ, environment):
-            self.assertEqual(unit_runs.new_run_root(), unit_runs.RUN_ROOT)
             sessions.mkdir()
             self.assertEqual(unit_runs.run_roots(), (unit_runs.RUN_ROOT, unit_runs.FORMER_RUN_ROOT))
             folder = session_folder.launch_folder(Member("m1", "verify"), "director")
@@ -55,8 +73,26 @@ class UnitRunsTest(StaffTestCase):
             for other in (run_root, folder / "tool", folder):
                 with self.subTest(other=other):
                     self.assertFalse(unit_runs.is_unit_run(other))
-            os.environ["CLAUDE_CODE_SESSION_ID"] = ""
-            self.assertEqual(unit_runs.new_run_root(), unit_runs.RUN_ROOT)
+
+    def test_a_unit_folder_is_a_run_folder_beside_old_runs(self) -> None:
+        sessions = self.root / "session"
+        old, unit = sessions / "demo/run/first", sessions / "demo/unit"
+        # A session that is no unit has only its temporary folder in `unit`.
+        for run in (old, unit, unit / "tmp", sessions / "demo/L2899", sessions / "producer/unit/tmp"):
+            run.mkdir(parents=True)
+        self.write_json(unit / unit_runs.STATE_FILE, {"run_id": "second"})
+        _ = (unit / unit_runs.HEARTBEAT).write_text("", encoding="utf-8")
+        with patch.dict(os.environ, {session_folder.ROOT_ENV: str(sessions)}):
+            for strict in (False, True):
+                with self.subTest(strict=strict):
+                    self.assertEqual(unit_runs.unit_folders(strict=strict), (unit,))
+                    self.assertEqual(unit_runs.run_folders(strict=strict), [old, unit])
+            self.assertEqual(unit_runs.unit_folders(self.root), ())
+            self.assertEqual([run for run in unit_runs.named_runs("second") if run.is_dir()], [unit])
+            self.assertEqual([run for run in unit_runs.named_runs("first") if run.is_dir()], [old])
+            self.assertEqual(unit_runs.live_run_folders((unit / unit_runs.HEARTBEAT).stat().st_mtime), [unit])
+            self.assertTrue(unit_runs.is_unit_run(unit))
+            self.assertFalse(unit_runs.is_unit_run(sessions / "demo/L2899"))
 
     def test_open_run_reads_the_current_session_and_supplied_record(self) -> None:
         owner = fixture_member("showrunner", name="open-owner")
@@ -92,6 +128,17 @@ class UnitRunsTest(StaffTestCase):
                         _ = staff.clear_run(owner.id, path)
                     self.assertEqual(unit_runs.run_is_open(path), expected)
 
+    def test_director_opens_the_state_once(self) -> None:
+        owner = fixture_member("showrunner", name="owner")
+        run = self.root / "run"
+        run.mkdir()
+        path = run / unit_runs.STATE_FILE
+        self.write_json(path, {unit_runs.OWNER_FIELD: owner.id})
+        record = staff.snapshot()
+        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+            self.assertEqual(unit_runs.director(run, record=record), owner.current_session)
+        self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 1)
+
     def test_showrunner_run_uses_only_fixed_owner_records(self) -> None:
         owner = fixture_member("showrunner", name="production-owner")
         run = self.root / "production-run"
@@ -106,9 +153,8 @@ class UnitRunsTest(StaffTestCase):
                 self.write_json(run / unit_runs.STATE_FILE, state)
                 self.assertEqual(unit_runs.director(run, record=record), expected)
 
-        from scripts.astra import design_roles
 
-        for root in (unit_runs.ASTRA_RUN_ROOT, design_roles.state_root(), self.root / "other-helpers"):
+        for root in (unit_runs.ASTRA_RUN_ROOT, self.root / "other-helpers"):
             helper = root / "helper"
             helper.mkdir(parents=True, exist_ok=True)
             for fields, expected in (({}, True), ({unit_runs.OWNER_FIELD: owner.id}, True),
@@ -221,6 +267,9 @@ class UnitRunsTest(StaffTestCase):
                     phase = run / "phases/1"
                     phase.mkdir(parents=True)
                     write_text_atomic(phase / "fixture-impl_status", "idle\n")
+                    # A saved picture with "_status" in its name stopped the daily tmp sweep.
+                    _ = (phase / "linked_status.png").write_bytes(b"\x89PNG")
+                    self.assertIsNone(direct_run.running_work(run))
                 record = staff.StaffSnapshot((replace(owner, current_session=staff.StaffId(session), run=staff.OpenRun(run)),))
                 with contextlib.redirect_stderr(io.StringIO()) as errors:
                     scanned = unit_runs.held_by_session(runs, record=record)
@@ -272,7 +321,7 @@ class UnitRunsTest(StaffTestCase):
                            return_value=progress_history.ActiveDispatch("instance", ("fixture",))) as read,
               contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(unit_runs.director(run), "")
-        read.assert_called_once_with(worker.id, run)
+        read.assert_called_once_with(worker.id, run, read=ANY)
         self.assertIn(f"anomaly: {run}:", errors.getvalue())
 
     def test_director_reports_existing_invalid_or_unreadable_progress_state(self) -> None:

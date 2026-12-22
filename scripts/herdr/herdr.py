@@ -48,7 +48,7 @@ from pathlib import Path
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence, Set
 from typing import BinaryIO, ClassVar, TYPE_CHECKING, Literal, NamedTuple, Never, NotRequired, TextIO, TypedDict, Protocol, cast, final, overload, override
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.herdr import pane_launch
+from scripts.herdr import pane_launch, pane_starts
 from scripts.agents import member_launch, worker_lifecycle
 from scripts.lib import claude_flags, conf, models_registry, operation_deadline, script_prompts, session_folder
 from scripts.lib.agent_program import is_agent_process, is_claude_process as is_claude_process, is_codex_process as is_codex_process
@@ -753,6 +753,14 @@ VISIBLE_SCREEN_LINES = 40
 
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
+
+
+def _codex_placeholder(text: str) -> bool:
+    if not text.endswith("…"):
+        return text in _CODEX_PLACEHOLDERS
+    prefix = text[:-1]
+    return bool(prefix) and any(len(prefix) < len(hint) and hint.startswith(prefix) for hint in _CODEX_PLACEHOLDERS)
 
 
 def plain_screen(screen: str) -> str:
@@ -817,6 +825,13 @@ def _composer_region(screen: str, *, codex: bool = False,
                         or any(line.rstrip().endswith(("↑", "↓")) for line in lines[index:end])
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
                     break
+                # Codex can render only the ellipsis in normal intensity.
+                if end == index + 1:
+                    visible = lines[index][marker.end():].rstrip()
+                    if _codex_placeholder(visible):
+                        return ComposerRegion(end, ComposerInput(""))
+                    if visible == "…":
+                        return ComposerRegion(end, ComposerInput(visible))
                 draft = "\n".join((typed[index][marker.end():], *typed[index + 1:end])).rstrip("\xa0")
                 return ComposerRegion(end, ComposerInput(draft))
         return NoComposer()
@@ -863,6 +878,8 @@ def _pane_composer_region(client: Herdr, pane: str, screen: str, *, codex: bool,
         if target:
             return _test_session_kind(target)
         try:
+            if codex:
+                return _test_session_kind(client.native_session(pane, "codex", pane_reader.PROGRAM_TIMEOUT_SECONDS))
             row = client.pane_row(pane)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return False
@@ -982,9 +999,7 @@ class WaitTimedOut:
     """The CLI or its subprocess exhausted the wait deadline."""
 
 
-@dataclass(frozen=True)
-class UnreadableCwd:
-    detail: str
+UnreadableCwd = pane_reader.UnreadableCwd
 
 
 class PaneShellAncestry(Enum):
@@ -1859,6 +1874,11 @@ def _agent_scope_helper(*arguments: str) -> list[str]:
     return [str(helper.with_name("py")), str(helper), *arguments]
 
 
+def _continuation_prompt(screen: str) -> bool:
+    line = screen.rstrip().rpartition("\n")[2].strip()
+    return re.fullmatch(r"(?:[a-z]+ )*[a-z]*>", line) is not None
+
+
 class Herdr(pane_reader.HerdrReader):
     def __init__(self, session: str) -> None:
         super().__init__(session)
@@ -1868,6 +1888,22 @@ class Herdr(pane_reader.HerdrReader):
     def label_pane(self, pane: str, text: str) -> None:
         """Keep the pane label independent of its agent lifecycle."""
         _ = self.run("pane", "rename", pane, text)
+
+    def _clear_shell_input(self, pane: str, deadline: float) -> None:
+        # Ctrl-G clears unfinished input even before zsh shows a continuation prompt.
+        try:
+            self._send_keys(pane, "ctrl+g")
+            while time.monotonic() < deadline:
+                screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
+                if not _continuation_prompt(screen):
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(PANE_POLL_SECONDS, remaining))
+        except HerdrFailure as error:
+            raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
+        raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
 
     @_target_check_retries()
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
@@ -1891,17 +1927,28 @@ class Herdr(pane_reader.HerdrReader):
             if remaining <= 0:
                 raise failure
             time.sleep(min(PANE_POLL_SECONDS, remaining))
+        self._clear_shell_input(pane, deadline)
         line = shlex.join(command)
         if exit_marker:
             # Split the marker so the echo of the command cannot match it.
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
             ended = shlex.join(_pane_end_command(self.session, pane, terminal))
-            line += f"; ({ended} >/dev/null 2>&1 </dev/null &)"
+            # The helper must leave the worktree before retirement checks for processes there.
+            line += f"; (cd / && {ended} >/dev/null 2>&1 </dev/null &)"
         if isinstance(command, AgentLaunchCommand) and pane_reader.platform() == "linux":
             apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
-        _ = self.run("pane", "run", pane, line)
+        if isinstance(command, AgentLaunchCommand) and command[0] != ".":
+            # Keep the quoted resume environment out of the terminal input.
+            script_file = _launch_script_file(line)
+            try:
+                _ = self.run("pane", "run", pane, shlex.join([".", str(script_file)]))
+            except BaseException:
+                script_file.unlink(missing_ok=True)
+                raise
+        else:
+            _ = self.run("pane", "run", pane, line)
 
 
     def pane_session_report(self, pane: str, *, deadline: float) -> ReportedAgentSession | NoReportedAgentSession:
@@ -2087,7 +2134,14 @@ class Herdr(pane_reader.HerdrReader):
                 matches = pane_launch.reference_panes(pane_launch.StaffLaunchReference(identity), membership, self, entries,
                     evidence=pane_launch.NativePaneEvidence(panes, scan))
                 for pane in matches:
-                    if isinstance(self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id")), PaneAtShell):
+                    # The new tab does not exist yet. These panes belong to earlier launches.
+                    try:
+                        activity = self.pane_activity(pane_reader.json_text(pane.get("pane_id"), "pane id"))
+                    except HerdrFailure as error:
+                        if error.code == "pane_not_found":
+                            continue
+                        raise
+                    if isinstance(activity, PaneAtShell):
                         _ = candidates.setdefault(space, pane_reader.json_text(pane.get("workspace_id"), "herdr workspace id"))
         return candidates
 
@@ -2529,29 +2583,37 @@ class Herdr(pane_reader.HerdrReader):
                                      changing=isinstance(sessions, pane_reader.PaneSessionsChanging),
                                      codex_identity_pending=sessions is pane_reader.PaneSessionsStarting.CODEX_IDENTITY)
                 unknown.append(unread)
-                if not isinstance(sessions, pane_reader.PaneSessionsUnknown):
-                    continue
-                if launches is None:
-                    try:
-                        launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
-                    except (OSError, ValueError):
-                        launches = {}
-                launch = launches.get(unread.pane)
-                member = launch.get("staff_id", "") if launch is not None else ""
-                if member and member not in record.rows_by_id:
-                    continue
-                notice = (self.session, unread.pane, unread.reason)
-                with run.lock:
-                    if notice in run.reported:
-                        continue
-                    print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
-                          + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
-                    run.reported.add(notice)
             else:
                 for identity in sessions:
                     if (row := record.by_current_session(identity)) is not None:
                         found.setdefault(row.id, []).append(pane)
+        if not isinstance(run, RestorePaneEvidenceRun):
+            self.report_unknown_panes(record, unknown, run, launches=launches)
         return RowPaneScan(found, unknown)
+
+    def report_unknown_panes(self, record: staff.StaffSnapshot, unknown: list[UnknownPane],
+                             run: pane_reader.PaneEvidenceRun, *,
+                             launches: Mapping[str, pane_launch.PaneLaunch] | None = None) -> None:
+        """Report each persistent problem once. Restore selects the parent tabs first."""
+        for unread in unknown:
+            if unread.starting or unread.changing:
+                continue
+            if launches is None:
+                try:
+                    launches = pane_launch.read_strict(pane_launch.record_directory() / f"{self.session}.json")
+                except (OSError, ValueError):
+                    launches = {}
+            launch = launches.get(unread.pane)
+            member = launch.get("staff_id", "") if launch is not None else ""
+            if member and member not in record.rows_by_id:
+                continue
+            notice = (self.session, unread.pane, unread.reason)
+            with run.lock:
+                if notice in run.reported:
+                    continue
+                print(f"herdr {self.session}:{unread.pane} tab {unread.tab}: pane evidence is unknown: "
+                      + f"{' '.join(unread.reason.splitlines())}; row placement retained", file=sys.stderr)
+                run.reported.add(notice)
 
     @pane_evidence_run()
     def retitle_row(self, row_id: str) -> bool:
@@ -2955,9 +3017,17 @@ class Herdr(pane_reader.HerdrReader):
                     raise HerdrFailure(f"{agent_name}: agent name is taken", "agent_name_taken")
             member_args = ["--member", member.id, member.name] if isinstance(member, session_folder.Member) else []
             helper = str(Path(nix_env.__file__).resolve())
-            self._start_in_shell(name, pane, "claude", terminal,
-                                 [helper, "exec-claude", "--prepared", *member_args, "--", program, *arguments],
-                                 deadline, restart_pane)
+            # A new pane can close before the caller sees the launch error.
+            with tempfile.TemporaryDirectory(prefix="herdr-claude-") as directory:
+                failure = Path(directory) / "trust-error"
+                command = [helper, "exec-claude", "--prepared", "--trust-error", str(failure),
+                           *member_args, "--", program, *arguments]
+                try:
+                    self._start_in_shell(name, pane, "claude", terminal, command, deadline, restart_pane)
+                except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
+                    if failure.is_file():
+                        raise HerdrFailure(failure.read_text(), "claude_trust") from error
+                    raise
 
     def _start_in_shell(self, name: str, pane: str, kind: Literal["claude", "codex"], terminal: str,
                         command: list[str], deadline: float,
@@ -2986,9 +3056,8 @@ class Herdr(pane_reader.HerdrReader):
                             row = self.pane_row(pane)
                             if isinstance(row, pane_reader.NoPane) or row.get("terminal_id") != terminal:
                                 raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
-                    elif (load.identity and pane_reader.pane_session(agent) == load.identity
-                          and (status is AgentStatus.UNKNOWN or agent.get("agent") is None)):
-                        # Older pane reports identify the conversation before they report readiness.
+                    elif (load.identity and (status is AgentStatus.UNKNOWN or agent.get("agent") is None)
+                          and self._restart_identity(pane, kind, agent, load.identity)):
                         with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                             agent = pane_reader.json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
                         if agent.get("agent") == kind:
@@ -3061,13 +3130,11 @@ class Herdr(pane_reader.HerdrReader):
                 except (TimeoutError, pane_reader.HerdrLaunchRefused) as error:
                     raise HerdrFailure(f"{name}: Claude did not become ready before the deadline", "agent_not_ready") from error
             elif isinstance(restart_pane, ScopedRestartPane) and kind == "codex":
-                command = member_launch.codex_command(agent_arguments)
-                if "--no-daemon" not in command.arguments:
-                    command.arguments.insert(0, "--no-daemon")
+                command = member_launch.codex_command(agent_arguments, operation="interactive")
                 self._start_in_shell(name, pane, "codex", restart_pane.terminal, command.argv, deadline, restart_pane)
             else:
                 if kind == "codex":
-                    command = member_launch.codex_command(agent_arguments)
+                    command = member_launch.codex_command(agent_arguments, operation="interactive")
                     kind, agent_arguments = command.program, command.arguments
                 while True:
                     if codex_switch_terminal:
@@ -3100,6 +3167,9 @@ class Herdr(pane_reader.HerdrReader):
                                 and isinstance(self.composer(pane, codex=True), ComposerInput)):
                             load.composer_ready()
         except HerdrFailure as error:
+            if error.code == "claude_trust":
+                print(error, file=sys.stderr)
+                return ClaudeTrustNotWritten(str(error))
             if codex_switch_terminal and error.code == "wrong_target":
                 raise
             screen = ""
@@ -3382,6 +3452,15 @@ class Herdr(pane_reader.HerdrReader):
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
         return PromptInputTimedOut(screen)
 
+    def _restart_identity(self, pane: str, kind: str, row: Mapping[str, object], target: str) -> bool:
+        if kind != "codex":
+            return pane_reader.pane_session(row) == target
+        try:
+            return self.native_session(pane, kind, operation_deadline.remaining(_STARTUP_QUERY_SECONDS),
+                                       pane_row=row) == target
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            return False
+
     def adopt_restart(self, pane: str, start: RetainedAgentStart, target: str, kind: str,
                       opening: OpeningPrompt | NoOpeningPrompt, launched_at: datetime, deadline: float,
                       *, name: str) -> PromptSubmitOutcome | PromptSubmissionNotRequired:
@@ -3398,8 +3477,8 @@ class Herdr(pane_reader.HerdrReader):
                     if row.get("terminal_id", start.terminal) != start.terminal:
                         raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
                     status = AgentStatus.decode(row.get("agent_status", "unknown"))
-                    legacy_ready = (pane_reader.pane_session(row) == target
-                                    and (status is AgentStatus.UNKNOWN or row.get("agent") is None))
+                    legacy_ready = (poll is not None and (status is AgentStatus.UNKNOWN or row.get("agent") is None)
+                                    and self._restart_identity(pane, kind, row, target))
                     if poll is None or legacy_ready or (row.get("agent") == kind and status.idle
                                                        and row.get("interactive_ready", True) is True):
                         forget_pane_evidence(self.session, pane)
@@ -4308,11 +4387,11 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if opening:
                 readiness = client.readiness(place.pane)
                 return readiness["interactive_ready"] and readiness["agent_status"].idle
-            test_codex = isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id)
-            composer = client.composer(place.pane, codex=True) if test_codex else client.composer(place.pane)
+            composer = (client.composer(place.pane, codex=True) if isinstance(observed, CodexPaneSession)
+                        else client.composer(place.pane))
             if isinstance(composer, ComposerInput) and composer.text.strip() and not composer.contains(text):
                 detail = f"would overwrite unsaved input in session {target}"
-                if test_codex:
+                if isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id):
                     raise CodexInputOccupied(detail, "wrong_target")
                 raise HerdrFailure(detail, "wrong_target")
         return True
@@ -4354,18 +4433,6 @@ def claude_trust_keys(folder: Path) -> tuple[Path, ...]:
     """The exact folder, repository root, and main checkout that can grant trust."""
     folder = folder.resolve()
     return tuple(dict.fromkeys((folder, repository_root(folder), repository_trust_key(folder))))
-
-
-def copy_claude_trust(folder: Path, source: Path, target: Path) -> Trusted | Untrusted | UnreadableTrustFile:
-    """Copy only the source account's trust for this folder into the private target file."""
-    present = claude_trust(folder, target)
-    if not (isinstance(present, Untrusted)
-            or isinstance(present, UnreadableTrustFile) and present.error_class == "FileNotFoundError"):
-        return present
-    granted = claude_trust(folder, source)
-    if not isinstance(granted, Trusted):
-        return granted
-    return _write_claude_trust(folder, target, granted.project_key)
 
 
 def _write_claude_trust(folder: Path, target: Path, project_key: Path) -> Trusted | UnreadableTrustFile:
@@ -4419,36 +4486,7 @@ def trust_claude_launch(folder: Path, config_dir: Path | ClaudeTrustFile) -> Non
             return
         reason = f"{folder}: trust anomaly: {target}: {result.error_class}"
     reason = " ".join(reason.splitlines())
-    raise HerdrFailure(reason)
-
-
-@dataclass(frozen=True)
-class TrustCopied:
-    """The target account lacked trust for the folder, and the account `source` had it."""
-
-    folder: Path
-    account_file: Path
-    source: str
-
-
-def heal_claude_trust(
-    folder: Path, target: Path, sources: Sequence[tuple[str, Path]], *, dry_run: bool,
-) -> Trusted | TrustCopied | Untrusted | UnreadableTrustFile:
-    """Copy trust from the first source that trusts the folder.
-
-    A dry run reports the source without a write.
-    """
-    present = claude_trust(folder, target)
-    if not isinstance(present, Untrusted):
-        return present
-    for label, source in sources:
-        if not isinstance(claude_trust(folder, source), Trusted):
-            continue
-        if dry_run:
-            return TrustCopied(present.folder, target, label)
-        copied = copy_claude_trust(folder, source, target)
-        return TrustCopied(present.folder, target, label) if isinstance(copied, Trusted) else copied
-    return present
+    raise HerdrFailure(reason, "claude_trust")
 
 
 def repository_root(directory: Path) -> Path:
@@ -5220,10 +5258,19 @@ def loaded_threads(client: LoadedThreadClient, deadline: float) -> set[str]:
 def codex_conversations(*, wanted: str = "") -> CodexConversations:
     from scripts.message import codex_daemon
 
-    candidates: list[tuple[int, list[str]]] = []
+    scan = pane_reader.codex_process_scan()
+    scan.daemons.update((read.owner.home, read.sessions) for read in codex_daemon.read_daemons(os.environ))
+    with pane_reader.use_codex_scan(scan):
+        return _codex_conversations(scan, wanted)
+
+
+def _codex_conversations(scan: pane_reader.CodexProcessScan, wanted: str) -> CodexConversations:
+    from scripts.message import codex_daemon
+
+    candidates = scan.candidates
     unknown: list[tuple[int, str] | str] = []
-    process_root = pane_reader.proc_root()
-    process_paths: list[Path] = []
+    process_root = scan.root
+    process_paths = scan.paths
 
     @cache
     def pane_servers() -> dict[int, str]:
@@ -5251,30 +5298,35 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             pass
         unknown.append((pid, reason))
 
-    try:
-        if pane_reader.platform() == "darwin":
-            for process in pane_reader.darwin_processes(complete=True):
-                if isinstance(process.arguments, pane_reader.UnreadableProcessArguments):
-                    add_unknown(process.pid, "Codex argv unknown")
-                else:
-                    candidates.append((process.pid, list(process.arguments.argv)))
+    @cache
+    def launch_records(session: str) -> dict[str, pane_launch.PaneLaunch]:
+        return pane_launch.read_valid_entries(pane_launch.record_directory() / f"{session}.json", record=_tab_staff())
+
+    def runs_another_row(pid: int, launched: str = "") -> bool:
+        """A pane launch record that names another staff row proves the pane runs that row's thread."""
+        if not wanted or launched == wanted:
+            return False
+        try:
+            place = pane_reader.observed_process_placement(pid)
+            if not isinstance(place, HerdrPlace):
+                return False
+            entry = launch_records(place.session).get(place.pane)
+            if entry is None or entry.get("session_id") == wanted:
+                return False
+            record = _tab_staff()
+            reference = pane_launch.launch_reference(entry, record)
+            owner = record.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
+        except (HerdrFailure, OSError, ValueError):
+            return False
+        return owner is not None and wanted not in (owner.id, owner.current_session)
+
+    for problem in scan.unknown:
+        if isinstance(problem, str):
+            unknown.append(problem)
         else:
-            process_paths = list(process_root.iterdir())
-            for path in process_paths:
-                if not path.name.isdecimal():
-                    continue
-                try:
-                    if path.stat().st_uid == os.getuid():
-                        candidates.append((int(path.name), pane_reader.process_arguments(path)))
-                except FileNotFoundError:
-                    if path.exists():
-                        add_unknown(int(path.name), "process argv unknown")
-                except OSError:
-                    add_unknown(int(path.name), "process argv unknown")
-    except (HerdrFailure, OSError, ValueError) as error:
-        unknown.append(f"Codex process list unknown: {error}")
+            add_unknown(*problem)
     live: dict[str, tuple[int, ...]] = {}
-    daemon_reads = {read.owner.home: read.sessions for read in codex_daemon.read_daemons(os.environ)}
+    daemon_reads = scan.daemons
     for home, observed in daemon_reads.items():
         if isinstance(observed, codex_daemon.DaemonUnreadable):
             unknown.append(f"{home} (Codex daemon unknown: {observed.reason})")
@@ -5289,7 +5341,9 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             environment = pane_reader.process_environment(pid)
             observed = pane_reader.native_process(pid, "codex")
             if isinstance(observed.identity, pane_reader.LaunchArgument):
-                add_unknown(pid, "Codex thread unknown")
+                # A sibling launch with no thread report yet does not block this row's proof.
+                if not runs_another_row(pid, observed.identity.id):
+                    add_unknown(pid, "Codex thread unknown")
             else:
                 identity = observed.current_identity
                 live[identity] = (*live.get(identity, ()), pid)
@@ -5306,7 +5360,8 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
                     if home in daemon_reads:
                         # A failed daemon read already has one note for its account.
                         continue
-            add_unknown(pid, "Codex thread unknown")
+            if not runs_another_row(pid):
+                add_unknown(pid, "Codex thread unknown")
     if wanted in live:
         return CodexConversations(live, ())
     return CodexConversations(live, tuple(
@@ -5705,36 +5760,7 @@ def _darwin_attached_clients(name: str) -> ClientsAttached | NoClientAttached | 
     return ClientsAttached(count) if count else NoClientAttached()
 
 
-def _darwin_process_cwds(pids: Sequence[int]) -> dict[int, str | UnreadableCwd]:
-    """Read candidate working directories with one lsof call; retain failures for each pid."""
-    if not pids:
-        return {}
-    command = [os.environ.get("HERDR_LSOF", "lsof"), "-a", "-p",
-               ",".join(str(pid) for pid in pids), "-d", "cwd", "-Fpn"]
-    try:
-        result = pane_reader.run_program(command)
-    except (HerdrFailure, subprocess.TimeoutExpired) as error:
-        return {pid: UnreadableCwd(str(error)) for pid in pids}
-    directories: dict[int, list[str]] = {pid: [] for pid in pids}
-    current_pid = 0
-    for field in result.stdout.splitlines():
-        if field.startswith("p"):
-            current_pid = int(field[1:]) if field[1:].isdecimal() else 0
-        elif field.startswith("n/") and current_pid in directories:
-            directories[current_pid].append(field[1:])
-    failure = subprocess.CompletedProcess(command, result.returncode, "", result.stderr)
-    working_directories: dict[int, str | UnreadableCwd] = {}
-    for pid, paths in directories.items():
-        if len(paths) == 1:
-            working_directories[pid] = paths[0]
-            continue
-        try:
-            pane_reader.require_success(failure, f"process {pid} cwd")
-        except HerdrFailure as error:
-            working_directories[pid] = UnreadableCwd(str(error))
-        else:
-            working_directories[pid] = UnreadableCwd(f"process {pid}: expected one cwd, found {len(paths)}")
-    return working_directories
+_darwin_process_cwds = pane_reader.darwin_process_cwds
 
 
 def _darwin_herdr_processes(*, inherited_marks_only: bool = False) -> list[HerdrProcess]:
@@ -6263,6 +6289,12 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 session_id = owner.current_session
                 member = owner.id
                 folder_member = session_folder.member_for(owner, membership)
+                if (owner.kind == "session" and kind == "claude" and "--resume" in agent_arguments
+                        and not prepared.env.get("CLAUDE_CONFIG_DIR")):
+                    # A direct Herdr resume can use the main home after a numbered account.
+                    dialog = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+                    prepared = replace(prepared, env={**prepared.env, dialog: "1"},
+                                       unset_environment=prepared.unset_environment - {dialog})
                 if (owner.kind != "session" and kind in ("claude", "codex")
                         and isinstance(configured, member_launch.LaunchWithoutStaff)):
                     configured = member_launch.configured_launch(owner.id, worker_family=kind)
@@ -6296,7 +6328,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
         prepared = replace(prepared, env=env, unset_environment=frozenset(unset),
                            claude_home=pane_launch.SelectedClaudeAccount.USE_SELECTION)
         if kind == "codex":
-            agent_arguments = member_launch.codex_command(agent_arguments, settings=configured).arguments
+            agent_arguments = member_launch.codex_command(agent_arguments, operation="interactive", settings=configured).arguments
         else:
             agent_arguments = [*configured.arguments(), *member_launch.without_settings("claude", agent_arguments)]
         if isinstance(opening, OpeningPrompt) and isinstance(opening.transcript, SessionTranscript) and kind == "claude":
@@ -6307,20 +6339,8 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             model_environment = (configuration.environment(prepared.env)
                                  if isinstance(configuration, models_registry.LaunchModelConfiguration) else prepared.env)
             agent_arguments = models_registry.claude_arguments(agent_arguments, model_environment)
-        try:
-            home = Path(prepared.env.get("HOME") or Path.home())
-            config_dir = prepared.env.get("CLAUDE_CONFIG_DIR")
-            if isinstance(destination, ForkTab):
-                target = ClaudeTrustFile((Path(config_dir) if config_dir else home) / ".claude.json")
-                trust_claude_launch(prepared.directory, target)
-                prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
-            elif isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
-                trust_claude_launch(prepared.directory, ClaudeTrustFile(prepared.claude_home.settings_file))
-            else:
-                trust_claude_launch(prepared.directory, Path(config_dir or home / ".claude"))
-        except HerdrFailure as error:
-            print(str(error), file=sys.stderr)
-            return AgentLaunched("", _without_prompt_transport(opening, launched_at, ClaudeTrustNotWritten(str(error))))
+        if isinstance(destination, ForkTab):
+            prepared = replace(prepared, env={**prepared.env, pane_launch.CLAUDE_FORK_NAME_ENV: destination.title})
     terminal = ""
     if (load := _restart_native_load.get()) is not None:
         load.identity = session_id
@@ -6356,6 +6376,12 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
     try:
         if isinstance(destination, SplitPane):
             client.label_pane(pane, destination.label)
+        with suppress(OSError):
+            # The pane sweep closes a pane that this launch opened when no launch record follows (List 3003).
+            if isinstance(destination, (NewTab, ForkTab, SplitPane)):
+                pane_starts.record(name, pane, agent_name if isinstance(agent_name, str) else agent, timeout_ms / 1000)
+            else:
+                pane_starts.forget(name, pane)
         script = agent_alias_script(kind, prepared.env)
         if isinstance(destination, (ExistingPane, ForkTab)) or isinstance(prepared.claude_home, pane_launch.ImplicitClaudeHome):
             # Set the environment in the selected shell before the agent starts.
@@ -6421,7 +6447,7 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
                 raise
             outcome = RetainedAgentStart(f"{kind} start timed out: {error.timeout:.3f} s", terminal=restart_terminal)
         finally:
-            script_file.unlink(missing_ok=True)
+            # The script removes itself when the shell reads it. A start can fail before the shell reads it (List 3003).
             forget_pane_evidence(name, pane)
     except (HerdrFailure, OSError, subprocess.SubprocessError) as error:
         if isinstance(destination, ForkTab):
@@ -6434,12 +6460,14 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             print(f"herdr {name}:{pane}: start incomplete: {error}; pane retained", file=sys.stderr)
             failure = AgentNotStarted(str(error)) if isinstance(error, AgentExited) else PromptNotSubmitted(str(error))
         outcome = _without_prompt_transport(opening, launched_at, failure)
+    failure_reason = ("Claude trust write failed" if isinstance(outcome, ClaudeTrustNotWritten)
+                      else outcome.reason if isinstance(outcome, PromptNotSubmitted) else "")
     if isinstance(destination, ForkTab):
         if isinstance(outcome, PromptNotSubmitted) and not isinstance(outcome, (ClaudeStartupUnconfirmed, RetainedAgentStart)):
             if client.close_terminal_pane(pane, terminal):
-                print(f"herdr {name}:{pane}: fork pane closed after start failed ({outcome.reason})", file=sys.stderr)
+                print(f"herdr {name}:{pane}: fork pane closed after start failed ({failure_reason})", file=sys.stderr)
             else:
-                print(f"herdr {name}:{pane}: fork terminal closure is unconfirmed ({outcome.reason})", file=sys.stderr)
+                print(f"herdr {name}:{pane}: fork terminal closure is unconfirmed ({failure_reason})", file=sys.stderr)
         return ForkLaunched(pane, outcome, terminal)
     if (isinstance(outcome, AgentNotStarted) and outcome.state == "not_sent"
             and not isinstance(destination, ExistingPane)):
@@ -6450,10 +6478,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             else:
                 closed = client.close_retained_pane(pane)
         except HerdrFailure as error:
-            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; pane retained ({error})", file=sys.stderr)
+            print(f"herdr {name}:{pane}: agent start failed: {failure_reason}; pane retained ({error})", file=sys.stderr)
         else:
             status = "pane closed" if closed else "pane retained"
-            print(f"herdr {name}:{pane}: agent start failed: {outcome.reason}; {status}", file=sys.stderr)
+            print(f"herdr {name}:{pane}: agent start failed: {failure_reason}; {status}", file=sys.stderr)
     if (resuming_with_prompt and isinstance(outcome, PromptNotSubmitted)
             and (isinstance(destination, ExistingPane) or not isinstance(outcome, AgentNotStarted))):
         outcome = _resume_prompt_failure(outcome, pane)

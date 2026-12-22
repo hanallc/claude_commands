@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Iterator
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, nullcontext, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,7 +19,7 @@ from itertools import product
 from pathlib import Path
 from threading import Thread
 from typing import Literal, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from scripts.production.question_test_support import legacy_question_store
@@ -127,14 +127,14 @@ class ForYouTests(unittest.TestCase):
         waiting = for_you.read(self.config, members=members, include_running_revision=False)
         self.assertEqual(waiting.open_count, for_you.KnownOpenCount(1))
         self.assertEqual(waiting.unavailable, ())
-        markup = for_you_page._render(waiting, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
-        self.assertIn('data-count="1" data-count-confirmed', markup)
+        markup = for_you_page._render(waiting, 0, 0).decode()  # pyright: ignore[reportPrivateUsage]
+        self.assertIn('data-count="1" data-refusal-read-complete', markup)
         self.assertIn('This question is not ready to answer yet. It is tried again each minute.', markup)
-        self.assertIn('<time datetime="2026-12-05T17:00:00+00:00">Dec 05, 2026, 09:00 PST</time>', markup)
+        self.assertIn('data-stop-at="1796490000.0"', markup)
         self.assertIn('data-for-you-close>Close item</button>', markup)
         self.assertNotIn('data-review-item-link=""', markup)
-        self.assertIn('data-for-you-partial role="status" hidden', markup)
-        self.assertIn('data-for-you-sources role="status" hidden', markup)
+        self.assertIn('data-for-you-partial hidden', markup)
+        self.assertIn('data-for-you-sources hidden', markup)
         with patch.object(staff, "snapshot", return_value=members):
             question = self.file_refusal(unit, now)
         self.assertEqual(question, old)
@@ -222,6 +222,7 @@ class ForYouTests(unittest.TestCase):
                 else:
                     self.assertIn("This question cannot be filed in Studio.", markup)
                     self.assertIn("Ask the showrunner to check the refusal scan, or close this item.", markup)
+                    self.assertIn(">Close item</button>", markup, "List 595: the card offers the close it names")
         with patch.object(staff, "snapshot", return_value=members):
             refused_actions.scan(job, members)
         self.assertEqual(refused_actions.filing_failures(record), 0)
@@ -293,9 +294,53 @@ class ForYouTests(unittest.TestCase):
                     route.destination.keeper, route.destination.number, only_item=True))
                 self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
                     1, (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
-                markup = for_you_page._render(snapshot, 0, 0, "", 15, 15).decode()  # pyright: ignore[reportPrivateUsage]
-                self.assertIn('data-count="1" data-count-partial', markup)
-                self.assertNotIn(' data-count-confirmed', markup)
+                markup = for_you_page._render(snapshot, 0, 0).decode()  # pyright: ignore[reportPrivateUsage]
+                self.assertIn('data-count="1"', markup)
+                self.assertNotIn(' data-refusal-read-complete', markup)
+
+    def test_unreadable_studio_item_keeps_every_card_and_names_the_item(self) -> None:
+        self.check_unreadable_studio_item(False)
+
+    def test_unreadable_item_of_an_old_question_keeps_every_card(self) -> None:
+        self.check_unreadable_studio_item(True)
+
+    def check_unreadable_studio_item(self, legacy: bool) -> None:
+        members, unit = self.refusal_members()
+        _ = self.add_action(f"access-{legacy}")
+        with legacy_question_store() if legacy else nullcontext(), patch.object(staff, "snapshot", return_value=members):
+            question = self.file_refusal(unit, datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles")))
+        key = update_registration.staff_question_source_key(question)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        identity = f"L{route.destination.number}"
+        item_path = list_records.folder(route.destination.keeper) / f"{identity}.md"
+        before = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual(before.unavailable, ())
+        load = list_records.load
+
+        def damaged(keeper: staff.StaffId, name: str, *, sources: list[Path] | None = None) -> list_records.ListItem:
+            if name == identity:
+                raise list_records.ListError(f"{identity}: invalid List item: line 14 has no exchange id.")
+            return load(keeper, name, sources=sources)
+
+        with patch.object(list_records, "load", side_effect=damaged):
+            snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertEqual([row.key for row in snapshot.open_rows], [row.key for row in before.open_rows])
+        source, = snapshot.unavailable
+        self.assertEqual(source.source, f"Studio: List item {identity} could not be read: line 14 has no exchange id")
+        self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(
+            len(before.open_rows), (for_you.ForYouCountPart.REFUSAL_QUESTIONS,)))
+        with patch.object(list_records, "load", side_effect=PermissionError(13, "Permission denied", str(item_path))):
+            source, = for_you.read(self.config, members=members, include_running_revision=False).unavailable
+        self.assertEqual(source.source, f"Studio: List item {identity} could not be read: Permission denied")
+        if legacy:
+            return
+        self.assertEqual(question.path, item_path)
+        _ = item_path.write_text("Damaged record.", encoding="utf-8")
+        snapshot = for_you.read(self.config, members=members, include_running_revision=False)
+        self.assertTrue(any(source.source.startswith(f"Studio: List item {identity} could not be read")
+                            for source in snapshot.unavailable), snapshot.unavailable)
+        self.assertEqual([row.title for row in snapshot.open_rows], ["Restore access"])
 
     def write_comparison(self, machines: str = "", due: str = "9999999999", *,
                          running_paths: dict[str, str] | None = None,
@@ -395,7 +440,10 @@ class ForYouTests(unittest.TestCase):
 
     def test_a_cleared_comparison_card_returns_as_a_new_card_after_rollback(self) -> None:
         self.write_comparison("rebuild mac")
-        before, = for_you.read_for_console().open_rows
+        first = datetime.fromisoformat("2026-11-19T01:00:00+00:00")
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=first))):
+            before, = for_you.read_for_console().open_rows
+        self.assertEqual(before.created_at, first.isoformat())
         for_you.clear_card(before.clear_id)
 
         self.cache.unlink()
@@ -407,7 +455,10 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(for_you.read_for_console().open_rows, ())
 
         self.write_comparison("rebuild mac")
-        after, = for_you.read_for_console().open_rows
+        later = first + timedelta(days=2)
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=later))):
+            after, = for_you.read_for_console().open_rows
+        self.assertEqual(after.created_at, later.isoformat())
         self.assertEqual(after.key, before.key)
         self.assertNotEqual(after.clear_id, before.clear_id)
         for_you.clear_card(before.clear_id)
@@ -477,7 +528,13 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.card_kind.direction, "Type in the hana tab.")
         self.assertEqual(row.card_kind.close_line(row.machine), "You clear this card when it is done.")
 
-    def test_card_shows_the_original_request_time_in_the_users_zone(self) -> None:
+    def review_card(self, row: for_you.ForYouRow) -> str:
+        members = staff.snapshot()
+        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
+                                              {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
+        return review_page.details(for_you.review_item(row, members), inputs)
+
+    def test_row_waits_from_the_original_request_time(self) -> None:
         key = self.add_action()
         saved = replace(self.store.get(key), created_at="2026-11-19T01:00:00+00:00",
                         updated_at="2026-11-20T01:00:00+00:00")
@@ -487,10 +544,13 @@ class ForYouTests(unittest.TestCase):
 
         markup = for_you_page.card(row)
 
-        self.assertIn("<dt>Requested</dt>", markup)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
+        self.assertIn('data-stop-at="1795050000.0"', markup)
+        self.assertIn('<span class="stop-waits old-request">waits ', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
     def test_stored_action_with_a_bad_creation_time_shows_not_recorded(self) -> None:
+        _ = self.github_observation_folder()
         key = self.add_action("github-access")
         other = self.add_action("other")
         saved = self.store.get(key)
@@ -505,8 +565,8 @@ class ForYouTests(unittest.TestCase):
                 self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(2))
                 rows = {row.key: row for row in snapshot.open_rows}
                 self.assertEqual(set(rows), {key, other})
-                self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(rows[key]))
-                self.assertIn('<dt>Requested</dt><dd><time datetime="', for_you_page.card(rows[other]))
+                self.assertNotIn("data-stop-at=", for_you_page.card(rows[key]))
+                self.assertIn("data-stop-at=", for_you_page.card(rows[other]))
                 status = for_you.read_for_status_line(self.config)
                 self.assertEqual(status.open_count, for_you.UnavailableOpenCount())
                 self.assertIs(status.status_line_actions().other_count, for_you.OtherActionCountUnavailable.UNAVAILABLE)
@@ -580,9 +640,28 @@ class ForYouTests(unittest.TestCase):
 
     def test_current_comparison_alone_creates_open_machine_row(self) -> None:
         running = "/nix/store/running-mac"
-        self.write_comparison("rebuild mac", running_paths={"mac": running})
         changes = rebuild_row.changes_path(self.cache)
-        self.assertEqual(self.read().rows[0].reason, rebuild_row.CHANGES_NOT_READ)
+        generation = for_you.comparison_path(self.store.folder, "mac")
+        self.assertEqual(self.read().open_rows, ())
+        self.assertFalse(generation.parent.exists())
+        self.assertFalse(self.store.folder.exists())
+        self.write_comparison("rebuild mac", running_paths={"mac": running})
+        snapshot = for_you.read(self.config, read_only=True, members=staff.snapshot())
+        self.assertFalse(generation.parent.exists())
+        self.assertEqual(snapshot.rows[0].created_at, "")
+        self.assertNotIn("data-stop-at=", for_you_page.card(snapshot.rows[0]))
+        self.assertIn("<dt>Asked at</dt><dd>Not recorded</dd>", self.review_card(snapshot.rows[0]))
+
+        first = datetime.fromisoformat("2026-11-19T01:00:00+00:00")
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=first))):
+            detected, = self.read().rows
+        self.assertEqual(detected.created_at, first.isoformat())
+        self.assertEqual(detected.reason, rebuild_row.CHANGES_NOT_READ)
+        self.assertFalse(self.store.folder.exists())
+        saved = generation.stat()
+        with patch.object(atomic_file, "write_text_atomic", side_effect=AssertionError("Read-only write")):
+            existing, = for_you.read(self.config, read_only=True, members=staff.snapshot()).rows
+        self.assertEqual(existing.created_at, first.isoformat())
         at = "2026-11-21T12:00:00Z"
         commits = (rebuild_row.Change("a" * 40, at, "Update the editor", ""),
                    rebuild_row.Change("c" * 40, at, "Update the shell", ""))
@@ -593,9 +672,23 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].status, "open")
         self.assertEqual(snapshot.rows[0].requests, ())
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
-        self.assertEqual(snapshot.rows[0].created_at, "")
-        self.assertIn("<dt>Requested</dt><dd>Not recorded</dd>", for_you_page.card(snapshot.rows[0]))
+        self.assertEqual(snapshot.rows[0].created_at, first.isoformat())
+        self.assertEqual(generation.stat().st_mtime_ns, saved.st_mtime_ns)
+        markup = for_you_page.card(snapshot.rows[0], today=first + timedelta(hours=25))
+        self.assertIn('data-stop-at="1795050000.0"', markup)
+        self.assertIn('<span class="stop-waits old-request">waits 25 h</span>', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(f"<dt>Asked at</dt><dd>{stamp}</dd>", self.review_card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
+
+        self.write_comparison()
+        self.assertEqual(self.read().open_rows, ())
+        self.write_comparison("rebuild mac", running_paths={"mac": running})
+        later = first + timedelta(days=3)
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=later))):
+            reopened, = self.read().open_rows
+        self.assertEqual(reopened.created_at, later.isoformat())
+        self.assertNotEqual(reopened.clear_id, detected.clear_id)
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
         _ = self.complete_need()
@@ -616,6 +709,8 @@ class ForYouTests(unittest.TestCase):
                          ["Apply the oldest open request.", "Apply new settings."])
         self.assertEqual(row.requested_by, "Alice")
         self.assertEqual(row.created_at, oldest)
+        self.assertIn(f'<dt>Asked at</dt><dd><time datetime="{oldest}">Nov 18, 2026, 04:00 PST</time></dd>',
+                      self.review_card(row))
         self.assertEqual(for_you.review_item(row, staff.snapshot()).times.filed,
                          datetime.fromisoformat(oldest))
 
@@ -627,10 +722,7 @@ class ForYouTests(unittest.TestCase):
         del value["reason"]
         _ = source.write_text(json.dumps(value))
         row, = self.read().rows
-        members = staff.snapshot()
-        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
-                                              {}, ZoneInfo("America/Los_Angeles"), staff_names.StaffNames(members))
-        markup = review_page.details(for_you.review_item(row, members), inputs)
+        markup = self.review_card(row)
         self.assertIn("<h3>Why</h3>", markup)
         self.assertIn('<span class="rebuild-secondary">No reason given</span>', markup)
         self.assertIn("Let you see when the &lt;toolchain&gt; test fails.", markup)
@@ -681,8 +773,10 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual([request.created_at for request in row.requests],
                          ["2026-11-19T01:00:00+00:00", "2026-11-19T00:00:00-02:00"])
         markup = for_you_page.card(row)
-        self.assertIn('<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>', markup)
-        self.assertEqual(markup.count("<time "), 1)
+        self.assertEqual(markup.count("data-stop-at="), 1)
+        self.assertIn('data-stop-at="1795050000.0"', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
     def test_damaged_open_record_keeps_valid_requests_and_marks_the_count(self) -> None:
         _ = self.add_action()

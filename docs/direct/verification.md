@@ -10,13 +10,13 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | Intent | Command |
 | --- | --- |
 | compile feedback | `bash ~/.claude/scripts/direct/verify.sh check [<package>] [--keep-going]` |
-| package or workspace tests | `bash ~/.claude/scripts/direct/verify.sh test [<package>]` |
-| Hana GPU tests only | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --gpu-tests only` |
-| tests outside the Hana GPU groups | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --gpu-tests none` |
-| one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <test>` |
-| only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --filter <name> [--filter <name> …]` |
-| only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>] [--filter <name> …] --run-ignored only` |
-| a test that cannot pass on macOS | ask the producer for a natedev pin, then `bash ~/.claude/scripts/direct/verify.sh test [<package>]` |
+| package or workspace tests | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]]` |
+| Hana GPU tests only | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] --gpu-tests only` |
+| tests outside the Hana GPU groups | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] --gpu-tests none` |
+| one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <name>` |
+| only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] --filter <name> [--filter <name> …]` |
+| only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] [--filter <name> …] --run-ignored only` |
+| a test that cannot pass on macOS | ask the producer for a natedev pin, then `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]]` |
 | phase lint checks under <PhaseChecks/> | `bash ~/.claude/scripts/direct/verify.sh lint [<package>] [--check]` |
 | staged workspace rustdoc | `bash ~/.claude/scripts/direct/verify.sh doc [<package>]` |
 | example checks | `bash ~/.claude/scripts/direct/verify.sh example [<package>] [--name <name>]` |
@@ -24,9 +24,14 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | final gate | `bash ~/.claude/scripts/direct/verify.sh final [<package>]` |
 | read a saved workspace gate pass | `bash ~/.claude/scripts/direct/verify.sh final --saved [--tree <tree>]` |
 
+Use `verify.sh test tui_pane,cargo-tile,cargo-port` to run three packages in one nextest call.
+The nextest `Summary` line gives the total for all selected packages.
+Each name must identify a different workspace member. Use commas without spaces or empty names.
+For several packages, use `--features package/feature` and omit `--test`.
+
 `--run-ignored only` runs only ignored tests. It accepts `--filter` and `--features`, but refuses `--test`.
 The call must match a test. It never supplies a full package pass.
-Omit the package to select named tests across two packages in one call.
+Separate package names with commas. Omit the package list to select the workspace.
 
 `--gpu-tests only` limits nextest to Hana's GPU groups and to GPU targets.
 `--gpu-tests none` selects the other tests and keeps the usual target order.
@@ -102,9 +107,6 @@ Rules:
   give one slot a run over files a peer owns. User, 2026-10-21: the impl
   worker got the phase-wide run, its 13 warnings were in the test worker's
   files, and the test worker had to be launched again.
-- For a repository-wide type check, commit locally. Run
-  `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
-  The queue reads the local commit. No push is needed.
 - Prove any claimed pre-existing failure on the pre-phase tree before mentioning
   it. Do not stash; use the existing clean tree.
   Use `build_folders.py run --owner O --name N -- CMD...` for a build experiment.

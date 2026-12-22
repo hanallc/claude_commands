@@ -45,6 +45,8 @@ class WaitingChange:
     row: dict[str, str]
     slots: change_page.DeliverySlots = change_page.DeliverySlots(change_page.NoDelivery(), change_page.NoDelivery())
     anomaly: str = ""
+    failed: bool = False
+
     @property
     def question(self) -> change_page.NoQuestion | change_page.OpenQuestion | change_page.AnsweredQuestion:
         return self.slots.question
@@ -159,12 +161,15 @@ def row_token(browser: ReviewBrowser, key: str) -> str:
 
 def change_orders(grouped: dict[str, list[WaitingChange]], source: change_review.PreparedChangeLists, first_root: str
                   ) -> tuple[dict[str, change_review.ChangeQueue], dict[str, tuple[str, ...]]]:
-    """Use each /next queue in turn for All and each showrunner's queue for its view."""
+    """Use each /next queue in turn for All and each showrunner's queue for its view.
+
+    first_root is the staff ID of the top-level showrunner whose changes come first in All.
+    """
     routing = source.routing
     waiting = {item.key: item for items in grouped.values() for item in items if item.waiting}
     queues: dict[str, change_review.ChangeQueue] = {}
     orders: dict[str, tuple[str, ...]] = {}
-    roots: dict[str, tuple[Path, next_item.Queue]] = {}
+    roots: dict[str, tuple[Path, next_item.Queue, staff.StaffId]] = {}
     for tab in sorted(grouped):
         runner = routing.runners_by_name.get(tab)
         doc = routing.production(tab) if runner is not None else None
@@ -181,10 +186,10 @@ def change_orders(grouped: dict[str, list[WaitingChange]], source: change_review
                             if (key := entry.key if "/" in entry.key else prefix + entry.key) in waiting
                             and waiting[key].tab == tab)
         if not isinstance(runner.parent, staff.ReportsTo) or runner.parent.id not in routing.runners:
-            roots[runner.name] = (path, next_item.change_queue(doc, below=True, prepared=source))
+            roots[runner.name] = (path, next_item.change_queue(doc, below=True, prepared=source), runner.id)
     all_keys: dict[str, None] = {}
-    for name in sorted(roots, key=lambda name: (name != first_root, name)):
-        path, queue = roots[name]
+    for name in sorted(roots, key=lambda name: (roots[name][2] != first_root, name)):
+        path, queue, _ = roots[name]
         prefix = path.stem.removeprefix(change_review.PREFIX) + "/"
         for entry in urgency.queue_order(queue.entries, queue.name):
             key = entry.key if "/" in entry.key else prefix + entry.key
@@ -225,7 +230,8 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
                 slots = delivery.slots(target, row["#"], sources=sources)
                 grouped.setdefault(tab, []).append(WaitingChange(
                     key, tab, page, row, slots,
-                    owner.note if isinstance(owner, change_routing.UnroutedChange) else ""))
+                    owner.note if isinstance(owner, change_routing.UnroutedChange) else "",
+                    change_page.review_question_failed(status, target, row["#"], slots.question)))
     queues, orders = change_orders(grouped, change_review.PreparedChangeLists(snapshots, routing),
                                   settings.text("changes_first_root"))
     by_key = {item.key: item for items in grouped.values() for item in items}
@@ -329,7 +335,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
     anomaly = f"<p>{html.escape(change.anomaly)}</p>" if change.anomaly else ""
     showrunner = (names.showrunner_kind(page.owner.showrunner_recipients)
                   if names is not None and isinstance(page, change_page.AssignedReviewPage) else "showrunner")
-    question = change_page.question_html(change.question, names=names, showrunner=showrunner)
+    question = change_page.question_html(change.question, failed=change.failed, names=names, showrunner=showrunner)
     attributes = (f'hidden data-type="changes" data-key="{html.escape(change.key)}" '
                   + f'data-shown="{html.escape(shown)}" data-tab="{html.escape(change.tab)}" '
                   + f'data-pending="{str(change.waiting).lower()}"')
@@ -339,8 +345,9 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
 {anomaly}{question}<p>{html.escape(page.reason)}</p>
 {change_page.change_details(row)}'''
     else:
-        form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows).replace(
-            '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting else ""
+        retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
+        form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
+            '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -1240,7 +1247,14 @@ function bindPage(){
  showrunners=content.querySelector('[data-showrunner-filter]');runnerMenu=showrunners.querySelector('select');
  next=content.querySelector('[data-next]');empty=content.querySelector('[data-empty]');
  saveNotice=content.querySelector('[data-save-notice]');
- content.querySelector('[data-retry-review-read]')?.addEventListener('click',()=>void pageRefresh.refresh(true));
+ content.querySelector('[data-retry-review-read]')?.addEventListener('click',async event=>{
+  const button=event.currentTarget,notice=button.parentElement;
+  notice.hidden=true;
+  button.disabled=true;
+  button.setAttribute('aria-busy','true');
+  try{await pageRefresh.refresh(true);}
+  finally{notice.hidden=false;button.disabled=false;button.removeAttribute('aria-busy');}
+ });
  runnerMenu.addEventListener('change',()=>{tab=runnerMenu.value;go(remembered.get(tab));});
  next.addEventListener('click',()=>advance(current));
  rows.forEach(row=>{
@@ -1253,7 +1267,7 @@ function bindPage(){
    box.value=choice.value;box.dispatchEvent(new Event('input',{bubbles:true}));box.focus();
   }));
   // Answer and Followup send the box text, so they wait for text.
-  const needsText=()=>form.querySelectorAll('[data-needs-text]').forEach(button=>button.disabled=!box.value.trim());
+  const needsText=()=>updateActions(form);
   if(box && form.querySelector('[data-needs-text]')){box.addEventListener('input',needsText);needsText();}
   const works=form?.querySelector('button:has([data-send-with-words])');
   if(box && works) box.addEventListener('input',()=>updateSendLabel(works));
@@ -1298,6 +1312,10 @@ function advance(row){
  const ordered=viewRows(), at=ordered.indexOf(row), candidates=waiting();
  const following=candidates.find(r=>ordered.indexOf(r)>at) || candidates[0];
  go(following?.dataset.key || ''); }
+function updateActions(form){
+ for(const button of form.querySelectorAll('button[name=outcome]'))
+  button.disabled=form.dataset.saving==='true' || (button.hasAttribute('data-needs-text') && !form.elements.feedback.value.trim());
+}
 async function save(row,form,outcome){
  if(form.dataset.saving==='true') return;
  const button=form.querySelector('button[name="outcome"][value="'+CSS.escape(outcome)+'"]');
@@ -1307,52 +1325,27 @@ async function save(row,form,outcome){
  const data=new URLSearchParams(new FormData(form));
  data.set('row',row.dataset.key);data.set('outcome',outcome);data.delete('choice');
  data.set('receiver',receiver ?? '');
+ updateActions(form);
  const skip=kind==='questions' && outcome==='skip';
  if(skip) data.set('feedback','');
  form.querySelectorAll('button[name=outcome]').forEach(b=>b.setAttribute('aria-pressed',String(b.value===outcome)));
  showActionFailure(state);
- const moveOn=()=>{
-  row.dataset.pending='false';
-  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
-  else show();
-  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
- };
- const early=skip || kind!=='questions' && (outcome==='works' || outcome==='not works');
- if(early) moveOn();
- try{
-  const options={method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
-  const response=await heldFetch(form.action,options,receiver);
-  const reply=await response.json();
-  if(!response.ok){
-   changedReceiver=reply.reason==='This item changed. Check it again before saving.';
-   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
-  }
-  saved=true;
-  if(skip){
-   const stillNext=navigation===position+1;
-   rows=rows.filter(card=>card!==row);rows.push(row);
-   row.dataset.pending='true';form.hidden=false;
-   if(!current && stillNext) go(row.dataset.key);
-   else show();
-   if(stillNext) showActionFailure(saveNotice,'Skipped.');
-  }else if(!early) moveOn();
- }catch(error){
-  const undone=error instanceof SendUndone;
-  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
-  const unknown=saveTimeoutWords(error);
+ row.dataset.pending='false';
+ if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
+ else show();
+ motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ function restore(undone,reason,unknown=''){
   showActionFailure(state,undone ? reason : unknown || 'Not saved: '+reason);
-  if(early){
-   row.dataset.pending='true';form.hidden=false;
-   if(skip && undone){
-    form.querySelectorAll('button[name=outcome]').forEach(button=>button.removeAttribute('aria-pressed'));
-    if(navigation===position+1){
-     go(row.dataset.key);
-     showActionFailure(saveNotice,'Undone.');
-     return;
-    }
+  row.dataset.pending='true';form.hidden=false;
+  if(skip && undone){
+   form.querySelectorAll('button[name=outcome]').forEach(button=>button.removeAttribute('aria-pressed'));
+   if(navigation===position+1){
+    go(row.dataset.key);
+    showActionFailure(saveNotice,'Undone.');
+    return;
    }
-   show();
   }
+  show();
   if(current!==row){
    const open=document.createElement('button');open.type='button';open.textContent='Open it';
    open.addEventListener('click',()=>go(row.dataset.key));
@@ -1362,9 +1355,48 @@ async function save(row,form,outcome){
    saveNotice.dataset.key=row.dataset.key;
    saveNotice.append(' ',open);
   }
+ }
+ let restored=false,skipPosition=position+1;
+ function onUndo(){
+  restored=true;
+  restore(true,new SendUndone().message);
+  return message=>{
+   restored=false;
+   showActionFailure(state);
+   const lateSkip=skip && current===row;
+   row.dataset.pending='false';
+   form.hidden=true;
+   if(current===row) advance(row);
+   else show();
+   if(lateSkip) skipPosition=navigation;
+   showActionFailure(saveNotice,message);
+  };
+ }
+ try{
+  const options={onUndo,method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
+  const response=await heldFetch(form.action,options,receiver);
+  const reply=await response.json();
+  if(!response.ok){
+   changedReceiver=reply.reason==='This item changed. Check it again before saving.';
+   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
+  }
+  saved=true;
+  if(skip){
+   const stillNext=navigation===skipPosition;
+   rows=rows.filter(card=>card!==row);rows.push(row);
+   row.dataset.pending='true';form.hidden=false;
+   if(!current && stillNext) go(row.dataset.key);
+   else show();
+   if(stillNext) showActionFailure(saveNotice,'Skipped.');
+  }
+ }catch(error){
+  const undone=error instanceof SendUndone;
+  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
+  const unknown=saveTimeoutWords(error);
+  if(!undone || !restored) restore(undone,reason,unknown);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});
-  form.dataset.saving='false';activeSaves--;pageRefresh.changed();
+  form.dataset.saving='false';updateActions(form);activeSaves--;pageRefresh.changed();
   // Read after the save, so an older response cannot restore the saved item.
   if(saved){await motion.settled();heldPage=null;newestRequest++;pageRefresh.refresh(true);}
   else applyHeldPage();

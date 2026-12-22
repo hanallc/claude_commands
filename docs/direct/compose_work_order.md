@@ -53,6 +53,10 @@ that builds the wrong thing.
    for ad hoc work it reuses the latest plan-backed clock for the exact working
    directory and branch, or starts at this run when none exists. Never
    calculate, pass, edit, or correct a project timestamp in the agent.
+   Then set `PHASE_DIR` to the output of `progress_history.py work-folder
+   --session-dir "${SESSION_DIR}" --phase-id <id> --phase-title <title>`. Run it before
+   the first file of the phase. Add `--plan-doc <path>` or `--item L<n>` when
+   `start-phase` gets it: the folder takes its name from the item, else from the plan.
 4. A direct-ready plan has `## Delegation Context` and a target
    `#### Work Order` per `~/.claude/docs/direct_plan_format.md`. `verbose`
    requires one.
@@ -80,8 +84,6 @@ that builds the wrong thing.
   Convert old raw Cargo/full-clippy entries to
   scoped `verify.sh`, and a folder-wide basedpyright line to one line per
   slot over its own files; the unit director retains live smoke ownership.
-  For a repository-wide type check, commit locally. Run
-  `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
 - Three Gods: <WritePromptContract/> item 9's section, verbatim.
 - Build rules: <WritePromptContract/> item 10's section, verbatim.
 
@@ -99,7 +101,7 @@ Use `build_folders.py run --owner O --name N -- CMD...` for a build experiment.
 
 Build the fallback prompt only from this unit's own Work Order, plan and
 conversation. Never read, copy or transform another unit's prompt files in its
-run folder (`/session/<name>/run/*` or `/tmp/claude/unit/*`): they are another session's state. When this unit's Work
+session folder (`/session/<name>/*` or `/tmp/claude/unit/*`): they are another session's state. When this unit's Work
 Order does not say what a build needs, send the gap to the showrunner for a
 production unit, or the user otherwise; do not borrow another unit's prompt.
 

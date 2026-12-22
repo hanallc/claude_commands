@@ -33,7 +33,8 @@ Use the normal phase path when a limit is exceeded.
 The command applies and commits the patch in a shared clone of origin/main.
 It submits the matching test modules and changed Python imports in one `copies.py run` on that commit.
 The queue selects an eligible machine.
-The queue wait, tests, and imports share the `check_time_limit_seconds` limit for each attempt.
+The tests and imports share the `check_time_limit_seconds` limit for each attempt. The wait in the build line does not count.
+The wait in the build line has no limit, so run the command in the background.
 The AWS run uses the standard test time limits and cost records.
 A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.
@@ -66,5 +67,5 @@ with that pass. Findings use the normal ledger and repair path. The next merge
 gate takes main and tests the fix through the standard process. Neither
 follow-up is optional. The nightly full suite also tests it: on natedev,
 `claude-nightly.timer` runs `claude-nightly.service` on origin/main at
-03:00, and a red run messages the sdlc showrunner.
+03:00, and a red run messages the showrunner of the `~/.claude` repository.
 </FastTrack>

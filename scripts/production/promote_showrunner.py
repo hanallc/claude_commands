@@ -125,6 +125,7 @@ class Promotion(NamedTuple):
     native: Director
     worktree: Path
     unit_type: staff.UnitType = "direct"
+    test_config_dir: Path | None = None
 
 
 def _git(where: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -223,7 +224,10 @@ def checked(name: str, child_name: str, doc: Path, *,
         else:
             native = unit_lookup.LiveClaude(fields["session"], fields["session_id"], fields["socket"], int(fields["pid"]))
             marked = unit_lookup.LabeledSession(name, native, place)
-        return Promotion(name, parent, child, marked, native, worktree, add_unit.saved_unit_type(fields))
+        # Older journals can name the live account for a test director.
+        test_config_dir = (showrunner_account_directory(test_role=True)
+                           if isinstance(native, unit_lookup.LiveClaude) and is_test_kind(owner.kind) else None)
+        return Promotion(name, parent, child, marked, native, worktree, add_unit.saved_unit_type(fields), test_config_dir)
     from scripts.production.production_lifecycle import require_new_document
 
     child = read_new_production(doc, child_name, log=log)
@@ -250,11 +254,13 @@ def checked(name: str, child_name: str, doc: Path, *,
     check_director(name, marked, native, worktree,
                    retained_run=retained_director_run(selected.row, parent.owner, native.session_id))
     # Only the unit's herdr tab will end before the same-named destination starts.
-    directory = native.home if isinstance(native, BoundCodexDirector) else showrunner_account_directory()
+    test_role = is_test_kind(selected.row.kind)
+    directory = native.home if isinstance(native, BoundCodexDirector) else showrunner_account_directory(test_role=test_role)
     ending = add_showrunner.EndingUnitTab(marked.place.pane)
     _ = add_showrunner.checked(child, parent.name, ending=ending, start_in=worktree, config_dir=directory)
     assert isinstance(selected.row.unit_type, staff.UnitDetails)
-    return Promotion(name, parent, child, marked, native, worktree, selected.row.unit_type.value)
+    return Promotion(name, parent, child, marked, native, worktree, selected.row.unit_type.value,
+                     directory if test_role and isinstance(native, unit_lookup.LiveClaude) else None)
 
 
 def promotion_record(parent: Production, unit: str) -> Path:
@@ -362,10 +368,10 @@ def stop_director(name: str, marked: unit_lookup.LabeledSession, native: Directo
     return stopped
 
 
-def showrunner_account_directory() -> Path:
+def showrunner_account_directory(*, test_role: bool = False) -> Path:
     from scripts.accounts import accounts
     try:
-        selected = accounts.account_for_group_launch("showrunner", resume=True)
+        selected = accounts.account_for_group_launch("showrunner", resume=True, test_role=test_role)
     except accounts.AccountsError as error:
         raise Refusal(str(error)) from error
     return selected.dir
@@ -376,14 +382,13 @@ def account_line() -> str:
 
 
 def restore_line(promotion: Promotion) -> str:
-    """Resume the stopped unit with its saved plan and type."""
+    """Resume the stopped unit with its type. add_unit reads the saved plan from the unit record."""
     config = unit_config.read(promotion.worktree, cleanup=False)
     if isinstance(config, unit_config.ConfigMissing):
         return f"add_unit.py with --unit-type {promotion.unit_type} --resume {promotion.native.session_id}; {config.reason}"
     return "~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py " + shlex.join([
         "--production", promotion.parent.name, promotion.unit,
         "--unit-type", promotion.unit_type,
-        *unit_config.plan_arguments(config.plan),
         "--resume", promotion.native.session_id, "--cwd", str(promotion.worktree)])
 
 
@@ -471,9 +476,14 @@ def _main(argv: list[str]) -> int:
         binding = staff.ShowrunnerLog(path) if path is not None else production_doc.DefaultShowrunnerLog.NEW_PRODUCTION
         promotion = checked(unit_name, child_name, document, record=record, log=binding)
         pending = promotion_record(promotion.parent, promotion.unit)
-        target_directory = (Path(cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))["target"])
-                            if pending.exists() else promotion.native.home if isinstance(promotion.native, BoundCodexDirector)
-                            else showrunner_account_directory())
+        if promotion.test_config_dir is not None:
+            target_directory = promotion.test_config_dir
+        elif pending.exists():
+            target_directory = Path(cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))["target"])
+        elif isinstance(promotion.native, BoundCodexDirector):
+            target_directory = promotion.native.home
+        else:
+            target_directory = showrunner_account_directory()
         moved = account_line()
     except Refusal as refusal:
         print(f"promote_showrunner: {refusal}", file=sys.stderr)

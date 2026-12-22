@@ -4,8 +4,7 @@
     "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "ENABLE_LSP_TOOL": "1",
-    "TMPPREFIX": "/tmp/claude/zsh",
-    "DISABLE_AUTOUPDATER": "1"
+    "TMPPREFIX": "/tmp/claude/zsh"
   },
   "includeCoAuthoredBy": false,
   "permissions": {
@@ -112,6 +111,8 @@
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/land_queue.py *)"
     ],
     "deny": [
+      "Edit(~/.claude*/projects/**/*.jsonl)",
+      "Edit(~/.local/state/prompt-ledger/**)",
       "Bash(git stash)",
       "Bash(git stash *)",
       "Bash(git stash:*)",
@@ -194,10 +195,6 @@
       "Read(~/.config/pushover/env)",
       "Read(~/.claude*/.credentials.json)",
       "Read(~/.codex*/auth.json)",
-      "Edit(~/.local/state/prompt-ledger/**)",
-      "Write(~/.local/state/prompt-ledger/**)",
-      "Write(~/.claude*/projects/**/*.jsonl)",
-      "Edit(~/.claude*/projects/**/*.jsonl)",
       "Bash(herdr pane send-text*)",
       "Bash(herdr pane send-keys*)",
       "Bash(* herdr pane send-text*)",
@@ -344,12 +341,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|NotebookEdit",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/hook_dispatch.py\" pre_tool_use",
-            "timeout": 3050
+            "timeout": 3060
           }
         ]
       },
@@ -516,6 +513,18 @@
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/user-prompt-submit-conversation-pause.py\""
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "rate_limit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/stop_failure.py\"",
+            "async": true
           }
         ]
       }

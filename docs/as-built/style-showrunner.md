@@ -177,7 +177,13 @@ Verdicts: `clean | fixed | exception | held | waived | removed`. A `removed` row
 - `held unbuilt --repo <checkout> --id F [--id F ...] --by <who>` clears merged proposal claims and records the reader and time.
 - `held recheck-merged --repo <checkout>` checks filed findings with merged proposal claims.
 - `held fold-test-files --repo <checkout>` folds sibling test file findings and prints each declaring file and the totals.
-- `held unfold-test-files --repo <checkout>` returns item findings that a whole test file move holds although they do not move into its declaring file. It copies the ledger to `ledger.before-unfold-test-files.sqlite` before it writes, and deletes the copy after it verifies the writes. A returned finding goes back to `filed` when its row keeps a proposal, otherwise to `unfiled`. A move that keeps no item finding is withdrawn, and a `fold_withdrawals` row records the time (`FoldUndone`). It skips built moves. It prints `<rule>: restored unfiled N, restored filed N, folds kept N, folds withdrawn N` for each rule, then `unchanged` or the deleted copy.
+- `held unfold-test-files --repo <checkout>` returns item findings that do not move into the declaring file with the whole test file.
+  It skips built moves. A finding with a proposal returns to `filed`. Other findings return to `unfiled`.
+  The command withdraws a move that keeps no item findings. A `fold_withdrawals` row records the time (`FoldUndone`).
+  The command verifies all changes before it commits the transaction. It makes no ledger copy.
+  If verification fails, SQLite rolls back all changes.
+  On success, the command prints `<rule>: restored unfiled N, restored filed N, folds kept N, folds withdrawn N` for each rule.
+  The last line reads `verified` if the command made changes or `unchanged` otherwise.
 
 Filing folds modules findings from a sibling `*_tests.rs` file under one rule.
 The repository tree supplies the declaring file and module name.
@@ -205,6 +211,18 @@ Other sibling files remain separate.
 ### Tickets, hand-offs, processed tips, reconcile
 
 - **Ticket kinds:** `read`, `listed`, `structure`, `proposal`. **States:** `queued` → `assigned` → `checkpointed` → `merged`; any non-final → `dropped`. `merged` and `dropped` are final.
+- `ticket drop` closes the owner's open phases whose title matches the ticket ID.
+  The ledger saves the run in `pending_ticket_drops` when it drops the ticket.
+  It saves the phase ID before it calls `progress_history.py drop-phase`.
+  If the command stops after `phase_finished`, a retry records `phase_dropped` before release.
+  Batch recovery and rule cancellation also retry pending drops.
+  Rule cancellation reports each failed drop and continues with the other tickets.
+  If the ledger lacks a claim, the checkpoint supplies its ID and worktree even after the phase closes.
+  The ledger releases each claim by ID and uses the saved work name when available.
+  A drop uses `cargo-berth release --keep-work --why` so shared commits stay on the branch.
+  A merge still checks integration.
+  If Berth refuses release, the phase keeps its claim. Repeat `ticket drop` to retry.
+  `ticket merge` reports each saved holder release that it removes because only a phase can release the claim.
 - `ticket_add(id, unit, kind, family, crate, files, rules, ...)` accepts a positive decimal ticket id and a fixed staff id.
   It pins each rule's blob and bytes after the current content matches the pin.
   `next_ticket_id()` reserves one global decimal number across all units and ticket states.
@@ -506,8 +524,17 @@ It then replaces the phase or appends it under `## Phases`.
   Its change was not a pure move: `crates/tui_pane/src/backdrop/band.rs: a glob use`.
   On a ledger copy, widening those 17 paths let the gate pass in phase 60.
 
-  A renamed file must match the old file at `HEAD` with only approved rename edits.
-  Another finding on the old or new path removes this restriction.
+  The gate compares the renamed file with the file at `HEAD` after approved rename edits.
+  An approved extraction under `behavior-lives-in-its-most-cohesive-crate` can also change the same source.
+  The gate accepts the exact approved replacement and removal of simple imports that the replacement makes unused.
+  If the source remains, the worker must still rename it.
+  If both paths and both child module folders are absent, the gate checks the library import in the approved replacement.
+  The library must add all original definitions in its root or the module that directly exports the item.
+  The gate requires a readable Cargo manifest and the default library root at `src/lib.rs`.
+  The gate follows a literal `#[path]` and refuses an uncertain module path.
+  The gate compares Rust tokens, including imports, method bodies and inline tests.
+  It allows changes to comments, formatting, `pub(crate)` versus `pub`, and a leading `#[must_use]`.
+  The worker keeps both findings on the ticket.
   Failure reports `<new> (renamed from <old>: change is not only the rename)`.
   Each rename must be applied in the worktree.
   Failure reports `review: <id>: <before> -> <after> not applied in <path>`.
@@ -558,7 +585,13 @@ The default limit is 90 minutes.
 `require_split_table(repo)` checks the stored ledger through a read-only connection.
 A missing table fails with `ledger has no refill_results (schema below 25)`.
 The scan reads a backup through `preview_ledger` and takes no refill lock.
-It writes no tickets, declaration follows, waives, closes, phases or issues.
+Each preview leases a folder under `<roots.build>/<repo>/<repo>-style/ledger-capture/`.
+The folder holds the preview database and the staging copy that SQLite reads.
+The preview removes the folder on success or exception.
+After an abrupt stop, the next preview checks the numbered preview folders too.
+It removes a folder only if the lock is free and the owner process has ended.
+The Rust reader uses separate `snapshot-*` folders.
+The scan writes no tickets, declaration follows, waives, closes, phases or issues.
 `GitReadCache` keeps one recursive tree listing per commit and reads blob bytes in batches.
 `style_proposals.judged_at_current_file` and `ranked_work` accept a keyword `reader`.
 Split passes its cache to the Python readers. Refill runs the Rust selector.
@@ -627,7 +660,10 @@ Follow `~/.claude/docs/style_production.md`, section Sync, for the Style showrun
   The check reads the saved claims, ticket phase references and pending checkpoint publications.
   It scans the configured run roots and the runs that staff or the ledger name.
   It compares the directory lists before and after it reads the phase records.
-  A missing checkout in another run is skipped if the ledger does not name that run.
+  The ledger skips a missing phase checkout in another run if the ledger does not name that run.
+  For the merging unit's own run or a run the ledger names, the ledger checks the claim on the Berth board.
+  It skips the missing checkout if Berth reports a status other than active or outstanding.
+  An active or outstanding claim or an unreadable status keeps holder releases pending. The error names the phase record.
   The warning names the checkout and the phase record.
   A Berth board claim with a missing checkout is skipped with the same warning.
   A run whose recorded owner has no staff row is skipped with a warning that names the run and the phase record.
@@ -773,6 +809,8 @@ It skips both the ledger command and the acknowledgment.
 - Delivery state is computed from git each run, never stored: `NotMerged | MergedNotPushed(merge_head) | MergedAndPushed(merge_head)`. A marker in Git’s `checkpoint-tests-pending/<checkpoint>` is written before merging and removed only after tests pass, so an interrupted merge reruns its tests before pushing. A pushed hand-off retries configured promotion until `checkpoint-completed/<merge>/handoff-promotion` records success; this receipt is written only after all promotion destinations finish. The completion log is restored without duplicating its entry. A retry pushes an unpushed merge before any acknowledgment; an already merged hand-off prints `hand-off <hash7> already merged as <merge7>` and acknowledges again (exit 0). `undo_failed_push` aborts a half merge and resets only when origin is unchanged.
 - Git ancestry identifies a merged hand-off. The receipt stores its merge commit. Unit checkpoint records supply CI counts.
 - Wrap: `production_lifecycle.wrap` detaches running style children (`refuse_running_children -> RunningStyleChildren`, `detach_style_children`) only after promotion, unit retirement and notifier removal, and tells each `<parent> wrapped, so you are a root now: run style_sync.py resume and merge your own hand-offs (docs/style_production.md, Merging back).` Any other running child holds the wrap. `retire_reservations` reads `read_board`, prints `retire skipped: board unavailable (<reason>)` on `BoardUnavailable`, and releases nothing for an unconfigured repo.
+  Unit retirement requests normal release for all Berth reservations of the checkout and checks the corresponding phase records.
+  An unavailable board or a release error stops retirement before checkout removal. An unconfigured repository needs no release.
 
 ### Style report
 
@@ -1063,7 +1101,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
 - `refill_lock` covers the board read, held paths, Rust selection and effect publication for one refill.
 - `phase_text` takes only the ticket record, pinned texts and Delegation Context, so a rebuild is byte-identical. Pinned text comes from the ledger, never the live catalog.
 - A proposal ticket's Work Order gives a build Goal (`Apply the approved findings ...`, never `Judge`) and states its scope as plain fact, never as an override of a copied invariant.
-- A unit director builds each prompt only from its own Work Order, plan and conversation, never from another unit's prompt files in its run folder (`/session/<name>/run/*` or `/tmp/claude/unit/*`; `docs/delegate/compose_work_order.md` **Fallback**). A missing build fact goes to the showrunner.
+- A unit director builds each prompt only from its own Work Order, plan and conversation, never from another unit's prompt files in its session folder (`/session/<name>/*` or `/tmp/claude/unit/*`; `docs/delegate/compose_work_order.md` **Fallback**). A missing build fact goes to the showrunner.
 - Plan and pin writes use `atomic_write`.
 - The style showrunner's unit-checkpoint merge preserves the unit tip as an ancestor for its next fast-forward.
   Direct style units use the normal unit merge route.

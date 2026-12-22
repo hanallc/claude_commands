@@ -1276,7 +1276,7 @@ for path in (original, staged, original.parent, staged / "child"):
         self.assertEqual(calls, ["lock", "unlock"])
         self.assertFalse((registration / "locked").exists())
 
-    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+    def released_copy(self) -> Path:
         self.init_repository()
         self.set_origin("git@example.invalid:team/widget.git")
         revision = commit_repository(self.root, "source", allow_empty=True)
@@ -1285,6 +1285,54 @@ for path in (original, staged, original.parent, staged / "child"):
                                        copy_checkout=folders.CopyCheckout(self.root, revision))
         with folders.copy_build_folder(spec) as copy:
             self.assertIs(folders.folder_lease_fields(copy)["ready"], False)
+        return copy
+
+    def test_overlapping_inventories_share_a_released_copy_lock(self) -> None:
+        copy = self.released_copy()
+        current = build_folder_lock.lock_current
+        second: list[folders.HeldFolderLease] = []
+
+        def overlap(path: Path, directory: int, descriptor: int) -> bool:
+            self.assertEqual(path, copy)
+            with mock.patch.object(build_folder_lock, "lock_current", current):
+                second.extend(folders.held_folder_leases())
+            return current(path, directory, descriptor)
+
+        with mock.patch.object(build_folder_lock, "lock_current", side_effect=overlap) as first:
+            self.assertEqual(list(folders.held_folder_leases()), [])
+            first.assert_called_once()
+        self.assertEqual(second, [])
+
+    def test_inventory_reads_the_new_owner_after_the_probe_wait(self) -> None:
+        copy = self.released_copy()
+        record = folders.folder_lease_fields(copy)
+        record.update(released=False, commit="b" * 40)
+        take = build_folder_lock.take_lock
+        configured = folder_publication.probe_timing(wait=True)
+
+        def publish(descriptor: int, mode: int, timing: build_folder_lock.ProbeTiming) -> bool:
+            if timing == configured:
+                _ = folders.lease_path(copy).write_text(json.dumps(record))
+            return take(descriptor, mode, timing)
+
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(build_folder_lock, "take_lock", side_effect=publish):
+                owner, = folders.held_folder_leases()
+            self.assertIsInstance(owner, folders.KnownFolderLease)
+            assert isinstance(owner, folders.KnownFolderLease)
+            self.assertEqual(owner.commit, record["commit"])
+
+    def test_busy_copy_with_a_persistent_released_record_stays_unknown(self) -> None:
+        copy = self.released_copy()
+        with copy.with_suffix(".lock").open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lease, = folders.held_folder_leases()
+            self.assertIsInstance(lease, folders.UnknownFolderLease)
+            self.assertEqual(lease.path, copy)
+
+    def test_free_build_copy_without_a_prepared_source_has_no_held_lease(self) -> None:
+        copy = self.released_copy()
         fields = folders.folder_lease_fields(copy)
         self.assertIs(fields["released"], True)
         self.assertIs(fields["ready"], False)
@@ -2163,6 +2211,19 @@ for path in (original, staged, original.parent, staged / "child"):
                 with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
                     _ = folders.check_fixed_repository_placement("example", machine="mac")
 
+    def test_configured_fixed_folder_refusal_names_the_rules_without_a_lease(self) -> None:
+        fixed = folders.build_root() / "hana/mac"
+        fixed.mkdir(parents=True)
+        self.assertFalse(folders.lease_path(fixed).exists())
+        reason = f"{fixed}: cannot remove a fixed build folder: the build folder rules configure it"
+        for target in (fixed, fixed.parent):
+            with self.subTest(target=target):
+                with self.assertRaises(folders.FixedBuildFolderRemovalRefused) as refusal:
+                    folders.require_no_fixed_build_folders(target)
+                self.assertEqual(str(refusal.exception), reason)
+                with folders.folder_removal_lease(target, children=True, wait=False) as lease:
+                    self.assertEqual(lease, folders.FixedFolderRemovalLeaseRefused(reason))
+
     def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
         checkout = self.root / "checkout"
         _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
@@ -2593,6 +2654,65 @@ class BuildFolderTests(unittest.TestCase):
                 self.assertIsNotNone(child)
                 self.assertTrue(descriptors)
 
+    def test_git_reads_of_a_copy_start_take_no_exclusive_hold(self) -> None:
+        # Two copies.py runs that start from one checkout read it at the same time (L2887).
+        for arguments in (("config", "--null", "--list"), ("config", "--get-regexp", "remote"),
+                          ("remote", "get-url", "origin"), ("hash-object", "--no-filters", "--", ".envrc"),
+                          ("ls-remote", "origin", "refs/heads/main"), ("cat-file", "-e", "HEAD"), ("show", "-s", "HEAD")):
+            with self.subTest(arguments=arguments):
+                self.assertTrue(folders.git_read_only(arguments))
+        for arguments in (("config", "core.bare", "false"), ("hash-object", "-w", "--", ".envrc"),
+                          ("remote", "set-url", "origin", "url"), ("fetch", "-q", "origin")):
+            with self.subTest(arguments=arguments):
+                self.assertFalse(folders.git_read_only(arguments))
+
+    def test_a_copies_git_change_waits_for_a_short_hold_of_another_run(self) -> None:
+        from scripts.copies import copies
+
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        held, release = threading.Event(), threading.Event()
+
+        def other_run() -> None:
+            with folders.hold_path_changes((repo,)):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(other_run)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            release.set()
+            _ = copies.git(repo, "config", "copies.wait", "done")
+            other.result()
+        self.assertEqual(copies.git(repo, "config", "--get", "copies.wait").decode().strip(), "done")
+
+    def test_a_build_copies_git_change_waits_for_a_short_hold_of_another_run(self) -> None:
+        from scripts.lib import build_copies
+
+        repo = folders.build_root() / "fixed-source"
+        repo.mkdir(parents=True)
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        _ = commit_repository(repo, "Initial", allow_empty=True)
+        git = cast(Callable[..., str], getattr(build_copies, "_git"))
+        held, release = threading.Event(), threading.Event()
+
+        def other_run() -> None:
+            with folders.hold_path_changes((repo,)):
+                held.set()
+                _ = release.wait(TEST_HANG_GUARD_SECS)
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            other = pool.submit(other_run)
+            self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
+            release.set()
+            _ = git(repo, "config", "copies.wait", "done")
+            other.result()
+        self.assertEqual(git(repo, "config", "--get", "copies.wait"), "done")
+
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(Path(folders.__file__)), *arguments],
                               text=True, capture_output=True, timeout=10)
@@ -2626,6 +2746,7 @@ class BuildFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
     def test_verify_pin_creation_and_detached_handoff_check_the_same_folder(self) -> None:
+        import py_compile
         from scripts.lib import verify_script_pin
 
         repo = self.root / "repo"
@@ -2636,7 +2757,17 @@ class BuildFolderTests(unittest.TestCase):
             script.parent.mkdir(parents=True, exist_ok=True)
             _ = script.write_text("#!/bin/sh\n")
             script.chmod(0o700)
+        module = repo / "scripts/lib/build_folders.py"
+        _ = module.write_text("origin = __file__\n")
+        timed = module.with_name("timed.py")
+        _ = timed.write_text("")
         commit = commit_repository(repo, "Add Verify scripts")
+        compiled = module.parent / "__pycache__" / f"build_folders.{sys.implementation.cache_tag}.pyc"
+        _ = py_compile.compile(str(module), cfile=str(compiled), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        _ = py_compile.compile(str(timed), cfile=str(compiled).replace("build_folders", "timed"), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        original = compiled.read_bytes()
         root = self.root / "session"
         parent = root / "run"
         parent.mkdir(parents=True)
@@ -2661,6 +2792,16 @@ class BuildFolderTests(unittest.TestCase):
             name, identity = allocation
             pin, = created
             self.assertEqual(pin.name, name)
+            linked = pin / compiled.relative_to(repo)
+            self.assertEqual(linked.readlink(), compiled)
+            self.assertEqual(list(linked.parent.iterdir()), [linked])
+            child = subprocess.run(
+                [sys.executable, "-ISBv", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import build_folders; print(build_folders.origin)",
+                 str(pin / "scripts/lib")],
+                cwd=pin, capture_output=True, text=True, check=True, timeout=10)
+            self.assertEqual(child.stdout.strip(), str(pin / module.relative_to(repo)))
+            self.assertIn(f"code object from '{linked}'", child.stderr)
             proof = verify_script_pin.from_code_root(pin, {
                 "VERIFY_SCRIPT_PIN": str(pin), "VERIFY_SCRIPT_REPO": str(repo),
                 "VERIFY_SCRIPT_COMMIT": commit, "VERIFY_SCRIPT_PIN_IDENTITY": identity,
@@ -2680,6 +2821,9 @@ class BuildFolderTests(unittest.TestCase):
             proof.take_detached_ownership()
             self.assertTrue((pin / ".detached").is_file())
             self.assertFalse((pin / ".verify-owner").exists())
+            proof.remove()
+            self.assertFalse(pin.exists())
+            self.assertEqual(compiled.read_bytes(), original)
 
     @unittest.skipUnless(sys.platform == "linux", "Verify pins use Linux flock.")
     def test_verify_extract_keeps_its_prefix_after_the_parent_exits(self) -> None:

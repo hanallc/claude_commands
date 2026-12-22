@@ -265,12 +265,15 @@ def queued_remote_command(placement: MacPlacement, args: Arguments, command: lis
 def run_in_mac_cwd(directory: str, argv: list[str]) -> NoReturn:
     """Hold the shared lease of the resolved mirror through exec."""
     from scripts.lib import build_folders
+    from scripts.mac_test import floor_claims
 
     try:
         cwd = Path(directory).expanduser().resolve(strict=True)
         with build_folders.mac_mirror_hold(cwd, build_folders.MacMirrorHold.SHARED) as descriptor:
             if isinstance(descriptor, int):
                 os.set_inheritable(descriptor, True)
+                inherited = tuple(dict.fromkeys((*floor_claims.inherited_mirror_descriptors(), descriptor)))
+                os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, inherited))
             os.chdir(cwd)
             if Path.cwd() != cwd:
                 raise OSError(f"{cwd}: the Mac working directory changed")
@@ -766,14 +769,15 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--what", required=True)
     _ = parser.add_argument("--kind", choices=("shot", "install", "probe", "run"), required=True)
     _ = parser.add_argument("--package", required=True)
-    _ = parser.add_argument("--worktree", type=Path, default=Path.cwd())
+    # The class default of Arguments keeps argparse from setting a default, so the absolute worktree goes in here (L3116).
+    _ = parser.add_argument("--worktree", type=Path)
     _ = parser.add_argument("--cwd", default="")
     _ = parser.add_argument("--lifecycle-script", default="")
     _ = parser.add_argument("--caller-fd", type=int, help=argparse.SUPPRESS)
     _ = parser.add_argument("--owned-close", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--no-wait", action="store_true", help="exit with status 78 when the Mac is busy or blocked")
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv, namespace=Arguments())
+    args = parser.parse_args(argv, namespace=Arguments(worktree=Path.cwd()))
     if not args.argv or args.argv == ["--"]:
         parser.error("an argv is required")
     if args.kind == "run":

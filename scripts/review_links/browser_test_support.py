@@ -121,7 +121,7 @@ class _ChromeCommandError(RuntimeError):
 
 
 class Chrome(Browser):
-    """Keep one fixture tab and close the extra tabs after each test."""
+    """Share the Chrome process and isolate each test."""
 
     def __init__(self, root: Path) -> None:
         self.root: Path = root
@@ -133,6 +133,7 @@ class Chrome(Browser):
         self.last_started: float = time.monotonic()
         self.blank: bool = True
         self.session_storage_written: bool = False
+        self.page_scripts: set[str] = set()
         with (root / "chrome.log").open("wb") as log:
             process, sockets = start_pipe_chrome(
                 ["sh", "-c", 'exec 3<&0 4>&1; exec "$@" 1>&2', "chrome-fixture",
@@ -187,8 +188,8 @@ class Chrome(Browser):
                     self.close_tab(opened["targetId"])
             if not self.blank:
                 self.navigate("about:blank")
-            if self.session_storage_written:
-                # Closing the tab discards session storage for all its documents.
+            if self.session_storage_written or self.page_scripts:
+                # The new tab has no session storage or page scripts.
                 old_target = self.target
                 self.open_fixture_tab()
                 self.close_tab(old_target)
@@ -203,6 +204,7 @@ class Chrome(Browser):
             self.origins.clear()
             self.loaded.clear()
             self.session_storage_written = False
+            self.page_scripts.clear()
 
     def stall_text(self) -> str:
         message = chrome_stall_text(self.process, self.last_method, self.last_started)
@@ -275,7 +277,12 @@ class Chrome(Browser):
             if reply.get("id") == self.sequence:
                 if "error" in reply:
                     raise _ChromeCommandError(method, cast(dict[str, object], reply["error"]))
-                return cast(dict[str, object], reply["result"])
+                result = cast(dict[str, object], reply["result"])
+                if method == "Page.addScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.add(cast(str, result["identifier"]))
+                elif method == "Page.removeScriptToEvaluateOnNewDocument" and session == self.session:
+                    self.page_scripts.discard(cast(str, parameters["identifier"]))
+                return result
 
     def navigate(self, destination: str) -> None:
         self.blank = False
@@ -291,6 +298,7 @@ class Chrome(Browser):
 
     def dom(self, page: Path | str, marker: str, *, reduced_motion: bool,
             window_size: tuple[int, int] | None, keep_storage: bool = False) -> subprocess.CompletedProcess[str]:
+        """Return the marker element’s outer HTML in stdout."""
         with self.stop_on_error():
             session = self.session
             if window_size is not None:
@@ -312,7 +320,7 @@ class Chrome(Browser):
                 "globalThis.fixtureDOM = new Promise(resolve => {"
                 "const observer = new MutationObserver(() => {"
                 f"const result = document.getElementById({marker_literal});"
-                "if (result) { observer.disconnect(); resolve(document.documentElement.outerHTML); }"
+                "if (result) { observer.disconnect(); resolve(result.outerHTML); }"
                 "});"
                 "observer.observe(document, {childList: true, subtree: true});"
                 "});"
@@ -464,10 +472,39 @@ FIREFOX_MIN_SHARED_WIDTH = 500
 FIREFOX_DEFAULT_SIZE = (1366, 768)
 # Each tab of a site-isolated Firefox starts its own content process, and a spare process starts after it.
 # All test pages come from 127.0.0.1, so one content process serves every tab of a test Firefox.
+# These preferences stop updates, telemetry, Safe Browsing, add-on services and network checks.
+# Firefox keeps extensions and privileged pages in processes that already run.
 FIREFOX_TEST_PREFS = ('user_pref("marionette.port", 0);\n'
                       'user_pref("fission.autostart", false);\n'
                       'user_pref("dom.ipc.processCount", 1);\n'
-                      'user_pref("dom.ipc.processPrelaunch.enabled", false);\n')
+                      'user_pref("dom.ipc.processPrelaunch.enabled", false);\n'
+                      'user_pref("toolkit.telemetry.enabled", false);\n'
+                      'user_pref("toolkit.telemetry.unified", false);\n'
+                      'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+                      'user_pref("datareporting.healthreport.uploadEnabled", false);\n'
+                      'user_pref("app.update.auto", false);\n'
+                      'user_pref("app.update.checkInstallTime", false);\n'
+                      'user_pref("app.normandy.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.malware.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.phishing.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.downloads.enabled", false);\n'
+                      'user_pref("browser.safebrowsing.blockedURIs.enabled", false);\n'
+                      'user_pref("extensions.update.enabled", false);\n'
+                      'user_pref("extensions.getAddons.cache.enabled", false);\n'
+                      'user_pref("extensions.blocklist.enabled", false);\n'
+                      'user_pref("extensions.webextensions.remote", false);\n'
+                      'user_pref("browser.tabs.remote.separatePrivilegedContentProcess", false);\n'
+                      'user_pref("browser.newtabpage.enabled", false);\n'
+                      'user_pref("browser.startup.page", 0);\n'
+                      'user_pref("network.captive-portal-service.enabled", false);\n'
+                      'user_pref("network.connectivity-service.enabled", false);\n'
+                      'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+                      'user_pref("browser.search.update", false);\n'
+                      'user_pref("browser.discovery.enabled", false);\n'
+                      'user_pref("media.gmp-manager.updateEnabled", false);\n'
+                      'user_pref("browser.sessionstore.resume_from_crash", false);\n'
+                      'user_pref("geo.provider.network.url", "");\n'
+                      'user_pref("browser.region.network.url", "");\n')
 
 
 def private_firefox_command(profile: Path, width: int, height: int, *, dark: bool) -> tuple[list[str], dict[str, str]]:
@@ -494,7 +531,8 @@ class MarionetteFirefox(Browser):
         profile.mkdir()
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
-        with (root / "firefox.log").open("wb") as log:
+        self.log: Path = root / "firefox.log"
+        with self.log.open("wb") as log:
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
@@ -833,6 +871,28 @@ function fixtureUndo(){
 }
 """
 
+def source_retry_results(markup: str) -> list[list[str]]:
+    probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),failures=[];
+ try{
+  const button=document.querySelector('[data-retry-review-read]');
+  const notice=document.querySelector('[data-review-source-notices]') || button.parentElement;
+  let rejectRead;
+  window.fetch=()=>new Promise((resolve,reject)=>{rejectRead=reject;});
+  button.click();
+  if(!notice.hidden) failures.push('Retry must hide the old failure at the press.');
+  await until(()=>rejectRead,'Retry did not request the source.');
+  rejectRead(new Error('Offline.'));
+  await until(()=>!button.disabled,'Retry stayed disabled.');
+  if(notice.hidden || !notice.textContent.includes('Source unavailable.') || button.hidden)
+   failures.push('A failed read must restore the reason and Retry.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+    return firefox_probe_results(markup.replace('</body>', probe+'</body>').encode())
+
+
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
     ("alerts", "Alerts", "bell", "Alerts", 45),
@@ -868,6 +928,10 @@ def status_configuration() -> Generator[None]:
             yield
 
 
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
@@ -891,6 +955,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)

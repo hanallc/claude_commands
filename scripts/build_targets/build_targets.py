@@ -29,15 +29,13 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
-from scripts.mac_test import command_capture
-from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import local_command_eligibility
-from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
+from scripts.build_targets.execution_transport import BoxTransport, CargoNextestTransport, HanaGpuNextestTransport, SshCommandTransport, is_box_target
 from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
 from scripts.lib.process_lineage import (
@@ -165,6 +163,8 @@ def parser() -> argparse.ArgumentParser:
     _ = gpu.add_argument(REGION_FLAG, dest="region", default="", help=argparse.SUPPRESS)
     _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
+    cargo_result = commands.add_parser("recover-cargo-result")
+    _ = cargo_result.add_argument("--assignment-file", required=True)
     stop_gpu = commands.add_parser("stop-hana-gpu")
     _ = stop_gpu.add_argument("--assignment-file", required=True)
     gpu_cost = commands.add_parser("hana-gpu-cost")
@@ -505,7 +505,7 @@ def mac_run_bypasses_repository_policy(target: LocalTarget | SshTarget, kind: st
 def fixed_placement_constraints(
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...],
     session: SubmittingSession, source_key: str | execution_identity.SourceIdentity, routing: Routing = ANY_ELIGIBLE_TARGET,
-    selection: TargetSelection = ROUTED, *, writes_tree: bool = False,
+    selection: TargetSelection = ROUTED, *, writes_tree: bool = False, merge_test: bool = False,
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
     gpu_test_targets: tuple[str, ...] = (), readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> placement.PlacementConstraints:
@@ -532,7 +532,7 @@ def fixed_placement_constraints(
                 target = replace(target, settings=provider_settings.path)
                 settings = provider_settings
             candidates.extend(fixed_remote_candidates(
-                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, readers=readers))
+                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, readers=readers, merge_test=merge_test))
     source = execution_identity.SourceKeyKnown(source_key) if isinstance(source_key, str) else source_key
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
@@ -540,7 +540,7 @@ def fixed_placement_constraints(
 
 
 def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
-                              readers: RepositoryReaders = GIT_REPOSITORY_READERS
+                              readers: RepositoryReaders = GIT_REPOSITORY_READERS, *, merge_test: bool = False
                               ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
     """Read the fixed eligibility of each target again from the live configuration (List 2602).
 
@@ -563,7 +563,7 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
                   if isinstance(selection, placement.MacOnlyHost) else "")
         fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
-            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE, readers=readers)
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE, readers=readers, merge_test=merge_test)
         # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
         from scripts.aws_target import hana_placement
         hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
@@ -578,7 +578,7 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
 def fixed_remote_candidates(
     target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,
-    *, selection: TargetSelection, readers: RepositoryReaders = GIT_REPOSITORY_READERS,
+    *, selection: TargetSelection, readers: RepositoryReaders = GIT_REPOSITORY_READERS, merge_test: bool = False,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
     from scripts.build_queue import placement
@@ -593,11 +593,15 @@ def fixed_remote_candidates(
     try:
         configuration = conf.read(target.settings)
         transport = target_config.read_execution_transport(target, configuration=configuration)
-        if isinstance(transport, HanaGpuNextestTransport):
+        if isinstance(transport, BoxTransport):
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
+            elif isinstance(transport, CargoNextestTransport):
+                from scripts.aws_target.cargo_placement import cargo_policy
+
+                policy = cargo_policy(repository, kind, command, merge_test=merge_test)
             elif not isinstance(selection, Pinned) or selection.target != target.name:
                 policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
             else:
@@ -909,7 +913,7 @@ def command_recover_probe(args: CliArguments) -> int:
 
     from scripts.build_targets import target_config
     from scripts.copies import copies
-    from scripts.mac_test import eligibility, mac_test, offload
+    from scripts.mac_test import command_capture, eligibility, mac_test, offload
 
     with os.fdopen(args.recovery_fd):
         target = target_config.configured_ssh_target(args.target)
@@ -1169,6 +1173,8 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
 
     settings = conf.read(target.settings) if isinstance(configuration, conf.UseConfiguredValue) else configuration
     transport = target_config.read_execution_transport(target, configuration=settings)
+    if isinstance(transport, CargoNextestTransport):
+        return ExcludedTarget(target, "This target requires a direct cargo-liner merge test")
     if isinstance(transport, HanaGpuNextestTransport):
         from scripts.build_queue.placement import FixedExclusion
 
@@ -1205,7 +1211,7 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
 
     if target_config.is_gate_guest(target):
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
-    if isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport):
+    if isinstance(hana_placement.read_execution_transport(target), BoxTransport):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
 
     return eligibility.read_config(target.settings, target=target.name)
@@ -1302,7 +1308,7 @@ def _still_owns_cleanup_claim(path: Path, record: claim_state.RemoteJobClaim) ->
 def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: SubmittingSession) -> None:
     """Recover retained cleanup ownership without granting permission to execute."""
 
-    from scripts.copies import copies
+    from scripts.copies import copies, remote_copy_records
     from scripts.lib import conf, process_start as process_identity
     from scripts.mac_test import eligibility, mac_test, offload
 
@@ -2093,13 +2099,27 @@ def main() -> int:
                            for episode, attempt in args.gpu_assignments)
             print(assigned_gpu_cost(trials, completed=args.gpu_completed))
             return 0
+        if args.command == "recover-cargo-result":
+            from scripts.aws_target import cargo_placement
+            from scripts.build_queue import admission_wire as wire
+
+            saved = wire.read_assignment(Path(args.assignment_file))
+            if isinstance(saved, wire.Assignment) and (code := cargo_placement.saved_exit(saved.assignment)) is not None:
+                print(code)
+                return 0
+            return 1
         if args.command == "stop-hana-gpu":
             from importlib import import_module
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
-            if not isinstance(saved, wire.Assignment) or saved.assignment.destination.target != "hana-gpu":
+            if not isinstance(saved, wire.Assignment) or not is_box_target(saved.assignment.destination.target):
                 raise ValueError("A Hana GPU assignment is required to stop its service")
+            if saved.assignment.destination.target == "cargo-aws":
+                from scripts.aws_target import cargo_placement, gpu_trial_records
+
+                trial = execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt)
+                return gpu_trial_records.stop_box_unit(cargo_placement.controller_unit(trial))
             stop_service = cast(Callable[[str], int], getattr(
                 import_module("scripts.aws_target.gpu_size_trial"), "stop_assigned_gpu_service"))
             return stop_service(execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt))

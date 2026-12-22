@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock as mock
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -32,8 +33,8 @@ from scripts.production import (
     change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
-from scripts.review_links import go_ledger, list_page, staff_names
-from scripts.review_links import answer_sources, change_page, decision_items, question_record
+from scripts.review_links import go_ledger, list_page, list_question_delivery, staff_names
+from scripts.review_links import answer_sources, change_page, decision_items, question_answers, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (
@@ -147,19 +148,45 @@ class ListPageDeliveryTests(ListPageFixture):
     def test_linked_change_thumb_sends_your_words(self) -> None:
         delivered = threading.Event()
         with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
-            self.check_studio_linked_changes(r"""
- await openRow(row(1));
- await openChange(1);
- const words=recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
- words.value='The window closes too soon.';
- words.dispatchEvent(new Event('input',{bubbles:true}));
- thumb(1,'not works').click();
- await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work');
-""")
+            self.check_linked_verdict_upload("not works")
             self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
             fault, = deliveries
             self.assertIn('The window closes too soon.', fault.message)
             self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_linked_change_quick_works_waits_for_the_review_image(self) -> None:
+        with self.studio_linked_changes_fixture():
+            self.check_linked_verdict_upload("works")
+
+    def check_linked_verdict_upload(self, verdict: str) -> None:
+        self.check_studio_linked_changes("const verdict=" + json.dumps(verdict) + ";" + r"""
+ await openRow(row(1));
+ await openChange(1);
+ const words=verdict==='works' ? change(1).querySelector('[data-review-form]').elements.feedback
+  : recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
+ words.value='The window closes too soon.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ const original=window.fetch,feedback=[];
+ let finishUpload,started;
+ const uploading=new Promise(resolve=>{started=resolve;});
+ window.fetch=(url,options)=>{
+  if(url==='/console/pasted-image') return new Promise(resolve=>{finishUpload=resolve;started();});
+  if(options?.body?.get?.('outcome')===verdict) feedback.push(options.body.get('feedback'));
+  return original(url,options);
+ };
+ const clipboard=new DataTransfer();
+ clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
+ words.dispatchEvent(new ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
+ await ready(()=>words.nextElementSibling.querySelector('[data-upload]'),'the local preview');
+ thumb(1,verdict).click();
+ check(!feedback.length && !row(1).getClientRects().length,'The item leaves while the upload continues.');
+ await uploading;
+ const path='/srv/attachments/pasted/'+'a'.repeat(20)+'.png';
+ finishUpload(Response.json({path}));
+ await ready(()=>thumb(1,verdict).getAttribute('aria-pressed')==='true',verdict);
+ check(feedback.length===1 && feedback[0].includes('The window closes too soon.') && feedback[0].split('Image: '+path).length===2,'The verdict includes the image once.');
+""")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_mark_read_receipt_clears_the_unknown_save_line(self) -> None:
@@ -345,13 +372,11 @@ class ListPageDeliveryTests(ListPageFixture):
         item = self.studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         pending = threading.Event()
-        tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
         def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> change_page.DeliveryOutcome:
             keys.append(key)
-            if len(keys) == tries:
-                pending.set()
+            pending.set()
             return change_page.DeliveryUnconfirmed()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
@@ -401,7 +426,8 @@ class ListPageDeliveryTests(ListPageFixture):
                 raise RuntimeError("The owner is offline.")
             alerted.set()
 
-        with (patch.object(change_page, "send_to_staff", side_effect=send),
+        with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "The owner is offline.")) as question,
+              patch.object(change_page, "send_to_staff", side_effect=send),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -420,6 +446,8 @@ class ListPageDeliveryTests(ListPageFixture):
  check(!dialog.open,'Close dismisses the overlay.');
 """)
             self.assertTrue(alerted.wait(TEST_HANG_GUARD_SECS))
+            question.assert_called_once()
+            self.assertEqual(question.call_args.args[0], DWIGHT.id)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:
@@ -685,7 +713,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
+                saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
+                self.assertEqual(saved.get("next_step_html"), "—")
+                self.assertEqual(saved.get("next_step_sort"), instructions.casefold())
+                self.assertIn(f"<h3>How to try</h3><p>{instructions}</p>", saved.get("detail_html", ""))
                 rendered_row = page.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
+                self.assertIn('<td data-label="Next step">—</td>', rendered_row)
                 form = rendered_row.split('data-feedback-form', 1)[1].split('</form>', 1)[0]
                 suggested = [button.group() for button in re.finditer(
                     r'<button\b[^>]*\bdata-suggested\b[^>]*>[^<]*</button>', form)]
@@ -723,6 +756,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertIn("<p>The producer found the cause.</p>", panel.get("detail_html", ""))
                 self.assertEqual(panel.get("next_step_html"), "<p>Check the menu code.</p>")
+                self.assertNotIn("list-field-next_step", panel.get("detail_html", ""))
 
                 with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=3)):
                     repaired_again = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.DELIVERED,
@@ -744,7 +778,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     "closing_words": the_list.WORKS_CLOSING_WORDS, "latest_status": delivered.latest_status,
                     "next_step": the_list.NOTHING_OPEN}))
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
-                self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
+                self.assertEqual(panel.get("next_step_html"), "—")
+                self.assertIn("<h3>Next step</h3><p>Nothing is open.</p>", panel.get("detail_html", ""))
                 detail = panel.get("detail_html", "")
                 self.assertIn('<section class="list-done" data-list-done>'
                               + '<p class="list-done-mark"><span>✓ Done</span></p>'
@@ -756,9 +791,39 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIsNone(re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>',
                                             done_page))
 
+    def test_repair_alerts_only_the_failed_producer_when_the_owner_is_held(self) -> None:
+        self.check_failed_producer(OSError("The producer is unavailable."))
+
+    def test_exhausted_relay_records_one_stop_with_a_held_owner(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+
+        self.check_failed_producer(change_page.FinalSendFailure(RELAY_FAILED))
+
+    def check_failed_producer(self, failure: Exception) -> None:
+        from scripts.review_links import delivery_stops
+
+        item = self.file_repaired_report("Check the menu")
+        fields = self.fields(item, "not works", words="The menu still hides choices.")
+        delivery = list_page.submit(self.root / "reviews", urlencode(fields))
+
+        def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            if recipient == DWIGHT.id:
+                raise failure
+            return change_page.DeliveryUnconfirmed(held=True)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as sender,
+              patch.object(delivery_stops, "record") as stop,
+              patch.object(list_page, "alert_showrunners", return_value=(OTHER,)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            outcome = list_page.deliver_with_outcome(delivery)
+        self.assertCountEqual([attempt.args[0] for attempt in sender.call_args_list], [DWIGHT.id, OWNER.id])
+        stop.assert_called_once_with(1, mock.ANY, 1)
+        alert.assert_called_once()
+        self.assertEqual(alert.call_args.args[0], [change_page.DeliveryFailure(DWIGHT.id, str(failure))])
+        self.assertIsInstance(outcome, change_page.FailedDelivery)
+
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         words = "The menu still hides the last choice."
         for scenario in ("both pending", "owner pending", "owner failed", "owner failed and alerted"):
             with self.subTest(scenario=scenario):
@@ -875,7 +940,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             origin=list_records.PageNoticeOrigin.STUDIO))
         status = change_page.DeliveryStatus(self.root / "reviews")
         delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
               patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, change_page.DeliveryUnconfirmed()]) as send):
             self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
@@ -1053,7 +1117,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  submit('unpark');
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'});
  await flush();
- check(row.hidden,'Unpark removes the item from Parked');
+ check(!row.hidden && !recordIsOpen(row) && row.dataset.parked==='false','Unpark keeps the collapsed row visible');
  show('working');
  check(!row.hidden,'Unpark returns the item to Working');
  show('all');
@@ -1132,9 +1196,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             self.assertNotIn("Question not delivered.", body)
             self.assertNotIn('value="resend-Q1"', body)
             change_page.recover_review_messages(reopened)
-            change_page.recover_deferred_questions(reopened)
+            change_page.recover_deferred_studio_notices(reopened)
             list_page.deliver(list_page.submit(root, fields, reopened))
-            self.assertTrue(reopened.has_deferred_questions())
+            self.assertFalse(reopened.has_deferred_studio_notices())
             return question_outcome()
 
         with (patch.object(change_page, "send_question", side_effect=send_with_damage) as send,
@@ -1144,11 +1208,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         with self.assertRaisesRegex(ValueError, "Invalid delivery field job_id"):
             _ = change_page.read_question_attempt(path)
         with patch.object(change_page, "send_question", return_value=question_outcome("skipped")) as send:
-            change_page.recover_deferred_questions(reopened)
-            change_page.recover_deferred_questions(reopened)
+            change_page.recover_review_messages(reopened)
             list_page.deliver(list_page.submit(root, fields, reopened))
         send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-        self.assertFalse(reopened.has_deferred_questions())
+        self.assertFalse(reopened.has_deferred_studio_notices())
         saved = change_page.read_question_attempt(path)
         self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
@@ -1171,7 +1234,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 claimed = delivery.job.record
                 assert isinstance(claimed.owner, delivery_state.QuestionSendOwner)
                 old_job_id = uuid4().hex + uuid4().hex
-                sending = replace(claimed, state=delivery_state.QuestionSendState.SENDING,
+                sending = replace(claimed, state=delivery_state.QuestionSendState.CLAIMED,
                                   owner=replace(claimed.owner, job_id=old_job_id))
                 delivery.job.release()
                 with status.locked():
@@ -1179,29 +1242,23 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 locks = {"row": attempt_lock.with_name(path.name), "job": attempt_lock.with_name(old_job_id),
                          "attempt": attempt_lock}
 
-                def send_while_locked(_recipient: staff.StaffId, _message: str, _message_id: str
-                                      ) -> tuple[send_result.ConfirmedSendOutcome, str]:
-                    for kind, candidate in locks.items():
-                        with file_lock.exclusive(candidate, wait=False) as lock:
-                            self.assertIs(lock, file_lock.LockResult.BUSY, kind)
-                    return question_outcome("skipped")
-
                 reopened = change_page.DeliveryStatus(root)
-                with patch.object(change_page, "send_question", side_effect=send_while_locked) as send:
+                with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
                     with file_lock.exclusive(locks[held]):
                         change_page.recover_review_messages(reopened)
                         send.assert_not_called()
-                        self.assertTrue(reopened.has_deferred_questions())
+                        self.assertFalse(reopened.has_deferred_studio_notices())
                         self.assertEqual(change_page.read_question_attempt(path), sending)
-                    change_page.recover_deferred_questions(reopened)
-                    change_page.recover_deferred_questions(reopened)
-                send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-                self.assertFalse(reopened.has_deferred_questions())
+                    change_page.recover_deferred_studio_notices(reopened)
+                    send.assert_not_called()
+                    change_page.resend_questions(reopened)
+                send.assert_called_once_with(claimed.recipient_id, claimed.message, claimed.message_id)
+                self.assertFalse(reopened.has_deferred_studio_notices())
                 saved = change_page.read_question_attempt(path)
                 self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(saved.attempt_id, claimed.attempt_id)
 
-    def test_startup_requeues_a_question_when_a_sender_lock_cannot_open(self) -> None:
+    def test_startup_reports_a_question_lock_error_once(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Recover after a lock error")
@@ -1223,20 +1280,20 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
               redirect_stderr(io.StringIO()) as errors):
             change_page.recover_review_messages(reopened)
             send.assert_not_called()
-            self.assertTrue(reopened.has_deferred_questions())
+            self.assertFalse(reopened.has_deferred_studio_notices())
             self.assertEqual(change_page.read_question_attempt(path), claimed)
             with file_lock.exclusive(attempt_lock.with_name(path.name), wait=False) as lock:
                 self.assertIs(lock, file_lock.LockResult.ACQUIRED)
             attempt_lock.rmdir()
-            change_page.recover_deferred_questions(reopened)
+            change_page.recover_deferred_studio_notices(reopened)
         lines = errors.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith(f"review-links question {delivery.row}: "))
         self.assertIn(attempt_lock.name, lines[0])
-        send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-        self.assertFalse(reopened.has_deferred_questions())
+        send.assert_not_called()
+        self.assertFalse(reopened.has_deferred_studio_notices())
         saved = change_page.read_question_attempt(path)
-        self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
+        self.assertIs(saved.state, delivery_state.QuestionSendState.CLAIMED)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
 
     def test_ask_sends_to_the_keeper_when_the_producer_is_unavailable(self) -> None:
@@ -1324,6 +1381,186 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(questions[1].recipient_id(MORTY.id), renamed.id)
         self.assertEqual(send.call_args.args[0], renamed.id)
 
+    def test_linked_ask_retries_only_a_fresh_request_after_refusal(self) -> None:
+        item = self.add("Linked question")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+
+        def ask(request: str) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
+            return list_question_delivery.ask_work(MORTY.id, item.id, "image/test", OWNER.id, "Which check?",
+                                                   status, attempt=request)
+
+        with (patch.object(change_page, "send_question", side_effect=[question_outcome("refused"), question_outcome()]) as send,
+              patch.object(status, "alert_studio_failure"), redirect_stderr(io.StringIO())):
+            first = ask("first")
+            change_page.deliver(ask("during"), status)
+            change_page.deliver(first, status)
+            change_page.deliver(ask("first"), status)
+            change_page.deliver(ask("during"), status)
+            self.assertEqual(send.call_count, 1)
+            change_page.deliver(ask("second"), status)
+            self.assertEqual(send.call_count, 2)
+            change_page.deliver(ask("third"), status)
+            self.assertEqual(send.call_count, 2)
+
+    def test_repeated_list_ask_during_and_after_delivery_sends_once(self) -> None:
+        item = self.add("Repeat the question")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+
+        def ask() -> change_page.MessageDelivery | change_page.NoMessageDelivery:
+            request = list_records.PageRequest(uuid4().hex, "question", "Which check finished?")
+            return list_question_delivery.ask_question(MORTY.id, item.id, request, status)
+
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+            first = ask()
+            change_page.deliver(ask(), status)
+            change_page.deliver(first, status)
+            change_page.deliver(ask(), status)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 1)
+
+    def test_replaying_a_new_ask_after_two_refusals_does_not_send_again(self) -> None:
+        item = self.add("Repeat after refusal")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        first = list_records.PageRequest(uuid4().hex, "question", "Which check finished?")
+        second = replace(first, request=uuid4().hex)
+        with (patch.object(change_page, "send_question", return_value=question_outcome("refused")) as send,
+              patch.object(status, "send_pending_alerts"), redirect_stderr(io.StringIO())):
+            keys: set[str] = set()
+            for request in (first, second, second):
+                delivery = list_question_delivery.ask_question(MORTY.id, item.id, request, status)
+                change_page.deliver(delivery, status)
+                if isinstance(delivery, change_page.MessageDelivery):
+                    alerts = status.closeout_fields(delivery.page, delivery.row).get("pending_alerts", [])
+                    keys.update(alert["key"] for alert in alerts if "failed_recipient" in alert)
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 1)
+
+    def test_direct_list_writers_lock_the_question_before_the_save(self) -> None:
+        item = self.add("Protect the open question")
+        source = list_records.item_store(MORTY.id).path(item.id)
+        locks: list[file_lock.LockResult] = []
+
+        def check(*_args: object, **_kwargs: object) -> object:
+            with file_lock.exclusive(question_record.lock_path(source, f"Q{len(locks)+1}"), wait=False) as lock:
+                locks.append(lock)
+            return cast(object, mock.DEFAULT)
+
+        def ask(words: str, previous: frozenset[str]) -> None:
+            _ = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                action=list_exchange.ConversationAction.ASK, words=words, request=uuid4().hex,
+                recipient=OWNER.id, supersedes=previous, notify=True)
+
+        ask("First?", frozenset())
+        save = the_list.save_item
+        with patch.object(the_list, "save_item", wraps=save, side_effect=check):
+            ask("Second?", frozenset({"Q1"}))
+            _ = the_list.close(MORTY.id, item.id, "Done", source="nate")
+        self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
+
+    def test_supersede_and_remove_lock_the_open_list_question(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("The open question")
+        source = list_records.item_store(MORTY.id).path(item.id)
+        locks: list[file_lock.LockResult] = []
+
+        def check(*_args: object, **_kwargs: object) -> object:
+            with file_lock.exclusive(question_record.lock_path(source, f"Q{len(locks)+1}"), wait=False) as lock:
+                locks.append(lock)
+            return cast(object, mock.DEFAULT)
+
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            first = list_question_delivery.ask_work(MORTY.id, item.id, "proposal/test", OWNER.id, "First?", status)
+            change_page.deliver(first, status)
+            with patch.object(the_list, "save_message", wraps=the_list.save_message, side_effect=check):
+                second = list_question_delivery.ask_work(MORTY.id, item.id, "proposal/test", OWNER.id, "Second?",
+                                                         status, replace_wait=True)
+            change_page.deliver(second, status)
+        fields = self.fields(list_records.load(MORTY.id, item.id), "remove", words="Done")
+        save = the_list.save_item
+        with patch.object(the_list, "save_item", wraps=save, side_effect=check):
+            _ = list_page.submit(root, urlencode(fields), status)
+        self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
+
+    def test_list_answer_and_send_share_the_question_lock(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("The question lock")
+        fields = self.fields(item, "question", words="Which check passed?")
+        delivery = list_page.submit(root, urlencode(fields), status)
+        path = question_record.lock_path(list_records.item_store(MORTY.id).path(item.id), "Q1")
+        locks: list[file_lock.LockResult] = []
+
+        def check(*_args: object) -> None:
+            with file_lock.exclusive(path, wait=False) as lock:
+                locks.append(lock)
+
+        def send(*args: object) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            check(*args)
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
+            list_page.deliver(delivery)
+        with patch.object(the_list.ListQuestionStore, "set_answer", side_effect=check):
+            _ = question_answers.answer(the_list.ListQuestionStore(MORTY.id), item.id, "Q1", "The gate.")
+        self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
+
+    def test_answer_saved_during_question_send_gets_no_later_sends(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Answer during delivery")
+        fields = self.fields(item, "question", words="Which check passed?")
+        delivery = list_page.submit(root, urlencode(fields), status)
+        answer = "The layout check passed."
+        sending = threading.Event()
+        answering = threading.Event()
+        saved = threading.Event()
+        locks: list[file_lock.LockAvailability] = []
+        sends_after_save: list[bool] = []
+        order: list[str] = []
+        lock_path = question_record.lock_path
+
+        def answer_lock(source: Path, question_id: str) -> Path:
+            path = lock_path(source, question_id)
+            locks.append(file_lock.probe_existing_exclusive(path))
+            answering.set()
+            return path
+
+        def save_answer() -> None:
+            self.assertTrue(sending.wait(TEST_HANG_GUARD_SECS))
+            # The List command calls question_answers.answer with the caller's ListQuestionStore.
+            with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+                  patch.object(question_record, "lock_path", side_effect=answer_lock), redirect_stdout(io.StringIO())):
+                self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", answer]), 0)
+            saved.set()
+            order.append("answer saved")
+
+        def send(*_args: object) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            sends_after_save.append(saved.is_set())
+            sending.set()
+            if answering.wait(TEST_HANG_GUARD_SECS):
+                order.append("send finished")
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(save_answer)
+                list_page.deliver(delivery)
+                result.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(locks, [file_lock.LockAvailability.HELD])
+            self.assertEqual(order, ["send finished", "answer saved"])
+            list_page.deliver(delivery)
+            restarted = change_page.DeliveryStatus(root)
+            change_page.recover_review_messages(restarted)
+        self.assertEqual(len(sends_after_save), 1)
+        self.assertEqual(sum(sends_after_save), 0)
+        question, = the_list.ListQuestionStore(MORTY.id).questions(item.id)
+        assert question.answer is not None
+        self.assertEqual(question.answer.text, answer)
+        markup = self.render_card_fixture(root, include_counts=False, status=restarted).decode()
+        self.assertIn(answer, without_scripts(markup))
+
     def test_accepted_question_sends_once_when_job_cleanup_fails(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
@@ -1408,10 +1645,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
                 with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
                     change_page.recover_review_messages(status)
-                    if previous_state is state.READY:
-                        send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-                    else:
-                        send.assert_not_called()
+                    self.assertEqual(send.call_count, int(previous_state is state.READY))
                 final_state = state.SENT if previous_state is state.READY else previous_state
                 self.assertEqual(change_page.read_question_attempt(path).state, final_state)
                 saved = list_page.saved_action_state(MORTY.id, item.id, status=status)
@@ -1581,6 +1815,34 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(''.join(notice.itertext()), text + ", 13:00 EST")
                 self.assertEqual(tuple(span.text for span in notice.findall('span')), colored)
 
+    def test_delivered_tell_names_who_has_the_words_until_the_producer_writes(self) -> None:
+        # List 680: a Blocked item leaves Blocked for Answering, and the row says who has the words and since when.
+        item = self.add("Words for the producer", marks=frozenset({list_records.ItemMark.BLOCKED}))
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+
+        def row() -> tuple[str, str]:
+            body = self.render_card_fixture(self.root / "reviews").decode()
+            chip = re.findall(r'data-reply-chip="([^"]*)"', body)
+            return chip[0], body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+
+        _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+            "tell-680", "Start the work.", recipient=DWIGHT.id))
+        chip, cell = row()
+        self.assertNotIn("data-words-note", cell, "Words that wait for delivery show no note.")
+        self.assertNotEqual(chip, "answering")
+        the_list.deliver_feedback(MORTY.id, item.id, "tell-680", lambda _, feedback: replace(feedback, state="sent"))
+        chip, cell = row()
+        self.assertEqual(chip, "answering")
+        note = ElementTree.fromstring('<small>' + cell.split('<small data-words-note>', 1)[1].split('</small>', 1)[0]
+                                      + '</small>')
+        self.assertRegex(''.join(note.itertext()), r"^dwight has your words since \S")
+        self.assertEqual([span.text for span in note.findall('span')], ["dwight"])
+        self.assertIsNotNone(note.find('time'))
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "I started the work."}, source="dwight")
+        chip, cell = row()
+        self.assertNotIn("data-words-note", cell, "The note ends when the producer writes.")
+        self.assertNotEqual(chip, "answering")
+
     def test_list_question_delivery_accepts_a_keeper_folder_symlink(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
         legacy_keeper = staff.StaffId("legacy-keeper")
@@ -1628,8 +1890,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                 _ = path.write_text(json.dumps(fields) + "\n")
                         _ = delivery.job.release()
                         change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
-                send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
                 delivered = change_page.read_question_attempt(path)
+                send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
                 self.assertIs(delivered.state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(delivered.message_id, claimed.message_id)
                 fields = delivery_state.read_fields(path)
@@ -1909,7 +2171,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         root = self.root / "reviews"
         words = "The menu shows the choice again."
         reason = "The owner is still offline."
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         # Reload the detail while the card retains its notice.
         script = (list_page.SCRIPT.removesuffix("})();")
                   + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard().item,activeListCard().view);\n})();")
@@ -1975,8 +2236,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.studio_wait(f"{retry}?.matches(':enabled')")
                     _ = self.studio_evaluate(f"{retry}.click()")
                     self.studio_wait(f'!({retry})')
-                    if linked:
-                        self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
+                    self.studio_wait(f"{status}?.textContent==='Sent the saved words.' && {visible}")
                 send.assert_called_once()
                 self.assertEqual(send.call_args.args[0], OWNER.id)
                 self.assertIn(words, cast(str, send.call_args.args[2]))
@@ -2018,7 +2278,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_blank_actions_keep_the_original_delivery_rules(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for action in ("park", "unpark", "read", "tell", "remove"):
             for box in ("", " \n "):
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
@@ -2038,8 +2297,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                            return_value=transport, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
-                        count = 3 if error is not None else 1
-                        self.assertEqual(send.call_count, count)
+                        send.assert_called_once()
                         self.assertEqual(alert.call_count, int(error is not None))
                         saved = list_records.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
@@ -2067,7 +2325,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_go_words_keep_the_original_delivery_rules(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for words in ("", " \n ", "Check the result."):
             for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                         ("offline", True), ("offline", False), ("uncertain", False)):
@@ -2090,7 +2347,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         _ = list_page.deliver_go(root, go_id)
                     recipients = (OWNER.id, MORTY.id)
                     self.assertEqual([attempt.args[0] for attempt in send.call_args_list],
-                                     list(recipients) * (1 if error is None else 3))
+                                     list(recipients))
                     self.assertEqual(alert.call_count, int(error is not None))
                     entry = go_ledger.read(root, go_id)
                     self.assertEqual(entry["sent"], dict.fromkeys(recipients, error is None))

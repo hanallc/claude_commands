@@ -38,6 +38,7 @@ def _usage() -> str:
   agents remove-stray NAME SESSION
   agents transfer NAME
   agents add-producer NAME [--job TEXT]
+  agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]
   agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
@@ -81,6 +82,7 @@ from scripts.lib import (
     process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
+from scripts.lib import names as display_names
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import review_hold, sessions, session_send, send_budget, send_result
@@ -1014,6 +1016,12 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
+    command = commands.add_parser("cast", description="Make a live session a producer. Resume its conversation on the role account.")
+    _ = command.add_argument("session", metavar="SESSION", help="Herdr tab name or native session ID")
+    _ = command.add_argument("role", choices=("producer",))
+    _ = command.add_argument("producer", metavar="NAME", nargs="?", default="", help="The tab name is the default. An ID needs NAME.")
+    _ = command.add_argument("--job", default="", help="Job for the producer README")
+    _ = command.add_argument("--dry-run", action="store_true", help="Show the request without changes")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
     _ = command.add_argument("--job", default="")
@@ -1052,7 +1060,7 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session")
     _ = command.add_argument("--to")
     _ = command.add_argument("--duty-to", metavar="STAFF")
-    _ = commands.add_parser("prune-test-state", help="Remove model overrides and pins for absent test members.")
+    _ = commands.add_parser("prune-test-state", help="Finish test showrunner retirements and remove unused test overrides and pins.")
     command = commands.add_parser("duty")
     duty_commands = command.add_subparsers(dest="duty_action", required=True)
     _ = duty_commands.add_parser("list", help="Show the holder of each duty.")
@@ -1180,7 +1188,11 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
         models_registry.remove_retired_test_models(members, pins, pilot_reserved=add_unit.pilot_profile_reserved)
         moves.remove_retired_test_pins(pins)
     except (OSError, ValueError) as error:
-        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {error}. Run agents prune-test-state.") from error
+        recovery = "Run agents prune-test-state."
+        reason = str(error).rstrip()
+        if not reason.endswith(recovery):
+            reason = f"{reason.rstrip('.')}. {recovery}"
+        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {reason}") from error
 
 
 def _retire_member(options: CommandLine) -> int:
@@ -1372,7 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
-        if options.command in ("resume", "restart", "add-producer", "transfer", "move", "clone") and not options.dry_run:
+        if options.command in ("resume", "restart", "add-producer", "cast", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":
             from scripts.agents import clone_session
@@ -1386,6 +1398,10 @@ def main(argv: list[str] | None = None) -> int:
             return remove_stray_producer(options.producer, options.session)
         if options.command == "transfer":
             return producer_transfer.transfer(options.producer)
+        if options.command == "cast":
+            from scripts.agents import cast as cast_command
+
+            return cast_command.run(options.session, options.producer, job=options.job, dry_run=options.dry_run)
         if options.command == "add-producer":
             return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
@@ -1434,6 +1450,11 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "retire":
             return _retire_member(options)
         if options.command == "prune-test-state":
+            record = staff.authority_snapshot()
+            for identity, receipt in record.retirement_cleanup.items():
+                if isinstance(receipt, staff.ShowrunnerRetirementReceipt) and receipt.test_names:
+                    if retirement_completion_for_reference(staff.native_id(identity), record) != 0:
+                        return 1
             cleanup_retired_test_state()
             print("Removed unused test model overrides and pins.")
             return 0
@@ -1860,7 +1881,7 @@ def retirement_run_processes(owner: staff.StaffRow, inside: list[int], *, record
             pid = run_record.get("pid")
             if (run_record.get("status") == "running" and isinstance(pid, int) and not isinstance(pid, bool)
                     and pid > 0 and str(path) in retirement_command_line(pid, settings=settings)):
-                leaders[pid] = f"run supervisor {pid} of {run_record.get('label', path.stem)} in run {folder.name}"
+                leaders[pid] = f"run supervisor {pid} of {run_record.get('label', path.stem)} in run {recorder_state.run_id(folder)}"
                 # The command leads its own session; a live session ID is never reused, so its members are this run's.
                 group = run_record.get("command_group")
                 if isinstance(group, int) and not isinstance(group, bool) and group > 0:
@@ -2251,7 +2272,7 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
     merge_target = merge_refs[-1]
     run_git = partial(retirement_git, unit, settings=settings)
     for tip in dict.fromkeys(refs):
-        commits = run_git("rev-list", tip, "--not", *merge_refs)
+        commits = run_git("rev-list", "--max-count=1", tip, "--not", *merge_refs)
         if commits.returncode:
             raise OSError(retirement_failure(commits))
         merge_ref = f"refs/heads/{merge_branch}"
@@ -2262,7 +2283,7 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
         if commits.stdout.strip() and not git_merge_tree.leaves_target_unchanged(
                 run_git, tip, merge_target, failure=retirement_failure):
             reason = f"unmerged commits on {unit.branch or 'HEAD'}: {commits.stdout.splitlines()[0]}"
-            main_commits = run_git("rev-list", "--no-merges", tip, "--not", *merge_refs)
+            main_commits = run_git("rev-list", "--max-count=1", "--no-merges", tip, "--not", *merge_refs)
             if main_commits.returncode:
                 raise OSError(retirement_failure(main_commits))
             if main_commits.stdout.strip():
@@ -3902,9 +3923,44 @@ def finish_retirement_on_worktree_host(row: staff.StaffRow) -> RetirementResult:
         return RetirementResult.PENDING
 
 
+def retirement_journal_problem(identity: staff.StaffId, record: staff.StaffSnapshot) -> str:
+    """Check the claimed journal again before reporting missing facts."""
+    journal = retirement_journal_folder() / f"{identity}.json"
+    try:
+        _ = journal.lstat()
+    except FileNotFoundError:
+        return f"the staff claim for {identity} remains, but the cleanup facts are missing"
+    except OSError as error:
+        return f"cannot inspect the retirement journal for {identity}: {error}"
+    try:
+        saved = read_retirement_journal(journal)
+        if isinstance(saved, NoRetirementJournal):
+            return f"cannot open the retirement journal for {identity}"
+        if saved.get("completed_row") is None:
+            return f"the retirement journal for {identity} has no completed staff row"
+        row = staff.StaffRow.from_json(saved["completed_row"])
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        return f"cannot read the retirement journal for {identity}: {error}"
+    if row.id != identity:
+        return f"the retirement journal for {identity} has a different staff ID ({row.id})"
+    owner_claim = isinstance(record.retirement_cleanup.get(identity), staff.ShowrunnerRetirementReceipt)
+    kind = base_kind(row.kind)
+    if (owner_claim and kind != "showrunner") or (not owner_claim and kind != "unit"):
+        loaded = display_names.runtime_names()
+        expected = "the role in the staff claim"
+        if isinstance(loaded, display_names.Names):
+            expected = loaded.job("showrunner") if owner_claim else loaded.job("unit_director")
+        return f"the retirement journal for {identity} contains {row.kind}, expected {expected}"
+    if kind == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
+        return f"the retirement journal for {identity} has no unit worktree"
+    if record.by_id(identity) is not None:
+        return f"the staff row for {identity} still exists"
+    return f"the retirement journal for {identity} is now present. Retry retirement"
+
+
 def missing_retirement_journal(identity: staff.StaffId, record: staff.StaffSnapshot) -> RetirementResult:
     if identity in record.retirement_cleanup:
-        print(f"Cleanup is incomplete: the staff claim for {identity} remains, but the cleanup facts are missing.")
+        print(f"Cleanup is incomplete: {retirement_journal_problem(identity, record)}.")
         return RetirementResult.PENDING
     return RetirementResult.COMPLETE
 
@@ -3983,12 +4039,13 @@ def retirement_receipt(reference: str, record: staff.StaffSnapshot, *,
             if reference in (journal.stem, saved.get("qualified_name")):
                 raise RetirementDeferred(f"cannot read the saved staff row for {journal.stem}: {error}") from error
             continue
-        if base_kind(row.kind) not in ("unit", "showrunner") or (kind != "either" and row.kind != kind):
+        role = base_kind(row.kind)
+        if role not in ("unit", "showrunner") or (kind != "either" and role != kind):
             continue
-        if base_kind(row.kind) == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
+        if role == "unit" and isinstance(row.worktree, staff.WorktreeUnfilled):
             continue
         parent = record.parent_of(row)
-        qualified = f"{parent.name}/{row.name}" if base_kind(row.kind) == "unit" and parent is not None else saved.get("qualified_name")
+        qualified = f"{parent.name}/{row.name}" if role == "unit" and parent is not None else saved.get("qualified_name")
         if (journal == retirement_journal(row)
                 and record.by_id(row.id) is None and reference in (row.id, row.name, row.current_session, qualified)):
             matches.append(row)
@@ -4276,6 +4333,10 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if authority.by_id(row.id) is not None or (
             not confirmed and not (isinstance(saved, CompletedShowrunnerCleanup) and receipt is None)):
         raise ValueError("the staff record does not confirm showrunner retirement")
+    if isinstance(receipt, staff.ShowrunnerRetirementReceipt) and (
+            (row.kind == "test_showrunner") != bool(receipt.test_names)
+            or (receipt.test_names and row.name not in receipt.test_names)):
+        raise ValueError("the showrunner kind or name does not match the retirement receipt")
     groups_delivered = receipt is None or release_retirement_groups(row)
     if isinstance(saved, PendingShowrunnerCleanup):
         with staff.supplied_snapshot(record), worker_panes.defer_worker_anomalies():
@@ -4297,6 +4358,19 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     removed = retirement_run([str(notifier), "remove", timer])
     if removed.returncode:
         raise ValueError(f"cannot remove update timer {timer}: {retirement_failure(removed)}")
+    if row.kind == "test_showrunner":
+        from scripts.lib import session_move, showrunner_state
+
+        identity = staff.native_id(row.id)
+        if authority.completeness is not staff.StaffCompleteness.COMPLETE or not unit_machine_is_local(
+                showrunner_retirement_machine(row)):
+            raise ValueError("cannot verify the test showrunner retirement on this machine")
+
+        def require_receipt() -> None:
+            if not confirmed:
+                raise ValueError("the test showrunner state has no retirement receipt")
+
+        session_move.remove_retired_folder(showrunner_state.state_root(), identity, allowed=None, before_remove=require_receipt)
     staff.finish_unit_retirement(row.id, members.token, restart_members=restart_members)
     if row.id in staff.authority_snapshot().retirement_cleanup:
         raise ValueError("the showrunner cleanup receipt remains")
@@ -4500,10 +4574,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
             print(output, end="" if output.endswith("\n") else "\n")
         return status
     if receipt is not None:
-        if not os.path.lexists(retirement_journal_folder() / f"{identity}.json"):
-            return missing_retirement_journal(identity, record).code
-        print(f"Cleanup is incomplete: cannot read the cleanup facts for {identity}.")
-        return 0
+        return missing_retirement_journal(identity, record).code
     return None
 
 
@@ -4732,9 +4803,12 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
                 and row.worktree.machine != remote.local_machine()):
             raise ValueError(f"{old}: run rename on {row.worktree.machine}")
         pending = unit_move.pending_rename(row.id)
-        if (pending is not None and (pending.name != name or to_branch and pending.branch != to_branch)
-                and not unit_move.rename_unstarted(record, row, pending)):
-            raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
+        if pending is not None and (pending.name != name or to_branch and pending.branch != to_branch):
+            current = unit_move.current_rename(row, pending)
+            relocated = current != pending
+            if not unit_move.rename_unstarted(record, row, current, relocated=relocated) and (
+                    not relocated or not unit_move.rename_complete(record, row, current)):
+                raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         if to_branch:
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 raise RenameRefused(f"{old}: no unit worktree")
@@ -5293,15 +5367,21 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         if changed:
             staff.validate_unit_name_for_write(request.name)
         replaced_pending = False
+        saved = pending
+        if pending is not None:
+            pending = unit_move.current_rename(row, pending)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):
-            if not unit_move.rename_unstarted(record, row, pending):
+            if unit_move.rename_unstarted(record, row, pending, relocated=pending != saved):
+                unit_move.rename_move_path(row.id).unlink()
+            elif pending == saved or not unit_move.finish_rename(row, pending):
                 raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
-            unit_move.rename_move_path(row.id).unlink()
             pending = None
             replaced_pending = True
         if pending is not None:
             _ = unit_move.rename_observation(record, row, pending)
+            if pending != saved:
+                unit_move.save_rename(row.id, pending)
         elif changed or (isinstance(request.move, UnitBranchMove) and request.move.old_branch != request.move.branch):
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 print(f"anomaly: {request.name}: the staff worktree is unfilled", file=sys.stderr)
@@ -5314,23 +5394,19 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                 unit_move.require_move_destination(record, row, destination)
                 checkout = unit_move.move_checkout(record, row)
                 branch = unit_move.checked_out_branch(checkout) if checkout.exists() else ""
-                if isinstance(request.move, UnitBranchMove):
-                    renamed_branch = request.move.branch
-                elif branch == worktrees.main_unit_branch(row.name):
-                    renamed_branch = worktrees.main_unit_branch(request.name)
-                elif layout_destination is not None:
-                    renamed_branch = (worktrees.extra_unit_branch(request.name, folder.name)
-                                      if branch == worktrees.extra_unit_branch(row.name, folder.name) else branch)
-                else:
-                    renamed_branch = _unit_rename_target(branch, row.name, request.name)
+                # A main working tree keeps its branch: no new unit gets one, and Git cannot lock it.
+                if branch and git_files.at(checkout).git_dir == git_files.at(checkout).common_dir:
+                    branch = ""
+                # The staff row's folder is the unit's home; nate's --to-branch wins over the rule branch.
+                renamed_branch: str | unit_move.KeepBranch = (
+                    request.move.branch if isinstance(request.move, UnitBranchMove)
+                    else worktrees.unit_rule_branch(request.name, folder.name, home=True) if branch
+                    else unit_move.KeepBranch.CURRENT)
                 if changed and target is None and layout_destination is None:
                     print(f"anomaly: folder {folder} does not end with -{row.name}", file=sys.stderr)
-                if changed and renamed_branch is None:
-                    print(f"anomaly: branch {branch} does not end with -{row.name}", file=sys.stderr)
-                target_branch = renamed_branch if renamed_branch is not None else unit_move.KeepBranch.CURRENT
-                if (destination != folder or renamed_branch is not None and renamed_branch != branch
+                if (destination != folder or isinstance(renamed_branch, str) and renamed_branch != branch
                         or checkout.exists() and unit_move.move_locked(row.id, checkout)):
-                    pending = unit_move.prepare_rename(row, destination, target_branch, request.name)
+                    pending = unit_move.prepare_rename(row, destination, renamed_branch, request.name)
         if changed:
             _ = repair_unit_name_references(row, record)
         worker_names_changed = rename_qualified_workers(row) if not changed else False

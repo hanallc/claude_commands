@@ -28,6 +28,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
+from scripts.lib.source_scan_test_support import selected_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
 from scripts.whoami import note_file
@@ -132,13 +133,13 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/shot_report/shot_report.py": {  # Report sources.
         ('_host_coverage', 'else frozenset(("codex", "timings")))'),
+        ('_scan_locked', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
         ('_mac_evidence', 'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:'),
         ('report', '("codex", "Codex transcripts"),'),
         ('scan', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
     },
     "scripts/usage/collect.py": {  # Report sources.
         ('collect_local', '("claude", claude, claude_state), ("codex", codex, codex_state), ("history", history, history_state))'),
-        ('read_mac', '("claude", claude), ("codex", codex), ("history", history))'),
     },
     "scripts/whoami/agent_accounts.py": {  # Account probes.
         ('prepare_codex_home', 'executable("codex"), "app-server", "--listen", "stdio://",'),
@@ -147,9 +148,8 @@ _NON_LAUNCH_LINES = {
 }
 
 
-def _python_scopes(tree: ast.AST) -> dict[int, str]:
+def _python_scopes(functions: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> dict[int, str]:
     scopes: dict[int, str] = {}
-    functions = (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     for function in sorted(functions, key=lambda node: node.lineno):
         scopes.update((line, function.name) for line in range(function.lineno, (function.end_lineno or function.lineno) + 1))
     return scopes
@@ -229,7 +229,7 @@ def _heredoc_launch_lines(body: str, depth: int) -> set[int]:
         tree = ast.parse(textwrap.dedent(body))
     except SyntaxError:
         return _shell_launch_lines(body, depth)
-    return _python_launch_lines(tree, _python_scopes(tree), "") | _shell_launch_lines(body, depth)
+    return _python_launch_lines(tree, "")[0] | _shell_launch_lines(body, depth)
 
 
 def _shell_arithmetic_end(source: str, cursor: int) -> int:
@@ -458,18 +458,35 @@ def _family_data(node: ast.expr) -> bool:
             return False
 
 
-def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) -> set[int]:
+def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[int, str]]:
     found = _accounts_program_lines(tree) if path == "scripts/accounts/accounts.py" else set[int]()
     builders = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "codex_command"
                 and path == "scripts/agents/member_launch.py"]
     builder = set(_function_nodes(builders[0])) if len(builders) == 1 else set[ast.AST]()
-    nodes = list(ast.walk(tree))
-    names = _import_names(nodes)
-    calls = {node: _call_name(node.func, names) for node in nodes if isinstance(node, ast.Call)}
+    functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    imports: list[ast.AST] = []
+    assignments: list[ast.Assign] = []
+    commands: list[ast.List | ast.Tuple | ast.Call] = []
+    contexts: list[ast.Compare | ast.Subscript | ast.Call] = []
+    for node in selected_nodes(tree, {ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom,
+                                      ast.Assign, ast.List, ast.Tuple, ast.Call, ast.Compare, ast.Subscript}):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        elif isinstance(node, ast.Assign):
+            assignments.append(node)
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Call)):
+            commands.append(node)
+        if isinstance(node, (ast.Compare, ast.Subscript, ast.Call)):
+            contexts.append(node)
+    scopes = _python_scopes(functions)
+    names = _import_names(imports)
+    calls = {node: _call_name(node.func, names) for node in commands if isinstance(node, ast.Call)}
     handled_vectors: set[ast.expr] = set()
     process_programs = {node: _process_programs(node, name, found, handled_vectors) for node, name in calls.items()}
     data: set[ast.expr] = set()
-    for node in nodes:
+    for node in contexts:
         if isinstance(node, ast.Compare):
             data.update(part for expression in (node.left, *node.comparators) if _family_data(expression)
                         for part in ast.walk(expression) if isinstance(part, ast.expr))
@@ -479,7 +496,7 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
             data.update(node.args[:1])
             data.update(keyword.value for keyword in node.keywords if keyword.arg == "args")
     variables: set[tuple[str, str]] = set()
-    for node in nodes:
+    for node in commands:
         programs: list[ast.expr] = []
         if isinstance(node, (ast.List, ast.Tuple)) and node.elts and node not in data:
             if node not in handled_vectors:
@@ -502,20 +519,39 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
                 found.add(program.lineno)
             elif isinstance(program, ast.Name):
                 variables.add((scopes.get(program.lineno, ""), program.id))
-    for node in nodes:
-        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+    for node in assignments:
+        if any(isinstance(target, ast.Name)
                 and (scopes.get(target.lineno, ""), target.id) in variables for target in node.targets
                 ) and (_codex_program(node.value) or _shell_launch_lines(_command_text(node.value))):
             found.add(node.value.lineno)
-    return found
+    return found, scopes
 
 
-def codex_launch_bypasses(path: str, source: str) -> list[str]:
+def codex_launch_files(root: Path) -> set[Path]:
+    """Select tracked production scripts across the whole repository."""
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
+    selected: set[Path] = set()
+    for relative in filter(None, os.fsdecode(files).split("\0")):
+        path = root / relative
+        if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
+                or not path.is_file()):
+            continue
+        if path.suffix not in {".py", ".sh", ".bash", ".zsh"}:
+            if path.suffix or not path.stat().st_mode & 0o111:
+                continue
+            with path.open("rb") as script:
+                if not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", script.readline()):
+                    continue
+        selected.add(path)
+    return selected
+
+
+def codex_launch_bypasses(path: str, source: str, tree: ast.Module | None = None) -> list[str]:
     lines = source.splitlines()
     if path.endswith(".py") or (lines and re.match(r"^#!.*\bpython[0-9.]*\b", lines[0])):
-        tree = ast.parse(source)
-        scopes = _python_scopes(tree)
-        found = _python_launch_lines(tree, scopes, path)
+        if tree is None:
+            tree = ast.parse(source, filename=path)
+        found, scopes = _python_launch_lines(tree, path)
     else:
         scopes = _shell_scopes(lines)
         found = _shell_launch_lines(source)
@@ -527,33 +563,6 @@ def codex_launch_bypasses(path: str, source: str) -> list[str]:
 
 
 class CodexCommandTests(unittest.TestCase):
-    def test_one_module_builds_codex_start_arguments(self) -> None:
-        """Check tracked production Python and sh, Bash, and Zsh scripts.
-
-        Check command vectors, direct process calls, shell commands, and Python here documents.
-        Check visible aliases and CodexCommand construction.
-        Report shell commands that exceed the nesting limit.
-        Generated commands and indirect uses can escape this scan. They must use the builder.
-        """
-        root = Path(__file__).resolve().parents[2]
-        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
-        script_suffixes = {".py", ".sh", ".bash", ".zsh"}
-        bypasses: list[str] = []
-        for relative in filter(None, os.fsdecode(files).split("\0")):
-            path = root / relative
-            if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
-                    or not path.is_file() or (path.suffix not in script_suffixes
-                                              and (path.suffix or not path.stat().st_mode & 0o111))):
-                continue
-            with path.open("rb") as script:
-                header = script.readline()
-                if path.suffix not in script_suffixes and not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", header):
-                    continue
-                source = header + script.read()
-            if source:
-                bypasses.extend(codex_launch_bypasses(relative, source.decode("utf-8")))
-        self.assertEqual(bypasses, [], "\n".join(bypasses))
-
     def test_guard_finds_commands_with_different_program_forms(self) -> None:
         examples = (
             ("launcher.py", 'command = ("codex", "resume", thread)', 1),
@@ -771,6 +780,24 @@ class CodexCommandTests(unittest.TestCase):
                 source = f"python3 - {operator}\n{indent}{command}\n{indent}{marker}\n"
                 self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:2: {command}"])
 
+    def test_interactive_launch_adds_the_flag_once_and_preserves_subcommands(self) -> None:
+        for request in ([], ["resume", "thread"], ["fork", "thread"], ["--no-daemon"], ["-c", "a=b"]):
+            with self.subTest(request=request):
+                command = member_launch.codex_command(request, operation="interactive")
+                self.assertEqual(command.arguments.count("--no-daemon"), 1)
+        for request in (["exec", "task"], ["--model", "m", "mcp", "list"], ["--version"], ["app-server"]):
+            with self.subTest(request=request):
+                self.assertEqual(member_launch.codex_command(request, operation="interactive").arguments, request)
+
+    def test_noninteractive_codex_commands_keep_their_arguments(self) -> None:
+        for name in ("exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app",
+                     "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help",
+                     "plugin", "remote-control", "doctor", "queue", "archive", "delete", "migrate-rollouts",
+                     "migrate-nfs-db", "unarchive", "exec-server"):
+            with self.subTest(name=name):
+                command = member_launch.codex_command([name], operation="interactive")
+                self.assertEqual(command.argv, ["codex", name])
+
     def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
         home = Path("/fixture/selected-home")
@@ -829,7 +856,7 @@ class ShellCodexLaunchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((source / relative).read_bytes())
         _ = (self.scripts / "agents/models_config.sh").write_text("""
-models_launch_configuration() { return 0; }
+_agents_resolve_task_from_table() { agents_resolve "$2"; }
 models_agent_environment() { return 0; }
 agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
 agents_workers_home() { printf '%s\\n' "$HOME/workers"; }
@@ -897,6 +924,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         # Check the Bash 3.2 expansion when this test runs on a newer Bash.
         self.assertNotIn('"${agent_args[@]}"', script.read_text().replace('${agent_args[@]+"${agent_args[@]}"}', ""))
         self.assertTrue(self.record.is_file())
+        self.assertIn("--no-daemon", self.record.read_text())
 
     def test_a_shell_local_dry_run_prints_the_exported_preview(self) -> None:
         local = self.exec_script("AGENT_EXEC_DRY_RUN=1")
@@ -1093,13 +1121,17 @@ gpt-test=medium,high
             home = self.root / ".claude1" if label == "claude1" else self.home
             return accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": str(home)}, frozenset())
 
-        with patch.object(os, "execvpe", side_effect=run_fixture):
+        with (patch.object(os, "execvpe", side_effect=run_fixture),
+              patch.object(herdr, "repository_trust_key", side_effect=Path),
+              patch.object(herdr, "repository_root", side_effect=Path)):
             for source in ("account command", "bare shim", "unit folder", "prepared resume",
                            "relaunch child", "prepared Herdr pane", "showrunner pane", "producer pane",
                            "worker pane", "background worker", "own-pane resume"):
                 directory = self.root if source.endswith("pane") or source == "background worker" else self.unit
                 with self.subTest(source=source), redirect_stderr(io.StringIO()) as errors, chdir(directory):
                     starts = len(readings)
+                    target = self.home / ".claude.json"
+                    target.unlink(missing_ok=True)
                     if source == "account command":
                         _ = accounts.exec_account("claude1", arguments)
                     elif source == "bare shim":
@@ -1133,7 +1165,6 @@ gpt-test=medium,high
                         requested_home = str(self.root / ".claude1")
                         with (patch.object(stop_resume, "_pane_environment",
                                            return_value=([], {"CLAUDE_CONFIG_DIR": requested_home}, staff.NoCodeMode())),
-                              patch.object(herdr, "trust_claude_launch"),
                               patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
                               patch.object(accounts, "prepare_claude_launch", side_effect=prepare_account),
                               self.assertRaises(SystemExit) as stopped):
@@ -1177,6 +1208,9 @@ gpt-test=medium,high
                         _ = accounts.exec_prepared_agent("claude", str(self.program), resume,
                                                         {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")})
                     self.assertEqual(len(readings), starts + 1)
+                    if source != "background worker":
+                        self.assertIsInstance(herdr.claude_trust(Path.cwd(), target), herdr.Trusted)
+                        self.assertFalse((self.root / ".claude1/.claude.json").exists())
                     argv, home, key = readings[-1]
                     self.assertEqual(argv.count("--model"), 1)
                     self.assertEqual(argv.count("--effort"), 1)
@@ -1268,7 +1302,7 @@ gpt-test=medium,high
                                       "--model", "fable", "-c", "model_reasoning_effort=high"])
                     self.assertEqual(len(output), starts + 1)
                     self.assertEqual(json.loads(output[-1]), [
-                        ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
+                        ["--no-daemon", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
                         str(home),
                     ])
                     self.assertIn("configured codex2, gpt-6.2-sol, medium", errors.getvalue())

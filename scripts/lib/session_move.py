@@ -883,6 +883,48 @@ def checked_removal(proof: CopyDeletion | MergeStageDeletion | None, parent: int
             publication.resync_after_unlink(synced)
 
 
+class UnexpectedEntry(MoveRefused):
+    """The retirement must keep the folder because of this entry."""
+
+
+def remove_retired_folder(parent: Path, name: str, *, allowed: frozenset[str] | None,
+                          before_remove: Callable[[], None] = lambda: None) -> None:
+    """Remove one folder on the parent mount. Keep new entries after the initial check."""
+    if not name or name == ".." or Path(name).name != name:
+        raise MoveRefused(f"{name}: expected one folder name")
+    with ExitStack() as stack:
+        try:
+            root = stack.enter_context(open_directory(parent))
+            info = os.stat(name, dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if allowed is None:
+            before_remove()
+        elif not stat.S_ISDIR(info.st_mode):
+            raise UnexpectedEntry(f"{name}: expected a folder without a link")
+        mount = mount_identity(root)
+        with child_directory(root, name, mount=mount) as folder:
+            if allowed is None:
+                remove_tree(root, name, folder, mount)
+                return
+            if not os.path.samestat(info, os.fstat(folder)):
+                raise MoveRefused(f"{name}: folder changed before the check")
+            entries = tree_names(folder)
+            for entry in entries:
+                item = os.stat(entry, dir_fd=folder, follow_symlinks=False)
+                if entry not in allowed or not stat.S_ISREG(item.st_mode):
+                    raise UnexpectedEntry(f"{entry}: unexpected name or file type")
+                with regular_file(folder, entry, item, mount):
+                    pass
+            if not os.path.samestat(os.fstat(folder), os.stat(name, dir_fd=root, follow_symlinks=False)):
+                raise MoveRefused(f"{name}: folder changed before removal")
+            before_remove()
+            for entry in entries:
+                os.unlink(entry, dir_fd=folder)
+            os.rmdir(name, dir_fd=root)
+            os.fsync(root)
+
+
 def remove_tree(parent: int, name: str, fd: int, mount: int,
                 proof: CopyDeletion | MergeStageDeletion | None = None,
                 relative: Path = TREE_ROOT) -> None:
