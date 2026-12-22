@@ -7,6 +7,19 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
+The live server serves pages while a background worker repairs the index.
+The Delivered page keeps drafts until the first complete scan.
+The fixture server repairs the index before it serves pages.
+
+The time zone and any allowance stamp must match.
+A version 7 entry with the current record stamp needs no record read.
+For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+Version 6 also requires a record header without `design` or `later_reports`.
+The reader caches the result until the record or the entry changes.
+For a stale row, the reader builds the display from the record.
+The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
 A List message save takes its question locks before the owner lock.
