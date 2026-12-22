@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,6 +11,8 @@ from pathlib import Path, PurePosixPath
 from typing import override
 from unittest.mock import patch
 
+from scripts.agents import remote
+from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import inside, list_copy, manifest
 from scripts.list_copy.box import HOME, INSTALLED, OUTBOX, REAL_CODE, SealedCopy, copy_store
@@ -31,9 +34,11 @@ class ManifestTests(unittest.TestCase):
             return manifest.read()
 
     def test_a_row_names_the_store_its_patterns_and_the_checkouts(self) -> None:
-        settings = self.read("store.list=~/state/list\nleave_out.list=*.lock\ncheckout.main=~/main one:~/work/one\n")
+        settings = self.read("store.list=~/state/list\nleave_out.list=*.lock\ncheckout.main=~/main\n")
         self.assertEqual(settings.stores, (Store("list", HOME / "state/list", ("*.lock",)),))
-        self.assertEqual(settings.checkouts, (manifest.EmptyCheckout(HOME / "main", (("one", HOME / "work/one"),)),))
+        self.assertEqual(settings.checkouts, (manifest.EmptyCheckout(HOME / "main"),))
+        with self.assertRaisesRegex(ValueError, "one main checkout"):
+            _ = self.read("checkout.main=~/main one:~/work/one\n")
 
     def test_a_store_inside_another_store_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "store list holds store orders"):
@@ -48,6 +53,33 @@ class ManifestTests(unittest.TestCase):
 
 
 class ProofRoleTests(StaffTestCase):
+    def test_staff_selects_local_documents_and_merge_worktrees(self) -> None:
+        main = self.root.resolve() / "main"
+        worktree = main.parent / "work" / "one"
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
+        _ = commit_repository(main, "Initial fixture", allow_empty=True)
+        _ = subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "one", str(worktree)], check=True)
+        first, second = main / "first.md", main / "second.md"
+        for document, merge in ((first, worktree), (second, main)):
+            _ = document.write_text(f"- **Merge checkout:** `{merge}`\n", encoding="utf-8")
+            _ = recorded_showrunner(f"fixture-{document.stem}", document)
+        _ = fixture_member("producer", name="fixture-folder", doc=staff.LiveDoc(remote.local_machine(), self.root))
+        settings = manifest.CopySettings("https://library.example/three.js", 5, (Store("staff", self.staff_file),),
+                                         (manifest.EmptyCheckout(main),))
+        selected = manifest.with_productions(settings, self.staff_file)
+        self.assertCountEqual([store.path for store in selected.stores], [self.staff_file, first, second])
+        self.assertEqual(selected.checkouts, (manifest.EmptyCheckout(main, (("one", worktree),)),))
+
+        covered = main / "covered"
+        covered.mkdir()
+        shared = covered / "shared.md"
+        _ = shutil.copy2(first, shared)
+        _ = recorded_showrunner("fixture-shared", shared)
+        configured = replace(settings, stores=(*settings.stores, Store("covered", covered)))
+        selected = manifest.with_productions(configured, self.staff_file)
+        self.assertCountEqual([store.path for store in selected.stores], [self.staff_file, covered, first, second])
+        self.assertEqual(selected.checkouts, (manifest.EmptyCheckout(main, (("one", worktree),)),))
+
     def test_roles_follow_the_config_and_the_lowest_suitable_id(self) -> None:
         _ = fixture_member("producer", name="fixture-other")
         keeper = fixture_list_producer()

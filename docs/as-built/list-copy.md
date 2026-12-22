@@ -8,9 +8,16 @@ The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`
 
 `box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
 The folder has two parts. `root` holds each store at its real path. `work` holds the outbox and the results.
-A store with no `store.<name>` row is missing in the box, so a program that needs it fails there.
+Each `store.<name>` row selects a file or folder.
+The copy reads its private staff file once. It includes each local showrunner's live document at its real path.
+Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
+It skips documents that another store holds. A missing document or a nested store stops the copy.
+The proof checks the real document paths for the marker of the run.
 The copy leaves out each credential and the reply key. The server of the copy makes its own key.
-The production documents must be in a Git checkout, so the box makes empty checkouts from the `checkout.<name>` rows.
+Each `checkout.<name>` row names one main Git checkout.
+Before the box starts, `production_merge_git` reads the **Merge checkout** field and the real Git branch.
+The box creates each empty main checkout and adds each distinct merge worktree once on its branch.
+The copy stops if a worktree has no row for its main checkout.
 
 ## The box
 

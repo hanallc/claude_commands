@@ -16,10 +16,10 @@ import tempfile
 import urllib.request
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from scripts.list_copy.manifest import CopySettings, Store
+from scripts.list_copy.manifest import CopySettings, Store, with_productions
 
 CODE = Path(__file__).resolve().parents[2]
 # The parts of the checkout that the List programs read. The box shows them read only at the installed place.
@@ -48,6 +48,7 @@ class SealedCopy:
     """The folder of one copy. `root` mirrors the real paths; `work` holds the outbox and the results."""
     folder: Path
     code: Path = CODE
+    stores: tuple[Store, ...] = ()
 
     @property
     def root(self) -> Path:
@@ -170,11 +171,16 @@ def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None
         for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
             folder.mkdir(parents=True)
         _ = shutil.copytree(code / DOCUMENTS, copy.path(INSTALLED / DOCUMENTS), symlinks=True)
-        outside: list[str] = []
         for store in settings.stores:
-            copy_store(store, copy.path(store.path))
-            if not store.path.is_relative_to(HOME):
-                outside.append(str(store.path))
+            if store.name == "staff":
+                copy_store(store, copy.path(store.path))
+                settings = with_productions(settings, copy.path(store.path))
+                break
+        copy = replace(copy, stores=settings.stores)
+        for store in copy.stores:
+            if store.name != "staff":
+                copy_store(store, copy.path(store.path))
+        outside = [str(store.path) for store in copy.stores if not store.path.is_relative_to(HOME)]
         _ = (copy.folder / "outside-home").write_text("\n".join(outside), encoding="utf-8")
         (copy.work / OUTBOX.name).touch()
         if with_library:
