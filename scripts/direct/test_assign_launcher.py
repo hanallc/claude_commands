@@ -1616,6 +1616,11 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(self.turn_starts, 0)
         passed = worker_panes.worker_pass(opened.row, self.session_dir)
         self.assertNotIn("delivery", passed)
+        path = pass_record.state_path(self.session_dir)
+        state = read_object(path)
+        slots = pass_record.pass_slots(state)
+        slots["impl"]["called_task"] = "worker.impl"
+        write_text_atomic(path, json.dumps({**state, "pass": slots}))
         parent = self.native.fixture.parent
         director = herdr.TabSession("director-pane", "unit", "workspace", str(parent.current_session))
         world = self.native.fixture.world
