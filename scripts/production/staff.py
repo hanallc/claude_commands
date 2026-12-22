@@ -2840,6 +2840,9 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
                     identity = fields.get("id")
                     if isinstance(identity, str) and _valid_id(identity) and _valid_id(previous):
                         _request_unread(StaffId(identity), StaffId(previous), host)
+                case _:
+                    pass
+            return fields
         return result
     except StaffUnreadable as error:
         if removes_retired_unit:

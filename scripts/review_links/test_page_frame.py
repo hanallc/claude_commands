@@ -677,6 +677,39 @@ class PageStatusTests(unittest.TestCase):
 })();</script>'''.replace(b'MAIN_PAGE', reference)
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the status line dots.")
+    def test_status_dots_are_centered_and_never_start_a_line(self) -> None:
+        probe = rb'''<script>(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok)failures.push(message)};
+ try{
+  const banner=document.querySelector('[data-page-status]').cloneNode(true);
+  banner.removeAttribute('data-page-status');
+  const part=name=>banner.querySelector('[data-status-'+name+']');
+  part('word').textContent='Live';
+  for(const [name,text] of [['age','3 s ago'],['trip','round trip 0.12 s'],['render','render 0.42 s']]){
+   part(name).hidden=false;part(name).textContent=text;
+  }
+  document.body.replaceChildren(banner);
+  const parts=[...banner.children].filter(node=>!node.hidden && !node.matches('[data-status-announcement]'));
+  const dot=node=>getComputedStyle(node,'::after');
+  check(parts.length===4 && parts.slice(0,-1).every(node=>dot(node).content.includes('\xb7')),'a dot follows each part but the last');
+  check(['none','normal'].includes(dot(parts.at(-1)).content),'no dot follows the last part');
+  check(parts.every(node=>['none','normal'].includes(getComputedStyle(node,'::before').content)),'no part starts with a dot');
+  check(parts.slice(0,-1).every(node=>parseFloat(getComputedStyle(node).columnGap)+parseFloat(dot(node).marginLeft)===
+   parseFloat(dot(node).marginRight)),'each dot has the same space on both sides');
+  const textLeft=node=>{const range=document.createRange();range.selectNodeContents(node);return range.getBoundingClientRect().left;};
+  const lines=()=>new Set(parts.map(node=>Math.round(node.getBoundingClientRect().top))).size;
+  banner.style.width='900px';
+  check(lines()===1,'a wide line has one row');
+  banner.style.width='220px';
+  const left=banner.getBoundingClientRect().left;
+  const starts=parts.filter((node,index)=>index && node.getBoundingClientRect().top>parts[index-1].getBoundingClientRect().bottom-1);
+  check(starts.length>0 && starts.every(node=>Math.abs(textLeft(node)-left)<1),'a wrapped row starts with its text');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        self.assertEqual(firefox_probe_results(long_open_row_page().replace(b'</body>', probe + b'</body>')), [[]])
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the owner under a sticky status.")
     def test_late_or_failed_status_never_covers_the_owner(self) -> None:
         probe = b'''<script>

@@ -1856,9 +1856,31 @@ A malformed retry or any other response shows `The retry did not start. Try agai
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
-The first request waits for a render in a child process (`accounts_page.py`).
+The first request waits for a child process to render the page.
+The live server prepares one child at startup and loads one replacement after each render.
+The server owns the child across cache replacements.
+The private probe measured 58 MiB of resident memory (RSS) and 44 MiB of proportional memory (PSS) for one idle child.
+One program load used 0.47 seconds of CPU time.
+Test servers and the List fixture start a child on demand.
+
+The child has three states.
+
+1. **Loading.** The child imports the code for `accounts_page.py`. A request can use the child during this step.
+2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
+3. **Gone.** The request starts a new child on demand.
+
+The child compares the modification times and sizes of its loaded source files before it reads the page data.
+A changed or unreadable file makes the server use a fresh child within the same deadline.
+The render time excludes the work that the child completed before the request.
+The child exits without a page if its input pipe closes before a request.
+A server restart closes the pipes and the new server reaps the previous children.
+The server kills and reaps a child that exceeds the deadline.
+The child reads status in a separate process so its stderr capture cannot include the server's request log.
+A temporary file stores the prepared child's diagnostics.
+If the child exits before it signals readiness, the server starts a fresh child within the same deadline.
+
 The server records the data revision before it starts each render.
-The revision is the usage store file metadata plus the name, change time and size of each move progress record.
+The revision includes metadata for the usage store, the model registry and each move progress record.
 File absence is a revision.
 A request returns the kept page at once if its revision matches the data and its age is at most `page_refresh_seconds`.
 It starts a background render if no render is in progress.
@@ -1870,7 +1892,6 @@ The server reads `page_refresh_seconds` from `config/review_links.conf` when it 
 If the server cannot read this setting, it returns the last good page with a read error.
 It returns 503 if it has no good page.
 Only requests start renders.
-The child keeps the status read's stderr capture away from the server's request log.
 `accounts_page_seconds` in `config/review_links.conf` limits each render.
 A failed or late first render gives 503 with **The Accounts page is not available.**
 A failed render keeps the last good page and writes one line to stderr.
@@ -3295,10 +3316,16 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
-- Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
+- Tell, Ask and a follow-up hide the submitted words and show Answering at once.
+  The item stays in its place under each filter until the save result arrives. The priority button stays available.
+  Undo or a refused send restores the previous state and the words (List 5921).
+- Words for an item in Needs me hide the item.
+- Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
+- Works, Unpause and conversion to a work item hide the item.
 - Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
-- A verdict, a check request, a question or feedback hides the linked change.
+- A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
+  Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
+- A question or feedback on a linked change also leaves the change in its place.
 - An answer, a question or Later hides the Studio question.
 - Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
 - Retry hides the failure message while Studio reads the List or the linked Review records.
@@ -3513,13 +3540,49 @@ The server also checks these links.
 - Console links with a Studio card in `at.studio`
 
 The server uses the List rows and native records from the Review snapshot.
-A key in `reviews` takes priority over a report destination, question source or submission key.
-The highest List number wins a tie.
+Studio groups the aliases of each old key. It checks every report, including its original key and submission scope.
+It also checks native questions, investigation destinations and the keys in `reviews`.
+
+1. Prefer an open item. Only Closed counts as closed.
+2. Prefer an item that names the key in `reviews`.
+3. Prefer the latest opening time.
+4. Prefer the highest List number.
+
 Text alone cannot link a record to an item.
 If a closed question has no matching item, Studio opens the stored question in the read-only item view.
 The question keeps its original record and gets no List number.
 Other records without a matching item keep their original link targets.
 Inline cards and embedded images still use their original content.
+
+The cache keeps the submission origin of each closed question. It reads the body only when necessary.
+Studio checks displayed numbers against active and completed records.
+If two owners share a number, the link needs the owner to select a record.
+
+The command `python -m scripts.production.obsolete_records destinations` prints a TSV row for each key and alias.
+An alias without an item uses the destination of its source. A stored closed question opens read only.
+The `import-closed` command reserves numbers for closed records.
+The join commands use existing items and keep the source records.
+The TSV columns are `kind`, `key`, `item`, `action` and `reason`. The only action is `join`.
+
+1. Run `python -m scripts.production.obsolete_records join-plan FILE` to check the rows without writes.
+2. Run `python -m scripts.production.obsolete_records join-apply FILE` to apply the joins.
+3. Keep the original list and `FILE.recovery.json` together.
+4. Repeat the apply command after an interruption.
+
+The first apply checks every row before it writes the single recovery file.
+A failed check prevents all writes. The tool never changes the recovery file.
+Each join takes the List lock separately and checks the live item.
+An existing link needs no write or source check.
+The tool reports a link that someone removed, a changed source or a change between open and closed.
+It continues with the other rows and returns a nonzero exit code.
+Check the changed source before you make a new list file with that row.
+
+Use `python -m scripts.production.obsolete_records join-undo FILE` to remove the links in reverse order.
+Undo removes a link only if the tool added it and nobody changed that link later.
+It skips missing links and links that existed before the first apply.
+Undo adds a log entry. It never restores the item text.
+A repeat undo makes no further change. Apply can add a link again after undo.
+Both commands keep other edits, the unread mark and the close time. They send no notices.
 
 Studio reads and saves linked cards at `/console/studio/card`.
 An inline Question read also supplies the key of its List item.
@@ -5132,7 +5195,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row hides when the Tell Undo toast appears.
+A Studio row stays in its place during the Tell Undo time.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.

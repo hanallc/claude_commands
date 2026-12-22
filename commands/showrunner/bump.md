@@ -18,7 +18,7 @@ it changes, and say so in one line.
    Clear the priority in step 5.
    Make the work the production's top priority.
    Log it in `LOG` as `bump: <unit> <what>`. Tell every other unit director in
-   one line: the bumped unit's merge goes first, and a build hold may come.
+   one line: the bumped unit's merge goes first.
 2. **Checkpoint now.** Tell the owning unit director: "Bump: checkpoint and
    push this work now. Run lint and the tests directly related to the change
    only, not the full suite. The full suite runs on the pushed tip after the
@@ -32,9 +32,8 @@ it changes, and say so in one line.
      for it yourself now.
 
    After the merge and push, start the demo build: the Mac run of
-   <CIPoint/> on the pushed sha, or the build the production's rules name. If
-   natedev lacks memory, run `/build:hold clear bump: demo build of <unit> --release-eta HH:MM --zone <IANA zone>`.
-   Release the hold when the build ends.
+   <CIPoint/> on the pushed sha, or the build the production's rules name.
+   The demo build waits in the queue in its bumped place.
    A merge unit dispatches the demo build through a worker under `commands/unit/merge.md`.
 4. **Full suite after.** `--bump` starts the checkpoint gate on the pushed
    tip in the background, in a detached clone. Red goes to the owning unit

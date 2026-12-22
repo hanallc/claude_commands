@@ -82,6 +82,7 @@ from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import process_group
+from scripts.lib.python_startup.message_paths import MessagePaths
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
@@ -1881,6 +1882,9 @@ raise SystemExit(99)
     # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
     owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
+    paths = MessagePaths(environment.get("HOME") or str(Path.home()), environment.get("XDG_STATE_HOME", ""))
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", str(Path(paths.state).parent.resolve()))
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_PAUSE", str(Path(paths.pause_holds).resolve()))
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
@@ -3628,8 +3632,8 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
         print("style sync: " + str(error).replace("\n", "; "), flush=True)
 
 
-# add_unit.commit_paths commits a production doc change on the merge branch and leaves its push to
-# this gate (user, 2026-10-08: a push of its own starts CI). Its subjects start with this.
+# On a separate merge branch, add_unit.commit_paths leaves production commits for this gate to push.
+# One push with the merge avoids a separate CI run (user, 2026-10-08). Main publishes directly.
 DOC_COMMIT_HEAD = "production("
 
 

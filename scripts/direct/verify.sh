@@ -7299,6 +7299,7 @@ run_mac_lint_fix() {
         if (( $1 != 0 )) || [[ "$STEP_RAN_ON_MAC" != 1 ||
                 ( "$MAC_FIX_RESULT" != applied && "$MAC_FIX_RESULT" != none ) ]]; then
             LINT_FIX_INCOMPLETE=1
+            finish_mac_fix || exit 2
             echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
             LINT_HELD_STATUS=1
             run_held_lint_clippy

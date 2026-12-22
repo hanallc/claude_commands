@@ -10,6 +10,7 @@ import unittest
 from typing import final
 
 from scripts.lib.py_floor_test_support import cache_file_name
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIM = ROOT / "scripts/lib/py"
@@ -52,6 +53,40 @@ class PythonShimTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "1\n")
+
+    def test_required_startup_error_stops_the_unmarked_command(self) -> None:
+        library = self.folder / "scripts/lib"
+        startup = library / "python_startup"
+        startup.mkdir(parents=True)
+        shim = library / "py"
+        shim.symlink_to(SHIM)
+        _ = (startup / "sitecustomize.py").write_text(
+            "def start_process(arguments):\n    raise RuntimeError('fixture startup failure')\n")
+        environment = {"PATH": os.environ["PATH"], "HOME": str(self.folder), "CLAUDE_PYTHON": sys.executable}
+        for option in ("-I", "-E", "-S"):
+            with self.subTest(option=option):
+                result = subprocess.run([str(shim), option, "-c", "print('ran command')"], cwd=self.folder,
+                                        env=environment, capture_output=True, text=True)
+                self.assertIn("fixture startup failure", result.stderr)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_marked_command_stops_before_a_write_when_startup_fails(self) -> None:
+        library = self.folder / "scripts/lib"
+        library.mkdir(parents=True)
+        (library / "py").touch()
+        _ = (library.parent / "__init__.py").write_text("raise RuntimeError('fixture startup failure')")
+        target = self.folder / "message"
+        environment = dict(self.environment, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target))
+        _ = environment.pop("VERIFY_SCRIPT_PIN", None)
+        _ = environment.pop("VERIFY_PY_ENTRY", None)
+        for options in ([], ["-I"], ["-E"], ["-S"]):
+            with self.subTest(options=options):
+                result = subprocess.run([str(SHIM), *options, "-c", "open('message', 'w').close()"],
+                                        cwd=self.folder, env=environment, capture_output=True, text=True)
+                self.assertIn("fixture startup failure", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(target.exists())
 
     def test_stdin_ignores_a_local_scripts_folder(self) -> None:
         self.check_import(["-"], stale=False)
@@ -106,7 +141,7 @@ class PythonShimTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
-                         [str(script.parent), inherited])
+                         [str(script.parent), startup_pythonpath(inherited)])
 
 
 if __name__ == "__main__":
