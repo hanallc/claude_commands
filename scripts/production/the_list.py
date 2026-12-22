@@ -2990,7 +2990,7 @@ _WAIT_TIME = "Remove the start time or the open dependencies before scheduling t
 
 
 def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes: ItemChanges,
-                *, reopening: bool = False) -> ItemChanges:
+                *, reopening: bool = False, from_unit_queue: bool = False) -> ItemChanges:
     if isinstance(owner, UnassignedOwner):
         raise ListError(f"A {kind.value} item needs an owner.")
     if changes.get("state") is ItemState.NEW:
@@ -3006,6 +3006,8 @@ def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes
         return {**changes, "state": ItemState.SCHEDULED}
     if changes.get("state") is ItemState.SCHEDULED:
         raise ListError("Give the Scheduled item a start time and instructions.")
+    if from_unit_queue and kind is ItemType.TASK and changes.get("state") is ItemState.QUEUED:
+        return changes
     return _start_fields(changes, reset_eta="eta" not in changes)
 
 
@@ -3051,6 +3053,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         before_save: Callable[[int], None] | None = None,
         state_rules: StateRules = StateRules.FREE,
         mark_edit: MarkEdit = NO_MARK_EDIT,
+        from_unit_queue: bool = False,
         ) -> ListItem:
     """Create an item. Call before_save with its reserved number under the allocation lock."""
     store = item_store(keeper)
@@ -3088,7 +3091,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             raise ListError(f"{identity}: the next available number is L{next_number}")
         changes = {**changes, "item_type": kind}
         if task:
-            changes = _task_start(keeper, kind, actual_owner, changes)
+            changes = _task_start(keeper, kind, actual_owner, changes, from_unit_queue=from_unit_queue)
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
         if model is list_settings.Model.NEW:
@@ -7318,6 +7321,13 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     return replace(item, blocked_by=blocked, marks=marks)
 
 
+def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] = NO_ITEM_MARKS) -> ItemChanges:
+    """Record work without an item once in the next step and mark the item Blocked."""
+    if not words or f"\n{words}\n" in f"\n{next_step}\n":
+        return {}
+    return {"next_step": f"{next_step}\n{words}" if next_step else words, "marks": marks | {ItemMark.BLOCKED}}
+
+
 def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
     """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
     def edit(item: ListItem) -> ListItem:
@@ -7329,10 +7339,7 @@ def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], w
             linked = _wait_after(keeper, item, number)
             # The end of the last link starts a Blocked item. A Queued item stays in its queue until its owner starts it.
             item = replace(linked, marks=item.marks) if item.state is ItemState.QUEUED else linked
-        if words and f"\n{words}\n" not in f"\n{item.next_step}\n":
-            next_step = f"{item.next_step}\n{words}" if item.next_step else words
-            item = replace(item, next_step=next_step, marks=item.marks | {ItemMark.BLOCKED})
-        return item
+        return replace(item, **wait_for_words(words, item.next_step, item.marks))
 
     change, event = _link_edit(edit)
     return _change(keeper, identity, change, event, source, unread=False).item

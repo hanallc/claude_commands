@@ -8805,6 +8805,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         queued = self.add(changes={"state": list_records.ItemState.QUEUED})
         held = the_list.wait_after(MORTY.id, queued.id, (), words, source="runner")
         self.assertIn(list_records.ItemMark.BLOCKED, held.marks)
+        self.assertEqual(held.next_step, words)
 
     def test_queue_row_end_by_state_owner_and_origin(self) -> None:
         state = list_records.ItemState

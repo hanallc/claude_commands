@@ -166,14 +166,12 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 8. A sequenced plan starts its item with `start-phase --phase-id <number> --item L<number>` and no `--plan-doc`. Give this form in each document that shows the start command. The recorder refuses `--plan-doc` for a document that has only Item headings.
 9. A step event needs the item of its phase. `pass_record.py` writes the events and does not name the item. `work.json` of the phase has it. Connect the review, test gate, checkpoint and live proof events to `the_list.record_step` with that item. When step 21B is on main, the planning run before the dispatch names each remaining program that starts a test gate or a live proof.
 10. A checkpoint of a sequenced plan writes no `status: done`. The recorder keeps the end of the phase, and the List keeps the state of the item. The checkpoint, `finish-phase` and the next launch do not wait for the delivery. The shrink of an item waits until the List shows it as Delivered or Closed.
-11. The rule "words for work with no item set the Blocked mark and go into the next step" is in two places: `wait_after` of `the_list.py` and `_make_item` of `unit_queue_list.py`. Put it in one function of `the_list.py` that both use. The answer of nate to picture 58b70436ccc2 then changes one function. If the answer comes before this phase, make this change as its own small phase.
 
 **Files:**
 - `scripts/hooks/session-start-direct-resume.py`, `scripts/hooks/staff_start.py`, `scripts/hooks/showrunner-compaction.py` — the work read at a start, a resume and a compaction
 - `scripts/hooks/stop-direct-continue.py` — the reader of the queue
 - `scripts/production/unit_phases.py` — the unit table
 - `scripts/production/test_unit_phases.py` — its tests
-- `scripts/production/the_list.py`, `scripts/production/unit_queue_list.py` — one function for the Blocked rule
 - `commands/unit/direct.md` — the take and the read after a message
 - `scripts/direct/progress_history.py`, `scripts/direct/pass_record.py` — the step events with their item
 - `scripts/direct/test_progress_history.py` — the start with `--item`, a retry, a restart, and a checkpoint before the delivery
@@ -183,7 +181,7 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 - `docs/as-built/showrunner-automation.md` — the source of the work
 
 **Workers:** 1 writer + 1 tester — the hooks and the table share one reader.
-- `impl` — the hooks, `scripts/production/unit_phases.py`, `scripts/production/the_list.py`, `scripts/production/unit_queue_list.py`, `scripts/direct/progress_history.py`, `scripts/direct/pass_record.py`, the documents
+- `impl` — the hooks, `scripts/production/unit_phases.py`, `scripts/direct/progress_history.py`, `scripts/direct/pass_record.py`, the documents
 - `test` — `scripts/production/test_unit_phases.py`, `scripts/direct/test_progress_history.py` and the tests of the hooks, with and without a map file
 
 **State:** List records: the take and the step events of a moved owner.
@@ -192,35 +190,44 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 
 **Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy, the scripted role with a map file takes its top ready item at a start, continues it after a restart and a compaction, and starts nothing that is not ready. A role with no map file gives the same text as before. A retry and a restart write each step one time, on the correct item. A checkpoint passes while its item waits for the delivery.
 
-### Phase 6 — Found work is a question (step 26B)  · status: todo
+### Phase 6 — Found work is a question (step 26B)  · status: done
 
 **Depends on:** Phase 4. Outside this plan: step 19 on main.
 
 #### Work Order
 
-**Goal:** the director of a moved owner asks found work as a question on its item, and writes no "-next" file and no add-on list.
+**Goal:** the director of a moved owner asks found work as a question on its item, and writes no "-next" file and no add-on list. The Blocked rule of a wait is in one function.
 
 **Spec:**
 1. Use the `the_list.py found-work` command of step 19. Read its arguments on main. Do not add a second command.
 2. Add the "Found work" section that Phase 4 left out, with the arguments of the command on main.
 3. The director continues its work after the question. It makes no item and adds no result before the answer.
-4. A proposal to remove planned work is a usual question on the item of its target.
+4. A proposal to remove planned work is a usual question on the item of its target. Only the owner or the producer can ask there. For another item, the director asks on its own item and names the target.
 5. The work source of the owner decides, not the format of the document. An owner with a map file writes neither old source, also when its document is still a phased plan. An owner with no map file keeps its "-next" file and its add-on list until its move.
-6. An answer of a showrunner to an old add-on can arrive after the move. The director finds the entry in the mapping of the move. If the entry has a question, record the answer on that question, and the answer of nate decides. If it has none, record the answer in the mapping file, and in the log of the item that holds the work when one exists. A late answer makes no item and starts no work.
+6. An answer of a showrunner to an old add-on can arrive after the move. The director finds the entry in the mapping of the move. Record the answer in the mapping file, with the question ID when the entry has a question. Record it also in the log of the item, when the director owns that item and it is not Delivered or Closed. The answer of nate decides the question. A late answer makes no item and starts no work.
+7. The full rule is in one place, the section "Found work" of `docs/direct_plan_format.md`. Each other document names the condition and points to that section. The director finds its work source with `plan_tool.py format`: `sequenced` means that the owner moved. No command records the answer of a showrunner on a question. `the_list.py update --latest-status` writes the log entry of item 6.
+8. The rule "words for work with no item set the Blocked mark and go into the next step" is in `wait_after` of `the_list.py` and in `_make_item` of `unit_queue_list.py`. Put it in one function of `the_list.py` that both call. Keep the present result. The answer of nate to picture 58b70436ccc2 then changes one function.
+9. In the new model, `the_list.add` of a Task with `state` Queued and no open dependency starts the Task, because `_task_start` drops the requested state. Keep an explicit Queued. An add to a unit queue always gives a Queued item at the end of the queue (workqueue, 2026-12-22). The owner takes it in queue order, and nothing starts it by itself. A Task with an After link still starts at once when its item is done. A Task made outside a unit queue keeps its three starts.
+10. Work that is Delivered or Closed holds nothing: a wait on it gives no After link and no words. Without this, a later write on the done item starts a queued Task out of its turn.
+11. A queue entry is work of its owner, and only nate can request a Proposal. An entry whose title gives the type Proposal gets the type Enhancement. Without this, the new model refuses the item and its pending row stops each later queue command.
 
 **Files:**
 - `docs/direct_plan_format.md` — the section "Found work"
 - `docs/direct/compose_work_order.md`, `docs/direct/run_phase_review.md` — found work of a moved owner
-- `commands/unit/add_ons.md`, `commands/unit/direct.md`, `commands/plan/phase_review.md` — the same
+- `commands/unit/add_ons.md`, `commands/unit/direct.md`, `commands/plan/phase_review.md`, `docs/direct/authorization.md`, `docs/production_format.md` — the same
+- `scripts/production/the_list.py`, `scripts/production/unit_queue_list.py` — the Blocked rule, and the Queued Task
+- `scripts/production/test_the_list.py`, `scripts/production/test_unit_queue_list.py`, `scripts/production/test_list_workflows.py` — their tests
+- `docs/as-built/the-list.md` — the Queued Task
 
-**Workers:** 1 writer — one rule in six documents.
-- `impl` — all files of this phase
+**Workers:** 2 writers — one rule in six documents, and one small change of the List.
+- `impl` — the six documents under `docs/direct*` and `commands/`
+- `impl2` — the five Python files and `docs/as-built/the-list.md`
 
 **State:** none
 
 **Constraints from prior phases:** Phase 4 gives the section "Sequenced plan". A new sequenced plan starts only after the owner move, but an existing phased plan keeps its format after the move.
 
-**Acceptance gate:** the affected gate of the Delegation Context passes. On a sealed copy, the scripted role asks one found-work question, runs the same command again, and the item has one question and keeps its state. A moved owner with a phased plan writes no "-next" file and no add-on list. An owner that did not move writes them as before. A late answer makes no item and starts no work.
+**Acceptance gate:** the affected gate of the Delegation Context passes. On a sealed copy, the scripted role asks one found-work question, runs the same command again, and the item has one question and keeps its state. A moved owner with a phased plan writes no "-next" file and no add-on list. An owner that did not move writes them as before. A late answer makes no item and starts no work. With the new model, a queue entry with a Task title stays Queued and has its place.
 
 ### Phase 7 — The showrunner follows the queue order (step 26B)  · status: todo
 
