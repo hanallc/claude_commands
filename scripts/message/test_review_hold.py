@@ -65,6 +65,10 @@ if command == "systemd-run":
     (root / (unit + ".timer")).write_text(" ".join(args))
     start = next(index for index, arg in enumerate(args) if not arg.startswith("--"))
     (root / (unit + ".service")).write_text(" ".join(args[start:]))
+    settings = [arg.removeprefix("--setenv=") for arg in args if arg.startswith("--setenv=")]
+    (root / (unit + ".environment")).write_text(" ".join(settings))
+    if (root / "other-caller-won").exists():
+        sys.exit(1)
 else:
     timer = root / args[-1]
     if timer.name.startswith("director-group-recovery-") and (root / "unknown-state").exists() and "stop" not in args:
@@ -78,6 +82,11 @@ else:
         if timer.suffix == ".timer":
             print("ActiveState=" + ("active" if timer.exists() else "inactive"))
             sys.exit(0)
+        if args[-2].endswith(".timer"):
+            print("ActiveState=" + ("active" if (root / args[-2]).exists() else "inactive"))
+            print()
+        environment = timer.with_suffix(".environment")
+        print("Environment=" + (environment.read_text() if environment.exists() else ""))
         running = timer.with_suffix(".running").exists()
         print("ActiveState=" + ("active" if running else "inactive"))
         argv = timer.read_text() if timer.is_file() else ""
@@ -481,6 +490,61 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertIn("--on-active=30.000000s", callback.arguments)
         self.assertIn(f"--on-unit-active={review_hold.batch_retry_seconds()}s", callback.arguments)
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
+
+    def test_director_retry_replaces_another_command(self) -> None:
+        self.director_config(4096)
+        review_hold.arm_director_group_retry()
+        service = self.root / "director-group-retry-linux.service"
+        expected = service.read_text()
+        _ = service.write_text("/old/director_group_recovery.sh --retry")
+        review_hold.arm_director_group_retry()
+        self.assertEqual(service.read_text(), expected)
+
+    def test_director_retry_replaces_another_environment(self) -> None:
+        self.director_config(4096)
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "other")}):
+            review_hold.arm_director_group_retry()
+        review_hold.arm_director_group_retry()
+        settings = (self.root / "director-group-retry-linux.environment").read_text()
+        self.assertIn("XDG_STATE_HOME=" + os.environ["XDG_STATE_HOME"], settings.split())
+
+    def test_director_retry_checks_both_units_once_for_an_equal_timer(self) -> None:
+        self.director_config(4096)
+        review_hold.arm_director_group_retry()
+        log = self.root / "producer-timers"
+        _ = log.write_text("")
+        review_hold.arm_director_group_retry()
+        call, = log.read_text().splitlines()
+        self.assertIn("director-group-retry-linux.timer", call)
+        self.assertIn("director-group-retry-linux.service", call)
+        self.assertIn("ExecStart", call)
+        self.assertIn("Environment", call)
+
+    def test_director_retry_replaces_the_old_command_after_it_exits(self) -> None:
+        self.director_config(4096)
+        review_hold.arm_director_group_retry()
+        service = self.root / "director-group-retry-linux.service"
+        expected = service.read_text()
+        _ = service.write_text("old")
+        running = service.with_suffix(".running")
+        running.touch()
+        review_hold.arm_director_group_retry()
+        self.assertEqual(service.read_text(), "old")
+        self.assertTrue(service.with_suffix(".timer").exists())
+        running.unlink()
+        review_hold.arm_director_group_retry()
+        self.assertEqual(service.read_text(), expected)
+
+    def test_director_retry_accepts_the_other_callers_replacement(self) -> None:
+        self.director_config(4096)
+        review_hold.arm_director_group_retry()
+        service = self.root / "director-group-retry-linux.service"
+        expected = service.read_text()
+        _ = service.write_text("old")
+        (self.root / "other-caller-won").touch()
+        review_hold.arm_director_group_retry()
+        self.assertTrue(service.with_suffix(".timer").exists())
+        self.assertEqual(service.read_text(), expected)
 
     def test_legacy_retry_stops_only_after_the_scan_accepts_the_handoff(self) -> None:
         from scripts.agents import shutdown
