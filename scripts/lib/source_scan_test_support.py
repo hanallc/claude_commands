@@ -7,6 +7,8 @@ from functools import lru_cache
 import gc
 from typing import cast
 
+from scripts.lib.ast_walk import walk_nodes
+
 
 @contextmanager
 def repository_scan() -> Generator[None]:
@@ -31,7 +33,7 @@ def parse_module(source: str | bytes, filename: str, version: tuple[int, int] | 
 @lru_cache(maxsize=1)
 def module_nodes(tree: ast.AST) -> tuple[ast.AST, ...]:
     """Give the nodes of ast.walk in its order. The scans of one file read the same tree, so it is walked once."""
-    return tuple(ast.walk(tree))
+    return tuple(walk_nodes(tree))
 
 
 def selected_nodes(tree: ast.Module, kinds: set[type[ast.stmt | ast.expr]]) -> Iterator[ast.AST]:

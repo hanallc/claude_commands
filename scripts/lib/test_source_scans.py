@@ -20,6 +20,7 @@ from scripts.agents.test_member_launch import codex_launch_bypasses, codex_launc
 from scripts.copies import copy_guard, remote_copy_records, test_copy_guard_sources as copy_policy
 from scripts.lib import live_state_tests, test_live_state_tests as live_policy, test_process_launch_policy as launch_policy
 from scripts.lib import test_config_form as config_policy
+from scripts.lib.ast_walk import walk_nodes
 from scripts.lib.py_floor_test_support import floor
 from scripts.lib.source_scan_test_support import module_nodes, parse_module, repository_scan
 from scripts.lib.test_claude_launch_scan import UnguardedLaunch, file_launches, scans_launches
@@ -94,7 +95,7 @@ def module_unheld_readers(name: str, module: ast.Module) -> list[str]:
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or function.name == "local_path":
             continue
         calls = {node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-                 for node in ast.walk(function) if isinstance(node, ast.Call)}
+                 for node in walk_nodes(function) if isinstance(node, ast.Call)}
         if ("local_path" in calls and "mac_mirror_hold" not in calls
                 and (name, function.name) not in MIRROR_ROOT_READERS):
             outside.append(f"{name}:{function.lineno}: {function.name}")

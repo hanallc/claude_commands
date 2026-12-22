@@ -256,6 +256,11 @@ class RepositoryRunLimits:
         return (self.configured and self._known_repository(repository)
                 and self.local_lane_key(repository) not in self.by_machine_and_repository)
 
+    def closed_local_lane(self, repository: str) -> bool:
+        """The configured local lane of the repository is 0. A switched-off limit is no closed lane."""
+        return (self.enabled and self.configured and self._known_repository(repository)
+                and self.by_machine_and_repository.get(self.local_lane_key(repository)) == 0)
+
     def for_step(self, machine: str, repository: str, step: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
         limit = self.for_repository(machine, repository)
         if step not in REPOSITORY_GATE_STEPS and (not isinstance(limit, RepositoryRunLimit) or limit.maximum != 0):

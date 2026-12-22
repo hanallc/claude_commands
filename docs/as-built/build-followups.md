@@ -2,9 +2,10 @@
 
 ## What it is
 
-`verify.sh test [<pkg>]` builds and runs the selected test programs.
+`verify.sh test [<pkg>[,<pkg>...]]` builds and runs the selected test programs.
 Without a package, it selects every workspace member.
-A named package selects only its test programs: 4 in hana, against 78 across the workspace.
+A single name selects one package. A comma list selects several packages for one nextest run.
+The nextest `Summary` line gives the total for all selected packages.
 The daily build report (`buildlog report [day]`) shows four costs:
 
 1. The Rebuilds section groups compile time by crate count and compares nextest compile time with test time.
@@ -45,7 +46,9 @@ They do not add records to the real build log.
 3. `### Rebuilds`, always present: compile and other time by rebuild bin (none, edited crate, cascade, first build here, cold), nextest's compile against test time, and edited-crate nextest rebuilds by package (Rebuilds section below)
 4. `### <kind>` for each kind seen that day (`KIND_ORDER` first), one row per caller by run count, the scratch row among them
 5. `### Memory pressure`, always present: memory waits, the sccache, unsliced-step and memory-kill lines, the stall table and the sample line (`docs/as-built/buildlog-memory-stalls.md`, `docs/as-built/build-memory-admission.md`)
-   - `### CPU and disk pressure`, always present: one line per sampled host with CPU and IO stall shares and CPU idle and iowait shares, or `CPU and IO samples: none.` (`docs/as-built/buildlog-memory-stalls.md`)
+   - `### CPU and disk pressure` shows machine CPU pressure, IO pressure in `builds.slice` and CPU idle time for each sampled host.
+     It counts iowait as idle time. Without valid pairs, it shows `CPU and IO samples: none.`
+     See `docs/as-built/buildlog-memory-stalls.md`.
 6. `### Agent calls (verify.sh)`
 7. `### Test builds (temporary)`, only on a day with a measured `verify.sh test` call
    - `### Power profile`, once any natedev sample carries a profile: the current profile, then like-with-like step timings before and after each profile change in the last 7 days (`docs/as-built/build-targets.md`, "What the reports read")
@@ -91,13 +94,18 @@ Missing matching history puts a step that compiled 1–49 crates in `first build
 
 ### Test target selection
 
-`take_test_targets` pipes `cargo metadata --no-deps` into `TEST_TARGETS_PY` with the package and its `--features` list. The script expands the enabled features (`default` plus the `<pkg>/`-qualified names from `--features`, transitively). It emits `--lib` when the package has any lib kind (proc-macro included), then `--bin <name>` for each bin and `--test`/`--bench <name>` for each target with `test` enabled. It never selects an example; the example scan refuses an example that holds a test or sets `test = true` (see [rustdoc-once-and-final-targets.md](rustdoc-once-and-final-targets.md)). If one target needs a feature that is off, or shares its kind and name with a target in another member, the whole selection becomes `--bins --tests` (plus `--lib` when there is one); an empty selection becomes `--bins --tests` too.
+Verify reads `cargo metadata --no-deps` once. It asks `verify_metadata.py` for the test targets of each named package.
+The helper expands the default features and the features with a matching package prefix.
+It selects the library, each binary and each test or benchmark that permits tests.
+It excludes examples. The example scan rejects examples that contain tests or set `test = true`.
+If a target needs a disabled feature or shares its kind and name with another member's target, the helper selects `--bins --tests`.
+It also selects `--lib` if the package has a library. An empty selection uses `--bins --tests`.
 
-The arm runs `cargo nextest --no-fail-fast --workspace <selection> -E <filter>` with the feature flags.
-For a named package, the filter is `package(<pkg>)`.
-One `--filter` adds `& test(a)`; several add `& (test(a) | test(b) …)`.
-Without a package, these filters apply across the workspace.
-`test [<pkg>] --test <integration_test>` selects the named integration target and does not call the target selector.
+Verify combines the target flags and removes duplicates. It runs `cargo nextest run --no-fail-fast --workspace <selection>` with the feature flags.
+One package uses `-E 'package(a)'`. The list `a,b` uses `-E '(package(=a) | package(=b))'`.
+One `--filter` adds `& test(x)`. Several add `& (test(x) | test(y))`.
+Without a package, the name filters apply across the workspace.
+`test [<pkg>] --test <integration_test>` selects one integration target. It accepts at most one package.
 
 ### Call package names
 

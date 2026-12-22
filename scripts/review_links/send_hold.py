@@ -6,6 +6,8 @@ An undo before that time replaces the saved request with an undone mark, so noth
 Each hold is a file, so a server restart replays the holds that it finds, and a browser that lost its
 connection reads the same result again. A replay first writes a "may have left" result, so a server that stops
 during a replay never sends that request again.
+
+A List stop keeps List sends pending. One timer retries them in due order.
 """
 from __future__ import annotations
 
@@ -22,8 +24,10 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
+from urllib.parse import urlsplit
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.list_stop import admission
 
 HOLD_PATH = "/send-hold"
 HOLD_HEADER = "X-Undo-Hold"
@@ -55,6 +59,8 @@ class PendingFile(TypedDict):
     body: str
     due: float
     accepted_list: NotRequired[Literal[True]]
+    # The console token was valid when the server saved the send. A later server has another token.
+    token_checked: NotRequired[Literal[True]]
 
 
 class ReleasedFile(TypedDict):
@@ -63,6 +69,7 @@ class ReleasedFile(TypedDict):
     content_type: str
     body: str
     released_at: float
+    location: NotRequired[str]
 
 
 class UndoneFile(TypedDict):
@@ -110,6 +117,7 @@ class HeldResponse:
     status: int
     content_type: str
     body: bytes
+    location: str = ""
 
 
 @dataclass(frozen=True)
@@ -187,8 +195,11 @@ REPLAY_GUARD_RESPONSE = failed(MAY_HAVE_LEFT)
 
 
 def released_file(response: HeldResponse) -> ReleasedFile:
-    return {"state": "released", "status": response.status, "content_type": response.content_type,
-            "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
+    saved: ReleasedFile = {"state": "released", "status": response.status, "content_type": response.content_type,
+                           "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
+    if response.location:
+        saved["location"] = response.location
+    return saved
 
 
 class Holds:
@@ -200,6 +211,7 @@ class Holds:
     """
 
     def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
+                 other_paths: frozenset[str] = NO_TRACKED_PATHS,
                  tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
@@ -207,12 +219,16 @@ class Holds:
         self._record_outcome: RecordHoldReplay = record_replay
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
+        self._other_paths: frozenset[str] = other_paths
+        self._waiting_for_list: set[str] = set()
         self._releasing: set[str] = set()
         self._active: dict[str, PendingFile] = {}
         self._list_commits: dict[str, ListCommit] = {}
         # A replay to one of these paths carries a proof that its handler claims with replay_handler.
         self._tracked_paths: frozenset[str] = tracked_paths
         self._replay_proofs: dict[str, str] = {}
+        # The replays in progress whose console token was valid when the server saved them.
+        self._token_checked: set[str] = set()
         self._replay_handlers: dict[str, ReplayResultTiming] = {}
         # Results that the server could not write; the page reads them from memory.
         self._failed: dict[str, HeldResponse] = {}
@@ -295,7 +311,8 @@ class Holds:
         return self._held_fields(hold_id)
 
     def hold(self, path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
-             request_id: str = "", validate_list: Callable[[], None] | None = None) -> HeldFields:
+             request_id: str = "", validate_list: Callable[[], None] | None = None,
+             token_checked: bool = False) -> HeldFields:
         """Save a send or return its existing hold with the remaining Undo time."""
         hold_id = request_id or new_hold_id()
         if not valid_hold_id(hold_id):
@@ -304,6 +321,8 @@ class Holds:
             "state": "pending", "path": path, "body": base64.b64encode(body).decode("ascii"),
             "headers": {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS},
             "due": time.time() + seconds + RELEASE_GRACE_SECONDS}
+        if token_checked:
+            saved["token_checked"] = True
         with self._lock:
             if hold_id in self._active or hold_id in self._failed:
                 return self._held_fields(hold_id)
@@ -357,6 +376,14 @@ class Holds:
                 del self._active[hold_id]
             self._lock.notify_all()
 
+    def has_checked_token(self, proof: str) -> bool:
+        """Report if this request replays a send whose console token was valid when the server saved it."""
+        hold_id, _, secret = proof.partition(".")
+        with self._lock:
+            expected = self._replay_proofs.get(hold_id)
+            return (hold_id in self._token_checked and expected is not None
+                    and secrets.compare_digest(secret.encode(), expected.encode()))
+
     @contextmanager
     def replay_handler(self, proof: str) -> Generator[bool]:
         """Keep a claimed replay active until its handler exits."""
@@ -374,10 +401,13 @@ class Holds:
                 self._finish_replay_handler(hold_id)
 
     def _schedule(self, hold_id: str, saved: PendingFile) -> None:
-        timer = threading.Timer(max(0.0, saved["due"] - time.time()), self._release, (hold_id,))
+        self._active[hold_id] = saved
+        self._start_timer(hold_id, max(0.0, saved["due"] - time.time()))
+
+    def _start_timer(self, hold_id: str, seconds: float) -> None:
+        timer = threading.Timer(seconds, self._release, (hold_id,))
         timer.daemon = True
         self._timers[hold_id] = timer
-        self._active[hold_id] = saved
         timer.start()
 
     def undo(self, hold_id: str) -> UndoResult:
@@ -414,6 +444,8 @@ class Holds:
                     self._write(hold_id, {"state": "closing", "closed_at": time.time()})
                     return True
                 return saved["state"] == "closing"
+            saved = self._active[hold_id]
+            saved["due"] = min(saved["due"], time.time())
             timer.cancel()
         threading.Thread(target=self._release, args=(hold_id,), daemon=True).start()
         return True
@@ -433,7 +465,68 @@ class Holds:
             return self._lock.wait_for(self.stop_if_idle, timeout)
 
     def _release(self, hold_id: str) -> None:
+        """Keep independent timers until a List stop delays a send."""
         with self._lock:
+            if self._stopping or hold_id not in self._timers:
+                return
+            if hold_id in self._waiting_for_list:
+                return
+            other = self._outside_list(hold_id)
+        if other:
+            self._release_admitted(hold_id)
+            return
+        with admission.operation(wait=False) as entered:
+            if entered is admission.Admission.ADMITTED:
+                self._release_admitted(hold_id)
+                return
+            with self._lock:
+                if self._stopping or hold_id not in self._timers:
+                    return
+                if not self._waiting_for_list:
+                    self._retry_list(admission.poll_seconds())
+                # Include overdue timers that have not run yet, also after a restart.
+                now = time.time()
+                self._waiting_for_list.add(hold_id)
+                self._waiting_for_list.update(key for key in self._timers
+                                              if self._active[key]["due"] <= now and not self._outside_list(key))
+
+    def _outside_list(self, hold_id: str) -> bool:
+        return urlsplit(self._active[hold_id]["path"]).path in self._other_paths
+
+    def _retry_list(self, delay: float) -> None:
+        timer = threading.Timer(delay, self._drain_list)
+        timer.daemon = True
+        timer.start()
+
+    def _drain_list(self) -> None:
+        """Keep one retry timer for the stop. Undo can still remove a waiting timer."""
+        with self._lock:
+            if self._stopping:
+                return
+            # The timer map keeps arrival order. Recovery inserts equal times in ID order.
+            waiting = (key for key in self._timers if key in self._waiting_for_list)
+            first = min(waiting, key=lambda key: self._active[key]["due"], default="")
+            if not first:
+                self._waiting_for_list.clear()
+                return
+        with admission.operation(wait=False) as entered:
+            if entered is admission.Admission.STOPPED:
+                with self._lock:
+                    if not self._stopping:
+                        self._retry_list(admission.poll_seconds())
+                return
+            try:
+                self._release_admitted(first, after_stop=True)
+            finally:
+                with self._lock:
+                    self._waiting_for_list.discard(first)
+                    if self._waiting_for_list and not self._stopping:
+                        self._retry_list(0)
+
+    def _release_admitted(self, hold_id: str, *, after_stop: bool = False) -> None:
+        with self._lock:
+            if not after_stop and hold_id in self._waiting_for_list:
+                return
             if self._stopping or self._timers.pop(hold_id, None) is None:
                 return
             self._releasing.add(hold_id)
@@ -446,6 +539,7 @@ class Holds:
                     _ = self._lock.wait_for(lambda: hold_id not in self._replay_handlers, HANDLER_EXIT_SECONDS)
                 self._releasing.remove(hold_id)
                 _ = self._replay_proofs.pop(hold_id, None)
+                self._token_checked.discard(hold_id)
                 if hold_id not in self._replay_handlers:
                     del self._active[hold_id]
                 self._lock.notify_all()
@@ -471,10 +565,13 @@ class Holds:
                     if saved.get("accepted_list") is True:
                         outcome = self._commit_list(hold_id, path, headers, body)
                     else:
-                        if path in self._tracked_paths:
+                        token_checked = saved.get("token_checked") is True
+                        if path in self._tracked_paths or token_checked:
                             proof = secrets.token_hex(32)
                             with self._lock:
                                 self._replay_proofs[hold_id] = proof
+                                if token_checked:
+                                    self._token_checked.add(hold_id)
                             headers = {**headers, REPLAY_PROOF_HEADER: f"{hold_id}.{proof}"}
                         outcome = self._replay(path, headers, body)
                         answered = True
@@ -548,7 +645,8 @@ class Holds:
             case "closing" | "joined":
                 return HoldState.MISSING
             case "released":
-                return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]))
+                return HeldResponse(saved["status"], saved["content_type"], base64.b64decode(saved["body"]),
+                                    saved.get("location", ""))
 
     def recover(self) -> None:
         """Schedule pending holds and record interrupted replays."""
@@ -644,7 +742,7 @@ def replay_to(address: str, port: int) -> Replay:
             connection.endheaders(body)
             answer = connection.getresponse()
             return HeldResponse(answer.status, answer.getheader("Content-Type") or "text/plain; charset=utf-8",
-                                answer.read())
+                                answer.read(), answer.getheader("Location") or "")
         except (OSError, http.client.HTTPException, ValueError):
             return HoldReplayUnconfirmed()
         finally:

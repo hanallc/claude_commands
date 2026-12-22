@@ -9,6 +9,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.lib import file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
@@ -96,6 +97,32 @@ class FileLockTests(unittest.TestCase):
             path.chmod(0o200)
             with file_lock.exclusive(path) as result:
                 self.assertIs(result, file_lock.LockResult.ACQUIRED)
+
+    def test_the_wait_limit_starts_again_at_each_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "operation.lock"
+            holder = file_lock.take_exclusive(path)
+            assert isinstance(holder, file_lock.ExclusiveLock)
+            now = 0.0
+
+            def release_after_a_pause(seconds: float) -> None:
+                nonlocal now
+                now += seconds
+                holder.release()
+
+            def pause(seconds: float) -> None:
+                nonlocal now
+                now += seconds
+
+            with patch("time.monotonic", lambda: now), file_lock.wait_limit(1):
+                now = 5.0
+                with patch("time.sleep", release_after_a_pause), file_lock.exclusive(path) as result:
+                    self.assertIs(result, file_lock.LockResult.ACQUIRED)
+                    started = now
+                    with patch("time.sleep", pause), self.assertRaises(file_lock.LockWaitExpired):
+                        with file_lock.exclusive(path):
+                            self.fail("The second wait took a held lock.")
+                    self.assertAlmostEqual(now - started, 1)
 
     def test_an_exception_releases_the_lock_for_the_next_operation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

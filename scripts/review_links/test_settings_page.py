@@ -16,14 +16,14 @@ from scripts.agents import remote
 from scripts.lib import conf, zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import console_theme, console_tune, send_hold, settings_page
-from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.browser_test_support import UNTIL_SCRIPT, firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
 from scripts.whoami import github_unlock
 
 UNLOCK_DAYS = 12
 
 UNLOCK_REFRESH_PROBE = b"""<script>
-(async()=>{
+(async()=>{""" + UNTIL_SCRIPT.encode() + br"""
  const failures=[],fetchResults=window.fetch;
  try{
   const card=document.getElementById('github-unlock');
@@ -62,7 +62,7 @@ UNLOCK_REFRESH_PROBE = b"""<script>
   if(!tick.hidden || !caption.hidden || caption.textContent!=='Now 5'){
    failures.push('Hide the tick and caption after Go saves the value.');
   }
-  await new Promise(requestAnimationFrame);
+  await until(()=>!oldRows.isConnected,'The unlock dates did not refresh.');
   const date=card.querySelector('.unlock-machines time').dateTime;
   if(requested!=='no-store' || date===originalDate || date!=='2026-12-06'){
    failures.push('Settings did not show the new date after Go saved the setting.');
@@ -255,7 +255,7 @@ class TimeZoneMenuTests(TestCase):
 
     def test_the_theme_changes_at_the_press_and_a_refused_save_puts_it_back(self) -> None:
         self.check_menu(br"""<script>
-(async()=>{
+(async()=>{""" + UNTIL_SCRIPT.encode() + br"""
  const failures=[];
  try{
   const realFetch=window.fetch;
@@ -272,7 +272,8 @@ class TimeZoneMenuTests(TestCase):
    failures.push('The theme did not change at the press.');
   }
   refuse();
-  for(let frame=0;frame<5;frame++) await new Promise(requestAnimationFrame);
+  await until(()=>pressed()===before && document.getElementById('theme-error').textContent,
+   'The refused theme did not return to the saved theme.');
   if(pressed()!==before) failures.push('A refused theme save did not put the theme back.');
   if(document.getElementById('theme-error').textContent!=='Not saved: Refused by the fixture.'){
    failures.push('A refused theme save did not show itself.');
@@ -316,7 +317,7 @@ class TimeZoneMenuTests(TestCase):
 
     def test_undo_does_not_replace_a_queued_slider_change(self) -> None:
         self.check_menu(br"""<script>
-(async()=>{
+(async()=>{""" + UNTIL_SCRIPT.encode() + br"""
  const failures=[],input=document.querySelector('#undo-time input[type=range]');
  const realFetch=window.fetch,posts=[];
  let release;
@@ -334,16 +335,18 @@ class TimeZoneMenuTests(TestCase):
   input.dispatchEvent(new Event('change',{bubbles:true}));
  };
  try{
+  const toast=()=>window.top.document.querySelector('[data-send-undo]');
   move(4);
-  await new Promise(requestAnimationFrame);
-  const undo=window.top.document.querySelector('[data-send-undo] button');
+  await until(()=>toast()?.querySelector('button'),'The first save did not show Undo.');
+  const saved=toast();
+  const undo=saved.querySelector('button');
   move(6);
   move(8);
   undo.click();
   if(input.value!=='8') failures.push('Undo replaced the queued time.');
-  await new Promise(requestAnimationFrame);
+  await until(()=>!saved.isConnected,'The Undo toast did not close.');
   release();
-  await new Promise(requestAnimationFrame);
+  await until(()=>posts.length>=3 && !input.form.dataset.saving,'The queued save did not finish.');
   if(posts.join()!=='4,6,8' || input.value!=='8') failures.push('The last save lost the queued time.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -352,17 +355,25 @@ class TimeZoneMenuTests(TestCase):
 
     def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
         self.check_menu(br"""<script>
-(async()=>{
+(async()=>{""" + UNTIL_SCRIPT.encode() + br"""
  const failures=[], picker=document.getElementById('time-zone-picker');
  try{
-  let selected=picker.dataset.zone, release, refuse=false;
+  let selected=picker.dataset.zone, release, refusal='';
   const realFetch=window.fetch;
+  const undo=()=>window.top.document.querySelector('[data-send-undo] button[aria-label="Undo time zone change"]');
+  const error=document.getElementById('time-zone-error');
+  const refused=reason=>!error.hidden && error.textContent.includes(reason) && picker.dataset.zone==='America/New_York';
+  const finishSave=async()=>{
+   const previous=undo();
+   release();
+   await until(()=>undo() && undo()!==previous,'The save did not show a new Undo button.');
+  };
   const hold='9'.repeat(24);
   const label=zone=>zone==='America/Los_Angeles' ? 'PST' : 'EST';
   window.fetch=async(url,options)=>{
    if(url==='/send-hold/'+hold+'/undo') return new Promise(resolve=>{release=resolve;});
    if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
-   if(refuse) return Response.json({reason:'City refused.'},{status:400});
+   if(refusal) return Response.json({reason:refusal},{status:400});
    const previous=selected;
    await new Promise(resolve=>{release=resolve;});
    selected=new URLSearchParams(options.body).get('zone');
@@ -383,55 +394,49 @@ class TimeZoneMenuTests(TestCase):
   filter('Ls ngls');
   search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
   if(picker.dataset.zone!=='America/Los_Angeles') failures.push('Enter waited for the save.');
-  release();
-  await new Promise(requestAnimationFrame);
+  await finishSave();
   if(selected!=='America/Los_Angeles' || picker.dataset.zone!==selected) failures.push('Enter did not choose the first city.');
   if(picker.querySelector('time span:last-child').textContent!=='PST') failures.push('The row did not show PST.');
   picker.click();
   filter('nw yrk');
   visible()[0]?.click();
   if(picker.dataset.zone!=='America/New_York') failures.push('The city waited for the save.');
-  release();
-  await new Promise(requestAnimationFrame);
+  await finishSave();
   if(selected!=='America/New_York' || picker.dataset.zone!==selected) failures.push('The city button did not choose its zone.');
   if(picker.querySelector('time span:last-child').textContent!=='EST') failures.push('The row did not show EST.');
-  const undo=()=>window.top.document.querySelector('[data-send-undo] button[aria-label="Undo time zone change"]');
   undo().click();
   if(undo() || picker.dataset.zone!=='America/Los_Angeles') failures.push('Undo waited for the reply.');
   release(Response.json({reason:'Undo refused.'},{status:409}));
-  await new Promise(requestAnimationFrame);
-  const error=document.getElementById('time-zone-error');
+  await until(()=>refused('Undo refused.'),'The page did not show the Undo refusal.');
   if(picker.dataset.zone!=='America/New_York' || error.hidden || !error.textContent.includes('Undo refused.'))
    failures.push('A failed Undo did not restore the city and show the reason.');
-  refuse=true;
+  refusal='City refused.';
   picker.click();filter('Ls ngls');visible()[0].click();
-  await new Promise(requestAnimationFrame);
+  await until(()=>refused('City refused.'),'The page did not show the city refusal.');
   if(picker.dataset.zone!=='America/New_York' || error.hidden || !error.textContent.includes('City refused.'))
    failures.push('A failed save did not restore the city and show the reason.');
-  refuse=false;
+  refusal='';
   picker.click();filter('Ls ngls');visible()[0].click();
-  release();
-  await new Promise(requestAnimationFrame);
+  await finishSave();
   picker.click();filter('nw yrk');visible()[0].click();
-  release();
-  await new Promise(requestAnimationFrame);
+  await finishSave();
+  const pendingUndo=undo().closest('[data-send-undo]');
   undo().click();
   const finishUndo=release;
-  refuse=true;
+  refusal='Tokyo refused.';
   picker.click();filter('Tokyo');visible()[0].click();
   finishUndo(Response.json({reason:'Undo refused.'},{status:409}));
-  await new Promise(requestAnimationFrame);
+  await until(()=>!pendingUndo.isConnected && refused('Tokyo refused.'),'The two refusals did not finish.');
   if(picker.dataset.zone!=='America/New_York') failures.push('Two refusals must keep the saved city.');
-  refuse=false;
+  refusal='';
   picker.click();filter('Ls ngls');visible()[0].click();
-  release();
-  await new Promise(requestAnimationFrame);
+  await finishSave();
   picker.click();filter('nw yrk');visible()[0].click();
-  release();
-  await new Promise(requestAnimationFrame);
+  await finishSave();
   undo().click();
   release(Response.json({outcome:'undone'}));
-  await new Promise(requestAnimationFrame);
+  await until(()=>window.top.document.querySelector('[data-send-undo] span')?.textContent==='Restored. The Mac gets it when it is on.',
+   'The page did not confirm Undo.');
   if(picker.dataset.zone!=='America/Los_Angeles' || picker.querySelector('time span:last-child').textContent!=='PST'){
    failures.push('Undo did not restore Los Angeles and PST.');
   }

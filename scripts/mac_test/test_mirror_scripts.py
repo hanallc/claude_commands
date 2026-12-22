@@ -16,7 +16,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.copies import copies
 from scripts.lib import conf
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
@@ -49,7 +49,7 @@ elif tool == "pgrep":
 '''
 
 
-def command_pattern(scope: offload.MirrorScope) -> re.Pattern[str]:
+def command_pattern(scope: offload_folder_record.MirrorScope) -> re.Pattern[str]:
     assignment = offload.mirror_selector_script(scope).splitlines()[0]
     value, = shlex.split(assignment.removeprefix("mirror_command_pattern="))
     return re.compile(value.replace("[:space:]", r"\s"))
@@ -84,7 +84,7 @@ class MirrorScriptTests(unittest.TestCase):
               mock.patch.object(controller, "capture", return_value=reply) as capture):
             _ = offload.probe_mac_host(
                 controller, eligibility.probe_settings(self.settings), "mac",
-                tuple(offload.MacClaimProbe(repository.name, offload.SavedOffloadFolder(Path("fixture.folder")))
+                tuple(offload.MacClaimProbe(repository.name, offload_folder_record.SavedOffloadFolder(Path("fixture.folder")))
                       for repository in self.repositories),
             )
         arguments = cast(Sequence[str], capture.call_args.args[0])
@@ -92,7 +92,7 @@ class MirrorScriptTests(unittest.TestCase):
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
         shared_scripts = (self.host_probe_script(), mac_test.mac_activity_script())
-        all_mirrors = command_pattern(offload.ALL_MIRRORS)
+        all_mirrors = command_pattern(offload_folder_record.ALL_MIRRORS)
         for repository in self.repositories:
             path = f"{self.root.relative}/{repository.name}"
             observe = offload.leftover_check_script(repository, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=self.root)
@@ -110,7 +110,7 @@ class MirrorScriptTests(unittest.TestCase):
     def assert_control_scripts_skip_selectors(self, repositories: tuple[eligibility.KnownRepository, ...]) -> None:
         config = eligibility.read_config(self.settings.source)
         paths = [offload.remote_mirror(repository) for repository in repositories]
-        patterns = [command_pattern(scope) for scope in (*repositories, offload.ALL_MIRRORS)]
+        patterns = [command_pattern(scope) for scope in (*repositories, offload_folder_record.ALL_MIRRORS)]
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         fence = offload.start_fence_relative(identity, "mac").with_suffix(".lock")
         machine = "d764b59a-1a37-4c78-8a1a-9c0aa3e5962b"

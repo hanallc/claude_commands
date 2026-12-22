@@ -116,6 +116,10 @@ def request_commits(request: dict[str, object]) -> tuple[str, ...]:
     return ledger.text(request, 'commit'), origin_main
 
 
+def cargo_key(request: dict[str, object]) -> str:
+    return 'source/' + ledger.text(request, 'attempt') + '.cargo.pack'
+
+
 def archive_path(folder: Path, request: dict[str, object]) -> Path:
     return (folder.parent if request.get('task') == 'paired' else folder) / SOURCE_ARCHIVE
 

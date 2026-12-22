@@ -780,6 +780,24 @@ class CodexCommandTests(unittest.TestCase):
                 source = f"python3 - {operator}\n{indent}{command}\n{indent}{marker}\n"
                 self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:2: {command}"])
 
+    def test_interactive_launch_adds_the_flag_once_and_preserves_subcommands(self) -> None:
+        for request in ([], ["resume", "thread"], ["fork", "thread"], ["--no-daemon"], ["-c", "a=b"]):
+            with self.subTest(request=request):
+                command = member_launch.codex_command(request, operation="interactive")
+                self.assertEqual(command.arguments.count("--no-daemon"), 1)
+        for request in (["exec", "task"], ["--model", "m", "mcp", "list"], ["--version"], ["app-server"]):
+            with self.subTest(request=request):
+                self.assertEqual(member_launch.codex_command(request, operation="interactive").arguments, request)
+
+    def test_noninteractive_codex_commands_keep_their_arguments(self) -> None:
+        for name in ("exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app",
+                     "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help",
+                     "plugin", "remote-control", "doctor", "queue", "archive", "delete", "migrate-rollouts",
+                     "migrate-nfs-db", "unarchive", "exec-server"):
+            with self.subTest(name=name):
+                command = member_launch.codex_command([name], operation="interactive")
+                self.assertEqual(command.argv, ["codex", name])
+
     def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
         home = Path("/fixture/selected-home")
@@ -906,6 +924,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         # Check the Bash 3.2 expansion when this test runs on a newer Bash.
         self.assertNotIn('"${agent_args[@]}"', script.read_text().replace('${agent_args[@]+"${agent_args[@]}"}', ""))
         self.assertTrue(self.record.is_file())
+        self.assertIn("--no-daemon", self.record.read_text())
 
     def test_a_shell_local_dry_run_prints_the_exported_preview(self) -> None:
         local = self.exec_script("AGENT_EXEC_DRY_RUN=1")
@@ -1283,7 +1302,7 @@ gpt-test=medium,high
                                       "--model", "fable", "-c", "model_reasoning_effort=high"])
                     self.assertEqual(len(output), starts + 1)
                     self.assertEqual(json.loads(output[-1]), [
-                        ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
+                        ["--no-daemon", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
                         str(home),
                     ])
                     self.assertIn("configured codex2, gpt-6.2-sol, medium", errors.getvalue())

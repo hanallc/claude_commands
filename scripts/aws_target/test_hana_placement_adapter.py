@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest import mock
 
@@ -188,8 +189,11 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         with mock.patch.object(aws_config, 'gpu_trial_root', return_value=fixture.trials):
             self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
             with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                with control_lock(controller):
+                with (control_lock(controller),
+                      mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(['systemctl'], 0)) as stop):
                     self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
+                    self.assertEqual(stop.call_args.args[0], ['systemctl', '--user', '--no-block', 'stop',
+                                     gpu_size_trial.gpu_service_name(held.record['claim_id']) + '.service'])
                 (controller / 'controller.lock').unlink()
                 evidence = self.gpu_evidence(fixture)
         self.assertEqual(evidence.eligibility, placement.AllowedHost())

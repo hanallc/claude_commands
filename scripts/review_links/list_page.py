@@ -4925,6 +4925,12 @@ def deliver(submission: ListActionSubmission) -> None:
     _ = deliver_with_outcome(submission)
 
 
+def send_start_notice(owner: staff.StaffId, words: str, key: str) -> None:
+    failures = change_page.send_once(the_list.list_sender_name(staff.snapshot()), (owner,), words, key=key, confirm=True)
+    if failures:
+        raise list_records.ListError(failures[0].error)
+
+
 def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) -> None:
     status = change_page.DeliveryStatus(review_link.review_root())
     deliver(review_actions.StudioNoticeDelivery(keeper, identity, request, status))
@@ -5353,6 +5359,9 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
+                if feedback.action == "follower-start":
+                    the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
+                    continue
                 if _feedback_needs_preparation(feedback):
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
                                                              feedback.request.removesuffix("-words"), wait=True)
@@ -7314,6 +7323,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
 }
 async function readTagResult(response){
  const result=await response.json();
+ if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
@@ -7330,6 +7340,10 @@ async function saveListTag(key,edit,draft,undo){
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
+  if(result.held){
+   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
+   return true;
+  }
   saved=true;
  }catch(error){
   let message=error.message;
@@ -12656,7 +12670,10 @@ function openStoredQuestion(key){
  const query=new URLSearchParams({'stored-question':key});
  openReviewFrame(studioCardPath+'?'+query,'Question',{key,restore:()=>content.querySelector('#list-search')?.focus({preventScroll:true})});
 }
+// The Go entry of an old console tab opens this place (List 5904).
+const goPlace=/#go-requests$/,needsMePlace='#show=needs-me';
 function expandStudioNumber(){
+ if(goPlace.test(location.hash)) history.replaceState(null,'',needsMePlace);
  const number=/^#L([1-9][0-9]*)$/.exec(location.hash)?.[1];
  if(!number) return;
  const keys=new Set([...pendingStudioRows.keys(),...closedKeys,
@@ -12704,7 +12721,7 @@ addEventListener('popstate',event=>{
 });
 addEventListener('hashchange',event=>{expandStudioNumber();tableView.restorePlace(event);});
 window.consoleNavigate=place=>{
- const target=new URL(place,location.href);
+ const target=new URL(place.replace(goPlace,needsMePlace),location.href);
  const params=recordPlaceParams({},target);
  const question=params.get('stored-question');
  if(question){

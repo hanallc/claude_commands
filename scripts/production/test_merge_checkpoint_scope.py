@@ -269,12 +269,13 @@ raise SystemExit(1)
             tested.append(command[command.index("--commit") + 1])
             return subprocess.CompletedProcess(command, 0, "", "")
 
-        def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        def git(checkout: Path, *args: str,
+                environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if args[:2] == ("push", "origin") and args[-1].endswith(":refs/heads/production"):
                 self.assertEqual(checkout, self.gate_checkout)
                 _ = self.git("commit", "--allow-empty", "-m", "Commit after testing", cwd=checkout)
                 untested.append(self.git("rev-parse", "HEAD", cwd=checkout))
-            return original_git(checkout, *args)
+            return original_git(checkout, *args, environment=environment)
 
         with (mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)),
               mock.patch.object(merge_checkpoint, "git", side_effect=git)):

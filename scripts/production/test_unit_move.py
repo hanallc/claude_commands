@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.message import review_hold, send, sessions
+from scripts.message import codex_daemon
 from scripts.message.codex_test_support import write_codex_account
 from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
@@ -714,18 +715,26 @@ print(finished_output.staff_home_output_use(path, root))
             ):
                 self.assertEqual(unit_move.move_processes_inside(self.owner, self.source, preserved_workers=[worker]), list(extra))
 
-    def test_move_processes_inside_skips_only_the_idle_shell_of_a_retained_worker_pane(self) -> None:
+    def test_move_processes_inside_skips_only_idle_retained_pane_shells(self) -> None:
         # List 777: the bare zsh of a stopped worker's pane blocked a postmaster rename.
         shell = 998060
-        cases: tuple[tuple[str, bool, bool, list[int]], ...] = (("idle retained", True, False, []), ("busy retained", True, True, [shell]),
-                 ("idle other pane", False, False, [shell]))
-        for label, retained, children, expected in cases:
+        cases: tuple[tuple[str, bool, bool, dict[str, str], list[int]], ...] = (
+            ("idle retained", True, False, {}, []),
+            ("busy retained", True, True, {}, [shell]),
+            ("idle other pane", False, False, {}, [shell]),
+            ("idle director", False, False, {"staff_id": self.owner.id}, []),
+            ("idle director session", False, False, {"session_id": self.owner.current_session}, []),
+            ("busy director", False, True, {"staff_id": self.owner.id}, [shell]),
+            ("other session", False, False, {"session_id": "other"}, [shell]),
+        )
+        for label, retained, children, launch, expected in cases:
             with (
                 self.subTest(label),
                 mock.patch.object(unit_move, "processes_inside", return_value=[shell]),
                 mock.patch.object(pane_record, "process_parent", return_value=1),
                 mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
                 mock.patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w2:p1")),
+                mock.patch.object(pane_record, "read", return_value={"w2:p1": launch} if launch else {}),
                 mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
                 mock.patch.object(unit_move, "_has_children", return_value=children),
                 mock.patch.object(unit_move, "_retained_worker_panes",
@@ -776,6 +785,50 @@ print(finished_output.staff_home_output_use(path, root))
         resolve.assert_called_once_with(old)
         supervises.assert_called_once_with(123, supervisor)
 
+    def test_pending_managed_rename_finishes_with_a_live_or_stopped_director(self) -> None:
+        old = self.managed_destination()
+        new = old.parent.with_name(self.new_name) / old.name
+        old.parent.mkdir(parents=True)
+        _ = self.git("worktree", "move", str(self.source), str(old))
+        owner = staff.set_worktree(self.owner.id, staff.PresentWorktree(remote.local_machine(), old),
+                                   expected=self.owner.worktree)
+        project = self.home / ".claude/projects" / worktree_links.project_folder(old)
+        project.mkdir(parents=True)
+        _ = (project / "conversation.jsonl").write_text("history")
+        shell, pid = 998040, 998041
+        place = herdr.HerdrPlace("agents", "w1:p1")
+        native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(owner.current_session), "fixture-start", {})
+
+        def parent(child: int) -> int:
+            return shell if child == pid else 1
+
+        with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktree-state")}):
+            pending = unit_move.prepare_rename(owner, new, self.new_name, self.new_name)
+            renamed = staff.rename(owner.id, self.new_name)
+            for live in (True, False):
+                session = herdr.LiveConversation("claude", (pid,)) if live else herdr.StoppedConversation()
+                starts = (worktree_links.SessionStart("director", pid, (old,)),) if live else ()
+                with (self.subTest(live=live), saved_fixture(self.root) as restore, ExitStack() as scope,
+                      mock.patch.object(herdr, "read_conversation", return_value=session),
+                      mock.patch.object(pane_reader, "native_process", return_value=native),
+                      mock.patch.object(pane_reader, "herdr_place_of", return_value=place),
+                      mock.patch.object(pane_record, "pane_shell_pid", return_value=shell),
+                      mock.patch.object(pane_record, "read", return_value={place.pane: {"staff_id": owner.id}}),
+                      mock.patch.object(pane_record, "process_parent", side_effect=parent),
+                      mock.patch.object(unit_move, "_has_children", return_value=live),
+                      mock.patch.object(unit_move, "_retained_worker_panes", return_value=frozenset()),
+                      mock.patch.object(unit_move, "processes_inside", return_value=[shell, pid] if live else [shell]),
+                      mock.patch.object(worktree_links, "live_session_starts", return_value=worktree_links.SessionStarts(starts, ()))):
+                    _ = scope.callback(restore)
+                    self.assertEqual(unit_move.pending_rename(owner.id), pending)
+                    self.assertTrue(unit_move.continue_rename(renamed, pending))
+                    self.assertFalse(os.path.lexists(old))
+                    self.assertEqual(self.git("branch", "--show-current", cwd=new), self.new_name)
+                    self.assertEqual(staff.by_id(owner.id), replace(renamed, worktree=staff.PresentWorktree(remote.local_machine(), new)))
+                    self.assertIsNone(unit_move.pending_rename(owner.id))
+                    current = project if live else project.with_name(worktree_links.project_folder(new))
+                    self.assertEqual((current / "conversation.jsonl").read_text(), "history")
+
     def test_managed_rename_moves_the_existing_output_with_the_unit(self) -> None:
         workspace = self.root / "worktrees"
         build = self.root / "build"
@@ -795,7 +848,8 @@ print(finished_output.staff_home_output_use(path, root))
         _ = (output / "artifact").write_text("cached")
         saved_entry = unit_move.checkout_folders(old).git_dir
 
-        def finish() -> None:
+        def finish(*, director_pids: frozenset[int]) -> None:
+            self.assertFalse(director_pids)
             self.assertTrue(output.is_dir())
             self.assertFalse(new_build.exists())
             _ = old_build.rename(new_build)
@@ -1168,6 +1222,12 @@ print(finished_output.staff_home_output_use(path, root))
                 panes: list[pane_reader.PaneIdentity] = [{"pane_id": "w1:p1", "workspace_id": "w1",
                     "terminal_id": "kept-terminal", "label": self.owner.name, "session_id": self.owner.current_session}]
                 resumed: list[tuple[str, list[str]]] = []
+                def loaded_sessions(path: Path, **_options: object) -> list[codex_daemon.DaemonSession]:
+                    if kind != "codex" or not backend.live or path.parent.parent != self.home / ".codex":
+                        return []
+                    folder = self.destination if resumed else self.source
+                    return [codex_daemon.DaemonSession(self.owner.current_session, str(folder), "idle", user_thread=True)]
+
                 def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     self.assertEqual(identity, self.owner.current_session)
                     return sessions.LiveSessionProcess(998041) if backend.live and kind == "claude" else sessions.SessionNotLive()
@@ -1216,6 +1276,7 @@ print(finished_output.staff_home_output_use(path, root))
                         "foreground_processes": [{"pid": pid, "name": kind if backend.live else "zsh", "argv": argv}]}}
                 configured = self.configured_backend(kind)
                 with (backend.installed(), mock.patch.object(restart, "start_row", side_effect=real_start),
+                      mock.patch.object(codex_daemon, "loaded_sessions", side_effect=loaded_sessions),
                       mock.patch.object(member_launch, "configured_launch", return_value=configured),
                       mock.patch.object(herdr, "read_conversation", side_effect=conversation),
                       mock.patch.object(restart, "stop_row", side_effect=stop),
@@ -3118,7 +3179,8 @@ class FolderMoveReviewTests(FolderRenameFixture):
                 start.assert_not_called()
                 command = f"agents restart --only {self.owner.id}"
                 lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                self.assertEqual(lines, [])
+                notice = f"{self.new_name}: the folder moved while its session runs; run {command}"
+                self.assertEqual(lines, [] if workers else [notice])
                 self.assertTrue(backend.live)
                 self.assertEqual(backend.starts, [])
                 self.assertEqual(backend.stops, [])

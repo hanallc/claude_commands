@@ -21,7 +21,6 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
-from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -3584,31 +3583,45 @@ class SendTests(SendFixture):
                 args.append("second-timer")
             write_text_atomic(path, json.dumps(args))
             os.utime(path, (100 + index, 100 + index))
-        elapsed = ContextVar[float]("recipient_elapsed", default=0.0)
+        elapsed = 0.0
+        slow_started = Event()
         next_started = Event()
         slow_expired = Event()
         budgets: list[tuple[str, float]] = []
 
         def release(key: review_hold.BatchRecipientKey, **_options: object) -> send.Result:
-            budgets.append((key.value, operation_deadline.remaining()))
             if key.value == "slow":
+                budgets.append((key.value, operation_deadline.remaining()))
+                slow_started.set()
                 self.assertTrue(next_started.wait(TEST_HANG_GUARD_SECS))
-                _ = elapsed.set(limit)
-                slow_expired.set()
-                operation_deadline.check()
+                try:
+                    operation_deadline.check()
+                finally:
+                    slow_expired.set()
             else:
+                budgets.append((key.value, operation_deadline.remaining()))
                 next_started.set()
                 self.assertTrue(slow_expired.wait(TEST_HANG_GUARD_SECS))
                 budgets.append(("next after slow timeout", operation_deadline.remaining()))
             return send.Result("sent", "Delivered.")
 
-        with (mock.patch.object(time, "monotonic", new=elapsed.get),
+        def start_next() -> None:
+            nonlocal elapsed
+            self.assertTrue(slow_started.wait(TEST_HANG_GUARD_SECS))
+            elapsed = limit
+
+        with (mock.patch.object(time, "monotonic", new=lambda: elapsed),
               mock.patch.object(time, "time_ns", return_value=103_000_000_000),
               mock.patch.object(review_hold, "wait_for_release_turn", return_value=True),
               mock.patch.object(send, "release_batch_from_timer") as second,
               mock.patch.object(send, "release_producer_batch", side_effect=release)):
             deferred: dict[Path, send.DeferredRelease] = {}
-            _ = send.drain_release_requests(folder, deferred=deferred)
+            groups: send.ReleaseGroups = {}
+            _ = send.drain_release_requests(folder, deferred=deferred, collect_into=groups)
+            groups["next"].insert(0, start_next)
+            # A shared deadline can expire before the second release starts.
+            groups["next"].append(next_started.set)
+            send.run_release_groups(groups)
             second.assert_not_called()
         self.assertEqual(set(deferred), {folder / "0.json", folder / "1.json"})
         self.assertTrue(all(path.exists() for path in deferred))

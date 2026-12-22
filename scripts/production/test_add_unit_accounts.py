@@ -755,8 +755,8 @@ class AddUnitAccountsTests(AddUnitTestCase):
         for operation, launch_arguments in zip(("start", "resume"), attempts, strict=True):
             with self.subTest(operation=operation):
                 folder = str(self.unit_tree(name).resolve())
-                self.assertEqual(launch_arguments[:3], ["-C", folder, "-c"])
-                self.assertEqual(cast(object, tomllib.loads(launch_arguments[3])), {
+                self.assertEqual(launch_arguments[:4], ["--no-daemon", "-C", folder, "-c"])
+                self.assertEqual(cast(object, tomllib.loads(launch_arguments[4])), {
                     "projects": {path: {"trust_level": "trusted"}
                                  for path in (folder, str(self.checkout.resolve()))},
                 })
