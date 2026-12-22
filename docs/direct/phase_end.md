@@ -11,6 +11,9 @@ Pointing files: `commands/unit/direct.md`, `commands/unit/checkpoint.md`,
 `commands/plan/phase_review.md`.
 
 <PhaseEnd>
+If the plan is outside the repository, edit it in place.
+Do not stage that plan or make a shrink commit for it.
+
 Style ticket completion uses <StyleTicketEnd/> in `docs/direct/style_unit.md`.
 
 Run these steps in order for each completed loop or verbose phase:

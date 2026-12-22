@@ -1570,7 +1570,7 @@ def checkpoint_plan(request: MergeRequest) -> Path:
     match = re.fullmatch(pattern, subject)
     if not match:
         return configured_path
-    folder = _plan_folder(plan) if isinstance(plan, Path) else Path("docs/plans")
+    folder = _plan_folder(plan) if isinstance(plan, Path) and not plan.is_absolute() else Path("docs/plans")
     return folder / (match[1] + ".md")
 
 

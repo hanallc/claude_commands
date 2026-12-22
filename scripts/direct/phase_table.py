@@ -1518,9 +1518,30 @@ def show_production(production_doc: Path) -> str:
     return json.dumps(records, indent=2)
 
 
-def _production_reference(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> ProductionReference | PlanOutsideProduction:
+def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None = None
+                ) -> session_staff.MemberFound | session_staff.NoSuchMember:
+    """Use the plan folder first, then check absolute plan paths of local units."""
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     member = plan_history.plan_member(plan_path, resolver=resolver)
+    if isinstance(member, session_staff.MemberFound) and base_kind(member.row.kind) == "unit":
+        return member
+    machine = remote.local_machine()
+    for row in staff.active(resolver.record, "unit") + staff.active(resolver.record, "test_unit"):
+        if not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine != machine:
+            continue
+        try:
+            config = resolver.unit_config(row)
+        except unit_config.ConfigRefused:
+            continue
+        if (isinstance(config, unit_config.UnitConfig) and isinstance(config.plan, unit_config.PlanFile)
+                and config.plan.path.is_absolute() and config.plan.path.resolve() == plan_path):
+            return session_staff.MemberFound(row)
+    return member
+
+
+def _production_reference(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> ProductionReference | PlanOutsideProduction:
+    resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
+    member = plan_member(plan_path, resolver=resolver)
     if isinstance(member, session_staff.NoSuchMember) or base_kind(member.row.kind) != "unit":
         return PlanOutsideProduction()
     doc = resolver.production_doc(member.row)

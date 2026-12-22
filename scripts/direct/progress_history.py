@@ -396,7 +396,7 @@ def _unlink_run_artifact(path: Path) -> None:
 
 
 def _stored_fields(fields: dict[str, object]) -> dict[str, object]:
-    """Keep plan paths relative to the recorded folder."""
+    """Keep local plans relative to the recorded folder and outside plans absolute."""
     stored = dict(fields)
     directory = pass_recorder.string(fields.get("working_dir"))
     for key in ("plan_doc", "project_plan_doc"):
@@ -469,7 +469,7 @@ def _refresh_phase_table(session_dir: Path) -> None:
             Path(pass_recorder.string(state.get("working_dir"))),
             plan_doc,
         )
-        if isinstance(plan_history.plan_member(plan_path), session_staff.NoSuchMember):
+        if isinstance(phase_table.plan_member(plan_path), session_staff.NoSuchMember):
             return
     except (OSError, UnicodeError, SystemExit) as error:
         print(f"phase table not written: {error}", file=sys.stderr)
@@ -1238,7 +1238,12 @@ def _claim_run_pointer(owner: staff.StaffRow, session_dir: Path) -> None:
 def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | None, working_dir: Path, plan_doc: str) -> None:
     """Name the plan in a unit's `.unit.toml`; other owners have no unit config."""
     if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "unit":
-        unit_config.set_plan(working_dir, plan_history.resolve_plan_path(working_dir, plan_doc).relative_to(working_dir))
+        plan = plan_history.resolve_plan_path(working_dir, plan_doc)
+        if plan.is_relative_to(working_dir):
+            plan = plan.relative_to(working_dir)
+        elif not plan.is_file():
+            raise SystemExit(f"Missing plan file: {plan}")
+        unit_config.set_plan(working_dir, plan)
 
 
 def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> dict[str, object]:
