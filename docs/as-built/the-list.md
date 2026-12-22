@@ -7,6 +7,8 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
+
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
 A List message save takes its question locks before the owner lock.

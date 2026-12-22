@@ -84,7 +84,10 @@ from scripts.review_links import console_paths
 from scripts.agents import remote, worker_lifecycle
 from scripts.console_text import check as console_text
 from scripts.lib import conf, operation_deadline, process_group
-from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic, write_text_atomic
+from scripts.lib.atomic_file import (
+    AtomicDurabilityUnconfirmed, prepared_replacement, sync_folder, write_bytes_atomic, write_locked_atomic,
+    write_rebuildable_locked_atomic, write_text_atomic,
+)
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
@@ -1885,7 +1888,7 @@ def _project_list_revision(store: record_store.NumberedRecords, path: Path,
                 and (not allowance.read or _projection_allowance_stamp() == allowance_stamp)
                 and user_zone().key == zone):
             content = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-            write_locked_atomic(entry, zlib.compress(content, level=1), mode=0o600)
+            write_rebuildable_locked_atomic(entry, zlib.compress(content, level=1), mode=0o600)
             _ = _projection_rejections.pop(path, None)
 
 

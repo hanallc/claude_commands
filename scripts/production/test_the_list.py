@@ -318,6 +318,53 @@ class TheListTests(unittest.TestCase):
             limit.assert_called_once_with()
         self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
 
+    def test_refresh_repairs_damaged_index_entries(self) -> None:
+        item = self.add("Recover this title")
+        folder = list_records.folder(MORTY.id)
+        entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+        complete = entry.read_bytes()
+        cache: dict[Path, tuple[record_store.FileStamp, the_list.ValidatedListProjection]] = {}
+        for damage, content in (("empty", b""), ("short", complete[:len(complete) // 2]),
+                                ("zeros", bytes(len(complete)))):
+            with self.subTest(damage=damage), patch.object(the_list, "_decoded_projections", cache):
+                _ = entry.write_bytes(content)
+                cache.clear()
+                scan = the_list.list_projections()
+                self.assertTrue(scan.unindexed)
+                self.assertEqual(scan.rows, ())
+                self.assertFalse(the_list.refresh_list_projections().unindexed)
+                cache.clear()
+                row, = the_list.list_projections().rows
+                self.assertEqual((row.number, row.summary.title), (item.number, item.title))
+
+    def test_record_save_flushes_to_disk_but_index_refresh_does_not(self) -> None:
+        flushed: list[os.stat_result] = []
+        fsync = os.fsync
+
+        def observe(fd: int) -> None:
+            flushed.append(os.fstat(fd))
+            fsync(fd)
+
+        def was_flushed(path: Path) -> bool:
+            saved = path.stat()
+            return any(os.path.samestat(saved, observed) for observed in flushed)
+
+        with patch.object(os, "fsync", observe):
+            item = self.add()
+            folder = list_records.folder(MORTY.id)
+            self.assertTrue(was_flushed(folder / f"{item.id}.md"))
+            self.assertTrue(was_flushed(folder))
+            entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+            self.assertFalse(was_flushed(entry))
+            self.assertFalse(was_flushed(entry.parent))
+            flushed.clear()
+            entry.unlink()
+            _ = entry.with_name(f".{entry.name}.0.locked.tmp").write_bytes(b"interrupted")
+            row, = the_list.refresh_list_projections().rows
+            self.assertEqual(row.number, item.number)
+            self.assertFalse(was_flushed(entry))
+            self.assertFalse(was_flushed(entry.parent))
+
     def test_projection_repair_decodes_only_the_new_projection(self) -> None:
         item = self.add("Old title")
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
