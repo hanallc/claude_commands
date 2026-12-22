@@ -43,6 +43,7 @@ from scripts.review_links import family_routes
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
+from scripts.nightly_review import candidates
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
@@ -1459,13 +1460,23 @@ def review_detail_keys(item: list_records.ListItem, *, change_keys: frozenset[st
     return keys
 
 
+def _efficiency_path(key: str) -> Path:
+    if candidates.moved():
+        try:
+            return candidates.efficiency_item(key).path
+        except candidates.OutcomeRefused:
+            pass
+    path, _, position = key.removeprefix("efficiency/").rpartition("/")
+    return Path(path) if position.isdecimal() else Path()
+
+
 def read_linked_project_records(root: Path, kind: str, key: str, value: str, members: staff.StaffSnapshot,
                                 zone: ZoneInfo, sources: ReviewSourceStamps) -> list[ReviewItem]:
     """Use the main projection for linked proposals and efficiency ledger rows."""
     if kind == 'proposal':
         path, review_type = Path(value), ReviewType.PROPOSAL
-    elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
-        path, review_type = Path(value.rpartition('/')[0]), ReviewType.EFFICIENCY
+    elif kind == 'efficiency':
+        path, review_type = _efficiency_path(key), ReviewType.EFFICIENCY
     else:
         return []
     if not path.is_absolute():
@@ -1496,8 +1507,8 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
                         if value.startswith(proposals_table.BACKLOG_KEY) else value)
             if path.is_absolute():
                 projects[ReviewType.PROPOSAL].setdefault(path, set()).add(key)
-        elif kind == 'efficiency' and value.rpartition('/')[2].isdecimal():
-            path = Path(value.rpartition('/')[0])
+        elif kind == 'efficiency':
+            path = _efficiency_path(key)
             if path.is_absolute():
                 projects[ReviewType.EFFICIENCY].setdefault(path, set()).add(key)
 
@@ -1697,7 +1708,7 @@ def prepare_review_questions(root: Path, *,
     change_folder = change_review.lists_directory()
     ranges = change_review.prepare_reviewed_ranges(
         source_paths(change_folder, change_review.PREFIX+'*.md', sources=sources))
-    ledgers = tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
+    ledgers = () if candidates.moved() else tuple(review_items.production_efficiency_ledgers(actions.members, documents, sources))
     indexes: dict[Path, review_items.PreparedEfficiencyLedger] = {}
     for path, _ in ledgers:
         sources.append(path)

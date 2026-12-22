@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.production import list_records
+from scripts.production import family_move, list_records, list_settings, style_units
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets
@@ -36,7 +36,7 @@ from scripts.prioritize import renumber as ranking
 from scripts.style import rules
 from scripts.style import coverage_report
 from scripts.style import style_finding, style_ledger, style_next_adapter
-from scripts.style import style_proposals, style_reader
+from scripts.style import style_plan, style_proposals, style_reader
 from scripts.style import unit_plans
 from scripts.style import add_style, style_config
 from scripts.style.ledger_test_support import assert_finding_proof_source, write_style_units
@@ -1198,6 +1198,91 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(len(tuple(self.proposals.glob("*.md"))), 1)
             with closing(sqlite3.connect(ledger.database)) as connection:
                 self.assertEqual(connection.execute("SELECT verdict_detail FROM judgments").fetchall(), [("Keep these names",)])
+
+    def test_moved_decision_uses_the_item_for_completion_and_the_old_path_for_findings(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        path = self.root / "rust/hanadocs/issues/names.md"
+        path.parent.mkdir(parents=True)
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            finding = self.hold(ledger)
+            _ = path.write_text("---\ntags: [issue, proposal, style]\nstatus: open\nproposal_id: P51\n"
+                + f"production_id: {owner}\nproposed_by: {owner}\nstyle_rule: {finding.rule}\n"
+                + f"style_rule_blob: {finding.rule_blob}\nstyle_crate: alpha\n---\nParent: original\n")
+            ledger.file_held(finding.finding_id, path)
+            destination = file_proposal(path, staff.snapshot(), owner)
+            original = path.read_bytes()
+            family = list_settings.Family.PROPOSALS
+            plan = family_move.make_plan(family)
+            family_move.write_plan(plan)
+            for write in family_move.missing_words(plan).values():
+                write.save()
+            list_settings.write_routes(list_records.folder(keeper), {family: list_settings.Route.MOVED})
+            item = list_records.item_store(keeper).path(f"L{destination.number}")
+            self.assertEqual(style_proposals.decision_parent(item), "original")
+            saved, = style_proposals.issue_findings(ledger, item)
+            self.assertEqual(saved.finding_id, finding.finding_id)
+            context = style_plan.RefillContext(ledger)
+            self.assertTrue(context.proposal_is_open(path))
+            ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("nate"))
+            style_proposals.complete(ledger)
+            self.assertTrue(context.proposal_is_open(path))
+            _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 11, 17))
+            decision = style_units.decision_family(path, {})
+            assert isinstance(decision, style_units.DecisionFamily)
+            self.assertTrue(decision.approved)
+            style_proposals.complete(ledger)
+            self.assertEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            self.assertFalse(context.proposal_is_open(path))
+            _ = proposal_issue.reopen(path, date(2026, 11, 18))
+            read = proposal_issue.read_proposal
+
+            def close_during_read(issue: Path, *, sources: list[Path] | None = None) -> Issue:
+                decision = read(issue, sources=sources)
+                if decision.value("status") == "open":
+                    _ = the_list.close(keeper, item.stem, "Completed during the read", source="nate")
+                return decision
+
+            with mock.patch.object(proposal_issue, "read_proposal", close_during_read):
+                _ = context.proposal_is_open(path)
+            self.assertEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            self.assertFalse(context.proposal_is_open(path))
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_ticket_refusal_keeps_a_finding_of_the_list_decision(self) -> None:
+        self.standing_units("names")
+        keeper = self.configure_list_keeper()
+        list_settings.write_routes(list_records.folder(keeper.id), {list_settings.Family.PROPOSALS: list_settings.Route.MOVED})
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            first, second = self.hold(ledger), self.hold(ledger, line=2)
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            path = style_proposals.file_decision(writer, key, (first, second)).issue
+            ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [first.path], [self.rename],
+                              proposal=str(path), finding_ids=(first.finding_id, second.finding_id))
+            ledger.ticket_assign("1", "main")
+            _ = ledger.ticket_refuse("1", (first.finding_id,), "nate", "Keep the first name")
+            self.assertEqual(ledger.ticket_get("1")["finding_ids"], [second.finding_id])
+
+    def test_closed_list_decision_waives_a_new_finding_for_the_same_rule_text(self) -> None:
+        self.standing_units("names")
+        keeper = self.configure_list_keeper()
+        list_settings.write_routes(list_records.folder(keeper.id), {list_settings.Family.PROPOSALS: list_settings.Route.MOVED})
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            first = self.hold(ledger)
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            path = style_proposals.file_decision(writer, key, (first,)).issue
+            style_proposals.decline(ledger, path, "Keep the names")
+            closed = list_records.load(keeper.id, path.stem)
+            self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+            later = self.hold(ledger, line=2)
+            result = style_proposals.file_decision(writer, key, (later,))
+            self.assertEqual(result.issue, path)
+            self.assertEqual(result.action, style_proposals.WaiveWithAnswer("Keep the names"))
+            self.assertEqual(ledger.named_held((later.finding_id,))[0].waive_actor, style_ledger.WaiveByPerson("user"))
+            self.assertEqual(list(the_list.records(keeper.id, include_closed=True)), [closed])
+            self.assertEqual(list(self.proposals.glob("*.md")), [])
 
     def test_decline_and_its_stored_answer_record_the_user_actor(self) -> None:
         with self.ledger() as ledger:

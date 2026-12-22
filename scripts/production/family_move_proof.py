@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
@@ -38,13 +39,13 @@ from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
 from scripts.nightly_review import candidates
-from scripts.production import change_move, change_review, change_routing, new_records, obsolete_records
+from scripts.production import change_move, change_review, change_routing, new_records, next_item, obsolete_records
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production import item_changes
 from scripts.production.item_refs import NoWorkListItem, Visible, WorkListItem
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
-from scripts.review_links import decision_items, review_events, review_link, review_page, send_hold, serve
+from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, list_page, moved_saves, page_frame
+from scripts.review_links import decision_items, review_events, review_items, review_link, review_page, send_hold, serve
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -208,6 +209,8 @@ def stop_answer(plan: family_move.Plan) -> StoppedAnswer:
     store = list_records.item_store(keeper)
     registered = {row["item"] for row in plan.moved() if row["group"] == "registered"}
     for identity in (*plan.writes, *(row["item"] for row in plan.moved())):
+        if identity == "new":
+            continue
         item = list_records.load(keeper, identity)
         producer = members.by_id(item.producer)
         if (identity not in registered and item.state is not list_records.ItemState.CLOSED
@@ -771,6 +774,46 @@ def old_forms(proof: Proof) -> None:
         cache.close()
 
 
+@dataclass(frozen=True)
+class NateView:
+    """What nate sees of a family: the /next answers, the status line, the Review page and the For you count."""
+    next_answers: dict[str, str]
+    status_line: dict[str, int]
+    review_page: frozenset[str]
+    for_you: int
+    hidden: int
+    visible: frozenset[str]
+
+    @classmethod
+    def read(cls, family: Family) -> NateView:
+        kind = review_items.ReviewType.PROPOSAL if family is Family.PROPOSALS else review_items.ReviewType.EFFICIENCY
+        count = review_items.proposals if family is Family.PROPOSALS else review_items.efficiency
+        members = staff.snapshot()
+        answers: dict[str, str] = {}
+        status: dict[str, int] = {}
+        for row in staff.active(members, "showrunner"):
+            doc = record_store.local_document(row)
+            if doc is None or not doc.is_file():
+                continue
+            # The command also pins the item that it shows. This read leaves the pins as they are.
+            entries = next_item.read_queue(kind, doc, record=members).entries
+            answers[row.name] = entries[0].item if entries else f"no {kind} is waiting for you"
+            status[row.name] = count(doc, record=members)
+        root = review_link.review_root()
+        cards = review_items.read(root, members=members, kinds=(kind,), show="active")
+        payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(root))
+        if payload["available"] is not True:
+            raise ValueError("The For you count is not available.")
+        return cls(answers, status, frozenset(item.key for item in review_items.read_open(root) if item.type is kind),
+                   payload["count"], sum(review_items.on_list(item) for item in cards),
+                   frozenset(item.key for item in cards if not review_items.on_list(item)))
+
+    def show(self, step: str) -> None:
+        print(f"NATE SEES | {step} | /next {dict(Counter(self.next_answers.values()))}"
+              + f" | status line {sum(self.status_line.values())} | Review page {len(self.review_page)}"
+              + f" | For you {self.for_you} | hidden cards on the List {self.hidden} | active cards on Review {sorted(self.visible)}")
+
+
 def _seen() -> frozenset[str]:
     path = change_move.seen_path()
     if not path.exists():
@@ -1211,6 +1254,10 @@ def main() -> int:
         die(family, APPROVED, sys.argv[2], sys.argv[3])
         return 1
     proof = Proof()
+    first = ""
+    if family is Family.EFFICIENCY:
+        from scripts.production import efficiency_move_proof
+        first = efficiency_move_proof.command("next")
     initial = family_move.make_plan(family)
     claim = stop_answer(initial)
     verdict = stop_verdict(initial) if family is Family.CHANGES else None
@@ -1220,6 +1267,8 @@ def main() -> int:
     pictures = change_move.picture_files() if family is Family.CHANGES else {}
     seen: frozenset[str] = _seen() if family is Family.CHANGES else frozenset()
     outbox = _outbox() if family is Family.CHANGES else b""
+    view = NateView.read(family) if family in (Family.PROPOSALS, Family.EFFICIENCY) else None
+    new = {row["key"] for row in plan.records if row["item"] == "new"}
     before = content(family)
 
     def check_verdict(step: str) -> None:
@@ -1243,6 +1292,7 @@ def main() -> int:
     baseline = snapshot(cache)
     print("FILES | step | kind | action | count | example | backup holds it | the restore brings it back")
     writes = family_move.missing_words(plan)
+    plan, _ = family_move.with_new_items(plan, writes)
     assert set(writes) == set(plan.writes)
     store = list_records.item_store(plan.keeper)
     targets = {"inventory-temp": family_move.inventory_path(family), "item-temp": store.path(next(iter(writes))),
@@ -1254,6 +1304,8 @@ def main() -> int:
         with subprocess.Popen([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, target, family],
                               cwd=CODE) as process:
             _ = process.communicate()
+        # The stopped program can leave a line without its end.
+        print(flush=True)
         record = admission.read()
         late = point in ("route", "release")
         expected = (StopState.SWITCHED if late or point == "route-temp" else
@@ -1367,6 +1419,23 @@ def main() -> int:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
         _check_changes(plan, proof, verdicts, seen, feedback)
+    if view is not None:
+        # A record that did not name its item shows before the move. Its item hides it after the move, as each other item does.
+        after_move = NateView.read(family)
+        view.show("before the move")
+        after_move.show("after the release")
+        print(f"Records with no item before the move: {sorted(new)}")
+        proof.check("The For you count stays the same", view.for_you == after_move.for_you, 0)
+        proof.check("The Review page shows the same cards", view.review_page - new == after_move.review_page, 0)
+        if new:
+            proof.check("/next and the status line hide each record on the List",
+                        all(answer.startswith("no ") for answer in after_move.next_answers.values())
+                        and not any(after_move.status_line.values()), 0)
+        else:
+            proof.check("/next gives the same answer in each production", view.next_answers == after_move.next_answers, 0)
+            proof.check("The status line gives the same counts", view.status_line == after_move.status_line, 0)
+        proof.check("Each active card is hidden, and its item is on the List",
+                    not after_move.visible and after_move.hidden == view.hidden + len(view.visible) > 0, 0)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
     if family is Family.QUESTIONS:
@@ -1412,6 +1481,22 @@ def main() -> int:
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
             question_writes(plan.keeper, proof, server)
         old_forms(proof)
+    else:
+        def post_form(fields: dict[str, str], headers: dict[str, str]) -> None:
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
+                _ = request(server, review_page.PAGE_PATH, fields, headers)
+
+        if family is Family.PROPOSALS:
+            from scripts.production import proposal_move_proof
+            proposal_move_proof.after_release(plan, proof, post_form)
+        elif family is Family.EFFICIENCY:
+            from scripts.production import efficiency_move_proof
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
+                def post_efficiency(fields: dict[str, str], headers: dict[str, str]) -> None:
+                    _ = request(server, review_page.PAGE_PATH, fields, headers)
+
+                efficiency_move_proof.after_release(family_move.read_plan(family), proof, first, post_efficiency,
+                                                    (BOX_ADDRESS, server.server_port))
     return 0 if proof.passed else 1
 
 

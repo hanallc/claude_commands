@@ -2715,6 +2715,11 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
                 return shown
         return absent
 
+    if new_records.list_path(review_items.source_path(item)) or (
+            isinstance(source, review_items.ProposalSource) and source.record.value("record_key")):
+        # A moved record is its List item. Its history has no move event.
+        return next((entry.destination for entry in candidates
+                     if any(report.evidence_key == item.key for report in list_records.item_reports(entry.item))), absent)
     marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
     ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
     if not marker and not ledger_proposal:

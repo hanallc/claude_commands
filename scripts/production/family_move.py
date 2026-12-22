@@ -31,6 +31,7 @@ from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.list_stop import admission, list_stop
 from scripts.production import change_move, list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
+from scripts.production import efficiency_move, proposal_issue, proposal_move
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_page, review_events
@@ -51,6 +52,9 @@ class PlannedRecord(TypedDict):
     item: str
     open: bool
     group: str
+    item_digest: NotRequired[str]
+    report_digest: NotRequired[str]
+    state: NotRequired[str]
 
 
 class LogAddition(TypedDict):
@@ -70,12 +74,38 @@ class Plan:
     history: dict[str, str] = field(default_factory=dict)
     slots: dict[str, str] = field(default_factory=dict)
     pictures: dict[str, str] = field(default_factory=dict)
+    checksums: dict[str, str] = field(default_factory=dict)
 
     def moved(self) -> tuple[PlannedRecord, ...]:
         return tuple(record for record in self.records if record["item"] != STORED)
 
 
+@dataclass(frozen=True, kw_only=True)
+class PreparedItems(Plan):
+    """Keep the items from the digest read until the move has prepared each write."""
+    items: dict[str, list_records.ListItem]
+
+
+class GroupCounts(TypedDict):
+    count: int
+    states: dict[str, int]
+    keys: NotRequired[list[str]]
+
+
+def group_counts(plan: Plan) -> dict[str, GroupCounts]:
+    result: dict[str, GroupCounts] = {}
+    for group in sorted({row["group"] for row in plan.records}):
+        rows = [row for row in plan.records if row["group"] == group]
+        states = Counter(row.get("state", "stored") for row in rows)
+        result[group] = {"count": len(rows), "states": dict(states)}
+        if len(rows) < 5:
+            result[group]["keys"] = [row["key"] for row in rows]
+    return result
+
+
 class _PlanFile(TypedDict):
+    checksums: NotRequired[dict[str, str]]
+    groups: NotRequired[dict[str, GroupCounts]]
     keeper: str
     records: list[PlannedRecord]
     writes: list[str]
@@ -153,11 +183,22 @@ class FamilyMove:
         join: Callable[[History, History], History], save: Callable[[staff.StaffId, str, History], None],
         describe: Callable[[History], str], change_source: Callable[[PlannedRecord], None],
         change_history: Callable[[staff.StaffId, str], None], moved_fields: frozenset[str],
+        group: Callable[[list_records.ListItem, str, Path], str] | None = None,
+        ledger_groups: Callable[[bool, bool], str] | None = None,
+        sends: Callable[[obsolete_records.OldRecords], Iterable[str]] | None = None,
+        old_links: Callable[[obsolete_records.OldRecords], dict[str, str]] | None = None,
+        checksums: Callable[[], dict[str, str]] = dict,
         verify: Callable[[MoveContext, list_records.ListItem], HistoryCheck] | None = None,
         paths: Callable[[History], tuple[Path, ...]] = lambda _: (),
     ) -> None:
         self.moved_fields = moved_fields
         self.records = records
+        self.group = group
+        self.ledger_groups = ledger_groups
+        self.grouped = group is not None or ledger_groups is not None
+        self.sends = sends
+        self.old_links = old_links
+        self.checksums = checksums
         self.digest = digest
         self.change_source = change_source
         self.change_history = change_history
@@ -180,8 +221,11 @@ class FamilyMove:
             items: dict[str, list_records.ListItem] = {}
             for planned in plan.moved():
                 identity = planned["item"]
+                if identity == efficiency_move.NEW:
+                    continue
                 if identity not in items:
-                    items[identity] = list_records.load(plan.keeper, identity)
+                    items[identity] = (plan.items[identity] if isinstance(plan, PreparedItems)
+                                       else list_records.load(plan.keeper, identity))
                 item = items[identity]
                 missing = difference(plan, planned, item, members, item).missing
                 if not isinstance(missing, HistoryComplete):
@@ -216,7 +260,7 @@ def _read_map(family: Family, path: Path) -> Plan:
         raise MoveFault(f"{path} is a map for {saved['family']}. Expected {family}.")
     plan = Plan(family, staff.StaffId(saved["keeper"]), tuple(saved["records"]), tuple(saved["writes"]),
                 tuple(saved.get("delivered", ())), saved.get("logs", {}), saved.get("history", {}),
-                saved.get("slots", {}), saved.get("pictures", {}))
+                saved.get("slots", {}), saved.get("pictures", {}), saved.get("checksums", {}))
     _unique(plan.records)
     return plan
 
@@ -236,6 +280,10 @@ def write_map(plan: Plan, path: Path) -> None:
     if plan.family is Family.CHANGES:
         saved.update(delivered=list(plan.delivered), logs=plan.logs, history=plan.history,
                      slots=plan.slots, pictures=plan.pictures)
+    if plan.checksums:
+        saved["checksums"] = plan.checksums
+    if FAMILY_MOVES[plan.family].grouped:
+        saved["groups"] = group_counts(plan)
     _private_file(path, saved)
 
 
@@ -256,6 +304,8 @@ def _digest_changes(name: str, approved: dict[str, str], current: dict[str, str]
 
 
 def _differences(approved: Plan, current: Plan) -> Iterable[str]:
+    if approved.checksums != current.checksums:
+        yield "The ledger or the review file changed."
     if approved.keeper != current.keeper:
         yield f"keeper: {approved.keeper} -> {current.keeper}"
     if approved.delivered != current.delivered:
@@ -273,7 +323,8 @@ def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     for key in sorted(new.keys() - old.keys()):
         yield f"{key} ({new[key]['item']}): added"
     for key in sorted(old.keys() & new.keys()):
-        for name in sorted(old[key].keys() | new[key].keys()):
+        # Approval fixes the source digest, item, group and state. The item digest applies only during the stop.
+        for name in sorted((old[key].keys() | new[key].keys()) - {"item_digest"}):
             before, after = old[key].get(name), new[key].get(name)
             if before != after:
                 yield f"{key} ({old[key]['item']}): {name}: {before} -> {after}"
@@ -295,32 +346,73 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
     records: list[PlannedRecord] = []
     lost: list[str] = []
     holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
+    items: dict[str, list_records.ListItem] = {}
     steps = FAMILY_MOVES[family]
+    checksums = steps.checksums()
     for key, path, is_open in steps.records():
         item = STORED
         if row := known.targets.get(key):
             item = row.item.id
             if row.keeper != keeper.id:
                 lost.append(f"{key}: {item} belongs to {row.keeper}, expected {keeper.id}")
+        elif steps.ledger_groups:
+            if is_open:
+                item = efficiency_move.NEW
         elif not known.sources[key].stored:
             lost.append(f"{key}: no destination")
         if key in holders and holders[key] != item:
             lost.append(f"{key}: ambiguous link. The old form opens {holders[key]} but the map names {item}.")
         planned = PlannedRecord(key=key, path=str(path), digest=steps.digest(key, path), item=item, open=is_open,
                                 group="stored" if item == STORED else "history")
+        if steps.ledger_groups:
+            planned["group"] = steps.ledger_groups(bool(row), is_open)
+        if item == efficiency_move.NEW:
+            planned["state"] = list_records.ItemState.NEW
+            _ = efficiency_move.read(planned)
+        if steps.grouped and row:
+            store = list_records.item_store(row.keeper)
+            raw = store.path(item).read_bytes()
+            fields, body = store.parse_text(item, raw.decode())
+            snapshot = list_records.read_item(store, item, fields, body)
+            if snapshot != row.item:
+                raise MoveFault(f"{key}: {item} changed during the destination scan.")
+            items[item] = snapshot
+            # A List view can show the previous work state for an Answered item.
+            state = fields["state"]
+            planned["state"] = state
+            original = replace(snapshot, state=list_records.ItemState(state)) if state in list_records.ItemState else snapshot
+            if steps.group:
+                planned["group"] = steps.group(original, key, path)
+            if planned["group"] == "earlier open" and state != list_records.ItemState.NEW:
+                raise MoveFault(f"{key}: {item} is {state} and holds an earlier edition.")
+            if planned["group"] == "earlier open":
+                report = list_records.report_with_key(original, key)
+                assert isinstance(report, list_records.ListReport)
+                planned["report_digest"] = sha256(report.words.encode()).hexdigest()
+            planned["item_digest"] = sha256(raw).hexdigest()
         records.append(planned)
     if lost:
         raise MoveFault("\n".join(lost))
-    plan = Plan(family, keeper.id, tuple(records))
+    if sum(row["item"] == efficiency_move.NEW for row in records) > 1:
+        raise MoveFault("More than one open efficiency has no item.")
+    plan = Plan(family, keeper.id, tuple(records), checksums=checksums)
     _unique(plan.records)
+    if steps.grouped:
+        plan = PreparedItems(family, keeper.id, plan.records, checksums=checksums, items=items)
     if family is not Family.CHANGES:
         members = staff.snapshot()
         for planned in plan.moved():
-            item_row = known.rows[planned["item"]]
-            if isinstance(steps.inspect(plan, planned, item_row.item, members, item_row.item).link, Path):
+            identity = planned["item"]
+            if identity == efficiency_move.NEW:
+                continue
+            inspected = plan.items[identity] if isinstance(plan, PreparedItems) else known.rows[identity].item
+            if isinstance(steps.inspect(plan, planned, inspected, members, inspected).link, Path):
                 planned["group"] = "registered"
     writes = steps.pending(plan)
-    plan = replace(plan, writes=tuple(sorted(writes)))
+    destinations = set(writes)
+    if any(row["item"] == efficiency_move.NEW for row in records):
+        destinations.add(efficiency_move.NEW)
+    plan = Plan(family, plan.keeper, plan.records, tuple(sorted(destinations)), checksums=checksums)
     if family is Family.CHANGES:
         plan = replace(plan, delivered=tuple(key for key in plan.writes if writes[key].delivers),
                        logs={key: writes[key].log for key in plan.writes},
@@ -569,6 +661,23 @@ FAMILY_MOVES = {
         read=_read_change, compare=_compare_change, verify=_verify_change, join=change_move.join, save=_save_change,
         describe=lambda history: f"{len(history.changes)} changes",
         change_source=_change_row, change_history=change_move.change_history),
+    Family.EFFICIENCY: FamilyMove(
+        moved_fields=efficiency_move.MOVED_FIELDS, ledger_groups=efficiency_move.group, sends=efficiency_move.saved_sends,
+        records=efficiency_move.records, digest=efficiency_move.digest, checksums=efficiency_move.checksums,
+        read=lambda context: efficiency_move.read(context.planned),
+        compare=lambda context, rows: Comparison(HistoryComplete.MATCH if efficiency_move.compare(context.item, rows) else rows),
+        join=efficiency_move.join, save=efficiency_move.save, describe=efficiency_move.describe,
+        verify=lambda context, old: HistoryCheck(efficiency_move.verify(context.planned, old, context.item), NoRegistration.UNREGISTERED),
+        change_source=efficiency_move.change_source, change_history=efficiency_move.change_history),
+    Family.PROPOSALS: FamilyMove(
+        group=proposal_move.group, sends=proposal_move.saved_sends, old_links=proposal_move.old_links,
+        moved_fields=proposal_move.MOVED_FIELDS,
+        records=proposal_move.records, digest=proposal_move.digest,
+        read=lambda context: proposal_move.read(context.planned, context.item),
+        compare=lambda context, rows: Comparison(HistoryComplete.MATCH if proposal_move.compare(context.item, rows) else rows),
+        join=proposal_move.join, save=proposal_move.save, describe=proposal_move.describe,
+        verify=lambda context, old: HistoryCheck(proposal_move.verify(context.planned, old, context.item), NoRegistration.UNREGISTERED),
+        change_source=proposal_move.change_source, change_history=proposal_move.change_history),
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
         records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
@@ -598,6 +707,8 @@ def inventory(plan: Plan) -> Inventory:
     store = list_records.item_store(plan.keeper)
     members = staff.authority_snapshot()
     found: Inventory = {}
+    if old_links := FAMILY_MOVES[plan.family].old_links:
+        found["$old_proposal_links"] = old_links(obsolete_records.old_records())
     queued: dict[staff.StaffId, list[list_records.ListItem]] = {}
     for path in store.folder().glob("L*.md"):
         fields, body = store.parse_text(path.stem, path.read_bytes().decode())
@@ -669,8 +780,11 @@ def _report(plan: Plan, before: Inventory, after: Inventory) -> None:
         return result
 
     path = report_path(plan.family)
-    _private_file(path, {identity: {"before": values(before[identity]), "after": values(after.get(identity, {}))}
-                         for identity in plan.writes})
+    report: dict[str, object] = {identity: {"before": values(before[identity]), "after": values(after.get(identity, {}))}
+                                 for identity in plan.writes}
+    if FAMILY_MOVES[plan.family].grouped:
+        report["groups"] = group_counts(plan)
+    _private_file(path, report)
     print(f"Private report: {path}")
 
 
@@ -695,6 +809,14 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     link_faults: list[str] = []
     registered = 0
     route_faults: list[str] = []
+    steps = FAMILY_MOVES[family]
+    if plan.checksums != steps.checksums():
+        source_faults.append("The ledger or the review file changed.")
+    if old_links := steps.old_links:
+        links = before["$old_proposal_links"]
+        registered = len(links)
+        current_links = old_links(known)
+        link_faults.extend(key for key, target in links.items() if current_links.get(key) != target)
     if family is Family.QUESTIONS:
         destinations = {f"{plan.keeper}/{row['item']}.md" for row in plan.moved() if row["group"] == "registered"}
         mapped = {f"{plan.keeper}/{row['item']}.md" for row in plan.moved()}
@@ -778,6 +900,18 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     lines = [_line("source count", total, source_faults), _line("destination count", moved, destination_faults),
             _line("history check", moved, history_faults), _line("number link check", registered, link_faults),
             _line("route check", total, route_faults)]
+    if steps.sends:
+        sends = list(steps.sends(known))
+        faults: list[str] = []
+        for key in sends:
+            try:
+                destination = proposal_issue.proposal_destination(key)
+            except (OSError, ValueError) as error:
+                faults.append(f"{key}: {error}")
+                continue
+            if destination.keeper != plan.keeper:
+                faults.append(f"{key}: no destination for the saved send")
+        lines.append(_line("saved sends", len(sends), faults))
     if stopped:
         after = inventory(plan)
         lines.append(_inventory_check(plan, before, after))
@@ -810,7 +944,26 @@ def show_check(family: Family, *, before_route: bool = False) -> bool:
 
 
 def backup_files(family: Family) -> list[Path]:
-    return [plan_path(family), inventory_path(family), report_path(family)]
+    files = [plan_path(family), inventory_path(family), report_path(family)]
+    # The List backup includes the items. The efficiency move also advances the counter.
+    if family is Family.EFFICIENCY and (keeper := list_settings.active_keeper()):
+        files.append(list_records.item_store(keeper.id).counter_path())
+    return files
+
+
+def with_new_items(plan: Plan, words: dict[str, ItemWrite]) -> tuple[Plan, Inventory]:
+    """Give each planned new item its number, its write and its expected text. This writes nothing."""
+    created: Inventory = {}
+    records: list[PlannedRecord] = []
+    for row in plan.records:
+        if row["item"] == efficiency_move.NEW:
+            identity, expected, create = efficiency_move.prepare_new(plan.keeper, row)
+            row = row.copy()
+            row["item"] = identity
+            created[identity] = {**expected.fields, "$body": expected.body}
+            words[identity] = ItemWrite(create, "new item", (list_records.item_store(plan.keeper).counter_path(),))
+        records.append(row)
+    return replace(plan, records=tuple(records), writes=tuple(sorted(words))), created
 
 
 def move(family: Family, approved_map: Path) -> bool:
@@ -830,6 +983,23 @@ def move(family: Family, approved_map: Path) -> bool:
         plan, words = checked_plan()
         before = inventory(plan)
         stop.back_up(backup_files(family))
+        steps = FAMILY_MOVES[family]
+        if steps.grouped:
+            if steps.checksums() != plan.checksums:
+                raise MoveFault("The ledger or the review file changed during the stop.")
+            store = list_records.item_store(plan.keeper)
+            current = {key: steps.digest(key, path) for key, path, _ in steps.records()}
+            if added := current.keys() - {row["key"] for row in approved.records}:
+                raise MoveFault(f"New {family} sources: {sorted(added)}")
+            for row in plan.records:
+                if current.get(row["key"]) != row["digest"]:
+                    raise MoveFault(f"{row['key']}: the source changed after approval.")
+                if row["item"] not in (STORED, efficiency_move.NEW):
+                    path = store.path(row["item"])
+                    if sha256(path.read_bytes()).hexdigest() != row.get("item_digest"):
+                        raise MoveFault(f"{row['key']}: {row['item']} changed during the stop.")
+        plan, created = with_new_items(plan, words)
+        before.update(created)
         stop.start_change()
         _private_file(inventory_path(family), before)
         write_plan(plan)
@@ -864,6 +1034,14 @@ def release(family: Family) -> bool:
     return True
 
 
+def map_summary(plan: Plan) -> str:
+    """Name the size of the map and each item that the move makes."""
+    new = [row["key"] for row in plan.records if row["item"] == "new"]
+    items = {row["item"] for row in plan.moved() if row["item"] != "new"}
+    return (f"{len(plan.records)} lines, {len(items) + len(new)} destinations, {len(new)} new items"
+            + (": " + ", ".join(new) if new else ""))
+
+
 def show_plan(family: Family) -> None:
     plan, writes = _prepare(family)
     items = Counter(planned["item"] for planned in plan.moved())
@@ -871,6 +1049,8 @@ def show_plan(family: Family) -> None:
     if family is Family.CHANGES:
         print(f"{len(plan.writes)} writes, {len(plan.delivered)} Delivered, {len(plan.records) - len(plan.moved())} stored")
         print(change_move.picture_summary())
+    if FAMILY_MOVES[family].grouped:
+        print(json.dumps(group_counts(plan), ensure_ascii=False, indent=2))
     for identity, record in writes.items():
         print(f"{identity}: {record.summary}")
 
@@ -891,7 +1071,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 show_plan(family)
                 return 0
             case "map":
-                write_map(make_plan(family), cast(Path, options.path))
+                plan = make_plan(family)
+                write_map(plan, cast(Path, options.path))
+                print(map_summary(plan))
+                if FAMILY_MOVES[family].grouped:
+                    print(json.dumps(group_counts(plan), ensure_ascii=False, indent=2))
                 return 0
             case "release":
                 return 0 if release(family) else 1

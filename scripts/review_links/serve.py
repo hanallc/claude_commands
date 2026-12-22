@@ -4051,7 +4051,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             started = time.monotonic()
             try:
                 snapshot = cast(ReviewLinksServer, self.server).review_cache.get()
-                question = snapshot.stored_question(key)
+                if moved_saves.stored_efficiency(key):
+                    records = review_items.records_by_key(review_link.review_root(), key, snapshot.members)
+                    question = next((item for item in records if item.state == review_items.ReviewState.DONE), None)
+                else:
+                    question = snapshot.stored_question(key)
                 if question is None:
                     raise LookupError(key)
                 body = snapshot.render_list_history(question, review_page.list_review_copy(question))

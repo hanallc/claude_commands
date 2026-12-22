@@ -28,7 +28,9 @@ from collections.abc import Sequence
 from typing import TypedDict, cast
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop import admission
 from scripts.prioritize import writer_lock
+from scripts.production import list_records, proposal_issue, record_store
 
 
 VAULT_PATH = Path.home() / "rust/hanadocs"
@@ -136,6 +138,7 @@ class Issue:
     assigned_rank: int | None = None
     dependency_names: tuple[str, ...] = ()
     open_dependencies: tuple[Issue, ...] = ()
+    open_list_dependencies: tuple[str, ...] = field(default=(), init=False)
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -579,6 +582,10 @@ def _rewrite_generated(frontmatter: Frontmatter, desired: dict[str, int]) -> byt
     return "".join(rewritten).encode("utf-8")
 
 
+# Apply checks membership before each write. Read each unchanged header only once.
+_stored_proposal = record_store.newest_revision(lambda path, revision: proposal_issue.on_list(path))
+
+
 def _discover_issue_paths(scope: Scope) -> tuple[Path, ...]:
     try:
         metadata = scope.issues.lstat()
@@ -592,41 +599,85 @@ def _discover_issue_paths(scope: Scope) -> tuple[Path, ...]:
     return paths
 
 
+def _ranking_paths(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    if not proposal_issue.moved():
+        return paths
+    try:
+        return tuple(path for path in paths if not _stored_proposal(path, record_store.file_stamp(path)))
+    except OSError as error:
+        raise PlanningError(f"cannot identify stored proposals: {error}") from error
+
+
 def build_plan(scope: Scope = PRODUCTION_SCOPE) -> RankingPlan:
     goals_source = _read_source(scope.goals)
     goals = parse_goals(goals_source)
-    issue_sources = tuple(_read_source(path) for path in _discover_issue_paths(scope))
+    paths = _discover_issue_paths(scope)
+    ranking_paths = _ranking_paths(paths)
+    issue_sources = tuple(_read_source(path) for path in ranking_paths)
     issues = tuple(_parse_issue(source, goals) for source in issue_sources)
 
-    issues_by_name: dict[str, Issue] = {}
-    for issue in issues:
-        name = issue.source.path.stem.casefold()
+    # Resolve links to stored proposals without adding them to the vault order.
+    ranked_by_path = {issue.source.path: issue for issue in issues}
+    issues_by_name: dict[str, Issue | Path | list_records.ListItem] = {}
+    for path in paths:
+        name = path.stem.casefold()
         if name in issues_by_name:
             raise PlanningError(f"duplicate issue filename for wikilinks: {name}")
-        issues_by_name[name] = issue
+        issues_by_name[name] = ranked_by_path.get(path, path)
 
-    for issue in issues:
-        if not issue.is_valid_open:
-            continue
-        open_dependencies: list[Issue] = []
-        for dependency_name in issue.dependency_names:
-            dependency = issues_by_name.get(dependency_name)
-            if dependency is None:
-                issue.problems.append(
-                    f"depends_on issue not found: [[{dependency_name}]]"
-                )
+    # Each round uses only the problems that earlier rounds found.
+    while True:
+        new_problems: list[tuple[Issue, list[str]]] = []
+        resolved: list[tuple[Issue, tuple[Issue, ...], tuple[str, ...]]] = []
+        for issue in issues:
+            if not issue.is_valid_open:
                 continue
-            if dependency is issue:
-                issue.problems.append("depends_on cannot refer to itself")
-                continue
-            if dependency.is_open and not dependency.is_valid_open:
-                issue.problems.append(
-                    f"depends_on open issue needs prioritization: [[{dependency.source.path.stem}]]"
-                )
-                continue
-            if dependency.is_valid_open:
-                open_dependencies.append(dependency)
-        issue.open_dependencies = tuple(open_dependencies)
+            problems: list[str] = []
+            open_dependencies: list[Issue] = []
+            open_list_dependencies: list[str] = []
+            for dependency_name in issue.dependency_names:
+                dependency = issues_by_name.get(dependency_name)
+                if isinstance(dependency, Path):
+                    from scripts.review_links import moved_saves
+
+                    target = moved_saves.destination(f"proposal/{dependency.resolve()}")
+                    if target is moved_saves.StoredRecord.WITHOUT_ITEM:
+                        del issues_by_name[dependency_name]
+                        dependency = None
+                    else:
+                        dependency = target.item
+                        issues_by_name[dependency_name] = dependency
+                if dependency is None:
+                    problems.append(
+                        f"depends_on issue not found: [[{dependency_name}]]"
+                    )
+                    continue
+                if isinstance(dependency, list_records.ListItem):
+                    if dependency.state is not list_records.ItemState.CLOSED:
+                        open_list_dependencies.append(dependency.id)
+                    continue
+                if dependency is issue:
+                    problems.append("depends_on cannot refer to itself")
+                    continue
+                if dependency.is_open and not dependency.is_valid_open:
+                    problems.append(
+                        f"depends_on open issue needs prioritization: [[{dependency.source.path.stem}]]"
+                    )
+                    continue
+                if dependency.is_valid_open:
+                    open_dependencies.append(dependency)
+            if problems:
+                new_problems.append((issue, problems))
+            else:
+                resolved.append((issue, tuple(open_dependencies), tuple(open_list_dependencies)))
+        if not new_problems:
+            break
+        for issue, problems in new_problems:
+            issue.problems.extend(problems)
+
+    for issue, dependencies, list_dependencies in resolved:
+        issue.open_dependencies = dependencies
+        issue.open_list_dependencies = list_dependencies
 
     def sort_key(issue: Issue) -> tuple[int, str]:
         """Order by score, then by filename, and by nothing else.
@@ -749,7 +800,7 @@ def _assert_source_unchanged(source: SourceFile) -> None:
 
 def _assert_issue_membership_unchanged(plan: RankingPlan) -> None:
     try:
-        current = _discover_issue_paths(plan.scope)
+        current = _ranking_paths(_discover_issue_paths(plan.scope))
     except PlanningError as error:
         raise ConcurrentChangeError(f"cannot verify issue membership: {error}") from error
     discovered = tuple(issue.source.path for issue in plan.issues)
@@ -959,7 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--require-complete cannot be combined with --apply")
     try:
         if apply:
-            with writer_lock.acquire_writer_lock():
+            with admission.operation(), writer_lock.acquire_writer_lock():
                 plan = build_plan(PRODUCTION_SCOPE)
                 apply_plan(plan)
             print_plan(plan, mode="apply")

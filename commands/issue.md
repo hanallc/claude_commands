@@ -111,6 +111,8 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
    The command checks the draft.
    The `source` route publishes a proposal file with a P number.
    The `moved` route publishes only a List item with an L number.
+   Keep the List path for subsequent commands. Use the original path for a proposal that has a stored file.
+   Send ranking edits to `proposal_issue.py stars`. Leave the stored file unchanged.
    If it fails, report the reason and stop.
 
 9. Show the user the List number or the file path and a summary.

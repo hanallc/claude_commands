@@ -1906,7 +1906,7 @@ def issue_item(issue: Issue, owner: staff.StaffId, members: staff.StaffSnapshot,
     """Project a proposal for the Review index and its body."""
     issue = Issue(proposal_path(issue.path), issue.fields)
     row = proposals_table.issue_row(issue, members, sources=sources)
-    title = issue.value("title") if new_records.list_path(issue.path) else issue.path.stem
+    title = issue.value("title") if issue.value("record_key") or new_records.list_path(issue.path) else issue.path.stem
     key = proposal_key(issue)
     proposer = proposal_issue.proposal_proposer(issue, members)
     if not isinstance(row.progress, proposal_issue.AwaitingApproval):
@@ -1928,6 +1928,8 @@ investigation_record_key = investigation.investigation_record_key
 
 
 def proposal_key(issue: Issue) -> str:
+    if key := issue.value("record_key"):
+        return key
     if new_records.list_path(issue.path):
         return f"proposal/{proposal_issue.proposal_owner(issue)}/{issue.path.stem}"
     return f"proposal/{record_store.live_list_folder(issue.path)}"
@@ -1968,7 +1970,7 @@ def sent_proposal_origin(issue: Issue, sources: list[Path] | None = None) -> new
     if issue.value('record_type') == 'proposal' and PROPOSAL_TAG in issue.fields.get('tags', []):
         if isinstance(sources, ReviewSourceStamps):
             track_reply_proof(sources, new_item_dialog.decode_submission(issue.value('review_submission')),
-                              issue.value(proposal_issue.NUMBER_FIELD))
+                              proposal_issue.submission_identity(issue))
         return proposal_issue.review_submission(issue)
     return new_item_dialog.NoReviewSubmission()
 
@@ -2060,7 +2062,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
 
     on_list: list[Issue] = []
     if own is None:
-        for saved, _ in proposal_issue.list_proposals(selection.owner if exact else None, selection.path.stem if exact else ""):
+        identity = selection.path.stem if exact and new_records.list_path(selection.path) else ""
+        for saved, _ in proposal_issue.list_proposals(selection.owner if exact else None, identity):
             owner = proposal_issue.proposal_owner(saved)
             if include_registered and (not isinstance(shown_id, ReviewShownId) or shown_id.matches_owner(owner, members)):
                 if owner not in scopes.values():
@@ -2068,7 +2071,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if owner in scopes.values() and selection.includes(saved.path):
                 on_list.append(saved)
     paths_by_scope: dict[Path, list[Path | staff.StaffId]] = {}
-    if own is None:
+    if own is None and not proposal_issue.moved():
         folders: dict[Path, list[Path | staff.StaffId]] = {}
         for scope, owner in scopes.items():
             if exact:
@@ -2254,15 +2257,21 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      prepared_ledgers: tuple[tuple[Path, staff.StaffId], ...] | EfficiencyLedgerRead
                      = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
-    if isinstance(selection, ExactReviewRecord):
+    moved = candidates.moved()
+    if moved:
+        ledgers = ()
+    elif isinstance(selection, ExactReviewRecord):
         ledgers = () if new_records.list_path(selection.path) else ((selection.path, selection.owner),)
     elif isinstance(prepared_ledgers, EfficiencyLedgerRead):
         ledgers = tuple(production_efficiency_ledgers(members, documents, sources))
     else:
         ledgers = prepared_ledgers
-    identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) else ""
+    identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) and new_records.list_path(selection.path) else ""
+    on_list: set[str] = set()
     for saved in candidates.list_candidates(identity_filter):
-        if not selection.includes(saved.path, saved.key):
+        on_list.add(saved.key)
+        old_path = Path(saved.key.removeprefix("efficiency/").rpartition("/")[0])
+        if not selection.includes(saved.path, saved.key) and not (old_path.is_absolute() and selection.includes(old_path, saved.key)):
             continue
         if isinstance(shown_id, ReviewShownId) and (saved.path.stem.casefold() != shown_id.identity
                 or not shown_id.matches_owner(saved.owner, members)):
@@ -2279,6 +2288,14 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
             if owner_options is not None:
                 owner_options[saved.owner] = owner_name(saved.owner, members)
             found.append(item)
+    if moved and not isinstance(selection, AllReviewRecords):
+        # An old link can name a finished line that has no item.
+        requested = (selection.paths if isinstance(selection, ReviewRecordPaths)
+                     else {selection.path: frozenset({selection.key})})
+        paths = {path for path, keys in requested.items() if not new_records.list_path(path) and keys - on_list}
+        if paths:
+            ledgers = tuple((path, owner) for path, owner in production_efficiency_ledgers(members, documents, sources)
+                            if path in paths)
     for path, owner in ledgers:
         if not selection.includes(path):
             continue
@@ -2311,8 +2328,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                     if isinstance(shown_id, ReviewShownId) and identity.casefold() != shown_id.identity:
                         continue
                     with guard_record(path, sources, entry=identity) as readable:
-                        if (not readable or not selection.includes(path, f'efficiency/{path}/{index}')
-                                or identity in invalid):
+                        key = f'efficiency/{path}/{index}'
+                        if not readable or not selection.includes(path, key) or key in on_list or identity in invalid:
                             continue
                         review = reviews.get(identity, efficiency_reviews.EfficiencyReview())
                         if efficiency_state(row.outcome, review) not in states:
@@ -2333,13 +2350,13 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
 def efficiency_item(path: Path, index: int, line: str, review: efficiency_reviews.EfficiencyReview,
                     owner: staff.StaffId, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
     head, _, result = split_efficiency_line(line)
-    return efficiency_card(path, line, f'efficiency/{path}/{index}', f'E{index+1}', head[13:], result,
+    return efficiency_card(path, line, f'efficiency/{path}/{index}', f'E{index+1}', efficiency_reviews.efficiency_words(head), result,
                            candidates.open_candidate(head+' — proposed'), review, owner, members, zone)
 
 
 def list_efficiency_item(saved: candidates.ListCandidate, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
     return efficiency_card(saved.path, saved.candidate.line, saved.key, saved.path.stem, saved.title, saved.candidate.state,
-                           saved.candidate, efficiency_reviews.EfficiencyReview(), saved.owner, members, zone)
+                           saved.candidate, saved.review, saved.owner, members, zone)
 
 
 def efficiency_card(path: Path, line: str, key: str, identity: str, title: str, result: str,
@@ -2947,6 +2964,8 @@ def ready_investigations(owner: staff.StaffId, *, sources: list[Path] | None = N
 
 def next_item_text(item: ReviewItem) -> str:
     """Keep the agent's reply argument on its own line, apart from the title nate reads."""
+    if isinstance(item.source, EfficiencySource) and new_records.list_path(item.source.path):
+        return f"{item.source.path.stem} {item.text}"
     if item.type == ReviewType.CHANGE:
         return change_review.with_reply_row(item.text, item.id)
     if isinstance(item.source, InvestigationSource):
