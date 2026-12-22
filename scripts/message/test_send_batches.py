@@ -1812,7 +1812,7 @@ class SendTests(SendFixture):
         owner = self.staff_rows["owner"]
         self.staff_rows["owner"] = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         producer = self.staff_rows.pop("recipient")
-        for case in ("sender", "already late", "shutdown", "removed sender", "refused"):
+        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused"):
             with self.subTest(case=case):
                 self.relayed.clear()
                 shown = "shutdown" if case == "shutdown" else "fixture · unit director"
@@ -1832,6 +1832,21 @@ class SendTests(SendFixture):
                 })
                 write_text_atomic(key.state_path, saved)
                 with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                    if case == "sender":
+                        receipts = send.STATE / "keys.json"
+                        original = receipts.read_text()
+                        write_text_atomic(receipts, "{")
+                        send.report_overdue_messages(key)
+                        self.assertEqual(receipts.read_text(), "{")
+                        self.assertEqual(self.relayed, [])
+                        write_text_atomic(receipts, original)
+                    if case == "legacy":
+                        legacy = replace(producer, id=staff.StaffId("previous"))
+                        with mock.patch.dict(self.staff_rows, previous=legacy):
+                            send.report_overdue_messages(key)
+                        old, = self.relayed
+                        self.assertIn("missed the release time", old.text)
+                        self.relayed.clear()
                     if case == "already late":
                         self.staff_rows["recipient"] = replace(producer, exited=staff.Exited(at.isoformat(), "test", "done"))
                         send.report_overdue_messages(key)
@@ -1848,6 +1863,16 @@ class SendTests(SendFixture):
                         with mock.patch.dict(self.staff_rows, owner=owner):
                             send.report_overdue_messages(key)
                         self.assertEqual(self.relayed, [])
+                        send.record_once("producer-batch:accepted")
+                        record = cast(dict[str, object], json.loads(saved))
+                        record["releasing"] = {"id": "accepted", "messages": [dict(item, message_id="accepted", text="Already delivered.")]}
+                        record["additional_reservations"] = [
+                            {"id": "result", "messages": [dict(item, message_id="result", key="detached-run:done")]}]
+                        write_text_atomic(key.state_path, json.dumps(record))
+                        send.report_overdue_messages(key)
+                        separate, = self.relayed
+                        self.assertIn("has no staff record", separate.text)
+                        write_text_atomic(key.state_path, saved)
                     if case == "refused":
                         with mock.patch.object(send, "relay", return_value=send.RefusedRelayRequest("refused", "no credit")):
                             send.report_overdue_messages(key)
@@ -1873,7 +1898,11 @@ class SendTests(SendFixture):
                 self.staff_rows["recipient"] = producer
                 self.run_producer_callback(at + timedelta(minutes=6), timer)
                 self.assertEqual(len(self.relayed), 2)
-                self.assertIn(str(item["text"]), self.batch_text(self.relayed[1]))
+                delivered = self.relayed[1]
+                self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+                self.assertIn(str(item["text"]), self.batch_text(delivered))
+                self.assertTrue(send.once_accepted(delivered.key or ""))
+                self.assertFalse(review_hold.has_producer_batch(key))
                 del self.staff_rows["recipient"]
 
     def test_release_errors_log_kept_only_for_saved_groups(self) -> None:

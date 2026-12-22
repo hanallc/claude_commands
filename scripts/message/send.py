@@ -10723,42 +10723,55 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
 def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     """Keep the group and use a separate receipt for each late message."""
     try:
-        owner, messages = review_hold.overdue_messages(key, now().timestamp())
-        if not messages:
+        at = now().timestamp()
+        state = review_hold.reservation_snapshot(key)
+        groups = (("", state.messages), *((batch.receipt, batch.messages) for batch in state.reservations))
+        if not any(0 < item.notice_at <= at for _, group in groups for item in group):
             return
         membership = staff.authority_snapshot()
         missing = False
         if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
+            owner = state.director_owner
             row = (membership.by_current_session(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
                    if isinstance(owner, review_hold.NoDirectorBatchOwner) else membership.by_id(owner))
         else:
             row = membership.by_id(staff.StaffId(key.value))
-            if row is None and membership.completeness is staff.StaffCompleteness.COMPLETE:
-                state = review_hold.reservation_snapshot(key)
-                missing = state.wait is not review_hold.BatchWait.DIRECTOR and not any(
-                    item.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:"))
-                    for item in state.saved)
+            missing = (row is None and membership.completeness is staff.StaffCompleteness.COMPLETE
+                       and state.wait is not review_hold.BatchWait.DIRECTOR
+                       and membership.by_current_session(key.value) is None)
         receiver = row.name if row else key.value
+        states = read_key_states(require_readable=True)
     except (OSError, ValueError, staff.StaffRefused):
         return
-    for message in messages:
-        recipients, _ = director_notice_recipients((message,), membership)
-        receipt = message.message_id or hashlib.sha256(
-            f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
-        with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+    for batch_key, group in groups:
+        ordinary = missing and not any(
+            item.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:")) for item in group)
+        if ordinary and batch_key and delay_notice_attempted(states.get(batch_key, {"last": {}})):
+            continue
+        for index, message in enumerate(group):
+            if not 0 < message.notice_at <= at:
+                continue
             operation_deadline.check()
-            if missing:
-                report_missing_recipient(message, receiver, receipt, recipients, membership)
+            receipt = message.message_id or hashlib.sha256(
+                f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
+            if message.message_id:
+                notice_key = f"group-delay:missing:{receipt}"
             else:
-                for identity in recipients:
-                    send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}")
+                notice_key = "group-delay:missing:" + hashlib.sha256(
+                    f"{receipt}:{message.key}:{index}".encode()).hexdigest()
+            if delay_notice_attempted(states.get(notice_key, {"last": {}})):
+                continue
+            recipients, _ = director_notice_recipients((message,), membership)
+            with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+                if ordinary:
+                    report_missing_recipient(message, receiver, notice_key, recipients, membership)
+                else:
+                    for identity in recipients:
+                        send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}")
 
 
-def report_missing_recipient(message: review_hold.ReviewMessage, receiver: str, receipt: str,
+def report_missing_recipient(message: review_hold.ReviewMessage, receiver: str, key: str,
                              recipients: list[staff.StaffId], membership: staff.StaffSnapshot) -> None:
-    key = f"missing-recipient:group:{receipt}"
-    if once_accepted(key):
-        return
     reader = membership.by_id(recipients[0]) if recipients else None
     if reader is None:
         reader = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)

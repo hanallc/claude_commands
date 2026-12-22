@@ -120,6 +120,8 @@ The notice starts with the first words of the message and names the sender.
 If the sender has no staff record, the worker sends the notice to the holder of `MESSAGE_OWNER_NOTICES`.
 The worker retries this notice until it has a receipt or saves the notice for delivery.
 An earlier late notice does not prevent this notice.
+After this notice, the worker omits the late notice when the recipient returns.
+The worker checks each reservation separately. It skips the missing-record notice for accepted reservations and result groups.
 The timer continues to retry delivery every 30 seconds so a returning recipient can receive the group.
 
 For other late messages, the worker records one notice attempt before it sends the late notice.
