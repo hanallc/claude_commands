@@ -57,7 +57,7 @@ from scripts.production import change_routing, change_review, investigation, rec
 from scripts.production.development_roles import is_test_kind
 from scripts.list_stop import admission as list_admission
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
@@ -215,6 +215,7 @@ CONSOLE_DOCUMENTS = {
     accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
     settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list", for_you_page.PAGE_PATH: "review",
+    workflow_page.PAGE_PATH: "workflow",
     **{path: page for path, (page, _) in POC_DOCUMENTS.items()},
 }
 
@@ -2039,6 +2040,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 key = unquote(route.path.removeprefix(LEGACY_DELIVERED_ITEM_PATH))
                 place += "&" + urlencode({"item": key, "reveal": "1"})
             self.redirect(place)
+            return None
+        if route.path == workflow_page.PAGE_PATH:
+            if self.tailscale_refusal() or not self.same_origin():
+                self.send_error(403)
+                return None
+            try:
+                content = workflow_page.render().encode("utf-8")
+            except (KeyError, OSError, ValueError) as error:
+                print(f"review-links workflow: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>The workflow page is not available.</p>", "Workflows"))
+            else:
+                self.html_response(200, owned_document(content, "workflow"),
+                                   content_security_policy="default-src 'self'; script-src 'unsafe-inline'; "
+                                   + "style-src 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'self'; base-uri 'none'")
             return None
         if route.path == settings_page.PAGE_PATH:
             if self.tailscale_refusal() or not self.same_origin():
