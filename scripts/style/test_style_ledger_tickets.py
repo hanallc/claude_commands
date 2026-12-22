@@ -2083,9 +2083,24 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         outside = self.commit_tip(ledger, {MOVED_FILE: PARENT.replace("Parent", "External")})
         renamed = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed"), MOVED_FILE: None})
         comparisons: list[list[style_ledger.DeclarationReading]] = []
+        refills: list[list[tuple[str, str, str]]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
             comparisons.append([])
+            refills.append([])
+            with closing(sqlite3.connect(copy.database)) as cache:
+                for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
+                                           (True, style_ledger.DeclarationRenamed)):
+                    reading = copy.declaration_reading([identity], lambda _: approved)
+                    self.assertIsInstance(reading.outcomes[0], expected)
+                    comparisons[-1].append(reading)
+                    saved, = cast(list[tuple[str, str, str]], cache.execute(
+                        "SELECT result,objects,approvals FROM refill_findings WHERE finding_id=? AND view='synced'",
+                        (identity,)).fetchall())
+                    finding = reading.outcomes[0].finding
+                    assert isinstance(finding.state, style_ledger.Filed)
+                    self.assertEqual(saved[2], json.dumps([[str(finding.state.proposal), approved]], ensure_ascii=False))
+                    refills[-1].append(saved)
             with copy.selection_write(), copy.selection_effect():
                 db = cast(sqlite3.Connection, getattr(copy, "_connection"))
                 _ = db.execute("SAVEPOINT follow_inputs")
@@ -2116,6 +2131,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(ledger, ("follow",), exercise)
         self.assertEqual(comparisons[0], comparisons[1])
+        self.assertEqual(refills[0], refills[1])
 
     def _held_output(self, copy: style_ledger.Ledger) -> tuple[int, str, str]:
         location = style_ledger.LedgerLocation(self.repo, copy.database)
