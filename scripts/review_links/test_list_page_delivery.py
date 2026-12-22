@@ -21,7 +21,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1824,28 +1824,147 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
-        cases: tuple[tuple[list_records.PageFeedback, str | None, tuple[str, ...]], ...] = (
-            (list_records.PageFeedback("request", "Words"), None, ()),
-            (list_records.PageFeedback("request", "Words", "sent"), None, ()),
-            (list_records.PageFeedback("request", "Words", action="read", recipient=DWIGHT.id), None, ()),
-            (list_records.PageFeedback("request", "Words", action="read", recipient=MORTY.id), None, ()),
-            (list_records.PageFeedback("request", "Words", "alerted", "sdlc"), "not sent to morty; sdlc told", ("morty", "sdlc")),
-            (list_records.PageFeedback("request", "Words", "alerted", "<unknown>"), "not sent to morty; <unknown> told", ("morty",)),
-            (list_records.PageFeedback("request", "Words", "alerted"), "not sent to morty; no showrunner for alert", ("morty",)),
-        )
-        for feedback, text, colored in cases:
-            with (self.subTest(state=feedback.state, action=feedback.action, alerted_to=feedback.alerted_to),
-                  patch.object(the_list, "feedback_notice_time", return_value=NOW),
+        for feedback in (
+            list_records.PageFeedback("request", "Words"),
+            list_records.PageFeedback("request", "Words", "sent"),
+            list_records.PageFeedback("request", "Words", action="read", recipient=DWIGHT.id),
+            list_records.PageFeedback("request", "Words", action="read", recipient=MORTY.id),
+            list_records.PageFeedback("request", "Words", "alerted", "sdlc"),
+            list_records.PageFeedback("request", "Words", "alerted", "<unknown>"),
+            list_records.PageFeedback("request", "Words", "alerted"),
+        ):
+            with (self.subTest(feedback=feedback),
                   patch.object(the_list, "feedback_requests", return_value={feedback.request: feedback})):
                 body = self.render_card_fixture(self.root / "reviews").decode()
                 cell = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
-                if text is None:
-                    self.assertNotIn('<small data-feedback-notice>', cell)
-                    continue
-                notice_html = cell.split('<small data-feedback-notice>', 1)[1].split('</small>', 1)[0]
-                notice = ElementTree.fromstring('<small>' + notice_html + '</small>')
-                self.assertEqual(''.join(notice.itertext()), text + ", 13:00 EST")
-                self.assertEqual(tuple(span.text for span in notice.findall('span')), colored)
+                self.assertNotIn("data-feedback-notice", cell)
+                self.assertEqual(cell.count("data-choice-failure"), int(feedback.state == "alerted"))
+                if feedback.state == "alerted":
+                    self.assertIn("Not sent to morty.", cell)
+                    self.assertNotIn("Retry words", cell)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the open card.")
+    def test_saved_words_lookup_keeps_an_unconfirmed_unpause_on_the_card(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Review the totals")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "tell", words="Check the totals."))))
+        paused = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="morty")
+        with patch.object(change_page, "send_to_staff", side_effect=[OSError("offline"), change_page.DeliveryConfirmed()]):
+            list_page.deliver(list_page.submit(root, urlencode(self.fields(paused, "unpause"))))
+        fields = {key: [value] for key, value in self.fields(item, "read").items()}
+        saved = list_page.saved_words_retries(root, root, fields)
+        response = dict(complete=saved.complete, words_retries=saved.retries, missing=saved.missing)
+        self.browser_action_sequence("""
+ const reply=REPLY;
+ let reads=0;
+ readback=()=>{reads++;return reply;};
+ row.querySelector('.list-toggle').click();await flush();
+ row.querySelector('.list-toggle').click();await flush();await flush();
+ check(reads>0,'Reopening the card reads the saved words.');
+ check(recordDetails(row).querySelector('[data-choice-alert]')?.textContent==='Not sent to morty.',
+  'Keep the failed Unpause when the Tell has arrived.');
+ check(!recordDetails(row).querySelector('[data-words-retry]'),'Unpause has no typed words.');
+""".replace("REPLY", json.dumps(response)), add_item=False)
+
+    def test_timer_retries_only_the_missing_recipient_until_delivery(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+
+        def retry() -> None:
+            list_page.recover_goes(root)
+            list_page.recover_notices(root)
+
+        for action in ("tell", "park", "remove", "unpark", "unpause", "go", "choice", "no", "answer-question", "failed alert"):
+            with self.subTest(action=action):
+                item = self.add("Check the layout")
+                target = DWIGHT if action in ("go", "choice", "no") else OWNER if action == "answer-question" else MORTY
+                attempts: list[tuple[staff.StaffId, str, str]] = []
+                alerts: list[str] = []
+                offline = True
+
+                def send(person: staff.StaffId, _sender: str, text: str, *, key: str, purpose: str = "") -> None:
+                    if purpose == "alert":
+                        alerts.append(key)
+                        if action == "failed alert":
+                            raise OSError("Alert offline")
+                        return
+                    attempts.append((person, text, key))
+                    if person == target.id and offline:
+                        raise OSError("Recipient offline")
+
+                def row() -> str:
+                    body = list_page.render_closed_rows(root) if action == "remove" else list_page.render(root)
+                    return html.unescape(body.decode())
+
+                with patch.object(change_page, "send_to_staff", side_effect=send), redirect_stderr(io.StringIO()):
+                    if action in ("go", "choice", "no"):
+                        kind = list_records.AskKind.CHOICE if action == "choice" else list_records.AskKind.GO
+                        details = (list_records.ChoiceDetails(("Wide", "Narrow"), "Set the width.")
+                                   if action == "choice" else list_records.NoGoDetails.LEGACY)
+                        _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=target.id, what="Set the width.",
+                                               why="Choose the layout.", config=False, requester=MORTY.id,
+                                               source="morty", details=details)
+                        ask, = list_records.load(MORTY.id, item.id).asks
+                        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id,
+                                                       go_ledger.token_prefix(ask.ask_id))
+                        fields = dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page="/console/list.html")
+                        if action == "choice":
+                            fields["answer"] = "Wide"
+                        if action == "no":
+                            closed = list_page.save_go_no(root, urlencode(fields))
+                            self.assertEqual(list_page.deliver_go_no(closed), "The team did not receive No.")
+                        else:
+                            go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+                            _ = list_page.deliver_go(root, go_id)
+                    else:
+                        extra: dict[str, str] = {}
+                        if action == "unpark":
+                            item = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="morty")
+                        elif action == "unpause":
+                            item = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.PAUSED})},
+                                                   source="morty")
+                        elif action == "answer-question":
+                            question = the_list.ask_question(MORTY.id, item.id, OWNER, "Which layout?", waits=True, request="layout")
+                            item = list_records.load(MORTY.id, item.id)
+                            extra = dict(question_id=question.question_id, answer="words", words="Wide")
+                        elif action == "tell":
+                            extra = dict(words="Check the width.")
+                        elif action in ("park", "failed alert"):
+                            extra = dict(until="delivered")
+                        fields = self.fields(item, "park" if action == "failed alert" else action, **extra)
+                        list_page.deliver(list_page.submit(root, urlencode(fields)))
+                    first, = (call for call in attempts if call[0] == target.id)
+                    self.assertEqual(len(alerts), 1)
+                    line = f"Not sent to {target.name}."
+                    self.assertIn(line, row())
+                    saved = list_records.load(MORTY.id, item.id)
+                    attempts.clear()
+                    retry()
+                    self.assertEqual(attempts, [first])
+                    self.assertEqual(alerts, [alerts[0]] * (2 if action == "failed alert" else 1))
+                    self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+                    self.assertIn(line, row())
+                    if action in ("remove", "unpark"):
+                        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()):
+                            retry()
+                        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+                        self.assertIn(line, row())
+                    if action == "no":
+                        remaining = staff.StaffSnapshot(tuple(person for person in staff.snapshot().rows if person.id != target.id))
+                        with patch.object(staff, "snapshot", return_value=remaining):
+                            retry()
+                            self.assertIn(line, row())
+                        self.assertEqual(attempts, [first])
+                        self.assertEqual(len(alerts), 1)
+                    offline = False
+                    attempts.clear()
+                    retry()
+                    self.assertEqual(attempts, [first])
+                    self.assertNotIn(line, row())
+                    attempts.clear()
+                    retry()
+                    self.assertEqual(attempts, [])
 
     def test_delivered_tell_names_who_has_the_words_until_the_producer_writes(self) -> None:
         # List 680: a Blocked item leaves Blocked for Answering, and the row says who has the words and since when.

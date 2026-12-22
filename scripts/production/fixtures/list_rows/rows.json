@@ -1,6 +1,6 @@
 {
  "L101": {
-  "version": 9,
+  "version": 10,
   "zone": "America/New_York",
   "fields": {
    "number": "101",
@@ -48,11 +48,6 @@
    "state_entered": "2026-11-16T18:00:00+00:00",
    "follow_scheduled": false,
    "repair_step": false,
-   "feedback": [
-    "",
-    "",
-    ""
-   ],
    "answer_deliveries": [],
    "choice_names": {},
    "choice_failures": [],
@@ -74,7 +69,7 @@
   }
  },
  "L102": {
-  "version": 9,
+  "version": 10,
   "zone": "America/New_York",
   "fields": {
    "number": "102",
@@ -122,11 +117,6 @@
    "state_entered": "2026-11-16T18:00:00+00:00",
    "follow_scheduled": false,
    "repair_step": false,
-   "feedback": [
-    "",
-    "",
-    ""
-   ],
    "answer_deliveries": [],
    "choice_names": {},
    "choice_failures": [],
@@ -148,7 +138,7 @@
   }
  },
  "L103": {
-  "version": 9,
+  "version": 10,
   "zone": "America/New_York",
   "fields": {
    "number": "103",
@@ -185,11 +175,6 @@
     ""
    ],
    "review_keys": [],
-   "feedback": [
-    "",
-    "",
-    ""
-   ],
    "choice_failures": [],
    "choice_names": {},
    "prose_numbers": [],
@@ -222,11 +207,6 @@
    "state_entered": "2026-12-21T08:06:29.962781+00:00",
    "follow_scheduled": false,
    "repair_step": false,
-   "feedback": [
-    "",
-    "",
-    ""
-   ],
    "answer_deliveries": [],
    "choice_names": {},
    "choice_failures": [],

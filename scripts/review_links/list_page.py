@@ -1815,6 +1815,16 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
     return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
 
 
+def notice_failures(keeper: staff.StaffId, notices: Iterable[list_records.PageFeedback]) -> dict[staff.StaffId, str]:
+    """Use the same missing recipients for the row and the saved words lookup."""
+    missing: dict[staff.StaffId, str] = {}
+    for notice in notices:
+        names = dict(notice.recipient_names)
+        for person in notice.missed(keeper):
+            missing[person] = names.get(person, missing.get(person, staff.NAME_UNAVAILABLE))
+    return missing
+
+
 def choice_failure_line(people: Iterable[staff.StaffId], names: staff_names.StaffNames,
                         saved: Mapping[staff.StaffId, str]) -> str:
     recipients = [recipient_name(person, names.members, saved.get(person, staff.NAME_UNAVAILABLE))
@@ -4199,12 +4209,6 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
     state += choice_failure_line(facts.get("choice_failures", ()), names, facts.get("choice_names", {}))
-    sent, recipient_id, alerted_to = facts["feedback"]
-    if sent:
-        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
-        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
-        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
-                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
     overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
     full_eta = html.escape(eta_text(eta, today)) if timed else "—"
@@ -4867,6 +4871,7 @@ class SavedWordsRetries:
 
     retries: list[SavedWordsRetry]
     complete: bool
+    missing: tuple[str, ...] = ()
 
     def __iter__(self) -> Iterator[SavedWordsRetry]:
         return iter(self.retries)
@@ -4915,7 +4920,8 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
         retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
-    return SavedWordsRetries(retries, complete)
+    missing = notice_failures(keeper, the_list.feedback_requests(item).values())
+    return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()))
 
 
 @dataclass(frozen=True)
@@ -5348,7 +5354,7 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
         return RepairFeedbackDelivery(keeper, item.id, request)
     if notice.studio_save_notice:
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
-    return ListFeedbackDelivery(keeper, item.id, request) if notice.state == "pending" else change_page.NoMessageDelivery()
+    return ListFeedbackDelivery(keeper, item.id, request)
 
 
 def alert_showrunners(item: list_records.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -5468,8 +5474,13 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                else change_page.review_delivery_key(source, item.id, feedback.request))
         recipients = feedback.remaining_recipients(delivery.keeper)
         attempted = True
+        members = staff.snapshot()
+        previous = feedback.missed(delivery.keeper)
+        if previous and not any(person in members.rows_by_id for person in recipients):
+            outcome = change_page.FailedDelivery(feedback.request, source, item.id,
+                                                 missing_names(previous, members, feedback.recipient_names))
+            return feedback
         if feedback.typed_words:
-            members = staff.snapshot()
             failures: list[change_page.DeliveryFailure] = []
             confirmed = list(feedback.confirmed_recipients)
             for person in recipients:
@@ -5486,20 +5497,22 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                     confirmed.append(person)
             failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
             missing = tuple(person for person in recipients if person not in confirmed and
-                            (person in feedback.missed(delivery.keeper) or any(f.recipient == person for f in failed)))
-            feedback = replace(feedback, confirmed_recipients=tuple(confirmed), failed_recipients=missing)
+                            (person in previous or any(f.recipient == person for f in failed)))
+            feedback = replace(feedback.with_failures(missing, members), confirmed_recipients=tuple(confirmed))
             if failed:
                 targets = delivery_alert_targets(delivery.keeper, item, members, failed)
-                reached = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=message,
-                    recipients=targets, attempt=feedback.request, title="List feedback needs attention",
-                    allow_failed_recipient=True)
                 reason = (failed[-1].error if feedback.action == "action-words" and not feedback.choice_ids
                           else missing_names(missing, members, feedback.recipient_names))
                 outcome = change_page.FailedDelivery(feedback.request, source, item.id, reason)
+                if feedback.state == "alerted":
+                    return feedback
+                reached = change_page.alert_delivery_failures(
+                    failed, 1, source=source, row=item.id, message=message, recipients=targets,
+                    attempt=feedback.request, title="List feedback needs attention", allow_failed_recipient=True)
                 return replace(feedback, state="alerted" if reached else "pending",
                                alerted_to=missing_names(targets, members) if reached else "")
             if missing:
-                return replace(feedback, state="alerted")
+                return feedback
             if failures:
                 if feedback.carries_action_words:
                     return replace(feedback, state="sent", action_words_unconfirmed=True, alerted_to="")
@@ -5510,10 +5523,18 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
-                                         confirm=repair or separate_words or feedback.studio_save_notice
-                                         or feedback.action == "unpause",
+                                         confirm=bool(previous) or repair or separate_words or feedback.studio_save_notice
+                                         or feedback.action in ("unpause", "go-no"),
                                          pending_recipients=pending_recipients if feedback.carries_action_words else None)
         confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+        if failures:
+            unresolved = {failure.recipient for failure in failures} | pending_recipients
+            confirmed_now = tuple(person for person in recipients if person not in unresolved)
+            missed_now = {failure.recipient for failure in confirmed_failures}
+            missing = tuple(person for person in recipients if person in missed_now or
+                            (person in previous and person in unresolved))
+            feedback = replace(feedback.with_failures(missing, members),
+                               confirmed_recipients=feedback.confirmed_recipients + confirmed_now)
         if failures and not confirmed_failures:
             if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
                 outcome = change_page.FailedDelivery(
@@ -5543,15 +5564,18 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if not failures:
             if not pending_recipients:
                 outcome = change_page.DeliveryConfirmed()
-            return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=bool(pending_recipients))
+            return replace(feedback, state="sent", alerted_to="", failed_recipients=(),
+                           action_words_unconfirmed=bool(pending_recipients))
         outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
-        if feedback.state == "sent":
+        if feedback.state == "alerted":
             return feedback
-        members = staff.snapshot()
-        owners = delivery_alert_targets(delivery.keeper, item, members, failures)
+        no = feedback.action == "go-no"
+        owners = (tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in feedback.failed_recipients)
+                  if no else delivery_alert_targets(delivery.keeper, item, members, failures))
         reached = change_page.alert_delivery_failures(failures, 1, source=source, row=item.id, message=message,
-            recipients=owners, attempt=feedback.request, title="List feedback needs attention", allow_failed_recipient=True)
-        if reached and not separate_words:
+            recipients=owners, attempt=feedback.request, title="List No needs attention" if no else "List feedback needs attention",
+            allow_failed_recipient=not no)
+        if reached:
             return replace(feedback, state="alerted", alerted_to=missing_names(owners, members))
         return feedback
     the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send, retry_words=retry_words)
@@ -5561,7 +5585,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if feedback is not None and feedback.typed_words:
             return words_delivery_status(delivery)
         if feedback is not None and (
-                feedback.action in ("action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
+                feedback.action in ("go-no", "action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
                 or feedback.carries_action_words):
             if feedback.state == "sent" and not feedback.action_words_unconfirmed:
@@ -5594,7 +5618,7 @@ def _signed_go(root: Path, body: str) -> tuple[staff.StaffId, str, str, str, str
 
 
 class GoSavedUnsent(OSError):
-    """The List holds the Go, but the server did not send it; the next server start sends it."""
+    """The List holds the Go. The server retries delivery at startup and each minute."""
 
 
 def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id: str) -> bool | None:
@@ -5699,21 +5723,11 @@ NO_DELIVERY_UNCONFIRMED = "The sender has not confirmed delivery."
 def deliver_go_no(closed: GoNo) -> str:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
-    team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
-    source = list_records.folder(keeper) / f"{item.id}.md"
-    text = (f"nate pressed No on the Go request {ask.ask_id} of {item.id} ({item.title}): {ask.what}\n"
-            + "Drop this step. Do not do it.")
-    failures = change_page.send_once(change_page.SENDER, (staff.StaffId(team),), text,
-                                     key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"), confirm=True)
-    failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
-    if failed:
-        print(f"review-links List No {item.id}: not sent to {team}", file=sys.stderr)
-        owners = tuple(owner.id for owner in alert_showrunners(item, staff.snapshot()) if owner.id != team)
-        _ = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=text,
-                                                recipients=owners, attempt=ask.ask_id + "-no",
-                                                title="List No needs attention")
+    result = deliver_with_outcome(ListFeedbackDelivery(keeper, item.id, ask.ask_id + "-no"))
+    if isinstance(result, change_page.FailedDelivery):
+        print(f"review-links List No {item.id}: not sent to the team", file=sys.stderr)
         return "The team did not receive No."
-    return NO_DELIVERY_UNCONFIRMED if failures else ""
+    return NO_DELIVERY_UNCONFIRMED if isinstance(result, change_page.DeliveryUnconfirmed) else ""
 
 
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
@@ -5751,7 +5765,7 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
 
 
 def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
-    """Serialize delivery of one Go across browser retries and startup recovery."""
+    """Serialize delivery of one Go across browser retries, startup and timer recovery."""
     with go_ledger.delivery_lock(ledger, go_id):
         return _deliver_go(ledger, go_id, retry_words=retry_words)
 
@@ -5775,6 +5789,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         return change_page.DeliveryUnconfirmed() if words_unconfirmed else change_page.DeliveryConfirmed()
     keeper, item, ask = found
     members = staff.snapshot()
+    if all(entry["reported"].get(person) and person not in members.rows_by_id for person in recipients):
+        return go_words_status(ledger, go_id)
     target = members.by_id(ask.target)
     message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
     source = list_records.folder(keeper) / f"{item.id}.md"
@@ -5816,10 +5832,11 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
             _ = send(item, notice)
         else:
             the_list.deliver_feedback(keeper, item.id, next_step, send)
-    go_ledger.mark_sent(ledger, go_id, sent, pending_words)
+    if sent or pending_words:
+        go_ledger.mark_sent(ledger, go_id, sent, pending_words)
     if pending and with_next_step is not None and with_next_step not in entry["sent"]:
         deliver(ListFeedbackDelivery(keeper, item.id, next_step))
-    # Report each failed recipient to nate once per Go; a resend at a later start reports nothing new.
+    # Report each failed recipient to nate once per Go.
     new = [failure for failure in failures
            if failure.recipient in recipients and not entry["reported"].get(str(failure.recipient), False)]
     reason = failures[-1].error if failures else ""
@@ -5847,7 +5864,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
 
 
 def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False) -> None:
-    """Retry unsent Go messages and unconfirmed words at server start.
+    """Retry unsent Go messages and unconfirmed words.
 
     Remove each record whose item a read shows with no ask that holds its go id.
     """
@@ -5881,8 +5898,7 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
 
 
 def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
-    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                       or feedback.state == "alerted" and feedback.retry_after_alert)
+    return feedback.can_deliver() and (feedback.state != "sent" or feedback.action_words_unconfirmed)
 
 
 def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
@@ -5902,32 +5918,44 @@ def _records_for_feedback_recovery() -> list[ListRecord]:
 
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
                     stopping: Callable[[], bool] = lambda: False) -> None:
-    """Retry pending notices and unconfirmed words at server start."""
-    status = change_page.DeliveryStatus(ledger)
+    """Restore questions and prepare priority words only at startup."""
     the_list.recover_found_answers()
+    recover_notices(ledger, send_notice=send_notice, stopping=stopping, startup=True)
+
+
+def _recover_questions(entry: ListRecord, status: change_page.DeliveryStatus, stopping: Callable[[], bool]) -> None:
+    """Restore saved questions during startup recovery."""
+    if entry.item.conversation is not None:
+        current = list_records.load(entry.keeper, entry.item.id)
+        messages = current.conversation.messages if current.conversation is not None else ()
+        for message in messages:
+            if stopping():
+                return
+            if message.local_question and message.intent is not None:
+                try:
+                    pending = list_question_delivery.claim_saved_question(entry.keeper, current, message, status)
+                    change_page.deliver(pending, status)
+                except (OSError, ValueError) as error:
+                    print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
+    else:
+        for receipt in the_list.open_questions_back(entry.item):
+            if stopping():
+                return
+            try:
+                change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
+            except (OSError, ValueError) as error:
+                print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
+
+
+def recover_notices(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
+                    stopping: Callable[[], bool] = lambda: False, startup: bool = False) -> None:
+    """Retry saved notices at startup and on each timer run."""
+    status = change_page.DeliveryStatus(ledger)
     for entry in _records_for_feedback_recovery():
         if stopping():
             return
-        if entry.item.conversation is not None:
-            current = list_records.load(entry.keeper, entry.item.id)
-            messages = current.conversation.messages if current.conversation is not None else ()
-            for message in messages:
-                if stopping():
-                    return
-                if message.local_question and message.intent is not None:
-                    try:
-                        pending = list_question_delivery.claim_saved_question(entry.keeper, current, message, status)
-                        change_page.deliver(pending, status)
-                    except (OSError, ValueError) as error:
-                        print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
-        else:
-            for receipt in the_list.open_questions_back(entry.item):
-                if stopping():
-                    return
-                try:
-                    change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
-                except (OSError, ValueError) as error:
-                    print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
+        if startup:
+            _recover_questions(entry, status, stopping)
         for feedback in the_list.feedback_requests(entry.item).values():
             if stopping():
                 return
@@ -5935,7 +5963,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                 if feedback.action == "follower-start":
                     the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                     continue
-                if _feedback_needs_preparation(feedback):
+                if startup and _feedback_needs_preparation(feedback):
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
                                                              feedback.request.removesuffix("-words"), wait=True)
                     if not isinstance(notice, list_records.PageFeedback):
@@ -6252,12 +6280,8 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
             for link in item_url_matches(source.text):
                 if has_picture_link_text(link.text):
                     pictures[link.text] = None
-    feedback = ("", "", "")
     notices = tuple(the_list.feedback_requests(item).values())
-    if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in notices if notice.can_deliver())[-1]
-        if notice.state == "alerted" and not notice.studio_save_notice and not notice.typed_words:
-            feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
+    missing = notice_failures(keeper, notices)
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
                         if isinstance(question_kind, list_records.QuestionItemKind) else ())
@@ -6281,11 +6305,9 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "state_entered": entered.isoformat() if isinstance(entered := item.state_entered, datetime) else "",
         "follow_scheduled": the_list.follow_scheduled(item) is not None,
         "repair_step": bool(progress.repair_producer_html),
-        "feedback": feedback,
         "answer_deliveries": tuple(ask.go_id for ask in item.asks if ask.go_id),
-        "choice_names": {person: name for notice in notices for person, name in notice.recipient_names
-                         if person in notice.failed_recipients},
-        "choice_failures": tuple(dict.fromkeys(person for notice in notices for person in notice.missed(keeper))),
+        "choice_names": missing,
+        "choice_failures": tuple(missing),
         "review_version": html.unescape(review_version(item)),
         "question_review_key": the_list.original_question_link(item),
         "prose_numbers": numbers,
@@ -6310,7 +6332,6 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_update": the_list.question_row_revision(question_updates, NO_CHANGE_KEYS),
         "question_read_updates": question_read_updates,
         "review_keys": linked_review_keys(item),
-        "feedback": feedback,
         "choice_failures": facts["choice_failures"], "choice_names": facts["choice_names"],
         "prose_numbers": numbers,
         "prose_tags": tags,
@@ -6394,12 +6415,6 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     elif display["review_keys"]:
         state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
     state += choice_failure_line(display.get("choice_failures", ()), names, display.get("choice_names", {}))
-    sent, recipient_id, alerted_to = display["feedback"]
-    if sent:
-        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
-        alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
-        state += ('<small data-feedback-notice>not sent to ' + recipient + "; " + alert + ", "
-                  + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
     eta = (f'<span class="list-eta" id="list-eta-{html.escape(row_id)}" tabindex="0" title="—">'
            '<span class="list-eta-text">—</span><span class="list-eta-full" aria-hidden="true">—</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta,
@@ -11538,7 +11553,7 @@ async function restoreSavedWordsRetries(item,source,retry){
  try{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
-  const {words_retries:retries,complete}=await response.json();
+  const {words_retries:retries,complete,missing=[]}=await response.json();
   if(!Array.isArray(retries)) return;
   source?.toggleAttribute('data-loaded',complete===true);
   const records=unresolvedActionWords.get(key) ?? new Map();
@@ -11574,7 +11589,10 @@ async function restoreSavedWordsRetries(item,source,retry){
     if(record.go) answerNotice(item,'',true,id,true);
     records.delete(id);
    }
-   placeChoiceFailure(rowIn(content,key) ?? item,'');
+   const host=rowIn(content,key) ?? item;
+   placeChoiceFailure(host,missing.length ? 'Not sent to '+missing.join(', ')+'.' : '');
+   const line=host.querySelector('[data-choice-failure]');
+   if(line) line.dataset.missing=JSON.stringify(missing);
   }
   if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
   const pending=retries.findLast(record=>record.kind==='tell' && !checked.has(record.fields.request));

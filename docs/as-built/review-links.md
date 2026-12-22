@@ -3303,25 +3303,26 @@ The browser removes each request after confirmed delivery or a final refusal.
 **Retry words** uses the saved recipient, text, and delivery key.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
-At startup, the sender retries each pending record and all typed words that still need confirmation.
-Existing notices use their usual delivery and alert rules.
+At startup and each minute, the server retries pending and alerted notices and words that need confirmation.
+The timer starts a new run only after the previous run ends.
+Only startup recovery prepares priority words and restores saved questions.
+The question timer retries unsent questions separately.
 The writer refuses a saved ID with a different action or different words.
 After an unconfirmed directory sync, the writer checks the stored record under the same lock.
 If the record holds the request, the server reports that it saved the action.
 The List sender uses the shared `change_page` retry and alert helpers.
 The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
-If the recipient is missing or retired, the words stay saved and delivery follows the same alert path.
-For typed words, the sender records each confirmation and failure in the saved request.
+If all missing recipients have left the staff, the failure stays visible. The timer skips the send and the alert.
+The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” until the sender confirms delivery.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
 The request becomes alerted only when at least one showrunner receives the alert.
-Failed alerts leave the request pending for repeated POSTs and startup recovery.
-For notices without typed words, the next item update outside Studio clears the alert line.
-The server startup hook retries pending List requests separately from change and question recovery.
+A failed alert leaves the request pending. Each retry uses the same alert key.
+The failure stays visible through later item updates. Only typed words have a **Retry words** button.
 A repeated POST retries a pending request without adding another pending log entry.
-A confirmed recipient receives no retry. An alert does not stop retries of typed words.
+A confirmed recipient receives no retry. An alert does not stop delivery retries.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
 The State cell shows a notice only when delivery fails.
@@ -3334,6 +3335,7 @@ It checks the receipt for the exact request, including a Close that saved withou
 Changed feedback uses the fresh signed request from the page.
 A successful send clears the saved request ID and only the text that the user sent.
 The page checks the current text even when the user edits the words and then restores them.
+A complete read keeps the names of all missing recipients, including those for notices without words.
 A complete read removes retries that another browser confirmed. It keeps sends that started during the read.
 The card keeps keyboard focus on **Retry words** when the retry data stays the same.
 Each successful POST returns a fresh signed request ID for the next action.
@@ -3416,7 +3418,7 @@ After confirmation, the next refresh clears the matching draft and the message. 
 Closed cards also offer **Retry words** for each undelivered message.
 The row or open card names the missing recipients of each failed send until delivery succeeds.
 A new list of retries removes entries that another browser confirmed.
-Send with the same words, Retry words and server startup use the saved key for only the missing recipients.
+Send with the same words, Retry words, startup and the timer use the saved key only for missing recipients.
 A showrunner who did not miss the message gets the alert.
 If necessary, Studio tries the item producer, the List keeper and the next showrunner above the owner.
 If all missed the message, Studio alerts the first showrunner again.
@@ -3452,7 +3454,10 @@ The rows use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the row and shows “Not sent: <reason>” on it.
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
+The same write saves a pending notice with the request ID `<ask id>-no`.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
+The row names the missing recipient until delivery. The timer retries the notice with the original key.
+After a failed Go or No delivery, Stops now explains that the server retries until delivery.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
 For requests without words, the pages ask for the delivery result with `X-Review-Delivery-Result: go`.
 Requests with words keep the separate delivery check.
@@ -3505,12 +3510,12 @@ An accepted click does these steps in this order:
    The item becomes read only when it has no other unread change, such as an unread answer, an unread delivery or a newer update.
    When the save cannot confirm folder durability, the List reads the item again.
    If the ask holds this go id, the server keeps the record and continues.
-   When that read fails, the Go is on disk. The page shows “The Go is saved. It is sent at the next server start.”
+   When that read fails, the Go is on disk. The page shows “The Go is saved. The server sends it again until it arrives.”
    If the save fails, the server reads the item again.
-   If an ask holds this go id, the server keeps the record, and the page shows “The Go is saved. It is sent at the next server start.”
+   If an ask holds this go id, the server keeps the record, and the page shows “The Go is saved. The server sends it again until it arrives.”
    If no ask holds this go id, the server removes the ledger record, and the page shows “The Go could not be saved. Try again.”
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
-   At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
+   At startup and each minute, the server reads the item for each pending record. It removes the record when no ask holds its go id, and keeps it when the read fails.
 3. The page applies the saved marks. The row can leave Needs me.
    The item log shows the recipient of the Go.
    An Approved box goes away.
@@ -3542,7 +3547,7 @@ When the item opens after a reload, the page reads the saved delivery and shows 
 It also sends to any recipient whose original send failed.
 The retry preserves the closed ask and the next-step notice state for each accepted send.
 
-At server start, the server retries each Go with an unsent message or unconfirmed words.
+At startup and each minute, the server retries each Go and choice answer with an unsent message or unconfirmed words.
 It uses the saved delivery key for each affected recipient.
 It removes each record whose item shows no ask with its go id. When the item read fails, the record stays.
 It does this before the List Tell recovery, so a resend to the producer carries its next-step line in the same message.

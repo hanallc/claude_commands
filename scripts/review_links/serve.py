@@ -5386,7 +5386,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if fields.get("words-retries") == ["1"]:
                 with server.list_store_access(), server.staff_read_scope():
                     retries = list_page.saved_words_retries(server.root, server.store_folder, fields)
-                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete})
+                self.json_response(200, {"words_retries": retries.retries, "complete": retries.complete, "missing": retries.missing})
                 return
             (identity,) = fields["item-state"]
             (keeper,) = fields.get("keeper", [])
@@ -5709,7 +5709,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(400, str(error), error)
             return
         except list_page.GoSavedUnsent as error:
-            self.browser_failure(503, f"The {label} is saved. It is sent at the next server start.", error)
+            self.browser_failure(503, f"The {label} is saved. The server sends it again until it arrives.", error)
             return
         except OSError as error:
             self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
@@ -6687,6 +6687,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.next_fault_retry: float = 0.0
         self.question_resend: threading.Thread | None = None
         self.next_question_resend: float = 0.0
+        self.list_words_resend: threading.Thread | None = None
+        self.next_list_words_resend: float = time.monotonic() + settings.number("unrouted_alert_retry_seconds")
         self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, ModuleStamp] = loaded_module_stamps()
@@ -7338,7 +7340,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         # Delivery recovery also writes receipts and closeout files.
         for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
                        self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery, self.verdict_recovery,
-                       self.question_resend, self.studio_notice_recovery, *captures):
+                       self.question_resend, self.list_words_resend, self.studio_notice_recovery, *captures):
             if worker is not None:
                 worker.join(max(0, deadline - time.monotonic()))
                 if worker.is_alive():
@@ -7420,6 +7422,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 return
             self._list_projection_thread = threading.Thread(target=rebuild, name="List projection repair", daemon=True)
             self._list_projection_thread.start()
+
+    def resend_list_words(self) -> None:
+        with reply_tokens.serving(self.store_folder):
+            stopping = self._stopping.is_set
+            list_page.recover_goes(self.store_folder, stopping=stopping)
+            if not stopping():
+                list_page.recover_notices(self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping)
 
     def resend_questions(self) -> None:
         with reply_tokens.serving(self.store_folder):
@@ -7524,6 +7533,10 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     and (self.question_resend is None or not self.question_resend.is_alive())):
                 self.next_question_resend = now + settings.number("unrouted_alert_retry_seconds")
                 self.question_resend = self.recovery_thread("Question resend", self.resend_questions)
+            if (now >= self.next_list_words_resend
+                    and (self.list_words_resend is None or not self.list_words_resend.is_alive())):
+                self.next_list_words_resend = now + settings.number("unrouted_alert_retry_seconds")
+                self.list_words_resend = self.recovery_thread("List words resend", self.resend_list_words)
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):

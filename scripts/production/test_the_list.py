@@ -530,7 +530,7 @@ class TheListTests(unittest.TestCase):
     def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        for version, change, decodes in ((9, "copy", 0), (8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (7, "legacy", 1), (6, "copy", 0), (6, "same", 0),
+        for version, change, decodes in ((10, "copy", 0), (9, "feedback", 1), (9, "copy", 0), (8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (7, "legacy", 1), (6, "copy", 0), (6, "same", 0),
                                           (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -545,7 +545,7 @@ class TheListTests(unittest.TestCase):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version < 9:
+                if version < 10:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
                     data["version"] = version
                     if change in ("feedback", "legacy"):
@@ -582,7 +582,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 9)
+                self.assertEqual(repaired["version"], 10)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -905,6 +905,20 @@ class TheListTests(unittest.TestCase):
         self.assertIs(list_records.load(MORTY.id, follower.id).state, list_records.ItemState.WORKING)
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
+
+        saved = list_records.load(MORTY.id, follower.id)
+        notice, = the_list.feedback_requests(saved).values()
+        self.assertEqual(notice.missed(MORTY.id), (RUNNER.id,))
+        self.assertEqual(notice.state, "pending")
+        self.assertIsInstance(saved.log[-1].what, list_records.FieldChange)
+        with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
+              redirect_stderr(errors)):
+            list_page.recover_notices(self.root / "reviews")
+        self.assertEqual(list_records.load(MORTY.id, follower.id), saved)
+        list_page.recover_notices(self.root / "reviews")
+        delivered = list_records.load(MORTY.id, follower.id)
+        self.assertFalse(the_list.feedback_requests(delivered))
+        self.assertEqual(delivered.log[-1], saved.log[-1])
 
     def test_server_start_sends_a_saved_follower_notice_once_after_a_stop(self) -> None:
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})

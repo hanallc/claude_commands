@@ -65,6 +65,8 @@ The workflow page loads one library from the internet. The copy gets that file b
 
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --report <folder>`.
 It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
+The proof checks that the server retries a failed send without a restart.
+It compares the recipient and the full message with the first failed send.
 The folder gets `report.json`, the outbox, the server log and the pictures.
 
 1. The scripted roles and the browser do each List operation. Each operation holds the marker of the run.

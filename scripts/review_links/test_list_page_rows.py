@@ -1624,6 +1624,19 @@ class ListPageTests(ListPageFixture):
   check(failure?.textContent.startsWith('Not sent: The disk is full.'),answer+' shows the failure on its row');
   check(section.querySelector('[data-for-you-notice]').hidden,answer+' keeps the shared notice empty');
  }
+ const notice=section.querySelector('[data-for-you-notice]');
+ for(const [answer,unconfirmed] of [['go',true],['no',false]]){
+  const next=card.cloneNode(true);
+  next.dataset.action+='/'+answer;
+  cards.replaceChildren(next);
+  next.querySelector('[data-go-box-form="'+answer+'"] button').click();
+  finishPost({send_failure:unconfirmed ? 'The sender has not confirmed delivery.' : 'The team did not receive No.',
+              delivery_unconfirmed:unconfirmed});
+  await flush();
+  check(!notice.hidden && notice.textContent.includes(unconfirmed ? 'not confirmed' : 'did not receive No.'),answer+' reports delivery');
+  check(notice.textContent.includes('The server sends it again until it arrives.')===!unconfirmed,
+   answer+' explains retries only for a failed send');
+ }
 """.replace("ROW_MARKUP", json.dumps(row)), add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -2311,6 +2324,8 @@ class ListPageTests(ListPageFixture):
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], f"session:{OWNER.current_session}")
             alert = cast(str, send.call_args.args[2])
+            list_page.recover_notices(root)
+            send.assert_called_once()
             self.assertIn("List feedback needs attention", alert)
             self.assertIn("Keep these words.", alert)
         saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[fields["request"]]
@@ -2633,7 +2648,7 @@ window.fetch=async(_path,options={})=>{
             self.assertEqual(send.call_args.args[0], OWNER.id)
             list_page.recover_pending(self.root / "reviews")
             list_page.deliver(delivery)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[2:], [send.call_args_list[0]] * 2)
             alerted = list_records.load(MORTY.id, item.id)
             latest = tuple(the_list.feedback_requests(alerted).values())[-1]
             self.assertEqual((latest.state, latest.alerted_to), ("alerted", "sdlc"))

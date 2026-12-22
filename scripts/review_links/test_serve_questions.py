@@ -557,7 +557,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(list_records, "load", side_effect=load_fails_after_save)):
             code, reply, delivery = self.post_go(body)
         self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]),
-                         (503, "The Go is saved. It is sent at the next server start."))
+                         (503, "The Go is saved. The server sends it again until it arrives."))
         delivery.assert_not_called()
         entry, = self.go_ledger_records()
         closed = list_records.load(morty.id, item.id).asks[0]
@@ -1307,6 +1307,39 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(len(deliveries), 1)
                 self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(status.request_attempts, {})
+
+    def test_list_resend_starts_when_due_and_skips_an_active_send(self) -> None:
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, "Check the queue", owner=keeper, source="nate", changes={})
+        _ = the_list.save_feedback(keeper, item.id, list_records.PageFeedback("tell", "Check the queue."))
+        sending, release = threading.Event(), threading.Event()
+
+        def send(*_args: object, **_options: object) -> None:
+            sending.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        def tick() -> None:
+            self.server.next_code_check = 0
+            serve.ReviewLinksServer.service_actions(self.server)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(serve, "loaded_module_stamps", return_value={})):
+            tick()
+            self.assertIsNone(self.server.list_words_resend)
+            self.server.next_list_words_resend = 0
+            tick()
+            thread = self.server.list_words_resend
+            assert thread is not None
+            try:
+                self.assertTrue(sending.wait(TEST_HANG_GUARD_SECS))
+                self.server.next_list_words_resend = 0
+                tick()
+                self.assertIs(self.server.list_words_resend, thread)
+            finally:
+                release.set()
+                thread.join(TEST_HANG_GUARD_SECS)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(the_list.feedback_requests(list_records.load(keeper, item.id))["tell"].state, "sent")
 
     def test_the_server_sends_a_failed_list_question_again(self) -> None:
         keeper = self.configure_list_keeper().id
