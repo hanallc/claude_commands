@@ -1845,7 +1845,7 @@ class FooterRefreshTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.footers: codex_footer.FooterRefresh = codex_footer.FooterRefresh()
+        self.footers: codex_footer.FooterRefresh = codex_footer.FooterRefresh(self.render)
         self.released: Event = Event()
         self.failures: int = 0
 
@@ -1854,10 +1854,12 @@ class FooterRefreshTests(unittest.TestCase):
         self.addCleanup(self.released.set)
         waits = codex_footer.Waits(reply=0.05, first=0.5, retry=0.2)
         _ = self.enterContext(patch.object(codex_footer, "reply_waits", return_value=waits))
-        _ = self.enterContext(patch.object(codex_footer, "render", side_effect=self.render))
 
     def render(self, state: dict[str, object]) -> dict[str, object]:
-        """Give one footer for each thread and usage; a stalled state waits for the test to release it."""
+        """Give one footer for each thread and usage; a stalled state waits for the test to release it.
+
+        List 5880: the background thread can outlive its test, so it holds this render and never the real one.
+        """
         if state.get("stall"):
             _ = self.released.wait(10)
         if self.failures:
@@ -1891,7 +1893,7 @@ class FooterRefreshTests(unittest.TestCase):
 
     def test_a_cold_start_waits_for_the_first_footer_only_up_to_the_first_wait(self) -> None:
         self.assertEqual(self.timed_read(self.state("one", 1))[0], "one 1")
-        cold = codex_footer.FooterRefresh()
+        cold = codex_footer.FooterRefresh(self.render)
         with patch.object(self, "footers", cold):
             shown, seconds = self.timed_read(self.state("two", 1, stall=True))
             self.assertEqual(shown, "Status line unavailable")
