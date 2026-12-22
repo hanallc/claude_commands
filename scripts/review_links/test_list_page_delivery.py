@@ -209,7 +209,7 @@ class ListPageDeliveryTests(ListPageFixture):
     }));
     resolve();
    });
-   if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+   if(url===location.pathname && options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read')
     return realFetch(url,options).then(()=>Response.json({state:'read'}));
    return realFetch(url,options);
   };
@@ -217,15 +217,15 @@ class ListPageDeliveryTests(ListPageFixture):
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  form.querySelector('[value="read"]').click();
  await reportReady;await paint();
- check(status.textContent===reviewSaveUnknown,'Show the unknown outcome while the report is pending.');
+ check(status.hidden && !status.textContent && words.value==='I will use that width.','Keep the draft without an error during the report.');
  if(recordIsOpen(item)) toggle.click();
  const line=()=>document.querySelector('[data-hidden-action-status]');
  await paint();
- check(line().textContent.includes(reviewSaveUnknown),'Keep the line visible after the card closes.');
+ check(line().hidden && !line().textContent,'Keep the line hidden after the card closes.');
  release();
  await until(()=>!row(1) || row(1).dataset.state==='Closed');
  check(receipt?.outcome==='saved' && receipt.words_saved===true,'The List receipt confirms the save.');
- check(line().hidden && !line().textContent.includes(reviewSaveUnknown),'Clear the line after the receipt confirms the save.');
+ check(line().hidden && !line().textContent,'Clear the line after the receipt confirms the save.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -256,7 +256,7 @@ class ListPageDeliveryTests(ListPageFixture):
     };
     resolve();
    });
-   if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read')
+   if(url===location.pathname && options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read')
     return realFetch(url,options).then(()=>Response.json({state:'read'}));
    return realFetch(url,options);
   };
@@ -269,8 +269,8 @@ class ListPageDeliveryTests(ListPageFixture):
  await until(form);
  const reopened=form();
  check(dialog.open && reopened!==original && !original.isConnected,'Open a new dialog for the same item.');
- check(status().textContent===reviewSaveUnknown && reopened.elements.words.value===words,
-  'The reopened dialog shows the pending save and the draft.');
+ check(status().hidden && !status().textContent && reopened.elements.words.value===words,
+  'The reopened dialog keeps the draft without an error.');
  await release();await paint();
  check(receipt?.outcome==='saved' && receipt.words_saved===true,'The List receipt confirms the save.');
  check(dialog.open && form()===reopened && status().hidden && !status().textContent,
@@ -291,8 +291,8 @@ class ListPageDeliveryTests(ListPageFixture):
  await paint();
  check(second.dataset.sending && status(second).hidden,'The older Bug does not change the pending request.');
  reply(Response.json({reason:'The second save was refused.'},{status:409}));
- await paint();
- check(status(second).textContent==='Not saved: The second save was refused. Your words were not sent.',
+ await until(()=>!second.dataset.sending);
+ check(status(second).textContent==='The second save was refused. Your words were not sent.',
   'The newer refusal stays visible.');
  check(second.elements.words.value==='Second words.','The newer refusal keeps its words.');
  close();
@@ -303,10 +303,10 @@ class ListPageDeliveryTests(ListPageFixture):
  close();
  const fourth=await linked(),refuse=await send(fourth,'Fourth words.');
  refuse(Response.json({reason:'The fourth save was refused.'},{status:409}));
- await paint();
+ await until(()=>!fourth.dataset.sending);
  reports[1].reply(Response.json({outcome:'saved',words_saved:true}));
  await paint();
- check(status(fourth).textContent==='Not saved: The fourth save was refused. Your words were not sent.',
+ check(status(fourth).textContent==='The fourth save was refused. Your words were not sent.',
   'The older save receipt leaves the newer refusal visible.');
 """)
 

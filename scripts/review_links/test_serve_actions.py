@@ -1292,7 +1292,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     status, body = self.post('/z12345/changes.html', urlencode({
                         'row': row, 'token': token, 'outcome': 'validate', 'feedback': ''}))
                     self.assertEqual(status, 400, body)
-                    self.assertIn(page_frame.action_failure('change-save-failure', f'Not saved: {reason}').encode(), body)
+                    self.assertIn(page_frame.action_failure('change-save-failure', reason).encode(), body)
         self.assertEqual((listing.read_bytes(), claim.read_bytes(), case.fixture.messages), before)
 
     def test_selected_change_replays_the_test_owner_delivery_result_after_a_lost_redirect(self) -> None:
@@ -4379,24 +4379,38 @@ const until=async(test,message)=>{
             result = browser.command('Runtime.evaluate', {'awaitPromise': True, 'returnByValue': True,
                 'expression': r"""
 (async()=>{
- const notice=document.querySelector('[data-review-card-notice]');
- const result=new Promise(resolve=>{
+ const originalFetch=window.fetch;
+ let reply;
+ window.fetch=async(url,options)=>{
+  const response=await originalFetch(url,options);
+  if(url===location.pathname && options?.method==='POST')
+   reply=[response.status,await response.clone().json()];
+  return response;
+ };
+ const settled=new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
-   if(notice.hidden || !notice.textContent.startsWith('Not saved:')) return;
+   if(selectedForm.dataset.sending || !reply) return;
    observer.disconnect();
-   resolve([notice.textContent,selectedForm.elements.feedback.value,selectedForm.isConnected]);
+   resolve([...reply,selectedForm.elements.feedback.value,selectedForm.isConnected]);
   });
-  observer.observe(notice,{subtree:true,childList:true,characterData:true,attributes:true});
+  observer.observe(selectedForm,{attributes:true,attributeFilter:['data-sending']});
  });
  selectedForm.querySelector('button[value="answer"]').click();
- return await result;
+ return await settled;
 })()
 """}, browser.session)
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
-            self.assertEqual(value, [f'Not saved: {review_page.REVIEW_REVISION_CHANGED}', words, True])
+            status, reply, draft, connected = cast(tuple[int, dict[str, object], str, bool], value)
+            self.assertEqual(status, 200)
+            self.assertIs(reply['applied'], False)
+            self.assertIs(reply['kept'], True)
+            self.assertEqual(draft, words)
+            self.assertTrue(connected)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
-            sent.assert_not_called()
+            sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], list_records.load(keeper, identity).producer)
+            self.assertIn(words, cast(str, sent.call_args.args[2]))
 
     def test_studio_and_full_review_card_load_attachments_from_the_same_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -5151,13 +5165,18 @@ const until=async(test,message)=>{
             fields = {"keeper": morty.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, item.id, request),
                     "action": "read", "words": "Explain this simply.", "until": until}
-            verdict = {**fields, "action": "not works", "words": "x" * 10001}
-            code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
-            self.assertEqual(code, 400)
-            self.assertEqual(json.loads(body), {
-                "reason": "Use at most 10,000 characters for Not fixed.",
-                "not_fixed_receipt": {"request": request, "state": "refused"},
-            })
+            with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
+                bug = the_list.add(morty.id, "Check the repair", owner=morty.id, source="nate",
+                                   changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+            signed, token = list_page.signed_item_request(list_page.ListRecord(morty.id, bug), list_page.form_secret(self.root))
+            verdict = {**fields, "id": bug.id, "request": signed, "token": token,
+                       "action": "not works", "words": "x" * 10001, "until": ""}
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
+            self.assertEqual(code, 200, body)
+            self.assertEqual(json.loads(body)["not_fixed_receipt"], {"request": signed, "state": "delivered"})
+            saved = list_records.load(morty.id, bug.id)
+            self.assertEqual(the_list.feedback_requests(saved)[signed].words, verdict["words"])
             for action in ("tell", "question"):
                 for words in ("", " \t\n "):
                     with self.subTest(action=action, words=words):

@@ -151,12 +151,14 @@ class ListPageFirefoxTests(ListPageFixture):
   const toast=()=>top.document.querySelector('[data-send-undo]');
   const hold='a'.repeat(24);
   view.fetch=async(url)=>{
+   if(String(url).endsWith('/confirm')) return view.Response.json({});
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:503});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:400});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   for(const undo of [true,false]){
    form.requestSubmit(form.querySelector('[value="feedback"]'));
    await until(top.document.body,toast);
@@ -169,7 +171,7 @@ class ListPageFirefoxTests(ListPageFixture):
    check(dialog.querySelector('iframe:not([hidden])')===frame && frame.contentDocument===card,
     'The original form returns.');
    check(form.elements.feedback.value===words,'The original words remain.');
-   const message=undo ? 'Undone. Edit and send again.' : 'Not saved: The test save failed.';
+   const message=undo ? 'Undone. Edit and send again.' : 'The test save failed.';
    check(card.querySelector('[data-review-card-notice]').textContent===message,'The form shows the result.');
   }
  }catch(error){failures.push(String(error));}
@@ -633,6 +635,7 @@ async function inspect(){
   readyLink=link('sdlc/C1');
   const draft=await readCard(readyLink);
   draft.querySelector('[name=feedback]').value='Keep this draft when I switch tabs.';
+  draft.querySelector('[name=feedback]').dispatchEvent(new draft.defaultView.Event('input',{bubbles:true}));
   for(const visibility of ['hidden','visible']){
    Object.defineProperty(doc,'visibilityState',{configurable:true,value:visibility});
    doc.dispatchEvent(new win.Event('visibilitychange'));
@@ -685,8 +688,9 @@ async function inspect(){
    }
    return fetchList(url,options);
   };
-  savedWindow.fetch=(_url,options)=>Promise.resolve(savedWindow.Response.json({
-   answer:'works',words_saved:Boolean(options.body.get('feedback').trim()),detail_unavailable:true}));
+  savedWindow.fetch=async(url,options)=>String(url).endsWith('/confirm') ? savedWindow.Response.json({}) :
+   savedWindow.Response.json({answer:'works',words_saved:Boolean(new URLSearchParams(options.body).get('feedback').trim()),
+    detail_unavailable:true});
   savedForm.requestSubmit(savedForm.querySelector('[value=works]'));
   await reading;
   check(!dialog.open && doc.activeElement===link('sdlc/C1'),
@@ -747,13 +751,14 @@ async function inspect(){
   let undoRequests=0,sendReads=0,releaseUndo;
   const hold='/send-hold/'+'a'.repeat(24);
   cardWin.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return cardWin.Response.json({});
    if(url===hold+'/undo'){
     undoRequests++;
     return new Promise(resolve=>{releaseUndo=()=>resolve(cardWin.Response.json({outcome:'undone'}));});
    }
    if(url===hold){
     sendReads++;
-    return cardWin.Response.json({reason:'The test save failed.'},{status:503});
+    return cardWin.Response.json({reason:'The test save failed.'},{status:400});
    }
    if(url===cardWin.location.pathname && options?.method==='POST' && ++reviewPosts<=2){
     return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -762,6 +767,7 @@ async function inspect(){
   };
   const words='Keep these words through the failure and conflict.';
   formInCard().elements.feedback.value=words;
+  formInCard().elements.feedback.dispatchEvent(new cardWin.Event('input',{bubbles:true}));
   submit('feedback');
   check(!dialog.open && sendingFrame.isConnected,'Send closes the modal and keeps the card frame.');
   const toast=()=>document.querySelector('[data-send-undo]');
@@ -789,7 +795,7 @@ async function inspect(){
   await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
   toast().getAnimations()[0].finish();
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');
-  check(status()==='Not saved: The test save failed.','The failure remains visible.');
+  check(status()==='The test save failed.','The failure remains visible.');
   check(sendReads===1 && formInCard().elements.feedback.value===words,'Failure restores the card and its words.');
   await checkReviewCardConflict(card,'short',check,advance);
   delayRefresh=true;
@@ -798,7 +804,7 @@ async function inspect(){
  const refreshed=new Promise((resolve,reject)=>{
   const notice=card.querySelector('[data-review-card-notice]');
   const saveObserver=new card.defaultView.MutationObserver(()=>{
-   if(notice.textContent.startsWith('Not saved:')){
+   if(!notice.hidden && notice.textContent){
     saveObserver.disconnect();observer.disconnect();reject(new Error(notice.textContent));
    }
   });
@@ -937,7 +943,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
                       patch.object(change_review, "lists_directory", return_value=self.root),
                       patch.object(staff, "snapshot", return_value=members),
                       patch.object(list_page, "counts_strip", return_value=""),
-                      started_review_server(("127.0.0.1", 0), browser_root, initialize_review=True) as server):
+                      started_review_server(("127.0.0.1", 0), browser_root, initialize_review=True) as server,
+                      patch.object(server, "console_pages", return_value=pages),
+                      patch.object(server, "console_rebuilds", return_value=console.UnavailablePage())):
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
                     thread.start()
                     try:

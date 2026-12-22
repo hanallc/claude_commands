@@ -5525,8 +5525,6 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
     verdict_label = "Works" if verdict is ReportVerdict.WORKS else "Not fixed"
     if verdict is ReportVerdict.NOT_FIXED:
         words = words.strip(REPORT_WORD_WHITESPACE)
-        if len(words) > 10000:
-            raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
 
     guarded = open_question_ids(list_records.load(keeper, identity)) if verdict is ReportVerdict.WORKS else frozenset[str]()
 

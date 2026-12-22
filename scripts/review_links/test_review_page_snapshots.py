@@ -862,6 +862,8 @@ class ReviewPageTests(ReviewPageFixture):
  const close=()=>toggle().click();
  let finishPost;
  window.fetch=(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+  if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'pending'}));
   if(options?.method==='POST') return new Promise(resolve=>{finishPost=resolve;});
   const query=new URL(url,location.href).searchParams;
   if(query.get('version')==='1') return Promise.resolve(Response.json({version:content.dataset.version,facts:pageRefreshFacts()}));
@@ -900,7 +902,7 @@ class ReviewPageTests(ReviewPageFixture):
    ask(first);await returnPending();close();toggle().click();
    const reopened=await readyReviewCard(row());
    finishPost(Response.json({reason:'An earlier refusal.'},{status:400}));await settled(first);
-   check(recordIsOpen(row()) && !reopened.querySelector('[data-send-status]').textContent.includes('Not saved:'),
+   check(recordIsOpen(row()) && !reopened.querySelector('[data-send-status]').textContent.includes('An earlier refusal.'),
     'A refusal from before Close stays out of the reopened item.');
   }
   const sent=await readyReviewCard(row());
@@ -915,12 +917,12 @@ class ReviewPageTests(ReviewPageFixture):
   if(VALIDATING){
    ask(reopened);edit(reopened.elements.feedback,'Keep the words after Ask.');
    finishPost(new Response('Unreadable result'));await settled(reopened);
-   check(reopened.querySelector('[data-send-status]').textContent.includes('The save outcome is not known yet.') &&
+   check(reopened.querySelector('[data-send-status]').hidden && !reopened.querySelector('[data-send-status]').textContent &&
     reopened.elements.feedback.value==='Keep the words after Ask.',
-    'An unreadable response reports an unconfirmed save and keeps the draft.');
+    'An unreadable response keeps the draft without an error.');
    await until(()=>!content.querySelector('[data-record-motion]'),'The card did not finish returning.');
    ask(reopened);finishPost(Response.json({reason:'The save failed.'},{status:400}));await settled(reopened);
-   check(reopened.querySelector('[data-send-status]').textContent==='Not saved: The save failed.' &&
+   check(reopened.querySelector('[data-send-status]').textContent==='The save failed.' &&
     reopened.elements.feedback.value==='Keep the words after Ask.',
     'A failed save reports a save error and keeps the draft.');
   }
@@ -1679,14 +1681,16 @@ frame.addEventListener('load',async()=>{
   const win=frame.contentWindow,doc=frame.contentDocument;
   const form=doc.querySelector('[data-review-form]'),row=form.closest('[data-list-item]');
   let reply;
-  win.fetch=()=>new Promise(resolve=>{reply=resolve;});
+  win.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(win.Response.json({})) :
+   new Promise(resolve=>{reply=resolve;});
   form.elements.feedback.value='Keep the draft.';
+  form.elements.feedback.dispatchEvent(new win.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="works"]'));
   if(!reply || row.getClientRects().length) failures.push('The card must leave before the reply.');
   reply(win.Response.json({reason:'Try again.'},{status:400}));
   await until(()=>!form.dataset.sending,'the failed save',doc.body);
   if(!row.getClientRects().length || form.elements.feedback.value!=='Keep the draft.' ||
-     doc.querySelector('[data-review-card-notice]').textContent!=='Not saved: Try again.')
+     doc.querySelector('[data-review-card-notice]').textContent!=='Try again.')
    failures.push('The card must return with its draft and the reason.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
