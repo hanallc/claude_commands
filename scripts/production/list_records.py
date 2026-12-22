@@ -35,6 +35,9 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
+AFTER_CONDITION = "Delivered"
+
+
 class ItemState(StrEnum):
     NEW = "New"
     # List 1103: the item has an owner and a place in that owner's queue.

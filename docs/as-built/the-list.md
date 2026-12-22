@@ -76,20 +76,37 @@ Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
-With the new model, a Task waits for an open After item in its owner's queue.
-The link gives the reason. It does not set the Blocked mark.
-The row shows **Waits for item N**. The log shows **After**.
-For other items and the old model, an After link sets the Blocked mark and keeps the state.
-When only completed After links hold the item, the List clears Blocked and starts the item.
-The List saves the owner message with the start and then sends it (Lists 1114 and 5881).
-The message names the completed items.
-A failed send keeps the item Working and the message pending.
-At server start, Studio retries each pending message with its original key to prevent duplicates.
-An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
-The scheduled run does the next step of the item, and the message names the start time.
-`the_list.save_start_delay` sets the delay.
-A running clock moves its start by the change. The start cannot move before now.
-Removing the last After link sets the delay to 0.
+With the new model, a waiting Task has no Blocked mark. The link gives the reason.
+For other types and the old model, an open After link sets Blocked. The end of the wait clears it.
+The old model starts an item when only completed After links hold it.
+A start delay sends that item to Scheduled. Both models clear the delay when the last After link goes.
+
+With the new model, `scripts/production/followers.py` checks each wait.
+Each dependency of a Task counts, with any condition. Other items must have only After links.
+Questions do not follow other items.
+The wait ends when the last item before it enters Delivered or Closed.
+Closing a Delivered item keeps its delivery time. If the log has no change, the List uses the close time.
+A later link change or manual move to Queued excludes an earlier end.
+A move to Queued at the end of the wait keeps that end until the List saves the notice.
+Removing the last open dependency also ends the wait in the same write.
+
+- A Queued Task starts at once. A start delay sends it to Scheduled.
+- Other Queued items keep their places.
+- A Working item with the wait mark moves to the end of its owner's queue.
+- A New item stays New and gets no message.
+
+For other types, the List adds the delay to the time of the change and saves the result in `not_before`.
+It clears `start_delay_hours`.
+**Work on now** clears Paused and the wait mark. A later end leaves the item Working.
+
+The List saves a `follower-start` notice with the result and then sends it to the owner.
+A missing owner prevents the notice. A hold prevents it only if the item stays Queued.
+A Task that starts or becomes Scheduled gets its notice even if it has a mark.
+The message names the items before it and gives the state or start time.
+A pending notice keeps its key for a retry. The new model keeps the sent notice in the log.
+The page hides the sent notice and its links.
+A repeat of close can handle a missed end without a second message.
+A failed follower edit does not stop the List from checking the other followers.
 
 The Studio Sequence uses the connected group of After and Related links (List 2257).
 An After link is a `blocked_by` entry with the condition Delivered.
@@ -486,7 +503,7 @@ A refused start keeps the old flag. A failed flag save leaves the item Working.
 A retry of the same request reuses the start notice. The producer receives any words in the text box.
 A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
 The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
-**Work on now** removes only Paused. A priority start keeps **Mark read** available.
+**Work on now** clears Paused and the wait mark. A priority start keeps **Mark read** available.
 The other page actions mark what nate saw as read.
 The List saves Working and one pending start message together without a readiness check.
 Both start buttons replace a retired ETA with No ETA yet.
@@ -612,12 +629,13 @@ Any staff session can run the queue commands. The item log names the caller.
   Both `start` and `update` accept `No ETA yet` for a Working item.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
-  The read lists Working items, then Queued items in queue order, then New items.
+  The new model uses the work read below.
+  The old model lists Working items, then Queued items in queue order, then New items.
   The read leaves out Question items. A question has no work.
   A marked item keeps its state and place.
   The read shows the first mark in this order. Needs me comes first, then Waiting on question, New answer, Blocked and Paused.
   Queued items not in the order file come after the ordered ones, by number.
-  The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
+  The old model returns `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
 
@@ -626,6 +644,7 @@ Any staff session can run the queue commands. The item log names the caller.
 `scripts/production/readiness.py` checks a Queued item from its owner, marks, number and state.
 It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
 It returns `Ready` or `NotReady` with all reasons in order.
+The Not before reason gives the local time and zone.
 It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
 It raises `ListError` for other states. The work read calls it for Queued items.
 
@@ -633,7 +652,22 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 
 `scripts/production/work_read.py` calculates the work that one owner sees.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
-The function reads no file or clock and takes no lock. No page or command calls it yet.
+The function reads no file or clock and takes no lock.
+With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
+It supplies no style item numbers yet. The org chart keeps the old read.
+
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+The action uses lower case and hyphens. The reasons give the text of each reason in order.
+Without `--json`, the last two columns show the action and reasons.
+
+`the_list.py take <item>` reads the caller's work before it takes the List write lock.
+The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
+Only TAKE permits a start. The command checks the item again under the lock.
+If the item changed, it releases the lock and reads the work again.
+One write saves Working, the ETA, the first step, the Working count, the caller and the time.
+The start removes the item from the queue order.
+Success prints `L<n> Working`. A second take prints `not taken:` with the state, action and reasons.
+An item outside the caller's work gets a separate explanation. Both results return 0.
 
 Each `WorkRow` gives the item, state, case, action, queue place, reasons and step from `shown_step`.
 The result excludes Questions and old Answered items.

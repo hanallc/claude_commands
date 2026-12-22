@@ -126,7 +126,7 @@ class WorkReadTests(unittest.TestCase):
         first, second, third = rows
         self.check_row(first, linked, WorkCase.NOT_READY, WorkAction.NOTHING, 1,
                        ("After item 4", "After links make a circle"))
-        self.check_row(second, later, WorkCase.NOT_READY, WorkAction.NOTHING, 2, ("Not before 10:30",))
+        self.check_row(second, later, WorkCase.NOT_READY, WorkAction.NOTHING, 2, ("Not before 10:30 UTC-05:00",))
         self.check_row(third, ready, WorkCase.READY, WorkAction.TAKE, 3)
 
     def test_plan_counts_and_queue_priority(self) -> None:

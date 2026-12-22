@@ -8,7 +8,7 @@ from enum import Enum, auto
 
 from scripts.production import plan_state, staff
 from scripts.production.list_records import (
-    DesignNeeded, DesignStarted, ItemState, ItemType, ListItem, NoStep, WorkStep,
+    AFTER_CONDITION, DesignNeeded, DesignStarted, ItemState, ItemType, ListItem, NoStep, WorkStep,
     is_question_type, item_type, shown_step,
 )
 from scripts.production.readiness import HOLDING_MARKS, HoldingMark, NotReady, Reason, readiness
@@ -66,8 +66,7 @@ def work_read(owner: staff.StaffId, items: Iterable[ListItem], *, order: tuple[s
     mine: list[ListItem] = []
     for item in items:
         states[item.number] = item.state
-        # Use the same condition as the_list.after_numbers.
-        after[item.number] = tuple(link.number for link in item.blocked_by if link.condition == "Delivered")
+        after[item.number] = tuple(link.number for link in item.blocked_by if link.condition == AFTER_CONDITION)
         if isinstance(item.part_of, int):
             members[item.part_of].append(item)
         if item_type(item) is ItemType.PLAN:
