@@ -5092,8 +5092,9 @@ assert.equal(fuzzyMatches(half+'b',[half+'c']),true);
 assert.equal(fuzzyPairs.comparisons.size,0);
 checkCache();
 '''
-        result = subprocess.run([node, '--max-old-space-size=32', '-e', probe], cwd=self.root,
-                                capture_output=True, text=True, timeout=40)
+        # A background compile job holds the last search array until it ends. Compile on the main thread.
+        result = subprocess.run([node, '--max-old-space-size=32', '--no-concurrent-recompilation', '-e', probe],
+                                cwd=self.root, capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
