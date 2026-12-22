@@ -9343,6 +9343,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(list_records.load(MORTY.id, first.id).work_group, "")
         self.assertEqual([row[2] for row in self.queue_rows(RUNNER.id)], [second.id, third.id, first.id, fresh.id])
 
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            for unit in (OWNER.name, "unknown-unit", ""):
+                with self.subTest(model=model, unit=unit):
+                    item = self.add("Release notes", changes={"unit": unit, "state": queued, "item_type": ItemType.BUG})
+                    self.assertIn(item.id, [row[2] for row in self.queue_rows(RUNNER.id)])
+                    self.assertEqual(self.queue_rows(OWNER.id), [(queued, 1, other.id, None)])
+                    self.assertEqual(list_records.load(MORTY.id, item.id).unit, unit)
+
     def test_queue_json_has_the_fixed_read_format(self) -> None:
         queued, fresh = self.add("Queued item"), self.add("New item")
         _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")

@@ -3865,6 +3865,9 @@ It has three parts in this order: Working, Queued and New. An empty part does no
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
 `queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
+Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
+This keeps the order that the page shows until the move.
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.

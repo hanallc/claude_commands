@@ -748,6 +748,7 @@ Delivery continues after a failure and reports the first result without confirma
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
+The queue and the work read select items by owner alone. The item keeps its Unit value.
 The item record holds the **Queued** state. `<state root>/<owner>/queue.json` holds only the order.
 An item can hold a `work_group` line, the branch it shares with other items. Start sets it.
 Studio shows a Queued item with the New chip until the queue view comes.
