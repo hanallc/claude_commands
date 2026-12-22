@@ -42,7 +42,7 @@ if __name__ == "__main__":
 
 from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
-from scripts.production import list_design, list_questions, list_settings, list_workflows
+from scripts.production import list_design, list_questions, list_settings, list_workflows, step_events
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production.list_records import (
@@ -601,6 +601,7 @@ def save_message(
                     changed = _move_question(changed, QuestionMove.REPLY, ItemState.ANSWERED, moment, PAGE_SOURCE)
                 elif item.question_kind is NoQuestionItem.ORDINARY and changed.state in MARKABLE_STATES:
                     changed = _record_marks(changed, changed.marks | {ItemMark.NEW_ANSWER}, moment, log_source or str(sender))
+        changed = _work_change(store, item, changed, moment, log_source or str(sender))
         try:
             _save_ask_changes(store, item, changed)
         except AtomicDurabilityUnconfirmed:
@@ -2962,6 +2963,27 @@ def _new_model(keeper: staff.StaffId) -> bool:
     return list_settings.read_model(folder(keeper)) is list_settings.Model.NEW
 
 
+def _work_change(store: record_store.NumberedRecords, before: ListItem, after: ListItem,
+                 moment: datetime, source: str) -> ListItem:
+    if list_settings.read_model(store.folder()) is list_settings.Model.OLD:
+        return after
+    return step_events.transition(before, after, moment, source)
+
+
+@admitted
+def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepStarted, *, source: str) -> ListItem:
+    """Save a tool event once. Keep the unread mark and send no message."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        if list_settings.read_model(store.folder()) is list_settings.Model.OLD:
+            return item
+        changed = step_events.record(item, event, source=source, moment=now())
+        if changed is not item:
+            _save(store, changed)
+        return changed
+
+
 def _require_proposal_request(item: ListItem) -> None:
     if item_type(item) is ItemType.PROPOSAL and item.requested_by is not RequestedBy.NATE:
         raise ListError("Only nate can request a Proposal.")
@@ -3093,6 +3115,8 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
                      read_dependency=lambda number: read_reference(number, scope=assigned_to))
         _require_active_producers((item.producer,), staff.authority_snapshot())
         store.reserve_number(chosen)
+        if model is list_settings.Model.NEW:
+            item = step_events.created(item)
         if before_save is not None:
             before_save(chosen)
         _save(store, item)
@@ -3159,7 +3183,7 @@ def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source
         _require_active_producers((item.producer,), staff.authority_snapshot())
         with _assign_review_keys(store, item.id, item.reviews):
             store.reserve_number(item.number)
-            _save(store, item)
+            _save(store, step_events.created(item))
         return item.id
 
 
@@ -4340,6 +4364,7 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
         if guarded:
             ids -= guarded
         with _question_locks(path, ids, wait=False), _keep_list_projection_on_error(store, path):
+            changed = _work_change(store, item, changed, now(), PAGE_SOURCE)
             _save(store, changed)
     else:
         sync_folder(store.folder())
@@ -4538,6 +4563,8 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
                     with (_question_locks(path, ids, wait=False), _keep_list_projection_on_error(store, path),
                           record_store.keep_file_on_error(receipt)):
                         if public is not existing:
+                            if existing is not None:
+                                public = _work_change(store, existing, public, now(), PAGE_SOURCE)
                             _save(store, public)
                         lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
                         write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
@@ -4586,6 +4613,8 @@ def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title:
         empty = replace(opening, first="", messages=())
         item = _append_message(replace(item, question_registration=registration), empty, opening.messages[0], now())
     with _keep_list_projection_on_error(store, store.path(item.id)):
+        if list_settings.read_model(store.folder()) is list_settings.Model.NEW:
+            item = step_events.created(item)
         _save(store, item)
     return item
 
@@ -4912,7 +4941,8 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
                     changed = list_records.with_report(changed, replace(saved, words=words))
                 elif not _report_elsewhere(_scan_change_links((key,), include_report_and_log=True), keeper, identity, key):
                     changed = list_records.with_report(changed, ListReport(ReportKind.CHANGE, key, words))
-        _save(store, replace(changed, updated=moment, log=log))
+        changed = replace(changed, updated=moment, log=log)
+        _save(store, _work_change(store, item, changed, moment, PAGE_SOURCE))
 
 
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
@@ -4982,6 +5012,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         report_elsewhere = verdict is not None and _report_elsewhere(
             rows, verdict.target.keeper, verdict.target.item.id, report.evidence_key)
         matching = isinstance(saved, ListReport)
+        moment = now()
         if previous is not None and isinstance(saved, ListReport):
             item = previous
             if (not report_elsewhere and retry is ReportRetry.UPDATE and saved.kind is report.kind
@@ -4989,7 +5020,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 words = saved.words if picture_links.same_words(saved.words, report.words) else report.words
                 updated_report = replace(saved, words=words, validation_log=report.validation_log)
                 if updated_report != saved:
-                    item = replace(list_records.with_report(item, updated_report), updated=now())
+                    item = replace(list_records.with_report(item, updated_report), updated=moment)
         elif previous is not None and verdict is not None and reports:
             item = previous if report_elsewhere else list_records.with_report(previous, report)
         elif (previous is not None and not reports and not report_elsewhere
@@ -5007,7 +5038,6 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                     changes['eta'] = eta
             item = replace(previous, report=report, reviews=reviews, **changes)
             if changes:
-                moment = now()
                 updated_fields: LogFields = {**changes}
                 if item.owner != previous.owner:
                     item = list_design.owner_changed(item)
@@ -5048,6 +5078,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         if before_write is not None:
             before_write(destination)
         if item != previous:
+            if _new_model(keeper):
+                item = step_events.created(item) if previous is None else _work_change(store, previous, item, moment, source)
             _save(store, item)
         if matching or item == previous:
             sync_folder(store.folder())
@@ -5390,6 +5422,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                           action="follower-start", recipient=changed.owner)
                     changed = replace(changed, log=(*changed.log, ItemChange(moment, notice, PAGE_SOURCE)))
             changed = _record_cleared_question_updates(item, changed, moment)
+            if _new_model(keeper):
+                changed = step_events.transition(item, changed, moment, source)
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
                 _require_active_producers((changed.producer,), staff.authority_snapshot())
@@ -6057,11 +6091,14 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
         return item
     missed = tuple(ItemChange(moment, f"Scheduled run due {schedule_time_text(run.start)}. Missed.", "the List")
                    for run in due.missed)
+    before = item
     item = _with_working_eta(replace(item, state=ItemState.WORKING, schedule=due.remaining, log=(*item.log, *missed)))
     for run in due.starts:
         delivery = RunDelivery(secrets.token_hex(16), run, item.title, owner, item.producer, len(item.log),
                                AwaitingInstruction.OWNER, tuple(ScheduledNotice(kind) for kind in START_NOTICES))
         item = _with_run_delivery(item, delivery, moment, model=model)
+    if model is list_settings.Model.NEW:
+        item = step_events.transition(before, item, moment, "the List")
     return item
 
 
@@ -8142,9 +8179,10 @@ def _require_separate_change_item(row: ScannedListRow, key: str) -> Path:
                                requested_by=item.requested_by)
         initial = replace(initial, opened=item.opened, updated=item.opened, unread_since=item.opened,
                           log=tuple(replace(entry, time=item.opened) for entry in initial.log))
-        if item.log[:2] == initial.log:
+        initial = step_events.original_publication(initial, item)
+        if item.log[:len(initial.log)] == initial.log:
             expected = initial if item.reviews else replace(initial, reviews=())
-            for entry in item.log[2:]:
+            for entry in item.log[len(initial.log):]:
                 event = entry.what
                 if isinstance(event, MarkedRead):
                     expected = replace(expected, unread_since=NoTimestamp.UNSET)
@@ -8191,7 +8229,7 @@ def _moved_change_text(work: ScannedListRow, separate: ListItem, key: str) -> by
     before = path.read_bytes() if key in current.reviews else change_backfill_reverse_text(
         work, (key,), "change review move", restore=False)
     activity = tuple(replace(entry, what=f"Read change {key}") if isinstance(entry.what, MarkedRead) else entry
-                     for entry in separate.log[2:])
+                     for entry in separate.log[2:] if not isinstance(entry.what, list_records.StepStarted))
     additions = tuple(entry for entry in activity if entry not in current.log)
     text = before.decode()
     if additions:
@@ -8297,6 +8335,7 @@ def _prepare_change_backfill_item(number: int, title: str, key: str, kind: str, 
                                   owner: staff.StaffId, route: ReportRoute) -> _PreparedChangeBackfillItem:
     item = replace(_change_item(number, title, owner, key, source, ItemType(kind), route,
                                 requested_by=RequestedBy.NATE), unread_since=NoTimestamp.UNSET)
+    item = step_events.created(item)
     return {"identity": item.id, "created": time_text(item.opened), "text": change_backfill_item_text(item)}
 
 
@@ -9731,8 +9770,10 @@ def _found_child(keeper: staff.StaffId, item: ListItem, q: list_records.AgentQue
     if saved.choice is list_records.FoundWorkAnswer.START:
         fields = _start_fields(fields, reset_eta=True)
     child = _new_item(number, subject.title, _queue_owner(item), keeper, source, fields)
-    design = list_design.new_item_design(subject.item_type, list_design.MockupChoice.FIRST,
-                                         list_settings.read_model(store.folder()))
+    model = list_settings.read_model(store.folder())
+    if model is list_settings.Model.NEW:
+        child = step_events.created(child)
+    design = list_design.new_item_design(subject.item_type, list_design.MockupChoice.FIRST, model)
     if isinstance(design, list_records.Design):
         child = _with_initial_design(child, design)
     _require_active_producers((item.producer,), staff.authority_snapshot())
@@ -11104,12 +11145,17 @@ class ListQuestionStore:
 
     def save_request(self, item: ListItem, request: PageRequest, question: question_record.Question) -> None:
         moment = now()
+        before = item
         if self.followup and item.state in (ItemState.NEW, ItemState.ANSWERED):
             item = _move_question(item, QuestionMove.FOLLOW_UP, ItemState.WORKING, moment, PAGE_SOURCE)
         if self.followup:
             item = with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
         receipt = ItemChange(moment, QuestionRequestReceipt(request, question.question_id, self.followup), PAGE_SOURCE)
-        _ = _save_page_request(item_store(self.keeper), self.keeper, replace(item, log=(*item.log, receipt)), request)
+        store = item_store(self.keeper)
+        changed = replace(item, log=(*item.log, receipt))
+        if before.state is not changed.state:
+            changed = _work_change(store, before, changed, moment, PAGE_SOURCE)
+        _ = _save_page_request(store, self.keeper, changed, request)
 
     def require_answerer(self, current: ListItem, question_id: str) -> _QuestionAnswerer:
         question = next((question for question in current.questions if question.question_id == question_id), None)
@@ -11426,7 +11472,8 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
         if not has_unread_replies and item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), IMAGE_ANSWER_SOURCE))
         answer = ImageAnswerChange(moment, words, IMAGE_ANSWER_SOURCE, key, item.producer)
-        _save_ask_changes(store, item, replace(_with_item_changes(changed, changes), updated=moment, log=(*log, answer)))
+        changed = replace(_with_item_changes(changed, changes), updated=moment, log=(*log, answer))
+        _save_ask_changes(store, item, _work_change(store, item, changed, moment, IMAGE_ANSWER_SOURCE))
         return answer.producer
 
 
@@ -11444,12 +11491,15 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
         if isinstance(previous, PageRequest):
             raise ListError("this request has no feedback to deliver")
         moment = now()
+        before = item
         if feedback.action == "tell" and item.question_kind is NoQuestionItem.ORDINARY and not isinstance(item.report, ListReport):
             if item.state is ItemState.DELIVERED:
                 item = _start_working(item, moment, PAGE_SOURCE)
             elif ItemMark.NEEDS_ME in item.marks:
                 item = _record_marks(item, item.marks - {ItemMark.NEEDS_ME}, moment, PAGE_SOURCE)
         changed = replace(item, updated=moment, log=(*item.log, ItemChange(moment, feedback, PAGE_SOURCE)))
+        if before.state is not changed.state:
+            changed = _work_change(store, before, changed, moment, PAGE_SOURCE)
         validate_item(changed)
         _ = _save_page_request(store, keeper, changed, request)
         return feedback
