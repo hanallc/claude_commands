@@ -81,7 +81,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/grumpy.md and do its st
 
 **Acceptance gate:** `--module scripts.list_copy.test_list_copy` passes. A fresh sealed copy (`scripts/list_copy/list_copy.py run`) lists the document at its path.
 
-### Phase 2 — The page server gives its loaded revision  · status: todo
+### Phase 2 — The page server gives its loaded revision  · status: done
 
 **Depends on:** nothing
 
@@ -128,6 +128,7 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 3. Use a receipt that exists. Examples: `PageFeedback.request`, the Go ledger, `ReviewSaveAttempts`, the New item request.
 4. Queue moves have no receipt today: `org_chart.save` (`org_chart.py:341`) for `queue-move`, `queue-top` and `queue-bottom`. Save the request id in the same List write transaction as the move, with the receipt form of the List store ("List request receipt: ", `list_records.py`). Do not add a record field. If a field is necessary, stop and tell workqueue.
 5. `queue-start` changes the item first and saves the feedback second. A repeat after the first write must complete the feedback and must not start the item again.
+6. The save of an item and its owner message are two steps (steps 19 and 20 of sdlc, already on main). If the program stops between them, the message is lost today. Give `Partly` for this state of each action that sends an owner message. Phase 4 completes the message.
 
 **Files:**
 - `scripts/review_links/save_receipts.py` — new: the receipt check
@@ -164,10 +165,10 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 1. The store is `send_hold.Holds` with the folder `.review-link-holds` (agreed with code-off, Dec 22). Do not make a second store.
 2. `hold_post` (`serve.py:6095`) stores the request before `validate_list`, the scheduled item check and each other check of the text or the item. The address check, the page token check and the size limit stay before the store. A stale token from another server start does not occur (`38bfb5d2af`).
 3. `_send` (`send_hold.py`) writes `REPLAY_GUARD_RESPONSE` over the request before the replay today. Replace this. Write a new state `applying` that keeps the path, headers, body, request id and due time. Write the result only after the action is recorded.
-4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
+4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. The missing part includes the owner message of steps 19 and 20 of sdlc. It is sent one time. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
 5. Order: requests of one item apply in the order of their due times. `_drain_list` keeps its order after a List stop. A path in `OTHER_POST_PATHS` takes no List admission.
 6. The same request id with other words: keep the first request and store the other words as a second request with a derived id. Both sets of words are kept.
-7. A result stays until the page confirms that it has it. A result that no page confirms stays for `save_result.keep_days` (new key in `config/review_links.conf`, value 30). It replaces `RESULT_KEEP_SECONDS`.
+7. A result stays until the page confirms that it has it. A result that no page confirms stays for `save.result_keep_days` (new key in `config/review_links.conf`, value 30). It replaces `RESULT_KEEP_SECONDS`.
 8. A request during a server restart (`HoldsStopped`) is stored, and the new process applies it. The answer "The console is restarting. Send again." is not used.
 9. Write one line for each request to a record file in the server store folder: time with zone, request id, item, action, state (stored, applied, kept by rule 3, undone), and delay in seconds. Do not write the words or the page token.
 10. A failed write of the request file gives status 503 with the code `console_down`. Phase 9 uses this code.
@@ -204,7 +205,7 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 
 1. Make a new module `scripts/review_links/unapplied_saves.py`. When an apply raises the "no longer fits" kind of refusal, it saves the words as nate's message on the item and sends them to its producer. The message names the button. It uses the request id, so a repeat makes one message.
 2. The refusals of this kind today include `list_page.save_go` ("This ask is no longer open.", 5126), `save_go_no` ("This request is no longer open.", 5181), and the checks at `list_page.py` 1274, 2830, 4697 and `the_list.py` 493, 532, 5070, 5455. The line numbers of the design are older than main. Find each site by its text. Give these refusals one exception type. Do not decide by the text of an error.
-3. A disk error, a busy lock or an unreadable setting is not of this kind. The request stays stored and the server applies it again later (way 6). The time between tries is `save_retry_seconds` (new key, value 5).
+3. A disk error, a busy lock or an unreadable setting is not of this kind. The request stays stored and the server applies it again later (way 6). The time between tries is `save.retry_seconds` (new key, value 5).
 4. A Go stores the identity of the ask that nate saw. The apply compares it with the present ask. A difference is of this kind, also when an ask is open.
 5. Save what the item shows in the server store folder, one file for each item: action, time, reason, time of the change, words. The next answer of nate on the present ask removes it. This makes no new record field.
 6. View 1, approved by nate on Dec 22 at 15:34 +07: http://100.103.14.30:8765/images/3d1c3011ff1c/image.png. In the row of "STOPS WORK NOW", below "The change needs your Go.", show a note with an amber bar at its left: "**Your Go at 09:20 was not applied.** The request changed at 09:19: it now includes the new alert. You wrote: “Also add the free space of the Mac.”" The pill "Waiting for your Go", the wait time, the buttons Go and No, and "Ask a question" stay in the row. Show the same note in the item. Each time follows the rule of the page for the zone.
