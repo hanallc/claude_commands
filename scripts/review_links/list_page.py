@@ -2163,6 +2163,16 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + buttons + '<span role="alert" hidden></span></form></section>')
 
 
+def choice_recipients(item: list_records.ListItem, target: staff.StaffId,
+                      members: staff.StaffSnapshot) -> tuple[staff.StaffId, ...]:
+    recipients = [target]
+    if not isinstance(item.owner, list_records.UnassignedOwner) and members.by_id(item.owner) is not None:
+        recipients.append(item.owner)
+    if members.by_id(item.producer) is not None:
+        recipients.append(item.producer)
+    return tuple(dict.fromkeys(recipients))
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
     """Show open approvals, choices and the target of each Go.
 
@@ -2174,6 +2184,8 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
     for ask in the_list.needs_me_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
         assert member is not None
+        recipients = choice_recipients(entry.item, ask.target, names.members) if ask.kind is list_records.AskKind.CHOICE else (member.id,)
+        agents = ", ".join(names.html(person, names.members.page_name(person)) for person in recipients)
         box_id = html.escape(f"ask-{row_id}-{ask.ask_id}", quote=True)
         boxes.append(
             f'<section class="list-ask" data-ask="{ask.ask_id}" aria-labelledby="{box_id}">'
@@ -2182,7 +2194,7 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<dt>Who needs it</dt><dd>{names.html(member.id, member.name)}, {staff_role_html(member, names)}</dd>'
             + f'<dt>Why</dt><dd>{item_text_html(ask.why)}</dd></dl>'
             + approval_form(entry, ask, secret, note_id=box_id+"-note",
-                            note=ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name)))
+                            note=ASK_NOTES[ask.kind].format(agent=agents))
             + '</section>')
     if entry.item.agent_questions and new_model(entry.keeper):
         boxes.extend(agent_question_box(entry, question, secret, names) for question in list_questions.open_questions(entry.item))
@@ -5280,13 +5292,23 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         source = list_records.folder(delivery.keeper) / f"{item.id}.md"
         key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, list_records.PriorityWordsRequest)
                else change_page.review_delivery_key(source, item.id, feedback.request))
+        choice_note = the_list.choice_feedback_note(item, feedback)
+        extra = feedback.additional_recipient
+        if choice_note:
+            message += "\n\n" + choice_note
+            if extra is list_records.NoAdditionalRecipient.ABSENT and not isinstance(item.owner, list_records.UnassignedOwner):
+                extra = item.owner
+        if isinstance(extra, str):
+            if staff.snapshot().by_id(extra) is None or extra == feedback.recipient_id(delivery.keeper):
+                extra = list_records.NoAdditionalRecipient.ABSENT
+            feedback = replace(feedback, additional_recipient=extra)
         recipients = feedback.recipient_ids(delivery.keeper)
         repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
         attempted = True
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
-                                         confirm=repair or separate_words or feedback.studio_save_notice
+                                         confirm=bool(choice_note) or repair or separate_words or feedback.studio_save_notice
                                          or feedback.action == "unpause",
                                          pending_recipients=pending_recipients if feedback.carries_action_words else None)
         confirmed_failures = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
@@ -5326,7 +5348,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id not in recipients)
         reached = change_page.alert_delivery_failures(failures, 1, source=source, row=item.id, message=message,
             recipients=tuple(owner.id for owner in owners), attempt=feedback.request, title="List feedback needs attention")
-        if reached and not separate_words:
+        if reached and not separate_words and not choice_note:
             return replace(feedback, state="alerted", alerted_to=", ".join(owner.name for owner in owners))
         return feedback
     the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request, send, retry_words=retry_words)
@@ -5422,7 +5444,9 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
                 detail = " ".join(str(error).splitlines())
                 print(f"review-links List Go {identity}: cannot route {staff.Duty.GO_COPIES}: {detail}", file=sys.stderr)
                 copy = None
-            recipients = (target.id,) if copy is None else tuple(dict.fromkeys((target.id, copy.staff_id)))
+            recipients = choice_recipients(item, ask.target, members) if answer else (target.id,)
+            if copy is not None and copy.staff_id != target.id:
+                recipients += (copy.staff_id,)
             copy_fallback = copy.staff_id if copy is not None and copy.missing_duty else None
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
@@ -7618,7 +7642,8 @@ function updateListTags(item,tags){
  if(tags.length) item.dataset.tags=JSON.stringify(tags);
  else delete item.dataset.tags;
 }
-function placeUndoNotices(){
+function placeListNotices(){
+ for(const [key,notice] of answerNotices) if(notice.failure) placeAnswerNotice(key);
  for(const [notice,{key,fixed}] of undoItems){
   const place=fixed && activeListCard()?.item?.dataset.key===key
    ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices;
@@ -7636,7 +7661,7 @@ function offerListUndo({key,fixed=false,text,ariaLabel,restore,failure}){
  notice.className='list-tag-notice';
  if(fixed) notice.classList.add('list-action-notice');
  undoItems.set(notice,{key,fixed});
- placeUndoNotices();
+ placeListNotices();
  const fade=notice.animate([{opacity:1},{opacity:1,offset:.5},{opacity:0}],{duration,fill:'forwards'});
  const remove=()=>{undoItems.delete(notice);notice.remove();};
  void fade.finished.then(remove,remove);
@@ -8197,6 +8222,7 @@ async function readStudioBatches(){
      row.hidden=item.hidden;
      item.anchor.replaceWith(row);
      item.loaded=row;
+     if(answerNotices.has(key)) placeAnswerNotice(key);
      pendingStudioRows.delete(key);
      if(key===tableView.linkedItem) linked=true;
      if(tableView.opened.has(key)) opened=true;
@@ -8782,7 +8808,7 @@ function installListDetail(item,view=tableView){
    void loadListDetail(item,view);return;
   }
   approvalStates.get(view===tableView ? item : rowIn(content,item.dataset.key))?.sync(item);
-  showAnswerNotice(item);
+  placeAnswerNotice(item.dataset.key);
   for(const reply of detail.querySelectorAll('[data-agent-reply]')) bindAgentReply(reply,item,view);
   hidePendingPictureRows(detail);
   if(listSearchQuery) markListItem(item);
@@ -9582,7 +9608,7 @@ const tableView=createRecordTable({content:()=>content,
     if(org) markOrgSearch(org,listHighlighter(textSelection));
    }
   }
-  placeUndoNotices();
+  placeListNotices();
  },
  eligibleChip:(data,search,{filters,show})=>{
   if(closedHidden(data) || search && !matchesWords(data,search)) return;
@@ -11373,6 +11399,7 @@ function bindActionWordsRetries(item,view){
   button.setAttribute('aria-describedby',context.id);
   button.onclick=async()=>{
    if(!row.isConnected || records.get(request)!==retry) return;
+   if(retry.go) answerNotice(item,'');
    await checkActionWords(item,view.startAction(item),retry.data,{...retry,view,retry:true});
   };
   row.append(context,button);
@@ -11419,7 +11446,7 @@ async function restoreSavedWordsRetries(item,source){
   readingSavedWords.delete(key);
  }
 }
-async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,
+async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
  priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
  const latestKey=key+'\n'+identity,latest={};
@@ -11455,8 +11482,9 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   result=payload;
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
   if(priority && response.status!==200) throw new Error('The priority result is unavailable.');
+  if(go && !result.send_failure && result.words_delivery!=='delivered') throw new Error('The sender has not confirmed delivery.');
   if(!Object.hasOwn(result,'words_receipt')){
-   if(checking) throw new Error('The saved words status is unavailable.');
+   if(checking || go) throw new Error('The saved words status is unavailable.');
    return;
   }
  }catch(failure){error=failure.message;}
@@ -11479,7 +11507,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   (error || result.send_failure) && (result.words_receipt || check || retry);
  if(keep){
   const preview=result.words_retry_preview ?? records.get(identity)?.preview;
-  records.set(identity,{data,path:go ? path : actionPath,go,priority,preview});
+  records.set(identity,{data,path:go ? path : actionPath,go,priority,preview,confirmed});
  }else if(priority || result.words_receipt || !error)
   records.delete(identity);
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
@@ -11488,6 +11516,13 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const active=view.openItem?.dataset.key===key ? view.openItem : item;
  bindOpenActionWordsRetries(key);
  if(view.openItem!==active) bindActionWordsRetries(active,view);
+ if(go){
+  if(message.trim()){
+   answerNotice(item,(result.send_failure ? 'Not sent: ' : '')+message.trim());
+   return;
+  }
+  confirmed?.();
+ }
  if(message.trim())
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
  else if(retry && (!priority || priorityDelivered))
@@ -11509,32 +11544,59 @@ document.addEventListener('click',event=>{
  void showListCard(key,'#'+item.dataset.number+' '+item.querySelector('[data-wait-title]').textContent,
   {key,restore:()=>button.focus({preventScroll:true})},{answer:button.dataset.waitAnswer});
 });
-function showAnswerNotice(item){
- const notice=answerNotices.get(item.dataset.key);
- const detail=recordDetails(item);
- const state=item.querySelector('.list-row [data-label="State"]');
- state?.querySelector('[data-answer-notice]')?.remove();
- detail?.querySelector('[data-answer-notice]')?.remove();
- const wide=item.querySelector('.wait-item .for-you-notice');
- if(wide){
-  showActionFailure(wide,notice?.message);
-  wide.setAttribute('role',notice?.failure===false ? 'status' : 'alert');
- }
- if(!notice) return;
- const line=document.createElement('p');
- line.dataset.answerNotice='';
- if(notice.failure) line.className='go-failure';
- line.setAttribute('role',notice.failure ? 'alert' : 'status');
- line.textContent=notice.message;
- if(state) state.append(line.cloneNode(true));
- if(detail?.firstElementChild) (detail.querySelector('.list-asks') ?? detail).prepend(line);
-}
-function answerNotice(key,message,failure=true){
- if(message) answerNotices.set(key,{message,failure});
- else answerNotices.delete(key);
+function placeAnswerNotice(key){
+ const notice=answerNotices.get(key);
  const row=rowIn(content,key),dialog=activeListCard()?.item;
- if(row) showAnswerNotice(row);
- if(dialog?.dataset.key===key) showAnswerNotice(dialog);
+ const card=dialog?.dataset.key===key ? dialog : null;
+ const wide=row?.querySelector('.wait-item .for-you-notice');
+ const state=row?.querySelector('.list-row [data-label="State"]');
+ const success=notice && !notice.failure;
+ const detail=recordDetails(card);
+ const visible=row && !row.hidden && !row.closest('[hidden]');
+ const useWide=visible && !detail && !waitsHeading().hidden && wide;
+ if(wide){
+  showActionFailure(wide,notice && (success || useWide) ? notice.message : '');
+  wide.setAttribute('role',success ? 'status' : 'alert');
+ }
+ const places=[state,recordDetails(row),detail];
+ for(const place of places) place?.querySelector('[data-answer-notice]')?.remove();
+ if(!notice) return;
+ if(success){
+  for(const place of places){
+   if(!place || (place!==state && !place.firstElementChild)) continue;
+   const line=document.createElement('p');
+   line.dataset.answerNotice='';
+   line.setAttribute('role','status');
+   line.textContent=notice.message;
+   if(place===state) state.append(line);
+   else (place.querySelector('.list-asks') ?? place).prepend(line);
+  }
+  return;
+ }
+ const line=notice.line;
+ if(useWide){
+  line.remove();
+  return;
+ }
+ const target=detail ?? (visible ? state : null);
+ const message=target ? notice.message : notice.message+' (item '+notice.number+')';
+ if(line.textContent!==message) line.textContent=message;
+ if(target){
+  if(line.parentNode!==target) target===detail ? detail.prepend(line) : target.append(line);
+ }else if(line.parentNode!==content.parentNode) content.before(line);
+}
+function answerNotice(item,message,failure=true){
+ const {key,number}=item.dataset;
+ if(!failure && answerNotices.get(key)?.failure) return;
+ answerNotices.get(key)?.line?.remove();
+ if(!message) answerNotices.delete(key);
+ else if(failure){
+  const line=document.createElement('p');
+  line.className='go-failure';
+  line.setAttribute('role','alert');
+  answerNotices.set(key,{message,failure,number,line});
+ }else answerNotices.set(key,{message,failure});
+ placeAnswerNotice(key);
 }
 // A card can load while its approval is in flight. Keep the waits until the server accepts them.
 function approvalState(row){
@@ -11597,10 +11659,13 @@ document.addEventListener('submit',async event=>{
  const item=recordFromDetail(form),key=item.dataset.key;
  const hadFocus=box.contains(document.activeElement);
  const row=view===tableView ? item : rowIn(content,key) ?? item;
- const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
- data.set('words',wide ? '' : feedback?.value ?? drafts.get(key)?.words ?? '');
+ const dialog=activeListCard()?.item;
+ const card=dialog?.dataset.key===key ? dialog : !wide || recordIsOpen(item) ? item : null;
+ const feedback=recordDetails(card)?.querySelector('[data-feedback-form]');
+ const draft=feedback?.captureWords?.();
+ data.set('words',draft?.words ?? '');
  const pressed=event.submitter;
- answerNotice(key,'');
+ answerNotice(item,'');
  const finish=approvalState(row).begin(data.get('ask'));
  if(!finish) return;
  startListSave();
@@ -11613,17 +11678,21 @@ document.addEventListener('submit',async event=>{
    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
     'Not sent: '+unsentListWords(reason,data.get('words'));
    tableView.applyAction();
-   answerNotice(key,message);
+   answerNotice(item,message);
    if(hadFocus) void view.settled().then(()=>{
     if(listOwnsFocus() && document.activeElement===document.body) pressed?.focus();
    });
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
-  },message=>answerNotice(key,message));
+  },message=>answerNotice(item,message));
   if(!result) return;
   const state=finish(true);
-  if(result.saved_answer && !result.send_failure) answerNotice(key,'You answered '+result.saved_answer+'.',false);
-  if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
+  const confirmed=()=>{
+   draft?.clear();
+   if(result.saved_answer) answerNotice(item,'You answered '+result.saved_answer+'.',false);
+  };
+  if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery,confirmed});
+  else if(!result.send_failure) confirmed();
   tableView.preserveRecordRowTop(()=>{
    const updated={...result,...state};
    if(result.item_state==='Closed' || result.parked==='true' || result.needs_me==='false') updated.needs_me='false';
@@ -11952,7 +12021,7 @@ function applyListSnapshot(fresh){
  replaceListRows(fresh);
  for(const key of answerNotices.keys()){
   const row=rowIn(content,key);
-  if(row) showAnswerNotice(row);
+  if(row || answerNotices.get(key).failure) placeAnswerNotice(key);
   else answerNotices.delete(key);
  }
 }
@@ -12345,7 +12414,7 @@ function finishDialogCard(card){
   reviewClose.disabled=false;
   listOverlay.hidden=false;
   listOverlay.scrollTop=previous.scroll;
-  placeUndoNotices();
+  placeListNotices();
   return;
  }
  const editor=card.returnEditor;
@@ -12356,7 +12425,7 @@ function finishDialogCard(card){
  }
  activeDialogCard=null;
  closeListReviewDialog();
- placeUndoNotices();
+ placeListNotices();
  if(card.kind==='list'){
   scrollTo({top:card.scrollTop,behavior:'instant'});
   card.returnFocus.restore();
@@ -12392,7 +12461,7 @@ function restoreDialogEditor({card,editor,nodes,scrollTop,title}){
   // Console selects the tab after it applies the link.
   queueMicrotask(()=>{if(activeDialogCard===card && !listHost.hidden) focus();});
  }else focus();
- placeUndoNotices();
+ placeListNotices();
 }
 
 const linkedListDetails=new WeakMap();
@@ -12507,6 +12576,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
  }
  if(source){
   const item=source.cloneNode(true),detail=recordDetails(item);
+  item.querySelector('.go-failure')?.remove();
   const openDetails=source.openDetails;
   if(openDetails) detail.replaceChildren(...[...openDetails.childNodes].map(node=>node.cloneNode(true)));
   if(!detail.querySelector('[data-list-item-content]')){
@@ -12543,7 +12613,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
   notice.textContent=number && !unavailable ? 'Item #'+number+' is not on the List' : 'The List item is unavailable.';
   listOverlay.append(notice);
  }
- placeUndoNotices();
+ placeListNotices();
 }
 function studioReviewCard(link,row){
  const marked=link.hasAttribute('data-list-review-card');
@@ -13413,7 +13483,7 @@ function openReviewFrame(href,title,returnFocus,{returnEditor,editorNotice,listC
  reviewDialog.append(frame);
  showReviewCard(card);
  if(listCard){
-  placeUndoNotices();
+  placeListNotices();
   reviewClose.focus({preventScroll:true});
  }
 }

@@ -81,8 +81,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
             status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
             self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
-            sent.assert_called_once()
-            self.assertEqual(sent.call_args.args[0], unit.id)
+            self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
+                [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
 
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:

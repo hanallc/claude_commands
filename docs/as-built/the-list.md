@@ -682,8 +682,16 @@ Only `done` and `refused` store `result` and `result_at`.
   `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
   The current owner can withdraw any choice on the item.
   The State column shows each open choice with its answers. The item log keeps the selected answer.
-  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
-  A different sentence keeps the Needs me mark after a choice.
+  Only a choice that nate can answer covers a matching Needs me sentence. The comparison ignores extra spaces.
+  If no open choice covers the sentence, use that sentence in `--what` or change it first with `update`.
+  The List refuses a different question until you do this.
+  If the owner changes the sentence after the choice opens, both questions appear.
+  An answer or withdrawal clears only the matching sentence. A different sentence keeps the Needs me mark.
+  The mark clears when no sentence or question remains. Set the mark again with a sentence if nate must act.
+  A new question can repeat the words of an answered choice.
+  Feedback in words leaves the choice open. The usual recipient and staff owner receive the words and the question.
+  If the words answer the question, use the withdrawal command in the message.
+  For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.

@@ -367,7 +367,7 @@ async function pressWithWords(number,words,count,press){
  await until(()=>detail(number)?.querySelector('textarea[name=words]'),'Load the words field.');
  draft(number,words);
  press(detail(number));
- await until(()=>[...frame.contentDocument.querySelectorAll('[role=status]')]
+ await until(()=>[...frame.contentDocument.querySelectorAll('[role=status],[role=alert]')]
   .some(status=>status.textContent.includes('The sender has not confirmed delivery.')),'Wait for the delivery status.');
  await until(()=>{openIfClosed(number);return retries(number).length===count;},'Show the pending retries.');
 }
@@ -377,7 +377,7 @@ async function reloadAndRetry(number,expected){
  if(frame.contentDocument===previous) throw new Error('The browser did not reload.');
  openIfClosed(number);
  await until(()=>retries(number).length===expected.length,'Restore the pending retries.');
- if([...frame.contentDocument.querySelectorAll('[role=status]')]
+ if([...frame.contentDocument.querySelectorAll('[role=status],[role=alert]')]
   .some(status=>status.textContent.includes('The sender has not confirmed delivery.')))
   throw new Error('The reload showed a delivery error.');
  draft(number,'New draft.');
