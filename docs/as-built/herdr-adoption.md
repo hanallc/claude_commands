@@ -272,7 +272,8 @@ On the Mac, Herdr supplies both the PID and argv.
 
 Claude processes use their Claude session id.
 Codex processes use their Codex thread id.
-The launchers pass `--no-daemon` once for interactive Codex starts, resumes and forks.
+The launchers pass `--no-daemon` once for local interactive Codex starts, resumes and forks.
+The builder leaves a remote connection unchanged.
 The builder preserves noninteractive commands such as `exec` and `mcp list`.
 A fresh Codex process with `--no-daemon` uses its pane session report.
 The reader ignores the Herdr session report for daemon clients.
@@ -287,9 +288,9 @@ The reader checks each Codex home separately.
 4. Require equal counts of unclaimed threads and clients without claims.
 5. Accept each unique claim. Match a client without a claim only if one client and one thread remain and their working folders match.
 
-A plain hand session can have a loaded user thread before the first prompt.
-The reader counts a client with `-c` unless its arguments include `--no-daemon`.
-Codex can run that client without the daemon.
+An existing client or a client of the plain Codex program can have a loaded user thread before the first prompt.
+The reader counts an interactive process with `-c` as a possible client unless its arguments include `--no-daemon`.
+Codex can run a process with `-c` without the daemon.
 If the counts differ, end that session.
 Start it again with `codex resume <thread>`.
 Run the command again.

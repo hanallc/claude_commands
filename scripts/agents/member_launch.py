@@ -230,11 +230,16 @@ def codex_command(arguments: Sequence[str] = (), *,
     else:
         # A saved policy can also supply options to a noninteractive command.
         if operation in ("start", "interactive") or sandbox:
-            from scripts.herdr.pane_reader import interactive_codex
+            from scripts.herdr.pane_reader import codex_option, interactive_codex
 
-            flags = options[:options.index("--")] if "--" in options else options
-            if "--no-daemon" not in flags and interactive_codex(options) and not set(flags).intersection(
-                    {"--version", "-V", "--help", "-h"}):
+            remaining = iter(options)
+            flags: set[str] = set()
+            for argument in remaining:
+                option, _ = codex_option(argument, remaining)
+                if option == "--":
+                    break
+                flags.add(option)
+            if interactive_codex(options) and flags.isdisjoint({"--no-daemon", "--remote", "--version", "-V", "--help", "-h"}):
                 options.insert(0, "--no-daemon")
         if operation in ("resume", "fork"):
             options[:0] = [operation, identity]
