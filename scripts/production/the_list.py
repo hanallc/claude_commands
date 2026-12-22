@@ -4570,7 +4570,7 @@ def save_moved_item(keeper: staff.StaffId, identity: str, transform: Callable[[L
                     fields: frozenset[str]) -> None:
     """Keep the original text of each field and log entry outside the move."""
     store = item_store(keeper)
-    with _item_question_lock(store, identity), store.locked():
+    with _item_question_lock(store, identity, finish_answers=False), store.locked():
         stored = store.read(identity)
         item = list_records.read_item(store, identity, stored.fields, stored.body)
         changed = transform(item)
@@ -4578,6 +4578,8 @@ def save_moved_item(keeper: staff.StaffId, identity: str, transform: Callable[[L
             return
         old = _item_text(item).fields
         encoded = _item_record(changed).fields
+        if item.needs_me_sentence and not changed.needs_me_sentence:
+            _ = stored.fields.pop("needs_me_sentence", None)
         names = (name for name in fields if old.get(name) != encoded.get(name))
         body = _moved_text(stored, encoded, names).body
         if changed.next_step != item.next_step:
@@ -4595,7 +4597,7 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
     store = item_store(keeper)
     registration = moved.registration
     lock = (_question_owner_lock(identity, registration.record.owner) if registration
-            else _item_question_lock(store, identity))
+            else _item_question_lock(store, identity, finish_answers=False))
     with lock, store.locked():
         stored = store.read(identity)
         item = list_records.read_item(store, identity, stored.fields, stored.body)

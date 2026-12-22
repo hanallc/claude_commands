@@ -12,12 +12,12 @@ from unittest.mock import patch
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission, list_stop
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, family_move_proof, list_exchange, list_records, list_settings
+from scripts.production import change_move, family_move, family_move_proof, list_exchange, list_records, list_settings
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
-from scripts.production.test_change_move import row, table
-from scripts.review_links import list_page, review_events
+from scripts.production.test_change_move import PICTURE, row, table
+from scripts.review_links import image_store, list_page, review_events
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
 
@@ -29,7 +29,7 @@ class FamilyMoveTests(ListPageFixture):
             f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
         admission.prepare()
         shared = self.add("Keep both changes")
-        task = self.add("Check the switch", list_records.ItemState.NEW)
+        task = self.add("Check the switch", list_records.ItemState.NEW, marks=frozenset({list_records.ItemMark.PAUSED}))
         keys = ("sdlc/C1", "sdlc/C2")
         _ = the_list.link(MORTY.id, shared.id, keys, source="nate")
         _ = the_list.link(MORTY.id, task.id, ("sdlc/C3",), source="nate")
@@ -42,6 +42,12 @@ class FamilyMoveTests(ListPageFixture):
         root = self.root / "reviews"
         self.assertEqual(list_page.delivered_seen(root), frozenset())
         family = Family.CHANGES
+        text = source.read_text()
+        ambiguous = table(row("C1", task, verdict="withdrawn"))
+        _ = source.write_text(ambiguous)
+        with self.assertRaisesRegex(family_move.MoveFault, "sdlc/C1: ambiguous link"):
+            _ = family_move.make_plan(family)
+        _ = source.write_text(text)
         plan = family_move.make_plan(family)
         self.assertEqual(plan.delivered, (task.id,))
         self.assertEqual(plan.logs[shared.id]["count"], 1)
@@ -63,6 +69,12 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual(list_page.delivered_seen(root), frozenset())
         delivered = list_records.load(MORTY.id, task.id)
         self.assertIs(delivered.state, list_records.ItemState.DELIVERED)
+        self.assertEqual(delivered.marks, frozenset())
+        self.assertTrue(task.marks)
+        _ = source.write_text(ambiguous)
+        checks = {line.name: line for line in family_move.check(family)}
+        self.assertIn("ambiguous link", "\n".join(checks["route check"].faults))
+        _ = source.write_text(text)
         expected = frozenset({list_page.ListRecord(MORTY.id, delivered).delivery_key})
         reports = list_records.item_reports(list_records.load(MORTY.id, shared.id))
         self.assertCountEqual([report.evidence_key for report in reports], keys)
@@ -89,6 +101,32 @@ class FamilyMoveTests(ListPageFixture):
         self.assertTrue(family_move.release(family))
         self.assertFalse(admission.is_stopped())
         self.assertEqual(list_page.delivered_seen(root), expected)
+
+    def test_picture_evidence_and_item_verdict(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        item = self.add("Check the picture")
+        keys = ("sdlc/C1", "sdlc/C2", "sdlc/C3")
+        _ = the_list.link(MORTY.id, item.id, keys, source="nate")
+        source = self.root / "change-reviews/change-review - sdlc.md"
+        source.parent.mkdir(exist_ok=True)
+        missing = "abcdefabcdef"
+        _ = source.write_text(table({**row("C1", item), "Image": PICTURE},
+                                    {**row("C2", item, verdict="works"), "Image": PICTURE},
+                                    {**row("C3", item), "Image": missing}))
+        folder = self.root / "reviews" / image_store.CHANGE_FOLDER / PICTURE
+        folder.mkdir(parents=True)
+        _ = (folder / image_store.RECORD).write_text(json.dumps({"file": "switch.png"}))
+        image = folder / "switch.png"
+        _ = image.write_bytes(b"blue")
+        self.assertIn(f"2 picture IDs, 1 without a manifest: {missing}", change_move.picture_summary())
+        before = family_move_proof.picture_checksums()
+        _ = image.write_bytes(b"red")
+        self.assertNotEqual(family_move_proof.picture_checksums(), before)
+        plan = family_move.make_plan(Family.CHANGES)
+        inventory = family_move.inventory(plan)
+        inventory[item.id]["record_details"] = json.dumps({keys[0]: {"verdict": {"words": "failed"}}})
+        self.assertEqual(family_move_proof.original_verdicts(plan, inventory, change_move.source_verdicts()),
+                         {keys[0]: "failed", keys[1]: "works", keys[2]: ""})
 
     def test_plan_keeps_unnumbered_files_and_saves_only_missing_history(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))

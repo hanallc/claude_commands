@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from scripts.message import session_send
 from scripts.production import change_move as move, change_routing, list_exchange as exchange
-from scripts.production import list_records as r, new_records, staff, the_list
+from scripts.production import list_records as r, list_settings, new_records, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
 from scripts.review_links import console, list_page, review_events
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
@@ -170,7 +170,18 @@ class ChangeMoveTests(ListPageFixture):
         self.assertIs(move.missing(saved, history), move.HistoryPresent.MATCH)
         members = staff.snapshot()
         move.verify(KEY, self.path, saved, item, members)
+        move.verify_item(saved, item, {KEY}, False)
         assert isinstance(saved.report, ListReport)
+        other = "sdlc/C9"
+        for fault, changed in (
+            ("link", replace(saved, reviews=(*saved.reviews, other))),
+            ("report", replace(saved, later_reports=(replace(saved.report, evidence_key=other),))),
+            ("details", replace(saved, record_details={**saved.record_details, other: details})),
+            ("exchange", replace(saved, filed_exchanges=(pair, replace(pair, source_key=other)))),
+            ("message", replace(saved, conversation=replace(conversation, messages=(prompt, reply, replace(prompt, id=other))))),
+        ):
+            with self.subTest(fault=fault), self.assertRaises(r.ListError):
+                move.verify_item(changed, item, {KEY}, False)
         for fault, changed in (
             ("report", replace(saved, report=replace(saved.report, words="Other words"))),
             ("check", replace(saved, record_details={KEY: {**details, "check": "Other steps"}})),
@@ -178,10 +189,30 @@ class ChangeMoveTests(ListPageFixture):
             ("message", replace(saved, conversation=replace(conversation, messages=(prompt, replace(reply, words="No."))))),
             ("verdict", replace(saved, record_details={KEY: {**details, "verdict": {"words": "failed", "date": "2026-11-14"}}})),
             ("picture", replace(saved, record_details={KEY: {**details, "image": "ffeeddccbbaa"}})),
+            ("lost prompt", replace(saved, filed_exchanges=(), conversation=None)),
             ("original", replace(saved, proofs=())),
         ):
             with self.subTest(fault=fault), self.assertRaises(r.ListError):
                 move.verify(KEY, self.path, changed, item, members)
+
+    def test_validation_evidence_on_the_item(self) -> None:
+        for case, slot in (("item only", {}), ("more evidence", {"attempt": "one"}), ("conflict", {"state": "pending"})):
+            with self.subTest(case=case):
+                item = self.add("Check saved validation")
+                item = replace(item, record_details={KEY: {"validation": {"state": "sent"}}})
+                _ = self.path.write_text(table(row("C1", item)))
+                _ = self.delivery(validation=slot)
+                history = self.history(item)
+                if case == "conflict":
+                    with self.assertRaises(r.ListError):
+                        _ = move.missing(item, history)
+                    continue
+                saved = move.apply(item, history, MOMENT)
+                self.assertEqual(saved.record_details[KEY].get("validation"), {"state": "sent", **slot})
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                with self.assertRaises(r.ListError):
+                    move.verify(KEY, self.path, replace(saved, record_details={
+                        KEY: {**saved.record_details[KEY], "validation": slot}}), item, staff.snapshot())
 
     def test_shared_item_resumes_after_the_first_change(self) -> None:
         item = self.add("Check two switches", number=2014)
@@ -204,6 +235,7 @@ class ChangeMoveTests(ListPageFixture):
         partial = r.load(MORTY.id, item.id)
         saved = self.save(partial, both)
         self.assertEqual(saved, expected)
+        move.verify_item(saved, original, {KEY, "sdlc/C2"}, False)
         self.assertEqual(saved.record_details[KEY].get("verdict"), {"words": "works", "date": "2026-11-15"})
         self.assertEqual(r.item_reports(saved), (validation, ListReport(ReportKind.CHANGE, KEY, "First switch"),
                                                  ListReport(ReportKind.CHANGE, "sdlc/C2", "Second switch")))
@@ -212,7 +244,7 @@ class ChangeMoveTests(ListPageFixture):
                          [(KEY, event.words), ("sdlc/C2", event.words)])
         for key, words in ((KEY, "Check blue."), ("sdlc/C2", "Check red.")):
             self.assertEqual(saved.record_details[key].get("check"), words)
-            move.verify(key, self.path, saved, original, staff.snapshot())
+            move.verify(key, self.path, saved, original, staff.snapshot(), grouped=True)
         self.assertIs(move.missing(saved, both), move.HistoryPresent.MATCH)
 
     def test_filed_reply_and_conflicting_words(self) -> None:
@@ -265,6 +297,92 @@ class ChangeMoveTests(ListPageFixture):
         self.assertEqual((active.question, active.answer), ("Show the labels.", exchange.QuestionWithoutAnswer.OPEN))
         self.assertEqual(dict(saved.log[-1].extra_keys)["request"], SLOT)
         move.verify(KEY, self.path, saved, item, staff.snapshot())
+        self.assertEqual(saved.record_details[KEY].get("feedback_ids"), [SLOT])
+        self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+
+        question = {"question_id": SLOT, "text": "Show the labels.", "delivery": None}
+        _ = self.delivery(question=question)
+        ordinary = move.apply(item, self.history(item), MOMENT)
+        self.assertNotIn("feedback_ids", ordinary.record_details[KEY])
+        move.verify(KEY, self.path, ordinary, item, staff.snapshot())
+
+        _ = self.path.write_text(table(row("C1", item)))
+        _ = self.delivery(question={**question, "kind": "feedback"})
+        original = replace(item, record_details={KEY: {"feedback_ids": ["earlier"]}})
+        merged = move.apply(original, self.history(original), MOMENT)
+        details = merged.record_details[KEY]
+        self.assertEqual(details.get("feedback_ids"), ["earlier", SLOT])
+        move.verify(KEY, self.path, merged, original, staff.snapshot())
+        self.assertIs(move.missing(merged, self.history(merged)), move.HistoryPresent.MATCH)
+        for ids in (["earlier"], [SLOT], ["earlier", SLOT, "extra"], ["earlier", SLOT, SLOT]):
+            with self.subTest(ids=ids), self.assertRaises(r.ListError):
+                changed = replace(merged, record_details={KEY: {**details, "feedback_ids": ids}})
+                move.verify(KEY, self.path, changed, original, staff.snapshot())
+
+    def test_prompt_without_a_verified_reply(self) -> None:
+        for label in ("feedback", "question", "followup"):
+            with self.subTest(label=label):
+                item = self.add("Keep old prompts")
+                first = review_events.ReviewLog(ASKED, "nate", f"{label}: Check both.")
+                second = replace(first, time=ASKED + timedelta(minutes=2))
+                events: tuple[review_events.ReviewLog, ...] = (first, second)
+                if label == "feedback":
+                    answer = review_events.ReviewLog(ASKED + timedelta(minutes=1), OWNER.name, "Answer: Both work.")
+                    events = (first, answer, second, replace(answer, time=ASKED + timedelta(minutes=3)))
+                last = replace(ASK, time=ASKED + timedelta(minutes=4), feedback_request_id="")
+                events = (*events, last, replace(REPLY, feedback_request_id=""))
+                _ = self.path.write_text(table(row("C1", item, events=events)))
+                _ = self.delivery(question={"question_id": SLOT, "text": QUESTION, "answer": ANSWER})
+                saved = self.save(item, self.history(item))
+                conversation = saved.conversation
+                assert conversation is not None
+                self.assertCountEqual([(m.words, m.time) for m in conversation.messages if m.sender == exchange.Nate.USER],
+                                      [("Check both.", first.time), ("Check both.", second.time), (QUESTION, last.time)])
+                self.assertEqual([m.words for m in conversation.messages if m.reply_to], [ANSWER])
+                closed = [p for p in saved.filed_exchanges if p.question == "Check both."]
+                self.assertEqual([p.answer for p in closed], [exchange.QuestionWithoutAnswer.CLOSED] * 2)
+                self.assertEqual([(dict(e.extra_keys)["change"], e.what) for e in saved.log[len(item.log):]],
+                                 [(KEY, e.words) for e in events])
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+                lost = replace(saved, filed_exchanges=tuple(p for p in saved.filed_exchanges if p != closed[0]))
+                with self.assertRaises(r.ListError):
+                    move.verify(KEY, self.path, lost, item, staff.snapshot())
+                bad = replace(closed[0], question="Use red.")
+                with self.assertRaises(r.ListError):
+                    _ = move.missing(replace(item, filed_exchanges=(bad,)), self.history(item))
+
+    def test_moves_leave_the_saved_answer_for_release(self) -> None:
+        item = self.add("Keep the saved answer")
+        folder = r.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        work = r.FoundWork("Fix the switch", "It fails.", "Both settings work.", ItemType.BUG,
+                           r.FoundWorkAnswer.START, "Check the switch.")
+        question = the_list.found_work(MORTY.id, item.id, OWNER, work, request="ask")
+        claim = folder / f".found-work-{item.id}-{question.question_id}"
+        data = json.dumps({"number": 999, "choice": "start", "words": "Fix it.", "request": "answer"})
+        _ = claim.write_text(data)
+        original = r.load(MORTY.id, item.id)
+        _ = self.path.write_text(table(row("C1", original)))
+        saved = self.save(original, self.history(original))
+        self.assertEqual(saved.agent_questions, original.agent_questions)
+        the_list.save_moved_history(MORTY.id, item.id, the_list.MovedQuestion(()))
+        self.assertEqual(r.load(MORTY.id, item.id).agent_questions, original.agent_questions)
+        self.assertEqual(claim.read_text(), data)
+        self.assertFalse((folder / "L999.md").exists())
+
+    def test_undated_change_precedes_a_dated_change(self) -> None:
+        for merged in ("whole item", "abcdef12", "", "2026-11-12", "2026-11-12 10:04"):
+            with self.subTest(merged=merged):
+                item = self.add("Check the newest change", ItemState.NEW)
+                latest = {**row("C1", item, check="Use blue."), "Merged": "2026-11-12 10:05"}
+                older = {**row("C2", item, check="Use red."), "Merged": merged}
+                _ = self.path.write_text(table(latest, older))
+                saved = self.save(item, move.join(self.history(item), self.history(item, "sdlc/C2")))
+                self.assertEqual(saved.next_step, "Use blue.")
+                move.verify_item(saved, item, {KEY, "sdlc/C2"}, True)
+                for key in (KEY, "sdlc/C2"):
+                    move.verify(key, self.path, saved, item, staff.snapshot(), grouped=True)
 
     def test_only_new_tasks_with_pending_changes_are_delivered(self) -> None:
         root = self.root / "reviews"
@@ -317,7 +435,10 @@ class ChangeMoveTests(ListPageFixture):
                                      (state, item.eta, item.next_step, item.log))
                 if verdict == "withdrawn":
                     self.assertTrue(saved.record_details[KEY].get("withdrawn"))
-                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                keys = {KEY, "sdlc/C2"} if delivers else {KEY}
+                move.verify_item(saved, item, keys, delivers)
+                for key in keys:
+                    move.verify(key, self.path, saved, item, staff.snapshot(), grouped=True)
 
     def test_first_report_preserves_a_question_without_a_saved_type(self) -> None:
         item = self.add("Which setting?", item_type=r.NoItemType.ABSENT)

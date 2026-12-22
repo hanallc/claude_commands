@@ -83,6 +83,7 @@ class ChangeDetails(TypedDict):
     saved_blank_fields: NotRequired[str]
     live_at: NotRequired[str]
     validation: NotRequired[ChangeValidation]
+    feedback_ids: NotRequired[list[str]]
     withdrawn: NotRequired[bool]
 
 

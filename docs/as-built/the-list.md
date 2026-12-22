@@ -841,6 +841,7 @@ A withdrawn change without an item or a recorded merge stays in the table for re
 The same rule applies when the second parent has no item.
 The reader uses the commands checkout at `~/.claude`.
 An unreadable merge or a missing item leaves the key unresolved. The plan reports the key and stops.
+The plan also stops if an old form would open a different item.
 
 Each change keeps its own report, submission scope, review link and entry in `record_details`.
 A Validation report can keep the same key as a Change report.
@@ -849,12 +850,17 @@ The item log keeps the source order, time, author, change key and request ID.
 For a note with several lines, the log also keeps the original words in `extra_keys`.
 The reader compares replies by source and exchange ID before the save.
 A conflict stops the comparison. A reply or verdict that only the item has stays on the item.
+The writer keeps each validation field that only the item has.
+The writer keeps earlier `feedback_ids` and adds the question ID once when the delivery slot specifies `feedback`.
+It closes a prompt without a verified reply or an open slot. The item log keeps the reply text.
 
 The writer combines the histories for one item in one save.
 It keeps the item type, owner, queue position, update time and original log entries.
 Only a Task in New with an unjudged change moves to Delivered.
+Delivery clears marks and the Needs me sentence only for Tasks on the delivery list.
 The writer sets the ETA to Delivered and records the state change.
-The next step gives the newest pending check on one line.
+The next step gives the newest pending check on one line. A dated change takes priority over an undated change.
+The move leaves saved answers for the normal writer after release.
 The save sends no message. The release can mark these deliveries as seen in Studio.
 The comparison checks the original item and the evidence for each change separately.
 
@@ -874,6 +880,7 @@ Use the family release command for this move.
 8. For a restore before release, run `scripts/lib/py scripts/list_stop/list_stop.py recover`.
 
 The map gives the keeper, each row key, path, checksum, review state, destination and group.
+The plan lists the picture IDs that lack a manifest. The proof compares the bytes of each available picture file.
 It lists the writes and the items that go to Delivered.
 For each write, it gives the count and SHA-256 checksum of the added log lines in order.
 The checksum excludes the final Delivered entry. The writer records its time during the move.

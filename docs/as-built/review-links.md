@@ -5462,11 +5462,15 @@ New staff questions, refusals and page questions use List paths.
 The outstanding list reserves a source name before it allocates the List path.
 
 After the move, the plan identifies each old change, including hana/A1 through A9 and hana/D1 through D4.
-An old form follows the current `reviews` link.
+If the plan file is missing after the move, the server keeps the form in the hold log and retries the save.
+A new request from an old form follows the current `reviews` link, even when the plan has no item for the key.
 If several items hold the link, the server prefers an item outside Closed, then the latest opening, then the highest number.
 Without a current link, the server uses the item in the plan.
 A withdrawn row without a planned item stays in the table for reading only.
-An old form for that row files a Question with the words, button and link.
+Without a current link or a planned item, the server files a Question with the words, button and link.
+The receipt check and the save share one List scan.
+After a transfer, a retry returns the link to the item that holds the original request.
+The server completes a pending delivery once and skips a message it already sent.
 
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.

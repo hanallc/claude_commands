@@ -41,6 +41,8 @@ def change_items() -> dict[str, tuple[str, str]]:
     try:
         info = path.stat()
     except FileNotFoundError:
+        if list_settings.is_moved(list_settings.Family.CHANGES):
+            raise
         return {}
     return _change_items(path, (info.st_size, info.st_ctime_ns, info.st_ino))
 
@@ -49,8 +51,13 @@ def family_of(key: str) -> list_settings.Family | None:
     """Give the family of a record key. An action and an unknown key have no family."""
     if review_keys.split_row_key(key):
         return list_settings.Family.CHANGES
-    if re.fullmatch(r"hana/(?:A[1-9]|D[1-4])", key) and key in change_items():
-        return list_settings.Family.CHANGES
+    if re.fullmatch(r"hana/(?:A[1-9]|D[1-4])", key):
+        try:
+            if key in change_items():
+                return list_settings.Family.CHANGES
+        except FileNotFoundError:
+            # Let the moved form handler keep the send until the plan returns.
+            return list_settings.Family.CHANGES
     prefix, _, record = key.partition("/")
     return FAMILY_PREFIXES.get(prefix) if record else None
 

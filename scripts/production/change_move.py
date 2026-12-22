@@ -18,11 +18,11 @@ from scripts.lib import conf
 from scripts.production import change_review as tables, change_routing, list_exchange as ex, list_records as lr
 from scripts.production import new_records, staff, the_list
 from scripts.production.list_records import ListError, ListItem
-from scripts.review_links import answer_sources, change_page, console, list_page, review_events, review_items
+from scripts.review_links import answer_sources, change_page, console, image_store, item_links, list_page, review_events, review_items
 
 MOVED_FIELDS = frozenset(("reviews", "report", "later_reports", "later_report_review_keys", "item_type",
                           "record_details", "conversation", "filed_exchanges", "state", "eta", "eta_kind",
-                          "next_step_length"))
+                          "next_step_length", "marks", "needs_me_sentence"))
 
 
 @dataclass(frozen=True)
@@ -86,6 +86,25 @@ def digest(key: str, path: Path) -> str:
 def source_verdicts() -> dict[str, str]:
     """Read the original verdict cells for the proof before the move."""
     return {key: _row(key, path).cells.get("Verdict", "") for key, path, _ in records()}
+
+
+def pictures() -> dict[str, Path]:
+    root = change_routing.review_root() / image_store.CHANGE_FOLDER
+    return {name: root / name for key, path, _ in records() if (name := _row(key, path).cells.get("Image"))}
+
+
+def picture_summary() -> str:
+    folders = pictures()
+    missing = sorted(name for name, folder in folders.items() if not (folder / image_store.RECORD).is_file())
+    return f"{len(folders)} picture IDs, {len(missing)} without a manifest: {', '.join(missing) or 'none'}"
+
+
+def link_holders(rows: Iterable[lr.ScannedListRow]) -> dict[str, str]:
+    candidates: dict[str, list[lr.ScannedListRow]] = {}
+    for row in rows:
+        for key in row.item.reviews:
+            candidates.setdefault(key, []).append(row)
+    return {key: item_links.select_old_item(frozenset({key}), holders).item.id for key, holders in candidates.items()}
 
 
 def _merge(text: str) -> str:
@@ -174,6 +193,9 @@ def _details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_r
         details["live_at"] = live
     if verdict := row.get("Verdict"):
         details["verdict"] = {"words": verdict, "date": row.get("Date", "")}
+    question = cast(dict[str, str], slots.get("question") or {})
+    if question.get("kind") == "feedback":
+        details["feedback_ids"] = [question["question_id"]]
     validation = dict(cast(dict[str, object], slots.get("validation") or {}))
     for name in ("waiting_why", "handed_at", "completed_validation"):
         if name in slots:
@@ -183,8 +205,26 @@ def _details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_r
     return details
 
 
+def _prompts(events: tuple[review_events.ReviewLog, ...], questions: dict[str, str]) -> dict[int, str]:
+    """Match an untagged event to a slot only when each identifies the other uniquely."""
+    words: dict[int, str] = {}
+    for index, event in enumerate(events):
+        label, _, text = event.words.partition(": ")
+        if event.who == "nate" and label.lower() in ("question", "feedback", "followup") and text:
+            words[index] = text
+    result: dict[int, str] = {}
+    for index, text in words.items():
+        tag = events[index].feedback_request_id
+        if not tag and list(words.values()).count(text) == 1:
+            matches = [name for name, prompt in questions.items() if prompt == text]
+            if len(matches) == 1:
+                tag = matches[0]
+        result[index] = "question:" + tag if tag else f"log:{index}:{answer_sources.event_digest(events[index])}"
+    return result
+
+
 def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[review_events.ReviewLog, ...],
-                  item: ListItem, members: staff.StaffSnapshot) -> dict[str, ex.FiledExchange]:
+                  item: ListItem, members: staff.StaffSnapshot, prompts: dict[int, str]) -> dict[str, ex.FiledExchange]:
     """Use the live reader for tagged replies and older pairs without a slot ID."""
     if not any(map(review_events.is_staff_reply, events)):
         return {}
@@ -196,13 +236,29 @@ def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[revie
                                     review_items.ReviewState.OPEN, times, events, (), source)
     prior = tuple(entry for entry in item.filed_exchanges if entry.source_key == key)
     verifier = answer_sources.ExchangeVerifier(review, ZoneInfo("UTC"), members, prior)
-    return {pair.exchange_id: ex.FiledExchange.from_exchange(pair) for pair in verifier.resolve(key, ()).exchanges}
+    pairs: dict[str, ex.FiledExchange] = {}
+    for accepted in verifier.resolve(key, ()).exchanges:
+        pair = ex.FiledExchange.from_exchange(accepted)
+        binding = pair.binding
+        if isinstance(binding, ex.ExchangeBinding) and isinstance(binding.question, ex.QuestionEvent):
+            position = binding.question.position
+            identity = prompts.get(position, pair.exchange_id)
+            if identity.startswith("question:") and pair.exchange_id.startswith("log:"):
+                origin = replace(binding.question, slot_id=identity.removeprefix("question:"))
+                pair = replace(pair, exchange_id=identity, binding=replace(binding, question=origin))
+            elif position in prompts:
+                prompts[position] = pair.exchange_id
+        if pair.exchange_id not in prompts.values():
+            continue
+        if pair.exchange_id in pairs and pairs[pair.exchange_id] != pair:
+            raise ListError(f"{key}: conflicting exchange for {pair.exchange_id}.")
+        pairs[pair.exchange_id] = pair
+    return pairs
 
 
 def _exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object],
                events: tuple[review_events.ReviewLog, ...], item: ListItem,
                members: staff.StaffSnapshot) -> tuple[ex.FiledExchange, ...]:
-    pairs = _logged_pairs(key, path, row, events, item, members)
     earlier = cast(dict[str, str], slots.get("earlier_questions", {}))
     questions = dict(earlier)
     current = cast(dict[str, str], slots.get("question") or {})
@@ -211,30 +267,39 @@ def _exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, objec
         if active in questions and questions[active] != current["text"]:
             raise ListError(f"{key}: conflicting question for {active}.")
         questions[active] = current["text"]
+    identities = _prompts(events, questions)
+    pairs = _logged_pairs(key, path, row, events, item, members, identities)
+    for index, identity in identities.items():
+        event = events[index]
+        text = event.words.partition(": ")[2]
+        if identity in pairs and pairs[identity].question != text:
+            raise ListError(f"{key}: conflicting question for {identity}.")
+        if identity.removeprefix("question:") in questions or identity in pairs:
+            continue
+        origin = ex.QuestionSlot(event.feedback_request_id) if event.feedback_request_id else ex.QuestionEvent(index)
+        pairs[identity] = ex.FiledExchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,
+                                           text, event.time, ex.Nate.USER, ex.UNRECORDED_ANSWERER,
+                                           ex.QuestionWithoutAnswer.CLOSED,
+                                           binding=ex.ExchangeBinding(origin, ex.ReplyWithoutEvent.NO_ANSWER))
     for tag, words in questions.items():
         identity = "question:" + tag
-        prompts = [event for event in events if event.who == "nate" and event.feedback_request_id == tag
-                   and event.words.partition(": ")[0].lower() in ("question", "feedback", "followup")]
+        prompts = [events[index] for index, name in identities.items() if name == identity]
         if any(event.words.partition(": ")[2] != words for event in prompts):
             raise ListError(f"{key}: conflicting question for {tag}.")
-        if not prompts:
-            prompts = [event for event in events if event.who == "nate" and not event.feedback_request_id
-                       and event.words.partition(": ")[0].lower() in ("question", "feedback", "followup")
-                       and event.words.partition(": ")[2] == words]
         asked = prompts[0].time if len(prompts) == 1 else ex.TimeNotRecorded.ABSENT
         answer: ex.ExchangeAnswer | ex.QuestionWithoutAnswer = ex.QuestionWithoutAnswer.OPEN
         author: staff.StaffId | ex.RecordedAnswerer = ex.UNRECORDED_ANSWERER
-        origin: ex.ReplyOrigin = ex.ReplyWithoutEvent.NO_ANSWER
+        reply_origin: ex.ReplyOrigin = ex.ReplyWithoutEvent.NO_ANSWER
         if tag == active and "answer" in current:
             when = datetime.fromisoformat(str(slots["answered_at"])) if slots.get("answered_at") else ex.TimeNotRecorded.ABSENT
             if slots.get("answered_by"):
                 author = ex.resolved_answerer(str(slots["answered_by"]), members)
-            origin = ex.ReplyWithoutEvent.SLOT
+            reply_origin = ex.ReplyWithoutEvent.SLOT
             for event in events:
                 if event.feedback_request_id in (tag, "answer:" + tag) and review_events.is_staff_reply(event):
                     if event.words[8:] != current["answer"]:
                         raise ListError(f"{key}: conflicting reply for {tag}.")
-                    origin = ex.TaggedReply(event.feedback_request_id)
+                    reply_origin = ex.TaggedReply(event.feedback_request_id)
                     when = event.time
                     author = ex.resolved_answerer(event.who, members)
             answer = ex.ExchangeAnswer(current["answer"], when, ex.AnswerRead.UNKNOWN)
@@ -242,12 +307,13 @@ def _exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, objec
             answer = ex.QuestionWithoutAnswer.CLOSED
         pair = ex.FiledExchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,
                                 words, asked, ex.Nate.USER, author, answer,
-                                binding=ex.ExchangeBinding(ex.QuestionSlot(tag), origin))
+                                binding=ex.ExchangeBinding(ex.QuestionSlot(tag), reply_origin))
         if identity in pairs:
             held = replace(item, filed_exchanges=(pairs[identity],))
             pair, = the_list.MovedQuestion((pair,)).merged(held)
         pairs[identity] = pair
-    return tuple(pairs.values())
+    order = dict.fromkeys((*identities.values(), *pairs))
+    return tuple(pairs[identity] for identity in order)
 
 
 def _event(key: str, event: review_events.ReviewLog) -> lr.ItemChange:
@@ -322,6 +388,17 @@ def _attach(item: ListItem, change: Publication) -> ListItem:
         item = lr.with_report(item, report)
     details = dict(cast(dict[str, object], item.record_details.get(key, {})))
     for name, value in change.details.items():
+        if name == "feedback_ids":
+            ids = cast(list[str], details.get(name, []))
+            details[name] = ids + [tag for tag in cast(list[str], value) if tag not in ids]
+            continue
+        if name == "validation" and name in details:
+            held = cast(dict[str, object], details[name])
+            incoming = cast(dict[str, object], value)
+            if any(held[k] != incoming[k] for k in held.keys() & incoming.keys()):
+                raise ListError(f"{item.id}: conflicting validation for {key}.")
+            details[name] = held | incoming
+            continue
         if name in details and details[name] != value and details[name] and value:
             raise ListError(f"{item.id}: conflicting {name} for {key}.")
         if name not in details or value:
@@ -342,7 +419,8 @@ def missing(item: ListItem, history: ChangeHistory) -> ChangeHistory | HistoryPr
 
 
 def _age(key: str, details: new_records.ChangeDetails) -> tuple[str, int]:
-    return details["live"], int(key.rsplit("/", 1)[1][1:])
+    date = re.match(r"^\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d)?", details["live"])
+    return date[0].replace("T", " ") if date else "", int(key.rsplit("/", 1)[1][1:])
 
 
 def apply(item: ListItem, history: ChangeHistory, moment: datetime) -> ListItem:
@@ -376,6 +454,8 @@ def mark_seen(keeper: staff.StaffId, identities: Iterable[str]) -> None:
 def _check_original(item: ListItem, original: ListItem) -> None:
     additions = {"report", "later_reports", "reviews", "record_details", "filed_exchanges", "conversation",
                  "log", "item_type", "state", "eta", "next_step"}
+    if original.state is lr.ItemState.NEW and item.state is lr.ItemState.DELIVERED:
+        additions.update(("marks", "needs_me_sentence"))
     for field in fields(original):
         if field.name not in additions and getattr(item, field.name) != getattr(original, field.name):
             raise ListError(f"{item.id}: the move changed {field.name}.")
@@ -389,7 +469,9 @@ def _check_original(item: ListItem, original: ListItem) -> None:
             or item.reviews[:len(original.reviews)] != original.reviews):
         raise ListError(f"{item.id}: an original report, event or link changed.")
     for key, details in original.record_details.items():
-        if key not in item.record_details or any(item.record_details[key].get(k) != v for k, v in details.items()):
+        current = cast(dict[str, object], item.record_details.get(key, {}))
+        if key not in item.record_details or any(current.get(k) != v for k, v in details.items()
+                                                 if k not in ("validation", "feedback_ids")):
             raise ListError(f"{item.id}: original details changed for {key}.")
     if original.conversation:
         old = original.conversation
@@ -413,6 +495,45 @@ def _check_original(item: ListItem, original: ListItem) -> None:
         raise ListError(f"{item.id}: missing original exchange.")
 
 
+def verify_item(item: ListItem, original: ListItem, keys: set[str], delivered: bool) -> None:
+    """Limit additions to the keys whose rows passed the history check."""
+    _check_original(item, original)
+    _check_state(item, original)
+    if (item.state != original.state) != delivered:
+        raise ListError(f"{item.id}: delivery differs from the plan.")
+    reviews = keys - set(original.reviews)
+    added = item.reviews[len(original.reviews):]
+    reports = lr.item_reports(original)
+    missing = keys - {r.evidence_key for r in reports if r.kind is lr.ReportKind.CHANGE}
+    extra = lr.item_reports(item)[len(reports):]
+    if (set(added) != reviews or len(added) != len(reviews) or len(extra) != len(missing)
+            or {r.evidence_key for r in extra if r.kind is lr.ReportKind.CHANGE} != missing
+            or item.record_details.keys() != original.record_details.keys() | keys):
+        raise ListError(f"{item.id}: links, reports or details differ from the plan.")
+    for key in original.record_details.keys() - keys:
+        if original.record_details[key] != item.record_details[key]:
+            raise ListError(f"{item.id}: unrelated details changed for {key}.")
+    held = {(pair.source_key, pair.exchange_id): pair for pair in original.filed_exchanges}
+    allowed = {message.id for message in original.conversation.messages} if original.conversation else set[str]()
+    replies = original.conversation.replies() if original.conversation else {}
+    pairs = item.filed_exchanges
+    if len({(pair.source_key, pair.exchange_id) for pair in pairs}) != len(pairs):
+        raise ListError(f"{item.id}: duplicate exchange.")
+    for pair in pairs:
+        prior = held.get((pair.source_key, pair.exchange_id))
+        if pair.source_key not in keys:
+            if pair != prior:
+                raise ListError(f"{item.id}: unplanned exchange for {pair.source_key}.")
+            continue
+        identity = ex.exchange_message_id(pair)
+        allowed.add(identity)
+        if isinstance(pair.answer, ex.ExchangeAnswer) and identity not in replies:
+            allowed.add(identity + "/reply")
+    messages = item.conversation.messages if item.conversation else ()
+    if len({m.id for m in messages}) != len(messages) or any(m.id not in allowed for m in messages):
+        raise ListError(f"{item.id}: unplanned conversation message.")
+
+
 def _check_state(item: ListItem, original: ListItem) -> None:
     pending: list[tuple[str, new_records.ChangeDetails]] = []
     if original.state is lr.ItemState.NEW and lr.item_type(original) is lr.ItemType.TASK:
@@ -429,7 +550,7 @@ def _check_state(item: ListItem, original: ListItem) -> None:
         return
     _, newest = max(pending, key=lambda pair: _age(*pair))
     if (item.state is not lr.ItemState.DELIVERED or item.eta is not lr.EtaStatus.DELIVERED
-            or item.next_step != " ".join(newest["check"].split()) or len(additions) != 1
+            or item.next_step != " ".join(newest.get("check", "").split()) or len(additions) != 1
             or additions[0].what != lr.FieldChange("Updated", {"state": lr.ItemState.DELIVERED})
             or additions[0].time != item.state_entered):
         raise ListError(f"{item.id}: wrong delivery.")
@@ -437,7 +558,7 @@ def _check_state(item: ListItem, original: ListItem) -> None:
 
 def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[str, object],
                     events: tuple[review_events.ReviewLog, ...], members: staff.StaffSnapshot,
-                    logged: dict[str, ex.FiledExchange]) -> None:
+                    path: Path, row: dict[str, str]) -> None:
     pairs = {pair.exchange_id: pair for pair in item.filed_exchanges if pair.source_key == key}
     old = {pair.exchange_id: pair for pair in original.filed_exchanges if pair.source_key == key}
     messages = {message.id: message for message in item.conversation.messages} if item.conversation else {}
@@ -446,9 +567,24 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
     questions = dict(cast(dict[str, str], slots.get("earlier_questions", {})))
     if current:
         questions[current["question_id"]] = current["text"]
-    expected = set(logged) | {"question:" + tag for tag in questions}
+    prompts = _prompts(events, questions)
+    logged = _logged_pairs(key, path, row, events, original, members, prompts)
+    expected = set(prompts.values()) | {"question:" + tag for tag in questions}
     if pairs.keys() != expected | old.keys():
         raise ListError(f"{key}: wrong exchange IDs.")
+    for index, identity in prompts.items():
+        event = events[index]
+        pair = pairs[identity]
+        if pair.question != event.words.partition(": ")[2] or pair.asked_at != event.time:
+            raise ListError(f"{key}: wrong prompt at event {index}.")
+        if identity not in logged and identity not in old and identity.removeprefix("question:") not in questions:
+            origin = ex.QuestionSlot(event.feedback_request_id) if event.feedback_request_id else ex.QuestionEvent(index)
+            if (pair.answer is not ex.QuestionWithoutAnswer.CLOSED
+                    or pair.binding != ex.ExchangeBinding(origin, ex.ReplyWithoutEvent.NO_ANSWER)):
+                raise ListError(f"{key}: unverified reply at event {index}.")
+    for identity in old.keys() - expected:
+        if pairs[identity] != old[identity]:
+            raise ListError(f"{key}: unrelated exchange changed.")
     for identity in expected:
         pair = pairs[identity]
         binding = pair.binding
@@ -484,15 +620,21 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
                 elif identity not in old and identity not in logged and answer is not ex.QuestionWithoutAnswer.OPEN:
                     raise ListError(f"{key}: the question closed.")
         if isinstance(answer, ex.ExchangeAnswer):
+            if not (identity in old and isinstance(old[identity].answer, ex.ExchangeAnswer)
+                    or identity in logged and isinstance(logged[identity].answer, ex.ExchangeAnswer)
+                    or tag == current.get("question_id") and "answer" in current):
+                raise ListError(f"{key}: unexpected answer for {identity}.")
             reply = replies.get(message_id)
             if (not reply or reply.sender != pair.answerer or reply.words != answer.text or reply.time != answer.time
                     or reply.action is not ex.ConversationAction.REPLY):
                 raise ListError(f"{key}: wrong reply for {identity}.")
 
 
-def verify(key: str, path: Path, item: ListItem, original: ListItem, members: staff.StaffSnapshot) -> None:
+def verify(key: str, path: Path, item: ListItem, original: ListItem, members: staff.StaffSnapshot, *,
+           grouped: bool = False) -> None:
     """Compare the stored item with the source columns, delivery slots and original item."""
-    _check_original(item, original)
+    if not grouped:
+        verify_item(item, original, {key}, item.state != original.state)
     row = _row(key, path).cells
     slots = _slots(path, row["#"])
     reports = [r for r in lr.item_reports(item) if r.kind is lr.ReportKind.CHANGE and r.evidence_key == key]
@@ -500,25 +642,47 @@ def verify(key: str, path: Path, item: ListItem, original: ListItem, members: st
             or key not in item.reviews or key not in item.record_details):
         raise ListError(f"{key}: wrong publication or link.")
     details = cast(new_records.ChangeDetails, item.record_details[key])
+    names = {"listing", "live", "from_record", "merge", "withdrawn"} | original.record_details.get(key, {}).keys()
     for column, field in (("Merged", "merged"), ("On the Mac build", "mac_build"), ("How to check", "check"),
                           ("Production", "production"), ("Producer", "producer"), ("Image", "image"),
                           ("Urgency", "urgency"), ("Kind", "kind"), ("Saved blank fields", "saved_blank_fields"),
                           ("Add request", "request")):
+        names.add(field)
         if details.get(field) != row.get(column, ""):
             raise ListError(f"{key}: wrong {column}.")
     live = row.get("Merged", "").split("·")[0].strip()
+    if re.match(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d", live):
+        names.add("live_at")
     if (details.get("listing") != path.name or details.get("live") != live or not details.get("from_record")
             or details.get("merge") != _merge(row.get("Merged", ""))
             or details.get("withdrawn") != (row.get("Verdict") == tables.WITHDRAWN)
             or re.match(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d", live) and details.get("live_at") != live):
         raise ListError(f"{key}: wrong publication details.")
     if row.get("Verdict"):
+        names.add("verdict")
         if details.get("verdict") != {"words": row["Verdict"], "date": row.get("Date", "")}:
             raise ListError(f"{key}: wrong verdict.")
     elif details.get("verdict") != original.record_details.get(key, {}).get("verdict"):
         raise ListError(f"{key}: unexpected verdict.")
-    validation = dict(cast(dict[str, object], slots.get("validation") or {}))
-    validation.update({k: slots[k] for k in ("handed_at", "waiting_why", "completed_validation") if k in slots})
+    feedback = list(cast(list[str], original.record_details.get(key, {}).get("feedback_ids", [])))
+    question = cast(dict[str, str], slots.get("question") or {})
+    if question.get("kind") == "feedback":
+        names.add("feedback_ids")
+        if question["question_id"] not in feedback:
+            feedback.append(question["question_id"])
+    if details.get("feedback_ids", []) != feedback:
+        raise ListError(f"{key}: wrong feedback IDs.")
+    validation = dict(cast(dict[str, object], original.record_details.get(key, {}).get("validation", {})))
+    incoming = dict(cast(dict[str, object], slots.get("validation") or {}))
+    incoming.update({k: slots[k] for k in ("handed_at", "waiting_why", "completed_validation") if k in slots})
+    for name, value in incoming.items():
+        if name in validation and validation[name] != value:
+            raise ListError(f"{key}: conflicting validation for {name}.")
+        validation[name] = value
+    if incoming or "validation" in slots:
+        names.add("validation")
+    if details.keys() != names:
+        raise ListError(f"{key}: unexpected detail fields.")
     if details.get("validation", {}) != validation:
         raise ListError(f"{key}: wrong validation.")
     events = review_events.decode(row.get("Review log", ""))
@@ -531,8 +695,7 @@ def verify(key: str, path: Path, item: ListItem, original: ListItem, members: st
                 or source.words != extra.get("words", saved.what) or source.feedback_request_id != extra.get("request")
                 or "words" in extra and saved.what != " ".join(source.words.splitlines())):
             raise ListError(f"{key}: wrong review event.")
-    _check_messages(key, item, original, slots, events, members, _logged_pairs(key, path, row, events, original, members))
-    _check_state(item, original)
+    _check_messages(key, item, original, slots, events, members, path, row)
 
 
 def body_matches(old: dict[str, str], new: dict[str, str], delivered: bool, count: int, digest: str) -> bool:

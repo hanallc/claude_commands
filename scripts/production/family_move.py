@@ -273,6 +273,7 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
         raise MoveFault("The List has no active keeper.")
     records: list[PlannedRecord] = []
     lost: list[str] = []
+    holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
     steps = FAMILY_MOVES[family]
     for key, path, is_open in steps.records():
         item = STORED
@@ -282,6 +283,8 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
                 lost.append(f"{key}: {item} belongs to {row.keeper}, expected {keeper.id}")
         elif not known.sources[key].stored:
             lost.append(f"{key}: no destination")
+        if key in holders and holders[key] != item:
+            lost.append(f"{key}: ambiguous link. The old form opens {holders[key]} but the map names {item}.")
         planned = PlannedRecord(key=key, path=str(path), digest=steps.digest(key, path), item=item, open=is_open,
                                 group="stored" if item == STORED else "history")
         records.append(planned)
@@ -505,7 +508,7 @@ def _compare_change(context: MoveContext, history: change_move.ChangeHistory) ->
 
 def _verify_change(context: MoveContext, original: list_records.ListItem) -> HistoryCheck:
     row = context.planned
-    change_move.verify(row["key"], Path(row["path"]), context.item, original, context.members)
+    change_move.verify(row["key"], Path(row["path"]), context.item, original, context.members, grouped=True)
     return HistoryCheck(True, NoRegistration.UNREGISTERED)
 
 
@@ -596,7 +599,11 @@ def _inventory_check(plan: Plan, before: Inventory, after: Inventory) -> CheckLi
                 fields -= FAMILY_MOVES[plan.family].moved_fields
                 if plan.family is Family.CHANGES:
                     delivered = identity in plan.delivered
-                    if not delivered:
+                    if delivered:
+                        if new.get("marks", "[]") != "[]" or new.get("needs_me_sentence"):
+                            faults.append(f"{identity}: delivery kept marks")
+                    else:
+                        fields.update(("marks", "needs_me_sentence"))
                         fields.update(("state", "eta", "eta_kind", "next_step_length"))
                     addition = plan.logs.get(identity)
                     if not addition or not change_move.body_matches(old, new, delivered, addition["count"], addition["digest"]):
@@ -658,6 +665,8 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     for key in (current - expected_keys).elements():
         source_faults.append(f"{key}: added or repeated source")
     originals: dict[str, list_records.ListItem] = {}
+    holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
+    changes: dict[str, set[str]] = {}
     for planned in plan.records:
         path = Path(planned["path"])
         if not path.is_file() or planned["key"] not in current:
@@ -668,6 +677,8 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
             source_faults.append(f"{planned['key']}: the old file changed")
         target = known.targets.get(planned["key"])
         opened = target.item.id if target else STORED
+        if (holder := holders.get(planned["key"])) and holder != opened:
+            route_faults.append(f"{planned['key']}: ambiguous link. The old form opens {holder} but the map names {opened}.")
         if opened != planned["item"] or target and target.keeper != plan.keeper:
             route_faults.append(f"{planned['key']}: opens {opened or 'no item'}, not {planned['item'] or 'the stored record'}")
         if planned["item"] == STORED:
@@ -688,6 +699,8 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
                 fields = {name: value for name, value in saved.items() if not name.startswith("$")}
                 originals[row.item.id] = list_records.read_item(store, row.item.id, fields, saved["$body"])
             original = originals[row.item.id]
+            if family is Family.CHANGES:
+                changes.setdefault(row.item.id, set()).add(planned["key"])
             try:
                 comparison = FAMILY_MOVES[family].inspect(plan, planned, row.item, members, original, checking=True)
             except (OSError, ValueError, update_registration.RegistrationFailure) as error:
@@ -700,6 +713,11 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
                 expected = f"{plan.keeper}/{planned['item']}.md"
                 if not link.is_file() or link.read_bytes().strip() != expected.encode():
                     link_faults.append(f"{planned['key']}: {link} must name {expected}")
+    for identity, keys in changes.items():
+        try:
+            change_move.verify_item(known.rows[identity].item, originals[identity], keys, identity in plan.delivered)
+        except list_records.ListError as error:
+            history_faults.append(str(error))
     stop = admission.read()
     stopped = stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED
     active = list_settings.active_keeper()
@@ -795,6 +813,7 @@ def show_plan(family: Family) -> None:
     print(f"{len(plan.records)} old records, {len(plan.moved())} with an item, {len(items)} items")
     if family is Family.CHANGES:
         print(f"{len(plan.writes)} writes, {len(plan.delivered)} Delivered, {len(plan.records) - len(plan.moved())} stored")
+        print(change_move.picture_summary())
     for identity, record in writes.items():
         print(f"{identity}: {record.summary}")
 

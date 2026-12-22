@@ -41,8 +41,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIs(moved_saves.destination(stored["key"]), moved_saves.StoredRecord.WITHOUT_ITEM)
         for key in keys[:2]:
             self.assertFalse(moved_saves.is_moved(key))
-        family_move.write_plan(family_move.Plan(family, keeper, records))
+        family_move.write_plan(family_move.Plan(family, keeper, (*records, stored)))
         target = the_list.add(keeper, "Check the new layout", owner=case.fixture.unit.id, source="test", changes={})
+        requests = {key: send_hold.new_hold_id() for key in keys}
         for key in keys:
             with self.subTest(key=key):
                 self.assertTrue(moved_saves.is_moved(key))
@@ -50,13 +51,53 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 assert isinstance(planned, list_records.ScannedListRow)
                 self.assertEqual(planned.item.id, original.item.id)
                 _ = the_list.link(keeper, target.id, (key,), source="test")
-                request = send_hold.new_hold_id()
+                request = requests[key]
                 url = moved_saves.save_message(case.status, key, request, "Feedback", "Use blue.", deliver=lambda notice: None)
                 self.assertIn(target.id, url)
                 notice = the_list.feedback_requests(list_records.load(keeper, target.id))[request]
                 self.assertIn("Use blue.", notice.words)
                 self.assertIn(review_page.card_url(key), notice.words)
                 self.assertNotIn(request, the_list.feedback_requests(list_records.load(keeper, original.item.id)))
+
+        def deliver(delivery: review_actions.ListFeedbackDelivery) -> None:
+            the_list.deliver_feedback(delivery.keeper, delivery.identity, delivery.request,
+                                      lambda _, feedback: replace(feedback, state="sent"))
+
+        key = "hana/C1"
+        request = requests[key]
+        current = the_list.add(keeper, "Check the colors", owner=case.fixture.unit.id, source="test", changes={})
+        _ = the_list.unlink(keeper, target.id, (key,), source="test")
+        _ = the_list.link(keeper, current.id, (key,), source="test")
+        with moved_saves.shared_change_targets():
+            holder = moved_saves.destination(key)
+            assert isinstance(holder, list_records.ScannedListRow)
+            self.assertEqual(holder.item.id, current.id)
+            retry = moved_saves.save_message(case.status, key, request, "Feedback", "Use blue.", deliver=deliver)
+        self.assertIn(target.id, retry)
+        self.assertEqual(the_list.feedback_requests(list_records.load(keeper, target.id))[request].state, "sent")
+        again = moved_saves.save_message(case.status, key, request, "Feedback", "Use blue.",
+                                         deliver=lambda notice: self.fail("The message was already sent."))
+        self.assertEqual(again, retry)
+        fresh = send_hold.new_hold_id()
+        url = moved_saves.save_message(case.status, key, fresh, "Feedback", "Use blue.", deliver=deliver)
+        self.assertIn(current.id, url)
+        received = the_list.feedback_requests(list_records.load(keeper, current.id))
+        self.assertNotIn(request, received)
+        self.assertEqual(received[fresh].state, "sent")
+
+        for linked in ("hana/C2", "hana/C3"):
+            with self.subTest(linked=linked):
+                _ = the_list.link(keeper, target.id, (linked,), source="test")
+                self.assertIn(target.id, moved_saves.save_message(
+                    case.status, linked, send_hold.new_hold_id(), "Feedback", "Keep this.", deliver=deliver))
+
+        family_move.plan_path(family).unlink()
+        for missing in keys:
+            with self.subTest(missing=missing):
+                self.assertTrue(moved_saves.is_moved(missing))
+                with self.assertRaises(FileNotFoundError):
+                    _ = moved_saves.save_message(case.status, missing, send_hold.new_hold_id(), "Feedback",
+                                                 "Keep this.", deliver=deliver)
 
     def test_new_questions_after_move_use_list_paths(self) -> None:
         case = self.review_fixture()

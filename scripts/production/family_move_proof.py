@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import file_digest
 from http.client import HTTPConnection
 from threading import Thread
 from typing import cast
@@ -31,7 +32,7 @@ from scripts.list_copy.box import BOX_ADDRESS, OUTBOX, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
-from scripts.production import change_move, change_review
+from scripts.production import change_move, change_review, change_routing, new_records, obsolete_records
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
@@ -419,8 +420,99 @@ def _outbox() -> bytes:
     return OUTBOX.read_bytes() if OUTBOX.exists() else b""
 
 
+def picture_checksums() -> dict[Path, str]:
+    checksums: dict[Path, str] = {}
+    for folder in change_move.pictures().values():
+        for path in folder.rglob("*"):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    checksums[path] = file_digest(stream, "sha256").hexdigest()
+    return checksums
+
+
+def original_verdicts(plan: family_move.Plan, inventory: family_move.Inventory,
+                      cells: dict[str, str]) -> dict[str, str]:
+    verdicts = dict(cells)
+    for row in plan.moved():
+        key = row["key"]
+        if not verdicts[key]:
+            details = new_records.decode(inventory[row["item"]].get("record_details", ""))
+            verdict = cast(dict[str, str], details.get(key, {}).get("verdict", {}))
+            verdicts[key] = verdict.get("words", "")
+    return verdicts
+
+
+def _restored_changes(plan: family_move.Plan) -> bool:
+    known = obsolete_records.old_records()
+    holders = change_move.link_holders(known.rows.values())
+    for row in plan.records:
+        key = row["key"]
+        target = known.targets.get(key)
+        if target:
+            if target.keeper != plan.keeper or target.item.id != row["item"] or holders.get(key, row["item"]) != row["item"]:
+                return False
+        elif row["item"] != family_move.STORED or key not in known.sources or not known.sources[key].stored:
+            return False
+    return True
+
+
 @list_records.held_list_items()
-def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str], seen: frozenset[str]) -> None:
+def _change_forms(plan: family_move.Plan, proof: Proof) -> None:
+    status = change_page.DeliveryStatus(review_link.review_root())
+    destinations = {row["key"]: row["item"] for row in plan.moved()}
+
+    def submit(key: str, identity: str, words: str) -> str:
+        target = moved_saves.destination(key)
+        opened = (moved_saves.is_moved(key) and isinstance(target, list_records.ScannedListRow)
+                  and target.keeper == plan.keeper and target.item.id == identity)
+        proof.check(f"{key} opens {identity}", opened, 0)
+        if not opened:
+            return ""
+        request = send_hold.new_hold_id()
+        sent: list[str] = []
+        url = moved_saves.save_message(status, key, request, "Feedback", words,
+                                       deliver=lambda notice: sent.append(notice.identity))
+        item = list_records.load(plan.keeper, identity)
+        notice = the_list.feedback_requests(item).get(request)
+        proof.check(f"the old form for {key} saves on {identity}",
+                    sent == [identity] and notice is not None and words in notice.words
+                    and review_page.card_url(key) in notice.words
+                    and page_frame.list_item_fragment(plan.keeper, item.number) in url, 0)
+        return request
+
+    for key in ("hana/A1", "hana/D1"):
+        _ = submit(key, destinations[key], f"Check the original form for {key}.")
+    if not proof.passed:
+        return
+    key = "hana/A1"
+    previous = destinations[key]
+    target = the_list.add(plan.keeper, "Check a transferred change", owner=plan.keeper, source="proof", changes={})
+    _ = the_list.unlink(plan.keeper, previous, (key,), source="proof")
+    _ = the_list.link(plan.keeper, target.id, (key,), source="proof")
+    words = "Check the form after the transfer."
+    request = submit(key, target.id, words)
+    old = the_list.feedback_requests(list_records.load(plan.keeper, previous))
+    proof.check("the previous holder receives no words after the transfer",
+                bool(request) and request not in old and all(words not in entry.words for entry in old.values()), 0)
+
+
+def _feedback_slots(plan: family_move.Plan) -> set[tuple[str, str]]:
+    root = change_routing.review_root()
+    feedback: set[tuple[str, str]] = set()
+    for row in plan.records:
+        key = row["key"]
+        path = change_routing.delivery_path(root, Path(row["path"]), key.partition("/")[2])
+        if path.is_file():
+            slots = cast(dict[str, object], json.loads(path.read_bytes()))
+            question = cast(dict[str, str], slots.get("question") or {})
+            if question.get("kind") == "feedback":
+                feedback.add((key, question["question_id"]))
+    return feedback
+
+
+@list_records.held_list_items()
+def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str], seen: frozenset[str],
+                   feedback: set[tuple[str, str]]) -> None:
     expected = {4129: 5685, 4130: 5698, 4131: 643, 4132: 5799, 4133: 3153, 4134: 643,
                 4135: 5821, 4136: 5698, 1872: 106}
     for number, destination in expected.items():
@@ -432,19 +524,24 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
     items = {identity: list_records.load(plan.keeper, identity) for identity in {row["item"] for row in plan.moved()}}
     stored = {row["key"] for row in plan.records if row["item"] == family_move.STORED}
     saved: dict[str, str] = {}
+    original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
+    verdicts = original_verdicts(plan, original, verdicts)
     withdrawn = {key for key, verdict in verdicts.items() if verdict == change_review.WITHDRAWN}
+    saved_feedback: set[tuple[str, str]] = set()
     for row in plan.moved():
         key = row["key"]
         details = items[row["item"]].record_details[key]
+        saved_feedback.update((key, tag) for tag in cast(list[str], details.get("feedback_ids", [])))
         verdict = cast(dict[str, str], details.get("verdict", {}))
         saved[key] = verdict.get("words", "")
+    proof.check(f"{len(feedback)} feedback slots match {len(saved_feedback)} feedback IDs on items",
+                feedback == saved_feedback, 0)
     proof.check(f"{len(withdrawn)} withdrawn changes and {len(stored)} stored rows",
                 stored <= withdrawn and {key for key, words in saved.items()
                                          if words == change_review.WITHDRAWN} == withdrawn - stored, 0)
     proof.check("the same changes need a check",
                 {key for key, words in verdicts.items() if not words} == {key for key, words in saved.items() if not words}, 0)
     proof.check("the move adds no verdict", saved == {k: v for k, v in verdicts.items() if k not in stored}, 0)
-    original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
     pending = {row["item"] for row in plan.moved() if not verdicts[row["key"]]}
     expected_deliveries = {key for key in pending if original[key]["state"] == list_records.ItemState.NEW
                            and list_records.item_type(items[key]) is list_records.ItemType.TASK}
@@ -479,6 +576,8 @@ def main() -> int:
     before = content(family)
     plan = family_move.make_plan(family)
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
+    feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
+    pictures = picture_checksums() if family is Family.CHANGES else {}
     seen: frozenset[str] = _seen() if family is Family.CHANGES else frozenset()
     outbox = _outbox() if family is Family.CHANGES else b""
     states: dict[str, list_records.ItemState] = {}
@@ -533,6 +632,8 @@ def main() -> int:
     proof.timed("recover after the failed check", lambda: list_stop.main(["recover"]) == 0)
     proof.timed("recovery restores and releases the List",
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
+    if family is Family.CHANGES:
+        proof.timed("each old change opens its original destination after recovery", lambda: _restored_changes(plan))
     started = time.monotonic()
     proof.timed("the full move with its check", lambda: family_move.move(family, APPROVED))
     proof.check("the List stays stopped on the source route", admission.is_stopped() and not list_settings.is_moved(family), 0)
@@ -552,11 +653,14 @@ def main() -> int:
     if family is Family.CHANGES:
         print(f"Full stop through release: {time.monotonic() - started:.2f} s", flush=True)
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
-        _check_changes(plan, proof, verdicts, seen)
+        proof.timed("all named picture files keep their bytes", lambda: picture_checksums() == pictures)
+        _check_changes(plan, proof, verdicts, seen, feedback)
     if family is not Family.QUESTIONS:
         check_released(family, proof)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
+    if family is Family.CHANGES and proof.passed:
+        _change_forms(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():
             proof.check(f"{identity} keeps its state", list_records.load(plan.keeper, identity).state is state, 0)

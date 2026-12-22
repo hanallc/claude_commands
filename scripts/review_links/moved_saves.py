@@ -41,8 +41,25 @@ def is_moved(key: str) -> bool:
     return family_routes.is_moved(key.removeprefix(new_item_dialog.KEY_PREFIX))
 
 
-type ChangeTargets = dict[str, list_records.ScannedListRow]
-_request_targets = ContextVar[ChangeTargets]("change_targets")
+@dataclass(frozen=True)
+class ChangeTargets:
+    planned: family_routes.PlannedChanges
+    rows: tuple[list_records.ScannedListRow, ...]
+
+    def current(self, key: str) -> list_records.ScannedListRow | StoredRecord:
+        from scripts.production import family_move
+
+        holders = [row for row in self.rows if key in row.item.reviews]
+        if holders:
+            return item_links.select_old_item(frozenset({key}), holders)
+        planned = self.planned.get(key)
+        if not planned or planned[1] == family_move.STORED:
+            return StoredRecord.WITHOUT_ITEM
+        keeper = staff.StaffId(planned[0])
+        return list_records.ScannedListRow(keeper, list_records.load(keeper, planned[1]))
+
+
+_request_targets = ContextVar[dict[str, ChangeTargets]]("change_targets")
 
 
 @contextmanager
@@ -55,20 +72,15 @@ def shared_change_targets() -> Generator[None]:
         _request_targets.reset(token)
 
 
-def _change_target(key: str) -> list_records.ScannedListRow | StoredRecord:
-    from scripts.production import family_move
-
+def _change_records(key: str) -> ChangeTargets:
     targets = _request_targets.get({})
-    if key in targets:
-        return targets[key]
-    planned = family_routes.change_items().get(key)
-    if not planned or planned[1] == family_move.STORED:
-        return StoredRecord.WITHOUT_ITEM
-    keeper = staff.StaffId(planned[0])
-    holders = [row for row in list_records.scan_list_records(require_root=True) if key in row.item.reviews]
-    targets[key] = (item_links.select_old_item(frozenset({key}), holders) if holders else
-                    list_records.ScannedListRow(keeper, list_records.load(keeper, planned[1])))
+    if key not in targets:
+        targets[key] = ChangeTargets(family_routes.change_items(), list_records.scan_list_records(require_root=True))
     return targets[key]
+
+
+def _change_target(key: str) -> list_records.ScannedListRow | StoredRecord:
+    return _change_records(key).current(key)
 
 
 def destination(key: str) -> list_records.ScannedListRow | StoredRecord:
@@ -124,8 +136,19 @@ def save_stored_message(root: Path, key: str, request: str, button: str, words: 
 
 def save_message(status: change_page.DeliveryStatus, key: str, request: str, button: str, words: str, *,
                  deliver: Deliver = deliver_direct) -> str:
+    from scripts.production import list_settings
+
     message = f"nate: {button}\n{review_page.card_url(key)}" + (f"\n{words}" if words else "")
-    row = destination(key)
+    if family_routes.family_of(key.removeprefix(new_item_dialog.KEY_PREFIX)) is list_settings.Family.CHANGES:
+        targets = _change_records(key)
+        receipt = list_records.PageRequest(request, "moved-form", message)
+        for row in targets.rows:
+            if isinstance(the_list.previous_page_request(row.item, receipt), list_records.PageFeedback):
+                break
+        else:
+            row = targets.current(key)
+    else:
+        row = destination(key)
     if isinstance(row, StoredRecord):
         return file_question(status, key, request, message)
     keeper, item = row.keeper, row.item
