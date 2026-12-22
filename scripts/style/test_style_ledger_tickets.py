@@ -2606,6 +2606,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             findings = tuple(copy.named_held(ids))
+            self.assertEqual(copy.named_held((*reversed(ids), *ids)), findings)
+            self.assertEqual(copy.named_held((ids[0][:-1],)), (next(row for row in findings if row.finding_id == ids[0]),))
+            for name, message in (("", "matches"), ("missing", "no finding missing")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, message):
+                    _ = copy.named_held((name,))
             for _ in range(2):
                 before = self.ledger_contents(copy)
                 answers = copy.proposal_applied_check(findings, commit)
@@ -2613,6 +2618,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertTrue(all(isinstance(answer, approved_renames.AppliedInCode) for answer in answers.values()))
                 self.assertEqual(self.ledger_contents(copy), before)
                 replies.append(answers)
+            with copy.selection_write():
+                self.assertEqual(copy.proposal_applied_check(findings, commit), replies[-1])
+                self.assertEqual(copy.applied_check(findings[0], commit), replies[-1][findings[0].finding_id])
             self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
             copy.tip_done(commit)
 
@@ -2641,6 +2649,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 command(2, "built", ids[0], "--commit", checkpoint)
                 command(2, "built", ids[0], "--commit", "absent")
                 command(2, "built", "absent", "--commit", checkpoint)
+                command(2, "built", "absent", "--commit", "missing-merge")
+                command(2, "built", "absent", "--commit", self.initial_tip)
                 with closing(sqlite3.connect(copy.database)) as db, db:
                     _ = db.execute("UPDATE tickets SET state='merged' WHERE id='1'")
                 command(2, "built", ids[0], "--commit", self.initial_tip)
@@ -2689,11 +2699,21 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(copy.recheck_merged_findings(), ())
             self.assertEqual(copy.recheck_merged_findings(), ())
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cannot mark a built finding built"):
+                _ = copy.mark_built_at_merge(ids, copy.synced_commit(), style_ledger.NotReadByPerson())
             copy.record_person_applied({ids[0]: style_ledger.ReadByPerson("ana")})
             copy.return_to_filed({ids[0]: style_ledger.NotReadByPerson(), ids[1]: style_ledger.ReadByPerson("sam")})
             with self.assertRaisesRegex(style_ledger.LedgerError, "not built"):
                 copy.return_to_filed({ids[0]: style_ledger.NotReadByPerson()})
 
+        def batch(copy: style_ledger.Ledger) -> None:
+            tip = copy.synced_commit()
+            results = copy.mark_built_at_merge((*reversed(ids), *ids), tip, style_ledger.ReadByPerson("ana"))
+            self.assertEqual(results, tuple(style_ledger.BuiltAtMerge(identity, tip, style_ledger.NotReadByPerson())
+                                            for identity in sorted(ids)))
+            self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
+
+        self.compare_ticket_writers(ledger, ("build-change",), batch)
         self.compare_ticket_writers(ledger, ("build-change",) * 5, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -3295,10 +3315,29 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 _ = db.execute("UPDATE judgments SET input_fingerprint='old' WHERE ticket='4001'")
             self.assertEqual(copy.judged_again_without(finding, original_rule),
                              style_ledger.SupersedingJudgment(later, "clean", finding.rule_blob))
+            with copy.selection_write():
+                connection = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = connection.execute("SAVEPOINT later_judgment")
+                try:
+                    _ = connection.execute("UPDATE held_findings SET state='unfiled',proposal='',build_ticket='' WHERE finding_id=?",
+                                           (finding.finding_id,))
+                    preview = copy.superseded_findings({rule: original_rule})
+                    item, = preview.withdrawn
+                    self.assertEqual(item.verdict, style_ledger.SupersedingJudgment(later, "clean", finding.rule_blob))
+                    self.assertEqual(copy.superseded_findings({}), style_ledger.Withdrawal((), ()))
+                finally:
+                    _ = connection.execute("ROLLBACK TO later_judgment")
+                    _ = connection.execute("RELEASE later_judgment")
             with closing(sqlite3.connect(copy.database)) as db, db:
                 _ = db.execute("UPDATE judgments SET input_fingerprint=(SELECT input_fingerprint FROM judgments WHERE id=?) "
                                + "WHERE ticket='4001'", (later,))
                 _ = db.execute("DELETE FROM judgments WHERE id=?", (later,))
+            before = self.ledger_contents(copy)
+            preview = copy.superseded_findings({rule: definitions[rule]})
+            self.assertEqual(tuple(item.finding.finding_id for item in preview.withdrawn), (finding.finding_id,))
+            with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "disagrees"):
+                _ = copy.withdraw_superseded(definitions, expected=style_ledger.Withdrawal((), ()))
+            self.assertEqual(self.ledger_contents(copy), before)
             self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.withdraw_superseded(definitions))
             plan = copy.withdraw_superseded(definitions)
             self.assertEqual([item.finding.finding_id for item in plan.withdrawn], [finding.finding_id])
@@ -3322,6 +3361,9 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                                    (self.initial_tip, self.initial_tip))
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            copy.bulk_share_checkpoint(())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket missing"):
+                copy.bulk_share_checkpoint(("2", "missing", "2"))
             copy.bulk_share_checkpoint(("2", "1"))
             copy.bulk_share_checkpoint(("1", "2"))
 
@@ -4016,6 +4058,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         def exercise(copy: style_ledger.Ledger) -> None:
             replies.append([])
+            for actor, reason, names, message in (
+                    (" ", "blocked", ids, "non-empty --by"),
+                    ("Nate", " ", (), "non-empty --by"),
+                    ("Nate", "blocked", (), "at least one finding")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, message):
+                    _ = copy.ticket_refuse("2", names, actor, reason)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "without a finding"):
+                _ = copy.bulk_release("2", {ids[1]: "blocked"}, keep_decisions=True)
             self._check_writer_rollback(copy, "UPDATE ON tickets",
                                         lambda: copy.ticket_refuse("2", ids[:1], "Nate", "blocked"))
             with self.assertRaisesRegex(style_ledger.LedgerError, "workspace proof requires"):
