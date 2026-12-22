@@ -3696,7 +3696,11 @@ The service reads process commands and `RssAnon` only for a new highest run valu
 Lower samples, equal samples, and lower bin peaks retain the previous process evidence.
 Active records retain this evidence across service restarts and completion.
 The history merge reads only each record's profile and time; it does not keep the process evidence in memory.
-Each pass reads stale histories for at most `progress_profile_sweep_seconds` (initially 0.05), and always reads at least one key.
+A record file has the time of its record as its modification time.
+The sweep removes a file when that time is before the history limit. It reads no record.
+A key folder is listed again only when its oldest file can be at its end.
+Each sweep stops after `progress_profile_sweep_seconds` (initially 0.05), and always completes at least one key.
+A placement reads the records of its own key once in each service life.
 After a restart, the service reads the history of each running step's key at once, and the other keys over the next passes.
 The sweep also deletes expired records, so an expired record can stay on disk until the sweep reaches its key.
 Old records remain readable with `ReadingSourceNotRecorded` and `PeakProcessesNotRecorded`.
