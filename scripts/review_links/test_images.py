@@ -2425,6 +2425,21 @@ class ImageQuestionTests(ImagesFixture):
                 self.assertEqual(console.news(self.root, pages, 'changes'), ('images',))
                 self.assertEqual(console.news(self.root, pages, 'images'), ())
 
+    def test_late_picture_line_keeps_the_feedback_receipt(self) -> None:
+        record = self.register()
+        body = self.feedback_body(record, "Keep the gate.")
+        self.submit(body)
+        directory = images.images_root(self.root)
+        key, = image_store.read_answers(directory, record["id"])["attempts"]
+        line = "Picture 1 (gate.png) The browser could not read the picture."
+        for _ in range(2):
+            self.assertEqual(images.attach_answer_picture(self.root, record["id"], key, line), self.owner_id())
+        self.submit(body)
+        answer, = image_store.read_answers(directory, record["id"])["attempts"].values()
+        self.assertEqual(answer["message"].splitlines().count(line), 1)
+        self.assertIn("Keep the gate.", answer["message"])
+        self.assertEqual(len(self.sent), 1)
+
     def test_repeated_feedback_preserves_a_new_answer_without_resending(self) -> None:
         record = self.register()
         self.ask(record)

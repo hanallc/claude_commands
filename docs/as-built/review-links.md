@@ -5389,7 +5389,7 @@ A repeat with the same body uses the same ID.
    Undo can replace the request with an `undone` mark.
 2. In `applying`, the file keeps these fields. The handler checks the text and the item at this step.
 3. In `released`, the file holds the response. A failed result write leaves the request on disk. The page can read the result from memory.
-4. In `confirmed`, the file keeps only the request digest and the confirmation time. A repeat starts no new action.
+4. In `confirmed`, the file keeps the request digest, confirmation time and any picture receipts. A repeat starts no new action.
 
 On restart, the server checks each `applying` request against its receipt before it applies later requests in the same group.
 List requests and other requests have separate groups. A List stop delays only List actions.
@@ -5405,6 +5405,22 @@ A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/c
 Confirmation removes the result from disk or memory and cancels any retry of the result write.
 A result read then returns 404. A repeated confirmation returns 200 without another change.
 The sweep removes unconfirmed results, confirmation marks and Undo marks after `save.result_keep_days` in `config/review_links.conf` (30 days).
+
+### Pictures after the words
+
+A words request can list pictures in `X-Save-Pictures`. Each entry gives the ID, file name, number and count.
+The server files the words and starts delivery before any picture arrives.
+The hold keeps the list and the destination after the browser confirms the words.
+The same sweep removes missing picture entries and completed receipts with the hold.
+
+The browser can send each file to `POST /console/save-picture` with the hold ID, picture ID and name.
+The server checks the type, byte limits and contents. It adds a valid picture to the original item or message.
+A late picture keeps the filing digest. Older forms can still send images with the words.
+The producer gets a separate line with the file name and path or the reason the server could not read the picture.
+A repeat returns the first result. The browser can retry a lost response or a temporary failure.
+
+### Save log and recovery
+
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.

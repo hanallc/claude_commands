@@ -1576,6 +1576,20 @@ def save_answer(root: Path, identity: str, answer: str, feedback: str, round_id:
                             claim if isinstance(claim, file_lock.ExclusiveLock) else None)
 
 
+def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> staff.StaffId:
+    """Add the line once. Keep the original words for the answer receipt."""
+    directory = images_root(root)
+    with file_lock.exclusive(directory / LOCK):
+        if not key:
+            return staff.StaffId(image_store.read_record(directory / identity)["owner"])
+        answers = image_store.read_answers(directory, identity)
+        attempt = answers["attempts"][key]
+        if line not in attempt["message"].splitlines():
+            attempt["message"] += "\n" + line
+            image_store.write_answers(directory, answers)
+        return staff.StaffId(attempt["recipients"][-1] if attempt["recipients"] else answers["owner"])
+
+
 def deliver_saved_answer(saved: SavedImageAnswer) -> None:
     """Send the saved answer after the response leaves the handler."""
     try:
@@ -2356,7 +2370,7 @@ async function submit(event) {
     });
   }
 }
-const sending = () => list.querySelector('[data-paste-sending]') || [...pictureStates.values()].some(state => state.active);
+const sending = () => [...pictureStates.values()].some(state => state.active);
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const linked = linkedRequest();

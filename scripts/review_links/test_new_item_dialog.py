@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
@@ -290,7 +290,7 @@ async function sendWithoutAnswer() {
    dialog.querySelector('[data-cancel]').click();
    check(closeToLauncher(), 'Cancel restores focus to the launcher.');
 
-   const ownerPosts = [], ownerEndpoint = '/console/review/new-item?page=builds';
+   const ownerPosts = [], manifests = new Map(), ownerEndpoint = '/console/review/new-item?page=builds';
    let pngAvailable = true, discarded, useLiveSends = false, dropPageReply = true, lostHold;
    let captureKey = 'd34db33fd34db33fd34db33fd34db33f';
    let ownerToken = 'owner-token';
@@ -308,9 +308,11 @@ async function sendWithoutAnswer() {
     }
     if (url !== '/console/review/new-item' || options?.method !== 'POST') return originalFetch(url, options);
     const hold = new Headers(options.headers).get('X-Undo-Request');
+    const manifest = new Headers(options.headers).get('X-Save-Pictures');
+    if (manifest) manifests.set(JSON.parse(options.body).request_id, JSON.parse(decodeURIComponent(manifest)));
     if (lostHold && hold === lostHold && !options.keepalive) {
      lostHold = null;
-     return Promise.reject(new TypeError('The Send response was lost.'));
+     return json({code:'draft_pending'},409);
     }
     const payload = JSON.parse(options.body);
     if (payload.discard_capture) {
@@ -335,7 +337,7 @@ async function sendWithoutAnswer() {
     }
     if (failNextSend) {
      failNextSend = false;
-     return json({error:'Could not publish the item. Try Send again.'}, 503);
+     return json({code:'draft_pending'},409);
     }
     if (filedReply) {
      filedReply = false;
@@ -548,7 +550,8 @@ async function sendWithoutAnswer() {
    paste();
    check((await sendSaved()).detail.id === 'I3' &&
          ownerPosts.findLast(post => post.request_id).request_id !== ownerRequest.request_id &&
-         ownerPosts.findLast(post => post.request_id).images[0].base64_data === png,
+         ownerPosts.findLast(post => post.request_id).images.length === 0 &&
+         manifests.get(ownerPosts.findLast(post => post.request_id).request_id)?.[0].name === 'pasted.png',
          'A fresh Send uses a new ID for the new words and image.');
    await openOwner();
    dialog.querySelector('[name="kind"][value="investigation"]').click();
@@ -1744,7 +1747,7 @@ function storeShippedPointer(id, value) {
 }
 history.replaceState(null, '', '/console/list.html' + location.search);
 const posts = [], fetchHTTP = window.fetch;
-let lostHold;
+let lostHold,manifest;
 window.fetch = async (path, options) => {
  if (!reloadAfterSend && path.endsWith('?capture_key=' + firstKey)) {
   return fetchHTTP(path.replace(firstKey, readyKey), options);
@@ -1753,7 +1756,7 @@ window.fetch = async (path, options) => {
   const hold = new Headers(options.headers).get('X-Undo-Request');
   if (lostHold && hold === lostHold && !options.keepalive) {
    lostHold = null;
-   throw new TypeError('The Send response was lost.');
+   return Response.json({code:'draft_pending'},{status:409});
   }
   const item = JSON.parse(options.body);
   if (!reloadAfterSend && item.page_capture && posts.length < 2) {
@@ -1762,6 +1765,8 @@ window.fetch = async (path, options) => {
   if (shippedUnsent && item.page_capture) return Response.json({error:'No Firefox.'}, {status:503});
   if (item.discard_capture) return Response.json({});
   if (item.request_id) {
+   const header = new Headers(options.headers).get('X-Save-Pictures');
+   if (header) manifest = JSON.parse(decodeURIComponent(header));
    posts.push(item);
    if (shippedUnsent && item.kind === 'scheduled') {
     if (!restored.scheduled) {
@@ -1771,9 +1776,10 @@ window.fetch = async (path, options) => {
     return Response.json({id:'L1'});
    }
    if (!restored && posts.length === 1) {
+    if (shippedPointer) return fetchHTTP(path,options);
     if (reloadAfterSend) {
      const response = await fetchHTTP(path, options);
-     if (response.status !== 503) return response;
+     if (response.status !== 409) return response;
     }
     if (options.keepalive) lostHold = hold;
     throw new TypeError('The Send response was lost.');
@@ -1875,6 +1881,7 @@ async function checkSeparateScheduledDraft() {
   check(posts.length === 2 && posts[1].request_id === restored.id && posts[1].recipient_id === restored.recipient,
         'The native Send still uses the shipped ID and recipient.');
   check(!pending(), 'The native confirmation clears the shipped pointer.');
+  while(saveOutbox.active.size) await new Promise(requestAnimationFrame);
   return true;
  }
  if (failures.length) return true;
@@ -1908,11 +1915,13 @@ async function checkListRetry() {
   }
   if (send.disabled) throw new Error('Send is disabled.');
   send.click();
-  await waitFor(sendsAgain);
+  if (shippedPointer) await sentByPageLoad;
+  else await waitFor(sendsAgain);
   if (reloadAfterSend && !failures.length) {
    sessionStorage.setItem(probeKey, JSON.stringify(posts[0]));
    if (shippedPointer) {
-    check(posts[0].images.length === 1, 'The first Send includes the pasted image.');
+    check(posts[0].images.length === 0 && manifest?.length === 1, 'The first Send names the pasted image.');
+    while(saveOutbox.active.size) await new Promise(requestAnimationFrame);
     sessionStorage.removeItem('console.new-item.submitted');
     const {request_id, recipient_id} = posts[0];
     storeShippedPointer(request_id, shippedPointer === 'id' ? request_id :
@@ -2172,6 +2181,8 @@ class DialogFixture:
     results: list[str] = field(default_factory=list)
     posts: list[review_submissions.NewItemRequest] = field(default_factory=list)
     wire_posts: list[dict[str, object]] = field(default_factory=list)
+    pictures: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
+    uploaded: dict[str, bytes] = field(default_factory=dict)
     token: str = FORM_TOKEN
     filed_drafts: set[str] = field(default_factory=set)
     recipient_reads: int = 0
@@ -2200,6 +2211,8 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
     if pages is None:
         pages = {width: fixture_page(width, photo=False) for width in fixtures}
     documents = pages
+    # The picture and the next item can arrive together. Both handlers change the process environment.
+    environment_lock = threading.Lock()
     finished = threading.Event()
 
     def fixture_width(url: str) -> int | None:
@@ -2211,7 +2224,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
 
     outer = f"""<!doctype html><meta charset="utf-8">
     <style>body{{margin:0}}iframe{{display:block;border:0}}</style>
-    <iframe title="Dialog probe"></iframe><img src="/complete" alt="" hidden>
+    <iframe title="Dialog probe"></iframe>
     <script>
     const widths={json.dumps(list(fixtures))}, frame=document.querySelector('iframe');
     let next=0;
@@ -2258,7 +2271,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                         return
                 fixture.recipient_reads += 1
                 if fixture.route_from_staff:
-                    with patch.dict(os.environ, fixture.environment()):
+                    with environment_lock, patch.dict(os.environ, fixture.environment()):
                         page = fields.get("page", [""])[0]
                         routing = review_submissions.new_item_routing(
                             page, conf.read(fixture.root / "config" / "console.conf"), staff.snapshot())
@@ -2269,9 +2282,6 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                     recipients = [row for row in RECIPIENTS if row["id"] != OTHER_RECIPIENT]
                 self.send_json(200, {"token": fixture.token, "page_owner": OWNER,
                                      "page_owner_reason": fixture.owner_reason, "recipients": recipients})
-            elif self.path == "/complete":
-                _ = finished.wait(60)
-                self.response(204, "image/png", b"")
             elif self.path == "/":
                 self.response(200, "text/html; charset=utf-8", outer)
             elif address.path.startswith("/case/") or address.path == "/console/list.html":
@@ -2301,6 +2311,17 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 self.response(204, "text/plain", b"")
                 if all(case.completed for case in fixtures.values()):
                     finished.set()
+                return
+            if self.path.startswith("/console/save-picture?"):
+                fixture = self.fixture()
+                query = parse_qs(urlsplit(self.path).query)
+                target, number = fixture.pictures[query["hold"][0], query["id"][0]]
+                with (environment_lock, patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
+                      patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+                    path = review_submissions.save_picture_bytes(self.headers.get_content_type(), data)
+                    review_submissions.attach_picture(new_item_dialog.read_submission_key(target), number, path)
+                    fixture.uploaded[target] = data
+                self.send_json(200, {"result": "stored"})
                 return
             if self.path != ENDPOINT:
                 self.response(404, "text/plain", b"Unknown fixture path")
@@ -2336,7 +2357,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                                if isinstance(value, dict) and "document_gzip" in value
                                else new_item_dialog.read_page_capture(cast(object, value), limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
-                with (patch.dict(os.environ, fixture.environment()),
+                with (environment_lock, patch.dict(os.environ, fixture.environment()),
                       patch.object(Path, "home", return_value=fixture.root),
                       patch.object(reply_tokens, "platform", "linux")):
                     item = review_submissions.submit(
@@ -2358,7 +2379,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 return
             fixture.filed_drafts.add(request.request_id)
             if fixture.reject_first_send and len(fixture.posts) == 1:
-                self.send_json(503, {"error": "Fixture rejected the first send."})
+                self.send_json(409, {"code": "draft_pending", "error": "Retry the original Send for this draft."})
                 return
             receipt: dict[str, object] = {"id": item.id, "version": "fixture-version"}
             if request.page == "list" and fixture.list_row_saved:
@@ -2366,6 +2387,10 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
             if isinstance(item, review_submissions.EditedSubmission):
                 self.send_json(409, {**receipt, "code": "already_filed"})
                 return
+            if manifest := self.headers.get("X-Save-Pictures"):
+                rows = cast(list[dict[str, str]], json.loads(unquote(manifest)))
+                for number, row in enumerate(rows, 1):
+                    fixture.pictures[self.headers["X-Undo-Request"], row["id"]] = item.key, number
             self.send_json(201, {**receipt, "key": item.key, "state": "Waiting"})
 
         @override
@@ -3344,7 +3369,7 @@ window.fetch = (path, options) => {
         _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
         image = (new_item_dialog.NO_PAGE_SCREENSHOT if reload_after_send else new_item_dialog.PageScreenshot(
             base64.b64decode(PNG), new_item_dialog.PageViewport(1440, 900, True)))
-        fixture = DialogFixture(temporary, screenshot=image, reject_first_send=reload_after_send and not shipped_unsent)
+        fixture = DialogFixture(temporary, screenshot=image, reject_first_send=reload_after_send and not shipped_pointer)
         probe = (LIST_RETRY_PROBE.replace("__RELOAD_AFTER_SEND__", json.dumps(reload_after_send))
                  .replace("__SHIPPED_POINTER__", json.dumps(shipped_pointer))
                  .replace("__SHIPPED_UNSENT__", json.dumps(shipped_unsent)))
@@ -4231,4 +4256,5 @@ window.fetch = (path, options) => {
                 self.assertEqual(first.kind, review_submissions.SubmissionKind.BUG)
                 self.assertEqual(first.recipient_id, OWNER)
                 self.assertEqual(first.evidence.kind, "page-data")
-                self.assertEqual(first.images, (review_submissions.PastedImage("image/png", PNG),))
+                self.assertEqual(first.images, ())
+                self.assertEqual(list(fixture.uploaded.values()), [base64.b64decode(PNG)] * 3)

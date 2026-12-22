@@ -49,10 +49,11 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
                 and feedback.recipient_id(note.keeper) == note.producer):
             return Done(note.reply(), kept=True)
         return Partly("not-applied")
+    pictures = any(key.lower() == send_hold.PICTURES_HEADER.lower() for key in headers)
     if route.path in serve.NEW_ITEM_PATHS or route.path == serve.QUEUE_MOVE_PATH:
         payload = cast(dict[str, object], json.loads(body))
         request = str(payload.get("request_id", send_hold.action_id(request_id)))
-        return _build_move(request) if route.path == serve.QUEUE_MOVE_PATH else _filing(root, request)
+        return _build_move(request) if route.path == serve.QUEUE_MOVE_PATH else _filing(root, request, pictures=pictures)
     if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:
         keys = cast(dict[str, list[str]], json.loads(body))["keys"]
         missing = console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset(keys))
@@ -88,7 +89,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path == console_tune.PAGE_PATH:
         return _setting(fields)
     if route.path == images.PAGE_PATH:
-        return _picture(root, fields)
+        return _picture(root, fields, pictures=pictures)
     if route.path in serve.CARD_SAVE_PATHS:
         header = review_page.SAVE_ATTEMPT_HEADER.lower()
         attempt = next((value for key, value in headers.items() if key.lower() == header), send_hold.action_id(request_id))
@@ -436,7 +437,7 @@ def _build_move(request: str) -> Receipt:
     return Done(response)
 
 
-def _filing(root: Path, request: str) -> Receipt:
+def _filing(root: Path, request: str, *, pictures: bool = False) -> Receipt:
     folder = review_submissions._request_folder(request)  # pyright: ignore[reportPrivateUsage]
     filing = review_submissions._draft_filing(folder, repair_index=False)  # pyright: ignore[reportPrivateUsage]
     if isinstance(filing, review_submissions.NativeDraftAwaitingReceipt):
@@ -482,7 +483,10 @@ def _filing(root: Path, request: str) -> Receipt:
     located = review_submissions.locate_native_submission(saved.address, saved, search_stores=False)
     if not isinstance(located, review_submissions.LocatedSubmission):
         return NotDone()
-    return Done({"id": saved.id, "key": review_items.submission_review_key(located.saved())})
+    reply: dict[str, object] = {"id": saved.id, "key": review_items.submission_review_key(located.saved())}
+    if pictures:
+        reply["picture_submission"] = located.saved().key
+    return Done(reply)
 
 
 def _deleted(root: Path, identity: str) -> Receipt:
@@ -491,7 +495,7 @@ def _deleted(root: Path, identity: str) -> Receipt:
     return Done({"state": "saved", "delivery_pending": False})
 
 
-def _picture(root: Path, fields: dict[str, str]) -> Receipt:
+def _picture(root: Path, fields: dict[str, str], *, pictures: bool = False) -> Receipt:
     action, identity = fields["action"], fields["image"]
     if not image_store.IDENTITY.fullmatch(identity):
         return NotDone()
@@ -530,7 +534,7 @@ def _picture(root: Path, fields: dict[str, str]) -> Receipt:
             continue
         if image_store.answer_needs_delivery(answer):
             return Partly("owner-message")
-        return Done({"state": "done"})
+        return Done({"state": "done", "picture_answer": key} if pictures else {"state": "done"})
     return NotDone()
 
 

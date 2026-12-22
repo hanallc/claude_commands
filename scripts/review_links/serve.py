@@ -66,7 +66,7 @@ from scripts.list_stop import admission as list_admission
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, picture_saves, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.whoami import agent_accounts, usage_store
@@ -2771,6 +2771,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 self.html_response(403, change_page.document(f"<p>{html.escape(refusal)}</p>"))
             return
+        if route.path == pasted_image.PICTURE_PATH:
+            self._write_post(lambda: self.picture_post(route.query))
+            return
         if route.path == pasted_image.PATH:
             self.pasted_image_save(route.query)
             return
@@ -3270,6 +3273,37 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         return server.mode is ServerMode.LIVE and builds_operator(self.client_address)
 
+    def picture_post(self, query: str) -> None:
+        server = cast(ReviewLinksServer, self.server)
+        if not self.same_origin(required=True):
+            self.json_response(403, {"result": "retry"})
+            return
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True)
+            length, = self.headers.get_all("Content-Length", [])
+            size = int(length)
+            if size < 0 or self.headers.get("Transfer-Encoding"):
+                raise ValueError("Invalid picture size.")
+            too_large = size > new_item_dialog.read_new_item_limits().image_bytes
+            if too_large:
+                self.close_connection = True
+            data = b"" if too_large else self.rfile.read(size)
+            if not too_large and len(data) != size:
+                raise OSError("The picture request is incomplete.")
+            with list_admission.operation(wait=False) as entered:
+                if entered is list_admission.Admission.STOPPED:
+                    raise OSError("The List has stopped.")
+                with server.list_store_access(), server.staff_read_scope():
+                    result = picture_saves.receive(
+                        server.root, server.send_holds, fields["hold"][0], fields["id"][0], fields["name"][0],
+                        self.headers.get_content_type(), data,
+                        too_large=too_large or self.headers.get("X-Picture-Too-Large") == "1")
+        except (*change_page.SEND_ERRORS, ValueError, KeyError, TypeError, AttributeError, conf.Unusable) as error:
+            print(f"review-links picture: {error}", file=sys.stderr)
+            self.json_response(503, {"result": "retry"})
+            return
+        self.json_response(200, result)
+
     def pasted_image_save(self, query: str) -> None:
         """Save one image pasted into a words box and return its path."""
         if not self.same_origin(required=True):
@@ -3711,6 +3745,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 details = saved.details
                 edited = isinstance(saved, review_submissions.EditedSubmission)
                 response: dict[str, object] = {"id": saved.id, "key": created.key, "version": created.version}
+                if self.headers.get(send_hold.PICTURES_HEADER):
+                    response["picture_submission"] = saved.key
                 if not review_page.shows_on_review(created.item):
                     response["studio_report"] = review_page.studio_report_url(created.item)
                 if isinstance(saved.attachments, review_submissions.UnavailableAttachments):
@@ -6064,6 +6100,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if isinstance(delivery, images.SavedImageAnswer):
             result: dict[str, object] = {"state": "done"}
+            if self.headers.get(send_hold.PICTURES_HEADER):
+                result["picture_answer"] = delivery.key
             if delivery.keep_picture:
                 result["keep_picture"] = True
             try:
@@ -6890,7 +6928,7 @@ class StudioSendHolds(send_hold.Holds):
             return receipt
 
         super().__init__(folder, replay, record_replay=records.record_hold_replay, tracked_paths=tracked_paths,
-                         other_paths=OUTSIDE_LIST, check=check)
+                         other_paths=OUTSIDE_LIST, check=check, picture_receipt=picture_saves.batch)
         self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
         self.admission_lock: threading.Lock = threading.Lock()
 
