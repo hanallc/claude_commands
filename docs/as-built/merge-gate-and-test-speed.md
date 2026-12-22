@@ -1545,6 +1545,7 @@ Publish each green part before continuing the bisect:
 3. Validate the exact tip when the production uses `validate_and_push`.
 4. If validation changes the tree, run the full gate on the validated commit before publishing it.
 5. Use `change_review.add_changes` to add each change to its List item before the push.
+   The Change-Review line of the unit fills the entry in this step. A line that waits for a step or for its image fills it after the push.
 6. Record and push the accepted tip. Fast-forward the showrunner checkout when it is safe.
 7. Promote the part. Complete each checkpoint and save its receipts, including any ancestor carried by the part.
 
