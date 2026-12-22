@@ -94,6 +94,7 @@ A permission that names a worker covers only that worker. A permission that name
 A holder keeps one permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
 A second permission for the same holder and machine is refused while a live run holds the first.
 A second permission keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
+While a pinned run lives and waits, the permission belongs to that run only, before and after the end time. No other run of the unit gets it. When the pinned run ends without a place before the end time, the next run gets the permission.
 A run holds one permission. A new run takes the waiting permissions in grant order.
 The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.
 Later steps of the same run keep the permission until the run ends.
