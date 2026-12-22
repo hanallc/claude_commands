@@ -3676,6 +3676,36 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertIn(words, cast(str, repeat.call_args.args[2]))
                     self.assertEqual(repeat.call_args.kwargs["key"], first.call_args_list[0].kwargs["key"])
 
+    def test_pending_response_matches_the_confirmed_answer(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        owner = fixture_member("producer", name="response-owner")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        for action, expected in (("read", "feedback sent"), ("question", "follow-up sent")):
+            with self.subTest(action=action):
+                key, _, snapshot = self.answered_review_submission(case, cache, recipient=owner)
+                if action == "question":
+                    _ = write_config_fixture(conf.path("console"), f"page.list.owner={uuid4()}\n")
+                body = case.card_body(snapshot, key, action, "Check the phone layout.")
+                hold = send_hold.new_hold_id()
+                headers = {send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: uuid4().hex,
+                           send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+                status, mark, saved = self.held_http("POST", review_page.PAGE_PATH, body.encode(), headers=headers)
+                self.assertEqual((status, mark, saved["hold"]), (202, "held", hold))
+                path = f"{send_hold.HOLD_PATH}/{hold}"
+                with patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")):
+                    self.release_pending_response(hold)
+                    status, mark, pending = self.held_http("GET", path, headers={send_hold.REQUEST_HEADER: hold})
+                self.assertEqual((status, mark), (202, "pending"))
+                self.assertIs(pending["pending"], True)
+                self.assertEqual(pending["hold"], hold)
+                self.assert_pending_response(pending)
+                with patch.object(change_page, "send_to_staff", return_value="sent"):
+                    self.restart_response(hold)
+                status, _, confirmed = self.held_http("GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(confirmed["answer"], expected)
+                self.assertEqual(pending.get("answer"), confirmed["answer"], pending)
+
     def test_restart_clears_the_alert_after_a_confirmed_response(self) -> None:
         failed = self.failed_delivery_on_one_hold()
         status = self.server.delivery_status

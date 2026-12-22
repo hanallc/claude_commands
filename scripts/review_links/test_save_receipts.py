@@ -597,6 +597,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             self.release_pending_response(request)
             self.restart_response(request)
             for _ in range(2):
+                self.assertFalse(self.server.send_holds.send_now(request))
                 self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")[0], 200)
                 self.assertNotIn(form.encode(), self.server.send_holds.active_bodies(review_page.PAGE_PATH))
         self.assertEqual(calls, [calls[0], calls[0]])

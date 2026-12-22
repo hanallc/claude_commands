@@ -122,6 +122,7 @@ class ListPageFirefoxTests(ListPageFixture):
             f"| C1 | Check the change | {NOW.date().isoformat()} | Read the result. |\n\n## Reviewed"))
         key = "sdlc/C1"
         item = self.add("Check the linked review")
+        _ = self.add("Another item", number=2)
         _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
         members = staff.StaffSnapshot((MORTY, replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))))
         with (patch.object(staff, "snapshot", return_value=members),
@@ -133,7 +134,8 @@ class ListPageFirefoxTests(ListPageFixture):
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
  const dialog=document.querySelector('[data-list-review-dialog]');
- const row=document.querySelector('[data-list-item]');
+ const row=document.querySelector('[data-list-item][data-number="1"]');
+ const other=document.querySelector('[data-list-item][data-number="2"]');
  const link=row.querySelector('a[data-list-review-card]');
  const until=(node,ready)=>new Promise((resolve,reject)=>{
   const observer=new MutationObserver(finish);
@@ -162,9 +164,11 @@ class ListPageFirefoxTests(ListPageFixture):
   const search=document.querySelector('#list-search');
   search.value='no matching title';
   search.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(document.body,()=>other.hidden);
   check(!row.hidden,'The linked draft keeps the parent item.');
   search.value='';
   search.dispatchEvent(new Event('input',{bubbles:true}));
+  await until(document.body,()=>!other.hidden);
   link.click();
   const frame=dialog.querySelector('iframe');
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));

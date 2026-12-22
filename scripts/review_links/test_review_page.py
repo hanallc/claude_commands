@@ -1329,14 +1329,26 @@ window.fetch=async(url,options)=>{
   }
   if(!send.disabled) failures.push('The restored card can submit a second save.');
   await until(()=>window.completeSave,'The outbox did not resume.');
+  const newer=NEWER;
+  if(newer){
+   form.elements.feedback.value=newer;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  }
   window.completeSave();
-  await until(()=>!row() || !recordIsOpen(row()),'The saved card stayed open.');
+  if(newer){
+   await until(()=>send.isConnected && !send.disabled,'The edited card cannot send after recovery.');
+   if(form.elements.feedback.value!==newer || !JSON.stringify(sessionStorage).includes(newer))
+    failures.push('Keep the new words in the editor and storage.');
+  }else await until(()=>!row() || !recordIsOpen(row()),'The saved card stayed open.');
   if(parent.ids.length!==2 || !parent.ids[0] || parent.ids[0]!==parent.ids[1]) failures.push('Keep one request ID. '+JSON.stringify(parent.ids));
   if(JSON.stringify(sessionStorage).includes(words)) failures.push('The saved draft remains in storage.');
  }catch(error){failures.push(String(error));}
  await originalFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        self.assertEqual(firefox_probe_results(markup.replace('</body>', probe+'</body>').encode()), [[]])
+        for newer in ('', 'Send these new words.'):
+            with self.subTest(newer=newer):
+                script = probe.replace('NEWER', json.dumps(newer))
+                self.assertEqual(firefox_probe_results(markup.replace('</body>', script+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_missing_response_shows_the_refusal_with_a_copy_of_the_words(self) -> None:
@@ -1649,6 +1661,8 @@ window.fetch=async(url,options)=>{
   await until(()=>checks>0 && currentForm(key)?.isConnected,'The outcome check did not start.');
   check(currentForm(key).elements.feedback.value===words &&
    noAlert(),'The pending attempt keeps the draft.');
+  check(!currentForm(key).querySelector('[data-send-status]').innerText.trim() && !inline(key),
+   'Show no message while the save is pending.');
   refused=true;
   await reviewFetch(location.pathname+'?version=1');
   await until(()=>checks>=2 && visibleReason(reason),'Review did not show the refusal.');
@@ -2036,8 +2050,10 @@ function installCardTransport(view){
   check(posts.length===1 && current.elements.feedback.value===words && recipients.length>0,
    'Keep the words until the user chooses a new deadline.');
   current.querySelector('[data-later-toggle]').click();
-  const secondStart=Date.now();
-  current.querySelector('[data-later-preset="soon"]').click();
+  const now=Date.now,secondStart=now()+60000;
+  Date.now=()=>secondStart;
+  try{current.querySelector('[data-later-preset="soon"]').click();}
+  finally{Date.now=now;}
   await until(()=>posts.length===2,'the second Later action');
   check(posts[1].get('outcome')==='later' && Math.abs(Date.parse(posts[1].get('later'))-secondStart-30*60000)<5000 &&
    posts[1].get('feedback')===words && posts[1].get('revision')!==posts[0].get('revision'),'Send Later with the new deadline and revision.');
@@ -2162,6 +2178,24 @@ function installCardTransport(view){
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_retries_an_offscreen_refusal_through_the_card(self) -> None:
+        self.check_not_saved_list(r"""
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  await until(()=>requests.length===1,'The first save did not start.');
+  const other=content.querySelector('[data-list-item][data-type="change"]');
+  const otherForm=await open(other);
+  otherForm.elements.feedback.value='Another note.';
+  otherForm.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+  refuse(0,400,'The owner changed.');
+  await until(()=>entry(key)?.message==='The owner changed.' && visibleReason('The owner changed.'),'The refusal did not arrive.');
+  const reopened=await open(row(key));
+  await until(()=>!content.querySelector('[data-record-motion]') && reopened.isConnected,'The card did not settle.');
+  check(reopened.elements.feedback.value===words,'Restore the first draft.');
+  reopened.requestSubmit(reopened.querySelector('[value="read"]'));
+  await until(()=>requests.length===2,'The second save did not start.');
+  requests[1](Response.json({applied:false,words_saved:true}));
+  await until(()=>!entry(key) && !recordIsOpen(row(key)),'Close the card after the server keeps the words.');
+  check(reviewDraftWords(other.dataset.key)==='Another note.','Keep the other draft.');
+""")
         self.use_legacy_change_index()
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
@@ -2251,7 +2285,8 @@ function installCardTransport(view){
   check(posts[2].get('revision')==='after-2' && posts[2].get('feedback')===words &&
    posts[2].get('token')===posts[0].get('token') && posts[2].get('outcome')==='read','Use the second revision.');
   completeSend(Response.json({answer:'feedback sent',words_saved:true,state:'Done',detail_closed:true}));
-  await until(()=>!row(responseKey) || !recordIsOpen(row(responseKey)),'Close the card after the server keeps the words.');
+  await until(()=>!reviewDrafts.has(responseKey) && (!row(responseKey) || !recordIsOpen(row(responseKey))),
+   'Remove the saved draft and close the card.');
   scrollTo(0,1250);
   const remaining=await open(otherKey);
   check(posts.length===3 && remaining.elements.feedback.value===otherWords,'Keep the other draft.');

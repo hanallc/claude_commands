@@ -1382,12 +1382,12 @@ function canRevealLinked(item,selection){
  return item.dataset.key===revealedLinkedItem || options.revealLinked?.(item.dataset,selection);
 }
 function matches(item,selection,counts){
- if(options.keepVisible?.(item)) return true;
- if(selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
+ const keep=options.keepVisible?.(item) ?? false;
+ if(!keep && selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
  const data=item.dataset;
- if(options.visible) return options.visible(data,selection);
+ if(options.visible) return keep || options.visible(data,selection);
  const chip=options.eligibleChip(data,selection.query,selection);
- if(!chip) return false;
+ if(!chip) return keep;
  let excluded=0;
  const fieldValue=field=>field==='chip' ? chip : data[field];
  for(const [name,field,bit] of options.filterFacets){
@@ -1404,7 +1404,7 @@ function matches(item,selection,counts){
   const value=filterChipValue(name,fieldValue(field));
   if(value!=='all') values[value]=(values[value] ?? 0)+1;
  }
- return !excluded;
+ return keep || !excluded;
 }
 const normalizeWords=value=>options.normalizeWords?.(value) ?? value.trim().toLowerCase();
 function currentSelection(overrides={}){

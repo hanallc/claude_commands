@@ -4600,7 +4600,11 @@ function resumeReviewDrafts(drafts,changed){
   if(!pending){delete edit.requestId;continue;}
   void pending.then(async response=>{
    const reply=await response.json().catch(()=>null);
-   if(drafts.get(key)?.edit!==edit) return;
+   if(drafts.get(key)!==record) return;
+   if(record.edit!==edit){
+    if(!record.edit.requestId) changed(key,record,{});
+    return;
+   }
    delete edit.requestId;
    const saved=response.ok && reply?.words_saved===true;
    if(saved){

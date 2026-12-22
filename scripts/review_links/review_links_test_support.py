@@ -3445,6 +3445,11 @@ class ReviewPageFixture(unittest.TestCase):
         sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        receipt = serve.SavedReviewAttempt(
+            words_saved=True, hold_id='a'*24,
+            response_delivery=serve.ResponseFeedbackDeliveryTarget(sent.key, sent.path, 'Thank you for the answer.'),
+            delivery_outcome=serve.ReviewDeliveryInProgress('a'*24))
+        pending = {'pending': True, **receipt.reply_fields()}
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),heldFetch=window.fetch,failures=[];
@@ -3458,8 +3463,8 @@ class ReviewPageFixture(unittest.TestCase):
   if(String(url).endsWith('/'+'a'.repeat(24))){
    reads++;
    if(lost && reads===1) return Promise.reject(new TypeError('Lost reply.'));
-   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json({pending:true,delivery_pending:true,
-    words_saved:true,detail_closed:true,answer:'feedback sent'},{status:202,headers:{'X-Send-Hold':'pending'}}));
+   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json(PENDING_REPLY,
+    {status:202,headers:{'X-Send-Hold':'pending'}}));
    return new Promise(resolve=>{finish=resolve;});
   }
   const query=new URL(url,location.href).searchParams;
@@ -3484,7 +3489,8 @@ class ReviewPageFixture(unittest.TestCase):
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        markup = browser_markup(self.root).replace('</body>', probe.replace('LOST', json.dumps(lost))+'</body>')
+        probe = probe.replace('PENDING_REPLY', json.dumps(pending)).replace('LOST', json.dumps(lost))
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     def check_response_refusal_notice(self, *, retry: bool) -> None:

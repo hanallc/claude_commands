@@ -1129,9 +1129,10 @@ class ResponseFeedbackDeliveryTarget:
     card_key: str
     source: Path
     words: str
+    answer: str = "feedback sent"
 
     def receipt_fields(self) -> dict[str, str]:
-        return {'card': self.card_key, 'source': str(self.source), 'words': self.words}
+        return {'card': self.card_key, 'source': str(self.source), 'words': self.words, 'answer': self.answer}
 
     def native_outcome(self, status: change_page.DeliveryStatus, attempt: str
                        ) -> change_page.DeliveryOutcome | Literal[ReviewSaveAttemptState.PENDING]:
@@ -1254,8 +1255,8 @@ class SavedReviewAttempt:
         fields: dict[str, object] = {'words_saved': self.words_saved}
         if isinstance(self.hold_id, str):
             fields['hold'] = self.hold_id
-        if self.pending_response():
-            fields.update(delivery_pending=True, detail_closed=True)
+        if self.pending_response() and isinstance(self.response_delivery, ResponseFeedbackDeliveryTarget):
+            fields.update(delivery_pending=True, detail_closed=True, answer=self.response_delivery.answer)
         elif isinstance(self.delivery_outcome, ReviewDeliveryFailure):
             fields['send_failure'] = self.delivery_outcome.message
         return fields
@@ -1408,6 +1409,8 @@ class ReviewSaveAttempts:
                 target: ResponseFeedbackDeliveryTarget | SavedReviewDelivery | ReviewDeliveryRetryAbsent = (
                     ReviewDeliveryRetryAbsent.NO_SAVED_RESPONSE)
                 match saved.get('response_delivery'):
+                    case {'card': str(card), 'source': str(source), 'words': str(words), 'answer': str(answer)}:
+                        target = ResponseFeedbackDeliveryTarget(card, Path(source), words, answer)
                     case {'card': str(card), 'source': str(source), 'words': str(words)}:
                         target = ResponseFeedbackDeliveryTarget(card, Path(source), words)
                     case {'source': str(source), 'row': str(row)}:
@@ -4925,7 +4928,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     and isinstance(delivery.page, change_page.UserQuestionPage)
                     and delivery.page.saved.get('kind') in ('feedback', 'question')):
                 receipt = replace(receipt, response_delivery=ResponseFeedbackDeliveryTarget(
-                    key, delivery.page.review_list, fields['feedback'][0]))
+                    key, delivery.page.review_list, fields['feedback'][0], saved.answer))
             elif not studio_delivery:
                 receipt = replace(receipt, response_delivery=SavedReviewDelivery(delivery.page.review_list, delivery.row))
             try:
