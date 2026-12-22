@@ -7,6 +7,7 @@ import html
 import json
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, workflow
+from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -320,15 +322,18 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else list_records.NoQuestionItem.ORDINARY
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
-    if (membership := conversation_membership(item)) is not None:
+    # List 680. A delivered Tell still waits for the producer after a question moves.
+    membership = conversation_membership(item)
+    tell = the_list.delivered_tell(item)
+    if membership is not None and not (membership is list_exchange.ConversationMembership.ANSWERED
+                                       and tell is not None and not parked and not unread_reply):
         chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
         pill = ListChip.NEEDS_ME if open_ask else ListChip(membership)
         return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
-    # List 680: delivered Tell words put the item in Answering until its producer writes.
     state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question or the_list.delivered_tell(item) is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        open_question=open_question or tell is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
     answered = unread_reply and (parked or not open_followup)
@@ -898,7 +903,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver():
+        if content.assignment_notice or not content.can_deliver():
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -2397,7 +2402,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
+    elif isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice:
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
@@ -3045,7 +3050,7 @@ def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReply
         raise question_record.AnswerRefused('Open the item again to mark its replies read.') from error
 
 
-class LinkedAnswerChanged(list_records.ListError):
+class LinkedAnswerChanged(the_list.ActionChanged):
     """A reply arrived after the List detail opened."""
 
 
@@ -3299,6 +3304,13 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     answer_links = AnswerLinks(entry.keeper, links)
     cards = filed_exchange_cards(item, today, names, replies.list_ids, change_keys=change_keys,
                                  answer_links=answer_links)
+    if question:
+        for change in item.log:
+            feedback = change.what
+            if isinstance(feedback, list_records.PageFeedback) and feedback.action == "not-applied":
+                markup = (f'<section class="list-question"><h3>nate · {time_html(change.time, today)}</h3>'
+                          + item_text_html(feedback.words, paragraphs=True) + '</section>')
+                cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
@@ -3357,7 +3369,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     investigation_keys = frozenset(investigation.investigation_record_key(report) for report in investigations)
     item_links = investigation_box(investigations) + item_links_html(
         entry, log, progress.next_step, pictures, investigation_keys, definition)
-    exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
+    exchanges = unapplied_saves.note_html(entry.keeper, item.id)
+    exchanges += ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, list_records.NoSchedule) and item.state is not list_records.ItemState.CLOSED:
@@ -4750,12 +4763,16 @@ def start(address: ListActionRequest, *, work_on_now: bool
         started = the_list.work_on_now(keeper, identity, address.request)
         feedback = the_list.action_words_notice(started, address.request)
     else:
-        started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
-        if isinstance(started.owner, list_records.UnassignedOwner):
-            return change_page.NoMessageDelivery()
-        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-            address.request, the_list.start_words(keeper, started), recipient=started.owner,
-            origin=list_records.PageNoticeOrigin.STUDIO))
+        started = list_records.load(keeper, identity)
+        feedback = the_list.feedback_requests(started).get(address.request)
+        if feedback is None:
+            if started.state is not list_records.ItemState.WORKING:
+                started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
+            if isinstance(started.owner, list_records.UnassignedOwner):
+                return change_page.NoMessageDelivery()
+            feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+                address.request, the_list.start_words(keeper, started), recipient=started.owner,
+                origin=list_records.PageNoticeOrigin.STUDIO))
     if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
         return change_page.NoMessageDelivery()
     return ListFeedbackDelivery(keeper, identity, feedback.request)
@@ -4901,10 +4918,9 @@ PICTURE_DELETE_HOLD = "picture-delete"
 PICTURE_DELETE_SOURCE = "picture_source"
 
 
-def validate_held_action(root: Path, body: str) -> None:
-    """Check the token before the server accepts the hold."""
+def validate_held_action(body: str) -> None:
+    """Check the stored form after admission checked its signature."""
     fields = list_action_fields(body)
-    _ = _signed_list_request(root, fields)
     if fields["action"] == ["delete-picture"]:
         raise question_record.AnswerRefused("Use the picture delete button in the Links box.")
 
@@ -4937,7 +4953,7 @@ def delete_list_picture(root: Path, entry: ListRecord, picture: str) -> None:
         if not isinstance(row.picture, PlainItemLink) and row.picture["id"] == picture:
             images.delete(root, picture)
             return
-    raise question_record.AnswerRefused("The picture is no longer in this item's Links box.")
+    raise the_list.ActionChanged("The picture is no longer in this item's Links box.")
 
 
 def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]) -> None:
@@ -5071,6 +5087,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         question_id = fields["question_id"][0]
         changed_item = the_list.answer_question(keeper, identity, question_id, answer,
                                                 new_item_dialog.optional_feedback(words), request)
+        unapplied_saves.clear(root, keeper, identity)
         saved_request = the_list.answer_request(changed_item, question_id)
         delivery = _notice_delivery(keeper, changed_item, saved_request, status or change_page.DeliveryStatus(root))
     elif action == "turn-into":
@@ -5354,7 +5371,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         recipients = feedback.recipient_ids(delivery.keeper)
         repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
         attempted = True
-        separate_words = feedback.action in ("action-words", "scheduled-assignee")
+        separate_words = feedback.action in ("action-words", "scheduled-assignee", "not-applied")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
                                          confirm=repair or separate_words or feedback.studio_save_notice
@@ -5459,7 +5476,7 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
     return True
 
 
-def save_go(root: Path, ledger: Path, body: str, client: str, *,
+def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "",
             review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
             ) -> tuple[str, SavedActionState | None]:
     """Close the ask. Reuse the delivery ID when nate repeats an answer."""
@@ -5469,24 +5486,24 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
         saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
         if saved and isinstance(saved.details, list_records.ChoiceDetails):
             if saved.withdrawn:
-                raise question_record.AnswerRefused("This question changed. Your answer was not sent.")
+                raise the_list.ActionChanged("This question changed. Your answer was not sent.")
             if isinstance(saved.status, list_records.ChoiceAnswered) and answer != saved.status.answer:
-                raise question_record.AnswerRefused(f"You already answered {saved.status.answer}.")
+                raise the_list.ActionChanged(f"You already answered {saved.status.answer}.")
             if answer not in saved.details.answers:
                 raise question_record.AnswerRefused("Select an answer to this question.")
         elif answer:
             raise question_record.AnswerRefused("Only a choice takes an answer.")
         previous = saved.go_id if saved else ""
-        if previous and (words or answer):
+        if previous and (previous == go_id or words or answer):
             entry = go_ledger.read(ledger, previous)
             if words and entry.get("feedback") != words:
-                raise question_record.AnswerRefused("Retry with the words saved for this ask.")
+                raise the_list.ActionChanged("Retry with the words saved for this ask.")
         else:
             members = staff.snapshot()
             ask = next((ask for ask in the_list.answerable_asks(item, members) if ask.ask_id == ask_id), None)
             target = members.by_id(ask.target) if ask is not None else None
             if ask is None or target is None:
-                raise question_record.AnswerRefused("This ask is no longer open.")
+                raise the_list.ActionChanged("This ask is no longer open.")
             try:
                 copy = None if answer else duty_alert.recipient(staff.Duty.GO_COPIES, members)
             except (OSError, ValueError) as error:
@@ -5498,7 +5515,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
                                      target_name=target.name if words else "",
-                                     copy_fallback=copy_fallback)
+                                     copy_fallback=copy_fallback, go_id=go_id)
             try:
                 item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer).item
             except the_list.SavedReadFailed as error:
@@ -5507,6 +5524,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
                 if _remove_unheld_go(ledger, keeper, identity, entry["go_id"]) is False:
                     raise GoSavedUnsent(str(error)) from error
                 raise
+    unapplied_saves.clear(ledger, keeper, identity)
     try:
         state = action_state(keeper, item, review_records=review_records, include_detail=True,
                              top_priority=TopPriority.SHOWN)
@@ -5524,15 +5542,22 @@ class GoNo(NamedTuple):
     ask: list_records.Ask
 
 
-def save_go_no(root: Path, body: str) -> GoNo:
+def save_go_no(root: Path, body: str, *, replay: bool = False) -> GoNo:
     """Close an open Go request when nate presses No in the Studio Go box."""
     keeper, identity, ask_id, _, _, answer = _signed_go(root, body)
     if answer:
         raise question_record.AnswerRefused("Only a choice takes an answer.")
     item = list_records.load(keeper, identity)
+    if replay:
+        for ask in item.asks:
+            if ask.ask_id == ask_id and isinstance(ask.status, list_records.GoClosedNo):
+                unapplied_saves.clear(root, keeper, identity)
+                return GoNo(keeper, item, ask)
     if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
-        raise question_record.AnswerRefused("This request is no longer open.")
-    return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
+        raise the_list.ActionChanged("This request is no longer open.")
+    closed = the_list.close_go_no(keeper, identity, ask_id, source="nate")
+    unapplied_saves.clear(root, keeper, identity)
+    return GoNo(keeper, item, closed)
 
 
 def deliver_go_no(closed: GoNo) -> str:
@@ -5759,6 +5784,9 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
+                if feedback.assignment_notice:
+                    the_list.deliver_assignment(entry.keeper, entry.item.id, feedback, staff.snapshot())
+                    continue
                 if feedback.action == "follower-start":
                     the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                     continue
@@ -5775,7 +5803,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                         delivery = _notice_delivery(entry.keeper, entry.item, feedback.request, status)
                         if isinstance(delivery, ListFeedbackDelivery):
                             _ = send_notice(delivery)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
@@ -6081,7 +6109,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                     pictures[link.text] = None
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
+        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver() and not notice.assignment_notice)[-1]
         if notice.state == "alerted" and not notice.studio_save_notice:
             feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)

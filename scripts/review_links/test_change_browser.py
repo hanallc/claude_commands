@@ -4,8 +4,33 @@ import json
 import shutil
 import unittest
 
-from scripts.review_links import change_browser, change_page, page_frame
+from scripts.review_links import change_browser, change_page, page_frame, test_change_page
 from scripts.review_links.browser_test_support import firefox_probe_results
+
+
+class MovedChangeTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test")
+    def test_old_change_form_shows_the_saved_item(self) -> None:
+        case = test_change_page.ChangePageTests()
+        self.addCleanup(case.doCleanups)
+        case.set_up_review(changes=1)
+        page = change_browser.render(change_page.ReviewBrowser("fixture"), change_page.DeliveryStatus(case.root))
+        probe = r"""<script>
+(async()=>{
+ const failures=[],send=window.fetch.bind(window),studio_url='/console/studio.html#item=keeper%2FL41';
+ try{
+  window.fetch=async(url,options)=>options?.method==='POST'
+   ? Response.json({answer:'Saved',outcome:'saved',studio_url}) : send(url,options);
+  const row=document.querySelector('section[data-pending="true"]');
+  await save(row,row.querySelector('form'),'works');
+  const link=top.document.querySelector('[data-report-receipt] a');
+  if(link?.textContent!=='List item 41' || new URL(link.href).searchParams.get('at.studio')!==studio_url)
+   failures.push(link?.outerHTML || 'The old form has no item link.');
+ }catch(error){failures.push(String(error));}
+ await send('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe.encode()+b'</body>')), [[]])
 
 
 class QuestionCodeTests(unittest.TestCase):

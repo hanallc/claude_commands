@@ -31,7 +31,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    investigation, issues, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, list_settings, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -443,11 +443,15 @@ def save_pasted_image(media_type: str, base64_data: str) -> Path:
     """Check one image pasted into a words box and save it under the start of its digest. Return the saved file."""
     upload, = _decode_images((PastedImage(media_type, base64_data),), new_item_dialog.read_new_item_limits())
     _validate_image(upload)
+    return _store_pasted_image(upload.data, upload.extension)
+
+
+def _store_pasted_image(data: bytes, extension: str) -> Path:
     folder = pasted_image_folder()
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"{upload.digest[:20]}.{upload.extension}"
+    target = folder / f"{hashlib.sha256(data).hexdigest()[:20]}.{extension}"
     if not target.is_file():
-        atomic_file.write_bytes_atomic(target, upload.data, mode=0o600)
+        atomic_file.write_bytes_atomic(target, data, mode=0o600)
     return target
 
 
@@ -1252,9 +1256,12 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     paths = _hint_paths(address, hint)
     owner = hint.owner if paths and isinstance(hint, NativeSubmissionDestination) else address.recipient_id
     if (paths and isinstance(hint, NativeSubmissionDestination) and address.kind == SubmissionKind.QUESTION
-            and hint.path.parent.name == "unallocated-list" and not hint.path.exists()):
+            and ((hint.path.parent.name == "unallocated-list" and not hint.path.exists())
+                 or (not update_registration.list_question_path(hint.path)
+                     and list_settings.is_moved(list_settings.Family.QUESTIONS)))):
         current = update_registration.numbered_question(owner, hint.id, request_id=address.request_id)
-        if current is not None:
+        if current is not None and (hint.path.parent.name == "unallocated-list"
+                                    or update_registration.list_question_path(current.path)):
             paths = (current.path, *paths)
     unreadable: OSError | None = None
     for path in paths:
@@ -2659,6 +2666,12 @@ def refuse_scheduled_draft_reuse(
         raise SubmissionConflict(f"This draft ID is for {label}. Start a new draft for this item type.")
 
 
+def moved_task_limits(message: str) -> NewItemLimits:
+    """Allow the full text of an accepted form with its button and link."""
+    limits = new_item_dialog.read_new_item_limits()
+    return replace(limits, words_chars=max(limits.words_chars, len(message)))
+
+
 def submit(
     request: NewItemRequest | new_item_dialog.UnverifiedDraftRetry | ListDraftSend, *, members: staff.StaffSnapshot | None = None,
     limits: NewItemLimits | None = None,
@@ -3139,9 +3152,65 @@ def attach_page_screenshot(key: str, image: bytes) -> bool:
     return attach_submission_screenshot(read_submission_key(key), image) is ScreenshotAttachment.ATTACHED
 
 
+def stored_question(record: NativeSubmittedRecord) -> bool:
+    return (isinstance(record, update_registration.QuestionRecord)
+            and not update_registration.list_question_path(record.path)
+            and list_settings.is_moved(list_settings.Family.QUESTIONS))
+
+
+def _save_stored_message(root: Path, key: str, request: str, button: str, words: str) -> None:
+    save = cast(Callable[[Path, str, str, str, str], str],
+                import_module("scripts.review_links.moved_saves").save_stored_message)
+    _ = save(root, key, request, button, words)
+
+
+def recover_stored_question_messages(root: Path, *, stopping: Callable[[], bool]) -> None:
+    """Keep an unclaimed first send when the question now has only history."""
+    from scripts.production import change_routing
+
+    if not list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return
+    for pending in pending_initial_deliveries(root, stopping=stopping):
+        address = pending.address
+        if address.kind != SubmissionKind.QUESTION:
+            continue
+        try:
+            with submission_for_delivery(address) as located:
+                if not isinstance(located, LocatedSubmission) or not stored_question(located.record):
+                    continue
+                saved = located.saved()
+            if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
+                continue
+            assert isinstance(saved.record, update_registration.QuestionRecord)
+            key = update_registration.staff_question_source_key(saved.record)
+            _save_stored_message(root, key, saved.request_id, "New item", saved.words)
+            clear_initial_delivery(address)
+        except Exception as error:
+            print(f"Review stored question {address.request_id}: {error}", file=sys.stderr)
+
+
 def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new_item_dialog.PageScreenshot
                                  ) -> ScreenshotAttachment:
     """Update the current native record under its existing write locks."""
+    if scoped.kind == SubmissionKind.QUESTION and list_settings.is_moved(list_settings.Family.QUESTIONS):
+        with scoped_submission(scoped) as located:
+            source = located.record
+            attached = PAGE_SCREENSHOT in located.details.images
+        if isinstance(source, update_registration.QuestionRecord) and stored_question(source):
+            if attached:
+                return ScreenshotAttachment.ALREADY_ATTACHED
+            # Release the submission locks before New item takes its own locks.
+            key = update_registration.staff_question_source_key(source)
+            request = "screenshot/" + scoped.request_id
+            root = review_link.review_root()
+            sent = cast(Callable[[Path, str, str], bool],
+                        import_module("scripts.review_links.save_receipts").moved_message_sent)
+            if sent(root, key, request):
+                return ScreenshotAttachment.ALREADY_ATTACHED
+            png = image.png if isinstance(image, new_item_dialog.PageScreenshot) else image
+            path = _store_pasted_image(png, "png")
+            _save_stored_message(root, key, request, "Screenshot", str(path))
+            return ScreenshotAttachment.ATTACHED
     with scoped_submission(scoped) as located:
         identity, path, owner = scoped.item_id, located.destination.path, located.destination.owner
         match located.record:

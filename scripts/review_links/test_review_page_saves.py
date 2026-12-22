@@ -11,6 +11,7 @@ import os
 import unittest
 from datetime import datetime, timedelta
 from typing import Literal, cast
+from urllib.parse import parse_qs
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from unittest.mock import patch
@@ -27,6 +28,49 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewPageTests(ReviewPageFixture):
     maxDiff: int | None
+
+    def test_old_form_keeps_the_displayed_button(self) -> None:
+        response = self.file_response(self.ready_submission_recipient().id)
+        answer = self.change_with_unread_answer()
+        for key, outcome, label in ((response, "read", "Got it"), (answer, "read", "Mark read"),
+                                    ("page-owner/C2", "not works", "Does not work")):
+            with self.subTest(key=key):
+                fields = parse_qs(self.body(key, outcome), keep_blank_values=True)
+                self.assertEqual(review_page.submitted_button(fields), label)
+                fields["button"] = ["Keep it"]
+                self.assertEqual(review_page.submitted_button(fields), "Keep it")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_lost_review_reply_shows_the_item_from_the_receipt(self) -> None:
+        _ = self.file_response(self.ready_submission_recipient().id)
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),holdFetch=window.fetch,failures=[];
+ const studio_url='/console/studio.html#item=keeper%2FL52&reveal=1';
+ window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'saved',words_saved:true,studio_url}));
+  if(String(url).endsWith('/'+'a'.repeat(24))) return Promise.resolve(Response.json({hold_state:'missing'},{status:404}));
+  return holdFetch(url,options);
+ };
+ try{
+  const row=document.querySelector('[data-list-item][data-type="response"]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  form.elements.feedback.value='Keep the wide layout.';
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  const toast=()=>top.document.querySelector('[data-send-undo]');
+  await until(()=>toast()?.getAnimations().length,'Undo did not start.');
+  toast().getAnimations()[0].finish();
+  const link=()=>top.document.querySelector('[data-report-receipt] a');
+  await until(link,'The receipt has no item link.');
+  if(link().textContent!=='List item 52' || new URL(link().href).searchParams.get('at.studio')!==studio_url)
+   failures.push(link().outerHTML);
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_new_items_keep_every_review_filter(self) -> None:
