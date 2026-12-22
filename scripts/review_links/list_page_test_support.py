@@ -682,12 +682,11 @@ class ListPageFixture(unittest.TestCase):
   const settled=()=>filed || dialog.open && !error.hidden && !send.disabled;
   send.click();
   if(dialog.open) throw new Error('Send did not close the window.');
-  await until(document.body,settled,'First send');
   if(__RETRY__){
-   if(!dialog.open) throw new Error('The lost reply did not reopen the window.');
-   send.click();
-   await until(document.body,settled,'Retry');
+   await until(document.body,()=>filed || dialog.open && send.disabled,'The lost reply');
+   if(filed || !dialog.open || !error.hidden) throw new Error('The lost reply did not reopen the window without an error.');
   }
+  await until(document.body,settled,'Send');
   if(!filed || dialog.open) throw new Error(error.textContent || 'The List did not confirm the item.');
   const receipt = document.querySelector('[data-report-receipt]')?.textContent;
   if(__KIND__==='bug' && receipt !== 'List item 1. Owner morty. Producer morty.')
