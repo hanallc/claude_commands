@@ -786,13 +786,17 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   The roster and Send compare the resolved account folders.
   Only a complete scan with no Codex client in the account gives a thread `WaitingForCodexClient` reach.
   Its `codex:<thread>` address stays valid. Send keeps the message in the queue.
+  The scan cannot detect a client that the local process list omits.
+  If the account has no other visible client, the scan reports absence.
+  A client warning does not make the roster incomplete. Send refuses an unknown address when the roster confirms absence.
 - A client that starts with `codex resume <id>` claims that thread.
   Send treats the thread as attached even if the window later shows another thread after `/new`, `/resume` or `/fork`.
   If the account has a client without a claim for the target thread, Send allows delivery and warns the sender.
   An incomplete scan or an account folder that does not resolve also permits delivery with a warning for unclaimed threads.
   The last check before submission determines the arrival state. The saved daemon attempt retains that state for a later receipt.
   The peer reports the state on a separate `CODEX_ARRIVAL` line. A missing report means the peer gave no proof.
-  After acceptance, the `SENT` line names the recipient and gives the reason why arrival is not sure.
+  Send shows client warnings only for the selected daemon recipient.
+  The `SENT` line confirms acceptance and explains why arrival is uncertain. The sender must not send the message again.
   Broadcast shows this warning for each affected recipient.
   For a later delivery, Send queues one arrival warning per message for the sender or designated owner.
   The director gets the warning for a detached result. Send skips messages without a sender address or owner.
@@ -804,10 +808,23 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
 - Send checks the client again after daemon initialization, before the queue write.
   The check takes at most two seconds and reserves at least half the remaining time for transport.
 - The `SessionStart` and `PostToolUse` hooks give the conversation its messages without a client check or an arrival warning.
-  A returning client receives saved messages at its first hook.
-  If Send saves a message after that hook or another delivery holds it then, the next retry handles it.
+  Codex 0.179.0 does not schedule another `SessionStart` when the client returns to a thread that the daemon still has loaded.
+  The next successful tool can trigger `PostToolUse` first. This event has no fixed delay.
+  If the daemon reloads a thread from history, Codex schedules `SessionStart` for the next turn.
+  The first eligible hook or the next scheduled delivery retry gives the conversation its saved messages.
+  A retry also handles a message that Send saves after the hook or that another delivery holds during the hook.
   The usual retry intervals are 60 seconds, 120 seconds and then 240 seconds.
   Each interval also has a limit of `session_batch_minutes` minutes.
+  Send issues a late notice after 15 minutes by default.
+  A group retries every 30 seconds by default.
+  If Send cannot save a sender notice after acceptance, it retries only the notice.
+  The receipt prevents a second delivery of the group.
+  Send logs the failure and stops at the notice deadline or the delivery copy limit.
+- Codex 0.179.0 source for resume and hooks
+  1. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4257-L4278
+  2. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/session.rs#L2389-L2426
+  3. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/hook_runtime.rs#L143-L207
+  4. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/hook_runtime.rs#L373
 - Send uses `thread/queue/add` on the selected daemon. It reports `SENT` after the daemon accepts the message.
 
 ### Messages to the user

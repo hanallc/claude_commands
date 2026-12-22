@@ -45,7 +45,6 @@ from scripts.notify import push_reference
 from scripts.message import postmaster
 from scripts.message.test_review_hold import FakeProducerTimers, write_legacy_hold
 from scripts.message import codex_daemon
-from scripts.message.codex_daemon import client_attached
 from scripts.message.codex_test_support import daemon_session_row
 from scripts.message import roster
 from scripts.message import sessions
@@ -4624,13 +4623,44 @@ class SendTests(SendFixture):
         self.assertEqual([(item["key"], item["event"], item.get("entry_id")) for item in self.batch_events()],
                          [(batch, "release", None), (batch, "relay", "original-entry")])
 
+    def test_group_notice_storage_stops_at_the_delivery_limit(self) -> None:
+        self.check_notice_limit(send.delivery_copy_limit(), 30)
+
+    def test_group_notice_storage_stops_after_the_notice_deadline(self) -> None:
+        self.check_notice_limit(2, 16 * 60)
+
+    def check_notice_limit(self, limit: int, interval: int) -> None:
+        def accept(*args: object, before_request: Callable[[], None], **kwargs: object) -> codex_daemon.Queued:
+            before_request()
+            return codex_daemon.Queued()
+
+        at = self.producer_batch()
+        entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
+        (self.root / "sessions/recipient.json").unlink()
+        self.staff_member(fixture_runtime_id("author"), "author")
+        key = review_hold.BatchRecipientKey("recipient")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.UnknownClient("scan timeout")),
+              mock.patch.object(codex_daemon, "queue", side_effect=accept) as queue,
+              mock.patch.object(send, "queue_arrival_notice", side_effect=OSError("disk full")) as notice,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.send(local_options(["--to", "codex:recipient", "--from", "author", "--text", "Report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            for attempt in range(limit + 1):
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60 + interval * attempt)):
+                    _ = send.release_producer_batch(key)
+            queue.assert_called_once()
+            self.assertEqual(notice.call_count, limit)
+            self.assertIn("disk full", errors.getvalue())
+            self.assertIsInstance(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch)
+
     def test_codex_producer_warns_each_sender(self) -> None:
         at = self.producer_batch()
         entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
         (self.root / "sessions/recipient.json").unlink()
         with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
               mock.patch.object(review_hold, "start_kept_delivery"),
-              mock.patch.object(codex_daemon, "client_attached", client_attached),
               mock.patch.object(pane_reader, "codex_process_scan", side_effect=TimeoutError("The scan timed out.")),
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
             for sender in ("first", "second"):

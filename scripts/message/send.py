@@ -5995,7 +5995,7 @@ def matching_recipients(
     if isinstance(member, staff.StaffRow):
         for anomaly in observed.row_anomalies:
             if anomaly.row.id == member.id:
-                return RecipientSearchFailed(anomaly.diagnostic, observed.diagnostics)
+                return RecipientSearchFailed(anomaly.diagnostic, observed.lookup_diagnostics)
     thread = roster.CodexThread(to[6:]) if skip_closed and to.startswith("codex:") else roster.NoCodexThread()
 
     def matches_in(entries: list[roster.RosterEntry], owner: staff.StaffRow | NoStaffRecipient) -> list[roster.RosterEntry]:
@@ -6012,7 +6012,7 @@ def matching_recipients(
 
     def resolved(matches: list[roster.RosterEntry], destination: LocalOnly | NamedMachine,
                  *sources: roster.Roster) -> RecipientMatches | RecipientSearchFailed | RecipientClosed | RecipientAbsent:
-        problems = [problem for source in sources for problem in source.diagnostics]
+        problems = [problem for source in sources for problem in source.lookup_diagnostics]
         if isinstance(thread, roster.CodexThread) and not matches:
             if any(source.problems for source in sources) or _recipient_roster_problems(to, problems, observed, membership):
                 return RecipientSearchFailed(f"recipient lookup failed for {to!r}", problems)
@@ -6049,14 +6049,14 @@ def matching_recipients(
             matches = _staff_transport_matches(member, peer.entries)
             if matches:
                 return resolved(matches, NamedMachine(roster.remote.other_machine()), observed, peer)
-        return LocalRosterIncomplete(observed.diagnostics)
+        return LocalRosterIncomplete(observed.lookup_diagnostics)
     peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
     if (isinstance(member, staff.StaffRow) and isinstance(thread, roster.NoCodexThread)
             and any(isinstance(problem, roster.PeerNotReachedProblem) for problem in peer.problems)
             and _on_this_machine(member, membership)):
         # The peer did not answer and the staff record puts this member here, so this machine's roster answers.
         return resolved(local, LocalOnly(), observed)
-    problems = [*observed.diagnostics, *peer.diagnostics]
+    problems = [*observed.lookup_diagnostics, *peer.lookup_diagnostics]
     member = NoStaffRecipient() if native else _staff_recipient_match(to, membership, observed=[*observed.entries, *peer.entries])
     if isinstance(member, RecipientLookupFailed):
         return RecipientSearchFailed(member.reason, [*problems, member.reason])
@@ -6109,7 +6109,7 @@ def resolve_recipient(
     fixed_member = target.member(membership) if isinstance(target, FixedStaffLookup) else NoStaffRecipient()
     if isinstance(fixed_member, RecipientLookupFailed):
         usage_error(fixed_member.reason)
-    problems = observed.diagnostics
+    problems = observed.lookup_diagnostics
     native = not isinstance(target, FixedStaffLookup) and to.startswith("session:")
     check_closed = skip_closed and to.startswith("codex:")
 
@@ -12241,6 +12241,13 @@ def check_kept_batch(key: str, receipt: str, entry: QueuedMessage, at_limit: boo
     return None if at_limit and receipts else False
 
 
+def record_notice_failure(key: str) -> int:
+    with key_states(require_readable=True) as states:
+        state = states.setdefault(key, {"last": {}})
+        state["notice_failures"] = state.get("notice_failures", 0) + 1
+        return state["notice_failures"]
+
+
 def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
     if not entries:
         return 0
@@ -12388,10 +12395,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if copies < limit and isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
         # A refusal can trigger escalation, but it cannot use a transport copy.
-        with key_states(require_readable=True) as states:
-            state = states.setdefault(keys[0], {"last": {}})
-            state["notice_failures"] = state.get("notice_failures", 0) + 1
-            failures = state["notice_failures"]
+        failures = record_notice_failure(keys[0])
         if copies < limit and failures < limit and now().timestamp() < entry.get("kept_notice_at", 0):
             return EXIT["failed"]
         notice_key = entry["key"] or ""
@@ -12829,7 +12833,14 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
             waits_for_resume = confirmed and review_hold.producer_batch_waits_for_resume(key, batch)
         if confirmed and (warning := result.arrival_warning):
             if not warn_sources(batch_sources(batch.messages), key.value, warning):
-                return Result("pending", "The group arrived. Its sender notices still need storage.", arrival=result.arrival)
+                failures = record_notice_failure(batch.receipt)
+                limit = conf.read("send").number("session_batch_minutes") * 60
+                if failures < delivery_copy_limit() and (batch.scan_started is None or at < batch.scan_started + limit):
+                    settlement = review_hold.BatchSettlement.INCOMPLETE
+                    return Result("pending", "Codex accepted the group. Its sender notices still need storage.", arrival=result.arrival)
+                detail = f"Codex accepted group {batch.id}. Send could not save all sender notices within the retry limits."
+                print(detail, file=sys.stderr)
+                log(Message(key.value, "send.py", summary, body, batch.receipt), Result("sent", detail), now())
         if confirmed and result.arrival is not codex_daemon.ClientPresence.UNCHECKED:
             with key_states(require_readable=True) as states:
                 if batch.receipt in states:
@@ -13200,9 +13211,6 @@ def _message_roster(options: Options, target: str, membership: staff.StaffSnapsh
     observed = (roster.roster(os.environ, roster.ThisMachine(), membership=roster_membership, registry=registry,
                              participants=participants) if needs_recipient_roster or needs_sender_roster
                 else roster.Roster([], []))
-    for warning in observed.warnings:
-        if isinstance(warning, roster.CodexClientWarning):
-            print(f"send.py: {warning}", file=sys.stderr)
     return observed, roster_worker
 
 
@@ -13225,6 +13233,8 @@ class ReviewRoute:
 
 def _review_route(options: Options, membership: staff.StaffSnapshot,
                   owner: staff.StaffOwner | UnqualifiedStaffLookup) -> ReviewRoute | Result:
+    from scripts.message import roster
+
     forwarded_conversation = isinstance(options.selection, ForwardedConversation)
     target = (staff_queue_key(options.selection.staff_id)
               if isinstance(options.selection, WorkerHolderRecipient) else options.to)
@@ -13250,8 +13260,6 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
                                               native=native, fixed=fixed, needs_recipient_roster=needs_recipient_roster,
                                               needs_sender_roster=needs_sender_roster)
     if options.kept_entry is not None and target.startswith((SESSION_PREFIX, CODEX_PREFIX, STAFF_PREFIX)):
-        from scripts.message import roster
-
         identity = target.partition(":")[2]
         worker = (membership.by_id(staff.StaffId(identity)) if target.startswith(STAFF_PREFIX)
                   else membership.by_current_session(identity))
@@ -13338,6 +13346,11 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
             mailbox = ConversationRecipient(machine(), destination[8:])
         elif selected is not None:
             mailbox = ConversationRecipient(machine(), selected["sessionId"])
+    if isinstance(route, CodexSessionRecipient):
+        for warning in observed.warnings:
+            if isinstance(warning, roster.CodexClientWarning) and warning.startswith(route.address + ". "):
+                print(f"send.py: {warning}", file=sys.stderr)
+                break
     return ReviewRoute(membership, registry, running, records, observed, member, route, mailbox, destination,
                        stamp, source_stamp if batch_sender else None, fixed, raw_socket)
 
@@ -13560,7 +13573,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 timeout = max(0.0, deadline - time.monotonic()) if urgent_producer and not urgent_wait.defer else options.timeout
                 _ = conversation_lock.enter_context(review_hold.pause_lock(director.id, timeout=timeout))
             except TimeoutError as error:
-                if isinstance(route, (RecipientLookupFailed, RecipientClosed, RecipientAbsent)):
+                if (isinstance(route, (RecipientLookupFailed, RecipientClosed, RecipientAbsent))
+                        and not isinstance(route, CodexClientAbsent)):
                     raise
                 if (prior := key_check(after_wait=True)) is not None:
                     return report(keep_for_retry(prior))
@@ -13698,7 +13712,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             elif pause_delivery is PauseDelivery.CONTINUATION:
                 return Result("skipped", ONCE_ACCEPTED)
         except (OSError, ValueError) as error:
-            if isinstance(route, RecipientLookupFailed):
+            if isinstance(route, RecipientLookupFailed) and not isinstance(route, CodexClientAbsent):
                 return report(UnverifiedRecipient("failed", route.reason))
             if isinstance(route, (RecipientClosed, RecipientAbsent)):
                 return route.as_result()

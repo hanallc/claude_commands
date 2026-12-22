@@ -5960,6 +5960,81 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
+    def test_send_excludes_other_client_warnings(self) -> None:
+        other = roster.CodexClientWarning("Another window has no claim.")
+        thread = self.warning_target()
+        row = self.daemon_row(thread)
+        self.session("recipient", "Recipient")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([row], [], [other])),
+              redirect_stderr(io.StringIO()) as errors):
+            for address in ("codex:" + thread, "session:recipient"):
+                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", address]))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertNotIn(other, result.detail)
+            self.assertNotIn(other, errors.getvalue())
+
+    def test_unknown_address_with_a_client_warning_is_refused(self) -> None:
+        address = "codex:" + fixture_runtime_id("wrong-address")
+        warning = roster.CodexClientWarning("Another window has no claim.")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([], [], [warning])),
+              mock.patch.object(review_hold, "start_kept_delivery") as start,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report."]))
+            self.assertEqual(result.outcome, "refused", result.detail)
+            self.assertNotIn(warning, errors.getvalue())
+            start.assert_not_called()
+
+    def test_peer_client_warning_does_not_hide_an_unknown_address(self) -> None:
+        address = "codex:" + fixture_runtime_id("wrong-peer-address")
+        warning = roster.CodexClientWarning("codex:other. Another window has no claim.")
+        snapshot = roster.RosterSnapshot(roster.Roster([], [], [warning]))
+        peer = roster.RosterSnapshot.decode_peer(snapshot.encode()).result
+        with (mock.patch.object(roster, "peer_roster", return_value=peer),
+              redirect_stderr(io.StringIO()) as errors, self.assertRaises(send.RecipientNameMissing)):
+            _ = send.resolve_recipient(address, send.LocalThenPeer(), roster.Roster([], []))
+        self.assertNotIn(warning, errors.getvalue())
+
+    def test_busy_lock_keeps_a_waiting_codex_message_for_the_recipient(self) -> None:
+        thread = fixture_runtime_id("busy-client")
+        address = "codex:" + thread
+        row = self.daemon_row(thread)
+        waiting = replace(row, reach=roster.WaitingForCodexClient(address))
+        member = self.staff_rows[thread]
+        with (mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(roster, "roster", return_value=roster.Roster([waiting], [])) as read,
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            with mock.patch.object(review_hold, "pause_lock", side_effect=TimeoutError("busy")):
+                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Busy report."]))
+            entry, = self.kept_entries(member)
+            self.assertEqual(entry["text"], "Busy report.", result.detail)
+            queue.assert_not_called()
+            read.return_value = roster.Roster([row], [])
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            queue.assert_called_once()
+            self.assertIn("Busy report.", queue.call_args.args[2])
+            self.assertEqual(self.kept_entries(member), [])
+
+    def test_accepted_daemon_message_tells_the_sender_to_avoid_a_duplicate(self) -> None:
+        address = "codex:" + self.warning_target()
+        result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report."]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertIn("accepted", result.detail)
+        self.assertIn("Arrival is not sure", result.detail)
+        self.assertIn("Do not send it again", result.detail)
+
+    def test_daemon_delivery_checks_the_fixture_process_list(self) -> None:
+        thread = fixture_runtime_id("daemon-check")
+        _ = self.enterContext(mock.patch.dict(os.environ, fake_unit_host.environment(self.root)))
+        self.daemon_owner().home.mkdir(exist_ok=True)
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", thread],
+                               {"CODEX_HOME": str(self.daemon_owner().home)})
+        row = self.daemon_row(thread)
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(local_options(["--to", "codex:" + thread, "--from", "fixture", "--text", "Report."]))
+            self.assertEqual(result.arrival, codex_daemon.ClientPresence.ATTACHED)
+            queue.assert_called_once()
+
     def test_window_changes_thread_after_resume(self) -> None:
         thread = self.warning_target()
         home = self.daemon_owner().home
@@ -6046,7 +6121,6 @@ with open(sys.argv[1], "a") as log:
             reply(connection, request, {})
 
         with (mock.patch.dict(os.environ, environment), FakeDaemon(daemon.socket, disconnect),
-              mock.patch.object(codex_daemon, "client_attached", client_attached),
               mock.patch.object(roster, "roster", return_value=observed),
               mock.patch.object(review_hold, "start_kept_delivery")):
             result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Thread report."]))
@@ -6061,7 +6135,6 @@ with open(sys.argv[1], "a") as log:
         fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread],
                                {"CODEX_HOME": str(self.daemon_owner().home)} if attached else {})
         _ = self.enterContext(mock.patch.dict(os.environ, environment))
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([self.daemon_row(thread)], [])))
         _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()))
@@ -6082,7 +6155,6 @@ with open(sys.argv[1], "a") as log:
             reply(connection, receive_frame(connection), {})
 
         with (mock.patch.dict(os.environ, environment), FakeDaemon(owner.socket, accept),
-              mock.patch.object(codex_daemon, "client_attached", client_attached),
               mock.patch.object(roster, "roster", return_value=roster.Roster([self.daemon_row(thread)], []))):
             result = send.send(local_options(["--to", "codex:" + thread, "--from", "fixture", "--text", "Report."]))
         self.assertEqual(result.outcome, "sent")
@@ -6348,7 +6420,6 @@ with open(sys.argv[1], "a") as log:
 
         with (mock.patch.dict(os.environ, environment),
               mock.patch.object(pane_reader, "process_environment", side_effect=change_process),
-              mock.patch.object(codex_daemon, "client_attached", client_attached),
               mock.patch.object(roster, "roster", return_value=observed),
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
@@ -6358,7 +6429,6 @@ with open(sys.argv[1], "a") as log:
 
     def test_client_exits_after_the_roster_read(self) -> None:
         self.daemon_owner().home.mkdir(exist_ok=True)
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         thread = fixture_runtime_id("disconnect")
         address = f"codex:{thread}"
         environment = fake_unit_host.environment(self.root)
@@ -6379,7 +6449,6 @@ with open(sys.argv[1], "a") as log:
 
     def test_known_thread_waits_for_the_codex_daemon_to_restart(self) -> None:
         self.daemon_owner().home.mkdir(exist_ok=True)
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         home = self.daemon_owner().home
         environment = {**fake_unit_host.environment(self.root), "ROSTER_RUN_ROOT": str(self.root / "runs"),
                        "ROSTER_CODEX_SOCKET": str(self.daemon_owner().socket)}

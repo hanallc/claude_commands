@@ -58,7 +58,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.message.send_test_support import (
     INIT, OK, REAL_RELAY, RELAY, RecipientStaffFixture, STAND_IN, SendFixture, answer,
-    approve_relay_call, call, codex_batch_transcript, expected_relay_text, guarded_payload, local_options,
+    approve_relay_call, call, codex_batch_transcript, daemon_environment, expected_relay_text, guarded_payload, local_options,
     registered_main, relay_wire, stream, write_send_config, setUpModule as setUpModule,
 )
 
@@ -2114,7 +2114,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         )
         ssh.chmod(0o755)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
+            **daemon_environment(self.root), "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "CONF_DIR": str(self.root / "config"),
             "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "",
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
@@ -2129,7 +2129,6 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
         _ = self.enterContext(mock.patch.object(codex_daemon, "queue", side_effect=self.daemon))
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
         _ = self.enterContext(mock.patch.object(send, "user", side_effect=AssertionError("never reach a real user channel")))
 
     def read_local(self, _environment: object, scope: roster.RosterScope, *, membership: staff.StaffSnapshot,

@@ -76,7 +76,8 @@ class UnknownClient:
 
     @property
     def warning(self) -> str:
-        return f"Warning. Arrival is not sure for {self.recipient}. " + " ".join(self.reason.split())[:300]
+        return (f"Codex accepted the message. Arrival is not sure for {self.recipient}. "
+                "Do not send it again. " + " ".join(self.reason.split())[:300])
 
 
 Arrival = ClientPresence | UnknownClient

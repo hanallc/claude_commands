@@ -438,6 +438,12 @@ class Roster:
     row_anomalies: tuple[_StaffRowAnomaly, ...] = ()
 
     @property
+    def lookup_diagnostics(self) -> list[str]:
+        """Client presence affects delivery after the roster identifies a thread."""
+        return [*self.problems, *(f"warning: {warning}" for warning in self.warnings
+                                  if not isinstance(warning, CodexClientWarning))]
+
+    @property
     def diagnostics(self) -> list[str]:
         return [*self.problems, *(f'warning: {warning}' for warning in self.warnings)]
 
@@ -638,6 +644,7 @@ class RosterSnapshot:
         # Older peers accept extra snapshot keys but reject extra entry keys.
         closed_workers = [index for index, entry in enumerate(self.result.entries) if is_closed_worker(entry)]
         waiting = [index for index, entry in enumerate(self.result.entries) if isinstance(entry.reach, WaitingForCodexClient)]
+        client_warnings = [index for index, warning in enumerate(self.result.warnings) if isinstance(warning, CodexClientWarning)]
         unreadable_records = [index for index, problem in enumerate(self.result.problems)
                               if isinstance(problem, UnreadableSessionRecordProblem)]
         return json.dumps({"tag": "RosterSnapshot", "entries": [
@@ -646,6 +653,7 @@ class RosterSnapshot:
             **({"closed_workers": closed_workers} if closed_workers else {}),
             **({"waiting_for_codex_client": waiting} if waiting else {}),
             **({"unreadable_session_record_problems": unreadable_records} if unreadable_records else {}),
+            **({"codex_client_warnings": client_warnings} if client_warnings else {}),
             **({"warnings": self.result.warnings} if self.result.warnings else {})})
 
     @classmethod
@@ -681,19 +689,19 @@ class RosterSnapshot:
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
 
-        def entry_indices(key: str, label: str) -> set[int]:
+        def indices_for(key: str, label: str, count: int) -> set[int]:
             indices = values.get(key, [])
             if not isinstance(indices, list):
                 raise ValueError(f"snapshot {label}s must be a list")
             checked: set[int] = set()
             for index in cast(list[object], indices):
-                if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
+                if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < count:
                     raise ValueError(f"snapshot {label} index is invalid")
                 checked.add(index)
             return checked
 
-        closed_indices = entry_indices("closed_workers", "closed worker")
-        waiting = entry_indices("waiting_for_codex_client", "waiting Codex thread")
+        closed_indices = indices_for("closed_workers", "closed worker", len(raw_entries))
+        waiting = indices_for("waiting_for_codex_client", "waiting Codex thread", len(raw_entries))
         rows: list[RosterEntry] = []
         for index, entry in enumerate(raw_entries):
             try:
@@ -712,7 +720,13 @@ class RosterSnapshot:
                 decoded_problems.append(f"roster snapshot entry {index + 1}: {error}")
                 continue
             rows.append(row)
-        return cls(Roster(rows, decoded_problems, cast(list[str], warnings)))
+        client_warnings = indices_for("codex_client_warnings", "Codex client warning", len(warnings))
+        # Older peers send only the warning text.
+        decoded_warnings: list[str] = [
+            CodexClientWarning(text) if index in client_warnings or text.startswith("Warning. Arrival is not sure for codex:") else text
+            for index, text in enumerate(cast(list[str], warnings))
+        ]
+        return cls(Roster(rows, decoded_problems, decoded_warnings))
 
 
 def is_closed_worker(entry: RosterEntry) -> bool:
@@ -1569,7 +1583,8 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
             address = f"codex:{thread}"
             arrival = account_clients.attachment(thread)
             if isinstance(arrival, codex_daemon.UnknownClient):
-                warnings.append(CodexClientWarning(arrival.warning))
+                reason = " ".join(arrival.reason.split())[:300]
+                warnings.append(CodexClientWarning(f"{address}. {reason}"))
             return WaitingForCodexClient(address) if arrival is codex_daemon.ClientPresence.ABSENT else Messageable(address)
 
         codex_sessions.extend(
@@ -1721,7 +1736,9 @@ def peer_snapshot(environment: Mapping[str, str],
     problems = [UnreadableSessionRecordProblem(f"{host}: {problem}")
                 if isinstance(problem, UnreadableSessionRecordProblem) else f"{host}: {problem}"
                 for problem in result.problems]
-    return Roster(result.entries, problems, [f"{host}: {warning}" for warning in result.warnings])
+    warnings = [CodexClientWarning(f"{host}: {warning}") if isinstance(warning, CodexClientWarning)
+                else f"{host}: {warning}" for warning in result.warnings]
+    return Roster(result.entries, problems, warnings)
 
 
 def peer_authority(membership: staff.StaffSnapshot) -> PeerAuthority | ReadPeerAuthority:

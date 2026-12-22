@@ -16,6 +16,7 @@ from unittest import mock
 
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message import codex_daemon
+from scripts.production import fake_unit_host
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -28,13 +29,13 @@ class CodexDaemonTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
         with (tempfile.TemporaryDirectory() as configuration,
               mock.patch.dict(os.environ, {"CONF_DIR": configuration}, clear=True)):
             directory = short_socket_directory()
             self.addCleanup(directory.cleanup)
             self.root = Path(directory.name)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root)}, clear=True)))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fake_unit_host.environment(self.root), "HOME": str(self.root)}, clear=True)))
 
     def test_socket_fixture_does_not_write_inherited_configuration(self) -> None:
         inherited = self.root / "inherited"
@@ -316,6 +317,22 @@ class CodexDaemonTests(unittest.TestCase):
         }):
             self.assertEqual(codex_daemon.queue(owner, "thread", "message"), codex_daemon.Queued())
 
+    def test_queue_checks_the_client_before_the_daemon_write(self) -> None:
+        thread = "00000000-0000-4000-8000-000000000011"
+        owner = codex_daemon.CodexDaemon(self.root, self.root / "client.sock")
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(owner.home)})
+
+        def accept(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            request = receive_frame(connection)
+            self.assertEqual(request["method"], "thread/queue/add")
+            reply(connection, request, {})
+
+        with FakeDaemon(owner.socket, accept):
+            result = codex_daemon.queue(owner, thread, "Report.", timeout=TEST_HANG_GUARD_SECS, message_id="fixture")
+        self.assertEqual(result, codex_daemon.Queued(codex_daemon.ClientPresence.ATTACHED))
+
     def test_explicit_daemon_socket_receives_the_message_at_its_exact_path(self) -> None:
         chosen = self.root / "arbitrary.sock"
         methods: list[str] = []
@@ -380,6 +397,7 @@ class CodexDaemonTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_explicit_daemon_socket_timeout_never_falls_back_to_the_process_home(self) -> None:
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
         for waiting_on in ("initialize", "thread/queue/add"):
             with self.subTest(waiting_on=waiting_on):
                 chosen = self.root / f"{waiting_on.replace('/', '-')}.sock"
