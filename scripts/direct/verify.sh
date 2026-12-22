@@ -6791,7 +6791,7 @@ if [[ -n "${CACHE_DIR}" ]] && mkdir -p "${CACHE_DIR}"; then
 fi
 
 ACTIVITY_ACTIVE=0
-if [[ -n "${ACTIVITY_SESSION_DIR}" \
+if [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" && -n "${ACTIVITY_SESSION_DIR}" \
       && -f "${ACTIVITY_SESSION_DIR}/progress_history_state.json" ]]; then
     # The gate notes under the stage table print this text verbatim, so it is
     # the invocation itself: "verify.sh test hana" names both the command that
