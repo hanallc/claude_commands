@@ -26,7 +26,7 @@ from typing import Literal, NotRequired, TypedDict, Protocol, cast
 from scripts.accounts import moves, outage_alerts, role_map
 from scripts.herdr import herdr_types
 from scripts.production import session_staff, showrunners, staff
-from scripts.production.development_roles import base_kind, is_test_kind
+from scripts.production.development_roles import base_kind
 from scripts.whoami import account
 from scripts.agents import shutdown_failures, stop_results
 from scripts.agents.shutdown_failures import RestartFailureNotice as RestartFailureNotice
@@ -252,17 +252,14 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
     for member in staff.active(record, kind):
         if not isinstance(member.worktree, staff.PresentWorktree):
             continue
-        test_role = kind == "test_unit"
-        if not test_role and member.worktree.machine != local_machine():
-            continue
         generation = 0
         family: staff.NativeFamily = "claude"
         parent = record.parent_of(member)
         production = parent.name if parent is not None else ""
-        ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
+        ownership = staff.resolve_owner(record, member.id)
         match ownership:
             case staff.LegacyOwner():
-                if test_role and member.worktree.machine != local_machine():
+                if member.worktree.machine != local_machine():
                     continue
             case staff.StaffOwner() as owner:
                 if staff.worktree_host(owner.host) != staff.worktree_host(local_machine()):
@@ -282,18 +279,17 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
             continue
         if entry is None or entry.get("ended", False):
             target = ""
-            if generation:
-                try:
-                    claim = moves.read_member_move_claims(member.id).admitted
-                    if isinstance(claim, moves.MemberMoveClaim):
-                        target = claim.request.account
-                    else:
-                        shared = accounts.shared_recovery_move(member)
-                        if isinstance(shared, moves.PendingMoveRequest):
-                            target = shared.request.target
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    report_failure(f"watchdog: {production}/{member.name}: {error}")
-                    continue
+            try:
+                claim = moves.read_member_move_claims(member.id).admitted
+                if isinstance(claim, moves.MemberMoveClaim):
+                    target = claim.request.account
+                elif generation:
+                    shared = accounts.shared_recovery_move(member)
+                    if isinstance(shared, moves.PendingMoveRequest):
+                        target = shared.request.target
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                report_failure(f"watchdog: {production}/{member.name}: {error}")
+                continue
             if not target:
                 sources[(production, member.name)] = NoRecovery(member.current_session, kind)
                 continue
@@ -301,7 +297,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None, *,
                 cwd=str(member.worktree.path), unit=member.name, production=production)
             sources[(production, member.name)] = RecoverySource(session, target, member.id, generation, family, kind)
             continue
-        if test_role:
+        if kind == "test_unit":
             try:
                 source_label = moves.test_member_account("workers" if family == "codex" else "units").label
             except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -336,7 +332,7 @@ def _restore_move_request(shared: moves.PendingMoveRequest) -> moves.PendingMove
     with moves.claim_lock():
         request = moves.read_pending_move_request(identity)
         if isinstance(request, moves.NoLatestMoveRequest):
-            moves.write_latest_request(identity, shared.request, name=shared.member.name, test_role=True)
+            moves.write_latest_request(identity, shared.request, name=shared.member.name)
             request = moves.read_pending_move_request(identity)
         if isinstance(request, moves.PendingMoveRequest) and request.request.request_id != shared.request.request_id:
             return moves.NoLatestMoveRequest()
@@ -358,8 +354,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             if current is None:
                 return "staff member no longer exists"
             member = current
-            test_role = is_test_kind(member.kind)
-            ownership = staff.resolve_owner(record, member.id) if test_role else staff.LegacyOwner(member)
+            ownership = staff.resolve_owner(record, member.id)
             if isinstance(ownership, (staff.OwnerFenced, staff.OwnerStopped, staff.OwnerUnproved)):
                 return ownership.reason
             if isinstance(ownership, staff.StaffOwner):
@@ -367,7 +362,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                         or staff.worktree_host(ownership.host) != staff.worktree_host(local_machine())):
                     return f"{member.id}: recovery owner changed"
                 staff.require_current_owner(ownership)
-            elif generation and test_role:
+            elif generation:
                 return f"{member.id}: recovery owner proof is unavailable"
             identity = member.current_session
             parent = record.parent_of(member)
@@ -397,7 +392,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
             native = import_module("scripts.agents.stop_resume")
             from scripts.accounts import accounts
 
-            claim = moves.read_member_move_claims(member.id).admitted if test_role else moves.NoAdmittedMemberMove.NONE
+            claim = moves.read_member_move_claims(member.id).admitted
             recovery: tuple[str, moves.PendingMoveRequest] | None = None
             if isinstance(claim, moves.MemberMoveClaim):
                 if claim.request.driver != moves.NativeGroupMove(member.id, identity):
@@ -422,7 +417,7 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
                          and isinstance(member.home, staff.SessionHome) else "")
             if recovery is None and not exhausted:
                 resume = cast(ResumeUnit, native.resume)
-                result = resume(identity, why=RECOVERY_REASON, to=None if codex or test_role and generation else label)
+                result = resume(identity, why=RECOVERY_REASON, to=None if codex or generation else label)
                 if isinstance(result, stop_results.ClaudeUp):
                     return ""
                 return (result.reason if isinstance(result, stop_results.ResumeFailed) else f"{identity}: no pane launch")

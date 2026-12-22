@@ -716,7 +716,7 @@ class WorkerPaneTests(StaffTestCase):
                   patch.object(moves, "test_member_account") as unbound):
                 launch = worker_panes._configured_worker_profile(worker, settings)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(launch.account, pin)
-                read.assert_called_once_with(identity, "workers", test_pin=test)
+                read.assert_called_once_with(identity, "workers", test_member=test)
                 unbound.assert_not_called()
 
     def test_worker_admission_checks_the_resolved_profile_in_the_launch_receipt(self) -> None:

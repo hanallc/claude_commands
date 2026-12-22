@@ -1333,7 +1333,7 @@ def _save_pilot_role_default(prepared: PreparedProfileMove, target: ProfileMoveT
 
 def _profile_removal_pin(row: staff.StaffRow, family: staff.NativeFamily) -> str:
     group = role_map.member_account_role(moves.member_group(row), family)
-    pin = moves.member_pin(row.id, group, test_pin=True, test_role=is_test_kind(row.kind))
+    pin = moves.member_pin(row.id, group, test_member=is_test_kind(row.kind))
     return "" if isinstance(pin, moves.FollowMemberGroup) else pin.label
 
 
@@ -1554,11 +1554,11 @@ def _publish_paused_profile(member: PreparedProfileMember, expected: ProfileMemb
         if (current is None or not isinstance(current.paused, staff.Paused)
                 or (current.current_session, current.ownership) != (row.current_session, row.ownership)):
             return "the paused member changed before publication"
-        if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action,
+        if not moves.pin_member(row.id, group, expected["account"], test_member=is_test_kind(row.kind), action=action,
                                 paused_profile=moves.PausedProfilePin(operation, stage=True)):
             return "the destination account changed"
         _ = _publish_named_edit(member.edit, member.profile_role)
-        if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action,
+        if not moves.pin_member(row.id, group, expected["account"], test_member=is_test_kind(row.kind), action=action,
                                 paused_profile=moves.PausedProfilePin(operation, stage=False)):
             return "the destination account changed"
     return ""
@@ -1612,7 +1612,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if target.account and before.kind != settings.kind:
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
             action = moves.MemberPinAction.PROFILE if prepared.pilot else moves.MemberPinAction.MOVE
-            if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action):
+            if not moves.pin_member(row.id, group, expected["account"], test_member=is_test_kind(row.kind), action=action):
                 result["status"], result["reason"] = "pending", "the destination account changed"
                 return result
         result["observed_profile"] = expected["actual_profile"]
@@ -1641,8 +1641,8 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                 proof = _profile_account_proof(row, before)
             if proof.account != expected["account"]:
                 if prepared.pilot and settings.kind == "codex":
-                    selection = moves.member_move_revision("workers", member=row.id)
-                    if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_pin=True,
+                    selection = moves.member_move_revision("workers", member=row.id, test_member=is_test_kind(row.kind))
+                    if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_member=is_test_kind(row.kind),
                                                              action=moves.MemberPinAction.PROFILE, expected_revision=selection):
                         result["status"], result["reason"] = "pending", "the destination account changed"
                         return result

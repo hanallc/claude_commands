@@ -990,7 +990,10 @@ To write a move test:
 ## Recovery and alert ownership
 
 The unit watchdog reads current names, parents, sessions, and folders from staff.
-It restarts a unit on the account selected for the units group and checks current process liveness.
+It checks whether the unit still runs.
+If the native claim and the pending request have the same ID, the watchdog uses the account in the claim.
+Otherwise, an open claim keeps recovery pending unless the watchdog can restore the shared request.
+Without a recovery request, the watchdog uses the configured account.
 A unit start that fails during a move starts its recovery at once, with no grace pass.
 It saves pending jobs before it starts detached recovery services.
 Each child resolves the current staff session before resume.
@@ -1422,18 +1425,37 @@ An active producer records a dated start from a native hook only when its staff 
 The Claude takeover checks the saved owner generation only for a test director.
 For a live director, confirmation updates the staff row only when the current session changes.
 
-A live member has one flat account pin in `groups.json` under `member_pins`.
-The pin uses the staff ID and the current group selection.
-A group move ends the pin when it changes that selection.
-The launch reads the pin before it reads the group account.
-A test role can store separate family pins under `test_member_pins`.
-A group move ends a current test pin that points to a different Claude account.
-The test pin cleanup uses the saved selection after the group move releases its lock.
-A separate process expires the test pins.
-Only test roles use the claim store at `member-move-claims/<native_row_key>` beside the role map store.
-Only a test role's latest request file contains the `generation` field.
-A hand move saves the test role's admitted group request for Retry before it replaces the current request.
-Retry clears the saved group request after the member resumes on its saved destination.
+All staff members use the same account move path.
+The move saves its claim in `member-move-claims/<native_row_key>` beside the role map.
+Each latest request includes a `generation`. The reader uses an empty string if the value is absent or is not text.
+The claim records `hand_move` for a native hand move.
+A later hand move ends an earlier hand request.
+A hand move starts at once. It saves an admitted group request for Retry before it replaces the current request.
+Clear keeps the request ID when the native claim matches the batch.
+Retry uses the saved destination and the current selection revision.
+It clears the saved request after the member resumes.
+A successful worker prompt confirms delivery at once.
+If the prompt returns an error, the claim stays at `SUBMITTED`.
+Retry checks the transcript before it sends that prompt again.
+
+In `groups.json`, each live member has one entry under `member_pins`, by staff ID.
+Its `families` map holds a pin for each family.
+The flat fields `group`, `selection` and `label` show the last pin or the remaining pin after a clear.
+An older reader uses those fields. If an entry has no `families`, the reader uses the label to identify the family.
+A write updates only that member. A clear removes the entry when no pins remain.
+A configured launch uses the family pin while its group selection matches. A change to that selection ends the pin.
+A live resume ignores the pin. A live worker uses its unit account on resume.
+A clear of the Codex pin also removes an older Codex profile pin for that member.
+Test members use the test account of each family and store pins under `test_member_pins`.
+A separate process expires test pins after a group move releases its lock.
+
+The Mac sends `member-pin-read` and `member-pin-write` to natedev over SSH.
+The wire word `test-role` selects the claim form for any staff member.
+The authority reads the staff kind. A test member must use the test account for its family.
+It also accepts the base commands. The peer uses `member-move-claim` to read, recover or finish a claim.
+An older authority can refuse a command with `accounts: invalid member pin request` or `accounts: invalid member move claim request`.
+For a live member, the peer then uses the base pin command without an authority claim.
+A test pin write cannot use the base command.
 
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.

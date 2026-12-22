@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import ExitStack
+from uuid import uuid4
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -15,6 +17,44 @@ from scripts.production import staff
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
+    def test_retry_starts_a_stopped_worker_after_the_selection_changes(self) -> None:
+        for stage in ("queued", "admitted", "launched"):
+            with self.subTest(stage=stage), ExitStack() as scope:
+                fixture = set_up_fixture(scope.callback, test_accounts.PaneWorkerMoveTests())
+                row = fixture.worker(live=False)
+                fixture.dispatch(row)
+                row = staff.by_id(row.id)
+                assert row is not None
+                target = "claude1" if stage == "launched" else "claude2"
+                _ = accounts.set_group_account("showrunners", "claude1", why="Initial selection.")
+                revision = moves.member_move_revision("showrunners", member=row.id, target=target, test_member=False)
+                request = moves.MemberMoveRequest(uuid4().hex, revision, target)
+                _ = moves.queue_member_move(row.id, request)
+                if stage != "queued":
+                    _ = moves.admit_member_move(row.id, request, revision, source_account="claude3")
+                _ = accounts.set_group_account("showrunners", "claude3", why="New selection.")
+                result = pane_moves.move_worker(row, staff.snapshot(), target, "Retry.", fixture.run_dir)
+                self.assertIsInstance(result, stop_results.ClaudeUp, result)
+                self.assertEqual(len(fixture.world.launches), 1)
+                self.assertIs(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove.NONE)
+
+    def test_pane_move_leaves_native_continuation_to_its_owner(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        row = fixture.worker()
+        fixture.dispatch(row)
+        row = staff.by_id(row.id)
+        assert row is not None
+        _ = accounts.set_group_account("showrunners", "claude1", why="Initial selection.")
+        revision = moves.member_move_revision("showrunners", member=row.id, target="claude1", test_member=False)
+        request = moves.MemberMoveRequest(uuid4().hex, revision, "claude1", moves.NativeGroupMove(row.id, row.current_session))
+        _ = moves.queue_member_move(row.id, request)
+        _ = moves.admit_member_move(row.id, request, revision, source_account="claude3")
+        for target, prompts in (("claude1", 0), ("claude2", 1)):
+            with self.subTest(target=target):
+                result = pane_moves.move_worker(row, staff.snapshot(), target, "Hand move.", fixture.run_dir)
+                self.assertIsInstance(result, stop_results.ClaudeUp, result)
+                self.assertEqual(sum(command[:2] == ("agent", "prompt") for command in fixture.world.commands), prompts)
+
     def test_failed_test_destination_recovers_on_the_current_test_account(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-legacy-pane")

@@ -301,7 +301,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                                                      request=pending, intent=moves.ExplicitMoveTarget.GROUP_ACCOUNT,
                                                      operation=operation)
                 newer = moves.LatestMoveRequest("newer-move", "claude3")
-                moves.write_latest_request(adopted.current_session, newer, name=adopted.name, test_role=True)
+                moves.write_latest_request(adopted.current_session, newer, name=adopted.name)
                 self.assertEqual(restart(source.label, adopted.current_session, adopted.id, owner.generation),
                                  unit_watchdog.RecoveryPending())
                 self.assertEqual(moves.read_latest_request(adopted.current_session), newer)
@@ -802,7 +802,8 @@ class UnitWatchdogTests(unittest.TestCase):
         self.notices.append(text)
         return "told fixture"
 
-    def resume(self, identity: str, *, why: str, to: str) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+    def resume(self, identity: str, *, why: str, to: str, client: object = None) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+        del client
         self.assertEqual(why, "unit watchdog recovery")
         self.commands.append(["resume", identity, "--to", to, "--only", identity])
         if not Path(cast(str, self.units[identity]["cwd"])).is_dir():
@@ -1085,21 +1086,32 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertFalse(pane_record.read("shared")["beta"].get("ended", False))
 
     def test_failed_move_starts_watchdog_recovery_at_once_on_the_group_account(self) -> None:
+        self.check_failed_move_recovery(clear=False)
+
+    def test_clear_keeps_the_failed_group_move_for_watchdog_recovery(self) -> None:
+        self.check_failed_move_recovery(clear=True)
+
+    def check_failed_move_recovery(self, clear: bool) -> None:
         _ = self.add_unit("alpha")
         # The launch is on claude4 and the units group selects claude2, so the result shows which one recovery uses.
         _ = self.fixture.groups(units="claude2")
         with (self.stop_process_leaves(), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(staff, "snapshot", side_effect=self.current_staff),
               patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed("alpha", "never started"))):
-            self.assertEqual(self.shared_move(["alpha"], "claude2", why="account move"),
+            intent = moves.ExplicitMoveTarget.GROUP_ACCOUNT if clear else moves.ExplicitMoveTarget.REQUESTED_ACCOUNT
+            self.assertEqual(self.shared_move(["alpha"], "claude2", why="account move", intent=intent),
                              [stop_resume.ResumePending("alpha", "claude2", "never started")])
         self.assertFalse(pane_record.read("shared")["alpha"].get("ended", False))
         # After its row lock closes, the move hands the unit to the watchdog, which starts it on the group account.
         self.assertEqual(len(self.pending), 1)
         self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude2")
         self.assertEqual(len(self.notices), 1)
-        for minute in (0, 2, 4):
-            _ = self.pass_at(minute)
+        if clear:
+            batch, = moves.read_move_progress()
+            self.assertEqual(moves.clear_moves(batch.batch_id), 1)
+        with patch.object(stop_resume, "move_sessions", self.shared_move):
+            for minute in (0, 2, 4):
+                _ = self.pass_at(minute)
         self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude2", "--only", "alpha"]])
         self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
 

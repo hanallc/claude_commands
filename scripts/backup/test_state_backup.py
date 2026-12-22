@@ -1814,8 +1814,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         started_move = ClaudeUp(unrelated.current_session, "private-move-pane", "claude2")
 
         def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold,
-                               _claim_renewals: ExitStack, *, test_move: bool) -> ClaudeUp:
-            self.assertTrue(test_move)
+                               _claim_renewals: ExitStack) -> ClaudeUp:
+            self.assertEqual(move.row.kind, "test_worker")
             self.assertEqual(move.row.id, unrelated.id)
             self.assertTrue(hold.owns(unrelated))
             return started_move
