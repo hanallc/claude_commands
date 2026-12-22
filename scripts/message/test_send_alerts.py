@@ -34,7 +34,7 @@ from scripts.message import review_hold, send, send_budget
 from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_CLOSED_EXIT
 from scripts.lib import conf, process_start, peer_reach
-from scripts.production import staff
+from scripts.production import fake_unit_host, staff
 from scripts.message import send_result
 from scripts.message import rca
 from scripts.notify import pushover, review
@@ -1577,26 +1577,32 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
 
     def test_codex_thread_address_queues_after_one_local_roster_read(self) -> None:
+        thread = fixture_runtime_id("thread-one")
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", thread],
+                               {"CODEX_HOME": str(self.daemon_owner().home)})
         output = io.StringIO()
         with (
-            mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("thread-one")], [])) as read_roster,
+            mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row(thread, "thread-one")], [])) as read_roster,
             mock.patch.object(
                 codex_daemon, "queue", return_value=codex_daemon.Queued(),
             ) as queue,
             redirect_stdout(output),
         ):
             code = send.main(["--here",
-                "--to", "codex:thread-one", "--from", "test", "--text", "hello",
+                "--to", f"codex:{thread}", "--from", "test", "--text", "hello",
             ])
 
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue(), "SENT: queued on Codex session thread-one\n")
-        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
+        queue.assert_called_once_with(self.daemon_owner(), thread, mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
         read_roster.assert_called_once()
 
     def test_named_codex_session_uses_its_display_name_in_the_outcome(self) -> None:
-        session = self.daemon_row("thread-window", "Codex window")
+        thread = fixture_runtime_id("thread-window")
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", thread],
+                               {"CODEX_HOME": str(self.daemon_owner().home)})
+        session = self.daemon_row(thread, "Codex window")
         with (
             mock.patch.object(
                 roster, "roster", return_value=self.recipient_roster([session], []),
@@ -1609,8 +1615,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 "--to", "Codex window", "--from", "test", "--text", "hello",
             ]))
 
-        self.assertEqual(result, send.Result("sent", "queued on Codex session Codex window"))
-        queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
+        self.assertEqual(result, send.Result("sent", "queued on Codex session Codex window",
+                                                  arrival=codex_daemon.ClientPresence.ATTACHED))
+        queue.assert_called_once_with(self.daemon_owner(), thread, mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
 
     def test_submitted_account_move_timeout_logs_unconfirmed(self) -> None:
@@ -2171,8 +2178,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         config = self.root / "config/alerts.conf"
         gpu = ["--from", "gpu", "--need", "decision", "--text-id", "nixos.gpu_stopped",
                "--value", "xid=79", "--value", "meaning=GPU has fallen off the bus", "--value", "time=02:17 EDT"]
-        disk = ["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"]
-        for state, arguments, delivered in (("off", gpu, False), ("off", disk, True),
+        nightly = ["--text-id", "nightly.not_run", "--value", "branch=main", "--value", "time=02:17 EDT",
+                   "--value", "reason=GitHub credentials are cold", "--value", "action="]
+        for state, arguments, delivered in (("off", gpu, False), ("off", nightly, True),
                                             ("on", gpu, True), ("unreadable", gpu, True)):
             if state == "unreadable":
                 config.unlink()

@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from scripts.lib.helper_tree_test_support import runtime_files as runtime_files
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES, TEST_RUNNER_FILES, startup_pythonpath
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES, TEST_RUNNER_FILES, startup_pythonpath
 
 
 SOURCE = Path(__file__).resolve().parents[2]
@@ -116,7 +116,7 @@ def copy_runtime(checkout: Path, *, configuration: bool = True) -> None:
 
 def copy_startup(checkout: Path) -> None:
     """Install the shared startup files in a temporary checkout."""
-    for relative in STARTUP_FILES:
+    for relative in TEST_STARTUP_FILES:
         destination = checkout / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.is_symlink():
