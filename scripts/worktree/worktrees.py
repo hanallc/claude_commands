@@ -74,6 +74,7 @@ from scripts.worktree.worktree_records import (
     registered_checkout,
     state_folder,
     worktree_branches,
+    worktree_list,
 )
 
 if TYPE_CHECKING:
@@ -3168,7 +3169,7 @@ class RegisteredTree:
 
 def linked_trees(repo: Path) -> tuple[RegisteredTree, ...]:
     """Read each linked entry, including detached and missing worktrees."""
-    sections = git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0")
+    sections = worktree_list(repo).split("\0\0")
     entries: list[RegisteredTree] = []
     for section in sections[1:]:
         fields = section.split("\0")

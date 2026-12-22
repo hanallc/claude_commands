@@ -504,6 +504,19 @@ The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
 
+`reserve_numbers` reserves consecutive List numbers without creating items.
+`add` accepts a `ReservedNumber` once. Unused numbers stay empty.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+It rejects circles. A repeat adds no log entry.
+A Queued item with only After links stays Queued when the last linked item finishes.
+For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
+
+`end_queue_row` saves the Queue done entry and the item change together.
+Opening a row starts the owner's Queued item. A start preserves the working count.
+Removing a row closes only a New or Queued item that the row created and the owner still owns.
+When only the entry changes, the item keeps its other fields and its unread mark.
+A retry repairs the queue order without a second entry.
+
 ## Design work on a New item
 
 The old model adds no design field and shows no new controls.
@@ -563,7 +576,12 @@ A Task and a Scheduled item have no mockup or work buttons.
   At server start, Studio retries pending notices with the same key to prevent duplicate messages.
 - A Task with a start time keeps its type and enters Scheduled.
 
-The Scheduled choice creates a Scheduled item with a start time and instructions.
+Select **Scheduled** in **New item** to create a Scheduled item.
+Enter the instruction in the words box.
+Use the date, time, and repeat controls for the schedule.
+The browser sends the local start, the IANA time zone, and the repeat rule with the instruction.
+An empty rule gives one run.
+**Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
 Confirmation keeps the item Working. Delivery needs proof.

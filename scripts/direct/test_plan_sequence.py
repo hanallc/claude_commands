@@ -46,6 +46,14 @@ class PlanSequenceTests(unittest.TestCase):
                 line, = plan.lines
                 self.assertEqual((line.number, line.after), (20, (LineTitle("Draft, revised"), 19)))
 
+        reviews = ('### Item — Draft\n**After:** none\n'
+                   '### Item — Review\n**After:** "Draft"\n'
+                   '### Item — Review\n**After:**   "Missing"\n')
+        self.assertEqual(read(reviews).with_numbers((1, 2, 3)),
+                         '### Item 1 — Draft\n**After:** none\n'
+                         + '### Item 2 — Review\n**After:** item 1\n'
+                         + '### Item 3 — Review\n**After:**   "Missing"\n')
+
     def test_repeated_numbers(self) -> None:
         plan = read("### Item 12 — Draft\n**After:** none\n"
                     + "### Item 12 — Review\n**After:** none\n")
@@ -66,6 +74,9 @@ class PlanSequenceTests(unittest.TestCase):
                 self.assertIn(field, line.reason.lower())
         self.assertEqual(plan.with_numbers((13,)), first + owners + missing
                          + '### Item 13 — Publish\n**After:** "Edit"\n')
+
+        malformed = read("### Item 7: Later\n### Item 8 — Missing field\n")
+        self.assertEqual([line.number for line in malformed.unread_lines], [7, 8])
 
         notes = "### Items to check\n### Itemized costs\n"
         for bad in (

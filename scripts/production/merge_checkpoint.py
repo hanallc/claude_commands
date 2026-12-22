@@ -639,7 +639,9 @@ def open_gate_checkout(production: Production, record: staff.StaffSnapshot | Non
         raise Refusal(refusal)
     git_dir, top = Path(directory), Path(toplevel)
     owner = git_dir / worktrees.CHECKPOINT_GATE_OWNER
-    registered = good(git(source, "worktree", "list", "--porcelain", "-z"), "gate checkout").split("\0")
+    listing = worktree_records.read_worktree_list(
+        source, lambda: local_git(source, "worktree", "list", "--porcelain", "-z"))
+    registered = good(listing, "gate checkout").split("\0")
     if (top != checkout or git_dir.parent != common / "worktrees" or f"worktree {checkout}" not in registered
             or owner.is_symlink()):
         raise Refusal(refusal)
@@ -5368,6 +5370,25 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
     return group.begin(merge_group_record.Step.PLANNING)
 
 
+def _untested_move(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.Run,
+                   merge_tests: tuple[tuple[str, ...], ...]) -> str:
+    """Say why a green whole group needs no new test on its new base, or "" when it needs one (List 5961)."""
+    tested = merge_bisect.tested_whole(plan, run)
+    if tested is None or not batch_ancestor(checkout, tested[0], run.base_commit):
+        return ""
+    base, tip = tested
+    trees = good(git(checkout, "rev-parse", f"{base}^{{tree}}", f"{run.base_commit}^{{tree}}"), "test").splitlines()
+    if trees[0] == trees[1]:
+        return "with no file change"
+    if settings_commits_only(checkout, run.base_commit, base):
+        return "only by settings commits"
+    paths = docs_only_paths(checkout, ((run.base_commit, base),), merge_tests)
+    # A row of the group can add a test that names the document.
+    if paths and not _tests_name_paths(checkout, (tip,), paths):
+        return "only by documents"
+    return ""
+
+
 def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
     gate_step = group.progress
     assert isinstance(gate_step, merge_group_record.Gating)
@@ -5419,6 +5440,9 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
         if formatted:
             paths = paths.union(good(git(checkout, "diff", "--name-only", "--no-renames", run.base_commit, formatted), "test").splitlines())
         commands = tuple(dict.fromkeys(command for request in gate_rows for command in request.merge_tests))
+        if plan is not None and not formatted and (move := _untested_move(checkout, plan, run, commands)):
+            checkpoint_gate.report("test", "ok", f"main moved {move}; the green group merges with no retest")
+            gate_rows, paths, commands = tuple[MergeRequest, ...](), frozenset[str](), ()
         gate_items: dict[CheckpointCommand, list[MergeRequest]] | None = None
         items: dict[str, ItemRecord] = {}
 
