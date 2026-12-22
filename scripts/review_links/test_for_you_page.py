@@ -34,7 +34,7 @@ from scripts.production import producer_map, record_store, refused_actions, staf
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import (
     answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
-    send_hold, staff_names,
+    send_hold, staff_names, unapplied_saves,
 )
 from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
 from scripts.review_links.browser_test_support import MarionetteFirefox
@@ -290,7 +290,7 @@ class ForYouStudioTests(ListPageFixture):
         refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
         action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
         target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
-        ask = list_records.Ask("A1", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
+        ask = list_records.Ask("A2", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
         go = list_page.go_request_row(list_page.ListRecord(MORTY.id, item), ask, requesters)
         for kind, row in (
             ("manual", action),
@@ -316,8 +316,11 @@ class ForYouStudioTests(ListPageFixture):
                     self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
         with self.subTest(kind="Go controls"):
-            card = for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
-                                     go_fields='<input type="hidden" name="ask" value="A1">')
+            def go_card() -> str:
+                return for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
+                                         go_fields='<input type="hidden" name="ask" value="A2">')
+
+            card = go_card()
             self.assertIn('<span class="stop-pill stop-go">Waiting for your Go</span>', card)
             main, facts = card.split('<dl class="stop-facts">')
             item_text, controls = main.split('<div class="stop-controls">')
@@ -325,6 +328,19 @@ class ForYouStudioTests(ListPageFixture):
             self.assertIn('data-go-box-form="go"', controls)
             self.assertIn('data-go-box-form="no"', controls)
             self.assertIn("<p>Check totals.</p>", item_text)
+            self.assertIn("Ask a question", controls)
+            fields = {"keeper": [str(MORTY.id)], "id": [item.id], "ask": ["A1"], "words": ["Check A & B."]}
+            root = self.root / "reviews"
+            _ = unapplied_saves.keep(root, fields, uuid4().hex, "Go", "", NOW)
+            updated = go_card()
+            self.assertEqual(updated.count("Check A &amp; B."), 1)
+            self.assertLess(updated.index("Check totals."), updated.index("Your Go at"))
+            self.assertLess(updated.index("Check A &amp; B."), updated.index('<div class="stop-controls">'))
+            self.assertTrue(updated.endswith(controls + '<dl class="stop-facts">' + facts))
+            self.assertNotEqual(re.findall('data-card-revision="([^"]+)"', updated),
+                                re.findall('data-card-revision="([^"]+)"', card))
+            unapplied_saves.clear(root, MORTY.id, item.id)
+            self.assertEqual(go_card(), card)
         with self.subTest(kind="no item"):
             service = replace(action, item=NoActionListItem.ABSENT, card_kind=AWS_PRICE_CARD, requested_by="price-service")
             card = for_you_page.card(service, names=names)
@@ -855,6 +871,28 @@ const row=document.querySelector('[data-stops-now] .stop-row');
 const [go,no]=['go','no'].map(kind=>row.querySelector('[data-go-box-form="'+kind+'"] button').getBoundingClientRect());
 return [location.pathname,new URLSearchParams(location.hash.slice(1)).get('show'),getComputedStyle(row).display,Math.abs(go.top-no.top)<2 && go.right<no.left];
 """, []), [page_frame.STUDIO_PAGE_PATH, "needs-me", "grid", True])
+
+                    if path == page_frame.STUDIO_PAGE_PATH + "#show=needs-me":
+                        fields = {"keeper": [str(MORTY.id)], "id": [item.id], "ask": ["A1"], "words": ["Check first."]}
+                        note = unapplied_saves.keep(self.root / "reviews", fields, uuid4().hex, "Go", "", NOW)
+                        result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                            "args": [note.reply()], "script": """
+const [reply,done]=arguments, original=window.fetch;
+const section=document.querySelector('[data-stops-now]');
+const observer=new MutationObserver(()=>{
+ const note=section.querySelector('.unapplied-save');
+ if(!note) return;
+ observer.disconnect();
+ window.fetch=original;
+ done([note.innerText.includes('Check first.'),!!note.getClientRects().length,
+       section.querySelector('[data-stops-count]').textContent]);
+});
+observer.observe(section,{subtree:true,childList:true});
+window.fetch=(url,options)=>options?.method==='POST' ? Promise.resolve(Response.json(reply)) : original(url,options);
+section.querySelector('[data-go-box-form="go"] button').click();
+"""}))
+                        self.assertEqual(result["value"], [True, True, "1"])
+                        unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:

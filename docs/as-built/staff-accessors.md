@@ -368,6 +368,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/phase_table.py` | read | active, snapshot |
 | `scripts/direct/phase_wait_holder.py` | read | snapshot, by_id, StaffId, StaffRow; verify.sh runs it through verify_helper |
 | `scripts/direct/plan_history.py` | read | snapshot |
+| `scripts/direct/plan_tool.py` | read | snapshot, local_snapshot, by_current_session, caller_identity, StaffId |
 | `scripts/direct/prepare_run.py` | read | initial_snapshot, StaffRow, OpenRun |
 | `scripts/direct/prepare_session.sh` | write | set-run (shell); stores the prepared run path |
 | `scripts/direct/progress_history.py` | write | active, initial_snapshot, snapshot, set_worker_role, set_run, clear_run |
@@ -428,7 +429,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
-| `scripts/list_copy/inside.py` | read | local_snapshot, StaffRow; finds the session of a scripted role in the copied staff file |
+| `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
+| `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
 | `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
@@ -557,7 +559,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/unit_lookup.py` | read | snapshot |
 | `scripts/production/unit_move.py` | write | native_id, row_operation, set_doc, set_worktree, snapshot |
 | `scripts/production/unit_phases.py` | read | snapshot |
-| `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId |
+| `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId, StaffRow |
+| `scripts/production/unit_queue_list.py` | read | active, local_snapshot, OpenRun, PresentWorktree, StaffRow, StaffSnapshot |
+| `scripts/production/unit_queue_map.py` | read | StaffId |
 | `scripts/production/unit_status.sh` | read | snapshot |
 | `scripts/production/unit_status_test_support.py` | write | set_doc, set_worktree |
 | `scripts/production/unrouted_alert.py` | read | StaffSnapshot supplies the current duty holder after the route check. |

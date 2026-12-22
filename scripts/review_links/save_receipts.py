@@ -19,7 +19,7 @@ from scripts.production import change_review, list_exchange, list_records, queue
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
     list_page, list_question_delivery, moved_saves, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
-    review_submissions, send_hold, serve, studio_page,
+    review_submissions, send_hold, serve, studio_page, unapplied_saves,
 )
 from scripts.review_links.send_hold import Done as Done, NotDone as NotDone, Partly as Partly, Receipt as Receipt
 
@@ -28,6 +28,12 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     """Use the action ID in the body when it differs from the Undo ID."""
     route = urlsplit(path)
     root = review_link.review_root().resolve()
+    note = unapplied_saves.find(root, request_id)
+    if isinstance(note, unapplied_saves.Note):
+        feedback = the_list.feedback_requests(list_records.load(note.keeper, note.identity)).get(note.request)
+        if feedback is not None and feedback.state == "sent":
+            return Done(note.reply(), kept=True)
+        return Partly("not-applied")
     if route.path in serve.NEW_ITEM_PATHS or route.path == serve.QUEUE_MOVE_PATH:
         payload = cast(dict[str, object], json.loads(body))
         request = str(payload.get("request_id", send_hold.action_id(request_id)))

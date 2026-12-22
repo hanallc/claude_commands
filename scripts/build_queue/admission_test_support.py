@@ -224,9 +224,9 @@ class ObservedAdmissionServer(service.AdmissionServer):
         return paths
 
     @override
-    def persist(self) -> None:
+    def persist(self, *, before_reload: bool = False) -> None:
         self.check_access("persist")
-        super().persist()
+        super().persist(before_reload=before_reload)
 
     @override
     def run_pass(self) -> gate.PassResult | gate.UnusableAdmissionConfiguration:

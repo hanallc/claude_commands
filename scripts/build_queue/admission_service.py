@@ -2891,6 +2891,11 @@ def _guest_slot_name(assignment: placement.PlacementAssignment, request: wire.Pl
     return f"{project}: {step}" if project else step
 
 
+def _estimate_time(request: wire.PlacementRequest) -> float:
+    profile = request.profile
+    return profile.sizing.estimated_at if isinstance(profile, records.ProgramProfile) else profile.estimated_at
+
+
 def _with_estimate_time(request: wire.PlacementRequest, estimated_at: float) -> wire.PlacementRequest:
     profile = request.profile
     if isinstance(profile, records.ProgramProfile):
@@ -3791,7 +3796,12 @@ class AdmissionServer:
         return {key: slot for key, state in self.slots.items()
                 if isinstance((slot := gate.between_steps(state)).lifetime, records.PlannedHold)}
 
-    def persist(self) -> None:
+    def persist(self, *, before_reload: bool = False) -> None:
+        """Write state.json when a value that a restart needs changed.
+
+        A caller's version and a waiting request's newer estimate time start no write (List 203): the next send of
+        that caller gives both again. They go to disk with the next write, and always before a reload.
+        """
         if self.stopped:
             return
         pending_alerts: list[SourceAlertJob] = []
@@ -3848,7 +3858,7 @@ class AdmissionServer:
             nonlocal changed
             previous = self.durable_encodings.get((name, key))
             if previous is None or previous.value != value:
-                changed = True
+                changed = changed or not self._next_send_restores(name, key, previous, value)
                 previous = DurableRecordEncoding(durable_copy(value), wire.encode_record(value),
                     previous.key if previous is not None else json.dumps(key, ensure_ascii=False))
             encodings[name, key] = previous
@@ -3873,8 +3883,9 @@ class AdmissionServer:
             else:
                 encoded_value = encoded_record(member.name, "", value).encoded
             parts.append((member.name, encoded_value))
-        changed = changed or encodings.keys() != self.durable_encodings.keys()
-        if changed or self._guest_reconcile_starts_pending:
+        # A caller that ended takes only its version away.
+        changed = changed or any(name != "caller_versions" for name, _ in encodings.keys() ^ self.durable_encodings.keys())
+        if changed or before_reload or self._guest_reconcile_starts_pending:
             prefix = '{"kind":"ServiceState",' + ",".join(json.dumps(name) + ":" + value for name, value in parts)
             with self.state_write_lock:
                 self.guest_reconcile_starts = {
@@ -3887,6 +3898,18 @@ class AdmissionServer:
         self._write_episode_files()
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _next_send_restores(self, name: str, key: str, previous: DurableRecordEncoding | None, value: object) -> bool:
+        """True when a crash may lose this change, because the caller's next send brings the value again (List 203)."""
+        if name == "caller_versions":
+            return True
+        if previous is None or key in self.current_assignments:
+            return False
+        if name == "placement_request_digests":
+            # A request that changed in more than its estimate time starts the write itself.
+            return True
+        return (isinstance(value, wire.PlacementRequest) and isinstance(previous.value, wire.PlacementRequest)
+                and _with_estimate_time(previous.value, _estimate_time(value)) == value)
 
     def _write_episode_files(self) -> None:
         """Keep one line in admission/episodes/<episode> for each placement request (L3203).
@@ -5185,8 +5208,7 @@ class AdmissionServer:
         if between:
             inputs = replace(inputs, running=(*inputs.running, *between))
         if self.clock.monotonic() >= self.next_progress_sweep:
-            self.progress_history.prune(now - step_estimator.HISTORY_DAYS * 86400, sweep_seconds,
-                rank=profile_rank, share_percent=profile_share)
+            self.progress_history.prune(now - step_estimator.HISTORY_DAYS * 86400, sweep_seconds)
             self.next_progress_sweep = self.clock.monotonic() + config.running_pass_seconds
         local = self._progress_inputs(self._inputs_with_current_slots(inputs, ordered), dict(evidence.processes),
                                       config.policy, profile_rank, profile_share)
@@ -5204,7 +5226,7 @@ class AdmissionServer:
                 continue
             waiting.landing = ORDINARY_TEST
             record_ordinary_job(waiting.row, waiting.request, self.proc.path)
-            self._save_place(waiting.request, waiting.row)
+            self._save_place(waiting.request, waiting.row, landing=ORDINARY_TEST)
 
     def _unowned_memory(self, evidence: SystemEvidence, rows: list[records.Reservation]
                         ) -> tuple[records.UnownedSliceMemory, ...]:
@@ -6433,13 +6455,17 @@ class AdmissionServer:
 
 
     def _save_place(self, request: wire.AdmitRequest | wire.LaunchRequest | wire.PlacementRequest,
-                    row: records.Waiter, *, landing: LandingTest | OrdinaryTest = ORDINARY_TEST) -> None:
+                    row: records.Waiter, *, landing: LandingTest | OrdinaryTest | None = None) -> None:
+        """Save the place of a waiting step. Without a landing reading, the place keeps its landing mark (List 203)."""
         if isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace):
             return
         key = _place_key(request.owner, row["since"])
         previous = self.places.get(key)
         run = request.run if isinstance(request, (wire.AdmitRequest, wire.PlacementRequest)) else wire.NO_RUN
-        place = replace(waiter_place(row, request.episode, run=run), landing_merge=isinstance(landing, LandingTest))
+        landing_merge = isinstance(landing, LandingTest)
+        if landing is None and previous is not None and previous.episode == request.episode:
+            landing_merge = previous.landing_merge
+        place = replace(waiter_place(row, request.episode, run=run), landing_merge=landing_merge)
         if previous is not None:
             if previous.episode == request.episode:
                 place = replace(place, queue_identity=previous.queue_identity, lost_launch_at=previous.lost_launch_at)
@@ -12357,7 +12383,11 @@ done
                 changed = True
         if changed:
             self._schedule_pass()
-            self.persist()
+            try:
+                self.persist()
+            except OSError as error:
+                # The caller of a request that a full disk stopped comes here. The scheduled pass writes the state again.
+                print(f"memory admission: state write waits for the next pass: {error}", file=sys.stderr)
         return changed
 
     def _refuse_connection(self, connection: Connection, reason: str) -> None:
@@ -12526,7 +12556,7 @@ done
 
     def _stop_to_reload(self, line: Callable[[str], str]) -> None:
         """Save the state and stop; under systemd the process then runs the new code with the same socket."""
-        self.persist()
+        self.persist(before_reload=True)
         self.replace_in_place = self.inherited_listener
         action = "reload" if self.replace_in_place else "stop"
         print("memory admission: " + line(action), file=sys.stderr)

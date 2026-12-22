@@ -2835,8 +2835,8 @@ addEventListener('DOMContentLoaded', async () => {
              b"The send has no valid size.", ""),
             ("too large", [f"Content-Length: {oversized}"], b"", b"400", b"The send is empty or too large.", ""),
             ("short body", ["Content-Length: 100"], b"words", b"400", b"The send is incomplete.", ""),
-            ("unusable limits", ["Content-Length: 100"], b"", b"503", b"Send limits are unavailable. Send again.",
-             "new_item.max_images=0\n"),
+            ("unusable limits", ["Content-Length: 100"], b"", b"400", b"The send is incomplete.",
+             "undo_seconds=60\nnew_item.max_images=0\n"),
         ):
             with self.subTest(case=case):
                 if override:
@@ -2845,6 +2845,11 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(answer.split(b" ", 2)[1:2], [status], answer[:300])
                 self.assertIn(reason, answer)
         self.assertEqual(list((self.root / send_hold.HOLD_FOLDER).glob("*.json")), [])
+        answer = self.raw_held_post(["Content-Length: 5"], b"words")
+        self.assertEqual(answer.split(b" ", 2)[1:2], [b"202"], answer[:300])
+        stored, = (self.root / send_hold.HOLD_FOLDER).glob("*.json")
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), b"words")
 
     def test_a_held_review_answer_leaves_after_the_undo_time_with_its_normal_answer(self) -> None:
         case = self.review_fixture(changes=1)

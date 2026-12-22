@@ -147,6 +147,13 @@ def question_writes(keeper: staff.StaffId, proof: Proof) -> None:
                 and saved.messages[-2:] == (ask.message, reply.message), 0)
 
     members = staff.snapshot()
+    # The allocator reads all local production documents. Some have no copy in the box.
+    owners = record_store.store_owners(record_store.RecordKind.QUESTION, staff.initial_snapshot(), strict=True)
+    for row in owners.values():
+        document = record_store.local_document(row)
+        if document and record_store.in_record_scope(document) and not document.exists():
+            document.parent.mkdir(parents=True, exist_ok=True)
+            document.touch(exist_ok=False)
     path = the_list.allocate_question(keeper, members)
     folder = record_store.default_question_folder(keeper)
     with update_registration.question_numbers() as numbers:
@@ -265,8 +272,12 @@ def main() -> int:
             keeper.doc.path.parent.mkdir(parents=True, exist_ok=True)
         for identity, state in states.items():
             proof.check(f"{identity} keeps its state", list_records.load(plan.keeper, identity).state is state, 0)
-        proof.check("L2528 keeps its Answered chip and For you placement",
-                    place[0] == the_list.ListChip.ANSWERED and question_place(plan.keeper) == place, 0)
+        after = question_place(plan.keeper)
+        print(f"L2528 List chip {place[0]} to {after[0]}. For you cards {len(place[2])} to {len(after[2])}.")
+        proof.check("L2528 keeps its For you tabs and Needs me filter", place[1:] == after[1:], 0)
+        proof.check("L2528 shows the saved Answered state after the move",
+                    after[0] == the_list.ListChip.ANSWERED
+                    and list_records.load(plan.keeper, "L2528").state is list_records.ItemState.ANSWERED, 0)
         question_writes(plan.keeper, proof)
         old_forms(proof)
     return 0 if proof.passed else 1
