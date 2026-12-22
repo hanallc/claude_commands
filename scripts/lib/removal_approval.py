@@ -32,6 +32,7 @@ INITIAL_UID_MAP = ["0", "0", "4294967295"]
 
 class RemovalKind(Enum):
     BUILD_OUTPUT = "build-output"
+    RETIRED_UNIT_BUILD = "retired-unit-build"
     FINISHED_WORKTREE = "finished-worktree"
     IDLE_COPY = "idle-copy"
     SESSION = "session"
@@ -51,6 +52,7 @@ class RemovalKind(Enum):
 
 KIND_WORDS = {
     RemovalKind.BUILD_OUTPUT: "old build output on the build disk",
+    RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units",
     RemovalKind.FINISHED_WORKTREE: "finished worktrees",
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",

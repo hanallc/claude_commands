@@ -149,8 +149,7 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` removes a finished worktree, its assigned output and its branches. [Worktrees](worktrees.md) gives its checks.
   Retry with the checkout path if the output stays. If the record is gone, use the output path to remove only the output.
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` reports the checkout and its assigned output for manual removal.
-  `worktrees.py retire <unit>` removes that unit's named outputs and numbered copies across the build root.
-  A held lock prevents removal of its folder.
+  `worktrees.py retire <unit>` lists the unit's build folders for manual removal.
 - `worktrees.py migrate --list <file> --dry-run` prints the plan for the listed worktrees without writing files.
   Each list row supplies `<path> <unit> <short-name>`.
   Use the exact staff unit name for `<unit>`.
@@ -333,6 +332,21 @@ Only the `copies-source` snapshot of `copies.py` uses it, so the run ends withou
 5. If the unit does not start, cleanup prints `build folders: the removal service for <stage> did not start (<detail>); removing it here` and removes the stage itself.
 Off Linux and in a test run, the delete runs in the process.
 `RemoveStageTests` proves the removal and the three refusals in bubblewrap.
+
+## Build folders of retired units
+
+The unused-folder sweep reads completed retirements. It excludes names that staff or an open retirement still uses.
+A pause or exit does not retire a unit.
+The sweep lists the build folders of retired units under a separate rule at any age.
+Removal needs remove mode, proof from three lists and nate's approval of the rule.
+
+The sweep checks the name again under the removal locks.
+It keeps worktree output if the worktree remains.
+The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
+Git must confirm that a numbered copy has no unsaved work.
+The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
+Only a full sweep can delete a retirement record.
+All current and former names must be free and absent from every build repository.
 
 ## Numbered copies and removal
 
@@ -683,7 +697,7 @@ See [Repository copies](copies.md) for the copy commands and [Worktrees](worktre
 ### nate's approval of each kind
 
 A proof record alone does not start a kind. Each kind also needs its own approval record (`scripts/lib/removal_approval.py`, List 2828).
-The kinds are `build-output`, `finished-worktree`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
+The kinds are `build-output`, `finished-worktree`, `retired-unit-build`, `idle-copy`, `session`, `old-unit`, `mac`, `outside`, `ended-work-folder`, `retired-unit-run`, `scratch` and `dataclass-code`.
 `sweep.row_kind` gives the kind of each removal list row. On the Mac each row is `mac`.
 The record is `/var/lib/claude-removal/approvals/<kind>.json`. It holds `kind`, nate's `words`, and `first_run_sha256`.
 Root must own the record, its folder and each folder above it, and no group or other user may write them.

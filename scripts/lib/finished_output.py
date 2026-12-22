@@ -51,6 +51,8 @@ if TYPE_CHECKING:
 
 
 FINISHED_REASON = "finished build folder"
+RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
+NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
 NEXTEST_ARG = "nextest"
@@ -923,7 +925,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
     if row.path != row.anchor:
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
-    finished = row.reason == FINISHED_REASON
+    finished = row.reason in (FINISHED_REASON, RETIRED_BUILD_REASON)
     with ExitStack() as locks:
         if parent is None:
             parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
@@ -961,7 +963,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
         account = remove_checked_entry(checked, lease, reserved_stage=stage)
         cause: Literal["budget take", "floor take", "finished worktree"] = (
             "floor take" if row.reason == "below the free-space floor"
-            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
+            else "finished worktree" if finished else "budget take")
         extent = "partial" if account.failures else "whole"
         stamp_error = ""
         if account.removed and not account.failures:
@@ -1543,6 +1545,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None] = ignore_kept_checkout,
+                           retired_names: frozenset[str] = NO_RETIRED_NAMES,
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
@@ -1571,11 +1574,15 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
     # A per-repository folder stays whole, so a folder in it is no worktree output. Only its parts can go.
     fixed = frozenset(fixed_build_folders(root))
-    forms = tuple((path, form) for path, form in forms if path.parent not in fixed)
+    forms = tuple((path, form) for path, form in forms if path.parent not in fixed
+                  and not (isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy))
+                           and form.unit.casefold() in retired_names))
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            if path.parent.name.casefold() in retired_names:
+                continue
             on_assess(path)
             if record.checkout_stage is None:
                 saved[path] = (path,)
@@ -1711,10 +1718,11 @@ def check_numbered_checkout(path: Path, location: Path,
         raise CopyCheckoutKept(reason.value)
 
 
-def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | Literal["any age"],
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                                   on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
-                                  = ignore_kept_checkout) -> int:
+                                  = ignore_kept_checkout,
+                                  require_retirement: Callable[[], None] | None = None) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
     checkout_present = os.path.lexists(row.path)
@@ -1725,7 +1733,12 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
 
     try:
         size = _folder_file_bytes(path)
-        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+        if require_retirement is None:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+        else:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff,
+                                                  require_owner=lambda fields: require_retirement(),
+                                                  check_checkout=check_checkout)
     except (build_copies.CopyNoLongerExpired, CopyCheckoutKept) as error:
         print(f"kept {path!r}: {error}")
         return 0
