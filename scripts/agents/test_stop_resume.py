@@ -5750,7 +5750,7 @@ class StopResumeTests(unittest.TestCase):
                                     {"CLAUDE_CONFIG_DIR": str(self.root / ".claude3")}, ["claude", "--model", "opus"])
         pane_record.write(self.client.session, shared)
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf",
-                                 "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=1\n")
+                                 "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=120\n")
         _ = self.client.rows[0].pop("agent_session")
         self.client.rows[0]["tab_id"] = "w1:t2"
         self.client.rows.append({"pane_id": "w1:p9", "label": "director", "workspace_id": "w1", "tab_id": "w1:t2",

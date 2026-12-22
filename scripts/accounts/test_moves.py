@@ -3288,6 +3288,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 (staff, "publish_switch_owner", publish_destination),
             ):
                 _ = stack.enter_context(patch.object(module, method, side_effect=callback))
+            _ = stack.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = stack.enter_context(patch.object(models_registry, "claude_model", return_value="claude-opus-4-8"))
             _ = cast(object, stack.enter_context(patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_then_exit)))
             preview = accounts.preview_move(profile_scope, desired, request)

@@ -155,6 +155,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                   patch.object(client, "command_terminal", return_value=pane.terminal),
                   patch.object(client, "pane_row", return_value={"pane_id": pane.pane, "terminal_id": pane.terminal,
                                                              "session_id": identity}),
+                  patch.object(client, "native_session", return_value=identity),
                   patch.object(client, "foreground_launch", return_value=foreground) as observe,
                   patch.object(herdr, "launch_prepared_agent") as start):
                 new = replace(launch, start=restart.NewProfileDestination(pane, "marker", bind))
@@ -296,6 +297,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                           patch.object(client, "command_terminal", return_value=pane.terminal),
                           patch.object(client, "pane_row", return_value={"pane_id": pane.pane, "terminal_id": pane.terminal,
                                                                      "session_id": identity}),
+                          patch.object(client, "native_session", return_value=identity),
                           patch.object(client, "foreground_launch", return_value=foreground),
                           patch.object(herdr, "launch_prepared_agent") as start,
                           patch.object(pane_record, "verify_native_profile"),
@@ -336,7 +338,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
 
             configuration = root / "conf"
             _ = write_config_fixture(configuration / "direct.conf",
-                                     "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=1\n")
+                                     "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=120\n")
             with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
                   patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
                   patch.object(client, "command_terminal", return_value=pane.terminal),
