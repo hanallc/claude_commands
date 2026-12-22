@@ -409,11 +409,13 @@ def notes_reuse_limit() -> timedelta:
 
 
 def urgent_usage_read(notes: list[Note], selection: ClaudeAccountsInUse, workers_home: Path | NoWorkersHome,
-                      reports: list[Report], now: datetime) -> bool:
+                      reports: list[Report], now: datetime, last_read: datetime) -> bool:
     """Check the notes and the saved reports before reuse."""
     low = conf.read_or_repository("agent_notes", missing_keys_from_repository=True).number("usage.fast_read_percent")
     workers = workers_home if isinstance(workers_home, NoWorkersHome) else codex_account(workers_home)
-    return (active_account_is_low(notes, selection, workers, reports, low)
+    return (any(usage_store.weekly_reset_passed(window, last_read.timestamp(), now.timestamp())
+                for window in usage_store.saved_weekly_windows())
+            or active_account_is_low(notes, selection, workers, reports, low)
             or next_move_needs_usage(notes, workers, reports, low, now))
 
 
@@ -507,7 +509,7 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
     recent = (usage_store.TimerUsageDue() if force_usage else
               usage_store.recent_timer_usage(signature, checked_at, notes_reuse_limit()))
     if isinstance(recent, usage_store.RecentTimerUsage) and urgent_usage_read(
-            notes, selection, workers_home, recent.reports, checked_at):
+            notes, selection, workers_home, recent.reports, checked_at, recent.observed_at):
         recent = usage_store.TimerUsageDue()
     fresh = isinstance(recent, usage_store.TimerUsageDue)
     if isinstance(recent, usage_store.RecentTimerUsage):
