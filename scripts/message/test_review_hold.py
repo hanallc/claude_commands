@@ -975,6 +975,16 @@ class MessageKeyTests(unittest.TestCase):
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), fresh)
 
+    def test_full_write_copies_untouched_lines(self) -> None:
+        records = self.read()
+        del records["one"]
+        records["two"] = {"last": {}}
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("second read")):
+            review_hold.write_message_keys(self.root, records)
+        self.assertEqual(dict(self.read()), {"two": {"last": {}}, "padding": self.initial["padding"]})
+        del records["padding"]
+        review_hold.write_message_keys(self.root, records)
+        self.assertEqual(review_hold.read_message_keys(self.root, require_readable=True), {"two": {"last": {}}})
     def test_full_write_keeps_existing_changes(self) -> None:
         records = self.read()
         records["new"] = {"last": {}}
