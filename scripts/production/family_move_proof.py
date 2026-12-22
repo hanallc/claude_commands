@@ -169,6 +169,37 @@ def request(server: serve.ReviewLinksServer, path: str, fields: dict[str, str], 
         connection.close()
 
 
+def stop_command(*args: str) -> bool:
+    """Only the child holds admission. The parent serves the waiting form."""
+    return subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", *args],
+                          cwd=CODE, check=False).returncode == 0
+
+
+def undo_stop(family: Family) -> None:
+    plan = family_move.read_plan(family)
+    with list_stop.list_stop("Undo proof") as stop:
+        stop.back_up([family_move.plan_path(family), family_move.inventory_path(family), family_move.report_path(family)])
+        stop.start_change()
+        list_settings.write_routes(list_records.folder(plan.keeper), {family: Route.SOURCE})
+        stop.start_check()
+        stop.switch()
+
+
+def release_with_hold(family: Family, identity: str, words: str) -> bool:
+    keeper = family_move.read_plan(family).keeper
+    release = list_stop.ListStop.release
+
+    def checked_release(stop: list_stop.ListStop) -> None:
+        item = list_records.load(keeper, identity)
+        if any(isinstance(entry.what, list_records.PageFeedback) and words in entry.what.words for entry in item.log):
+            raise RuntimeError("The held form changed the item before release.")
+        print("PASS the held words are absent after the release check", flush=True)
+        release(stop)
+
+    with patch.object(list_stop.ListStop, "release", checked_release):
+        return family_move.release(family)
+
+
 def http_forms(plan: family_move.Plan, proof: Proof) -> None:
     """Use the page handlers and the Undo store. Stop delivery only at the staff boundary."""
     root = review_link.review_root()
@@ -199,13 +230,9 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
                 proof.check("a direct form without an Undo ID repeats its receipt", result == repeated, 0)
             else:
                 if kind == "recover":
-                    with list_stop.list_stop("Undo proof") as stop:
-                        stop.back_up([family_move.plan_path(plan.family), family_move.inventory_path(plan.family),
-                                      family_move.report_path(plan.family)])
-                        stop.start_change()
-                        list_settings.write_routes(list_records.folder(plan.keeper), {plan.family: Route.SOURCE})
-                        stop.start_check()
-                        stop.switch()
+                    proof.timed("stop for Undo recovery", lambda: stop_command("undo-stop", plan.family))
+                    if not proof.passed:
+                        return
                 hold = send_hold.new_hold_id()
                 headers.update({send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold})
                 _ = request(server, review_page.PAGE_PATH, fields, headers, 202)
@@ -214,9 +241,9 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
                 if not proof.passed:
                     return
                 if kind == "release":
-                    proof.timed("release", lambda: family_move.release(plan.family))
+                    proof.timed("release", lambda: stop_command("held-release", linked["item"], words, plan.family))
                 else:
-                    proof.timed("recover while Undo holds the form", lambda: list_stop.main(["recover"]) == 0
+                    proof.timed("recover while Undo holds the form", lambda: stop_command("recover", plan.family)
                                 and list_settings.is_moved(plan.family))
                 if not proof.passed:
                     return
@@ -238,7 +265,7 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
 def check_released(family: Family, proof: Proof) -> None:
     released = content(family)
     proof.timed("recovery after release cannot restore old data",
-                lambda: list_stop.main(["recover"]) == 0 and content(family) == released and list_settings.is_moved(family))
+                lambda: stop_command("recover", family) and content(family) == released and list_settings.is_moved(family))
 
 
 @contextmanager
@@ -267,6 +294,10 @@ def question_writes(keeper: staff.StaffId, proof: Proof, server: serve.ReviewLin
     proof.check("L2528 saves the follow-up and reply", saved is not None and reply is not None
                 and saved.messages[-2:] == (ask.message, reply.message), 0)
 
+    studio_answer(keeper, proof, server)
+
+
+def studio_answer(keeper: staff.StaffId, proof: Proof, server: serve.ReviewLinksServer) -> None:
     members = staff.snapshot()
     path = the_list.allocate_question(keeper, members)
     folder = record_store.default_question_folder(keeper)
@@ -289,13 +320,21 @@ def question_writes(keeper: staff.StaffId, proof: Proof, server: serve.ReviewLin
             if field[1] in ("row", "token", "revision", "list_copy", "list_item")}
     attempt = secrets.token_hex(16)
     words = "Yes, use the wide layout."
-    result = request(server, review_page.PAGE_PATH, {**form, "outcome": "answer", "feedback": words},
-                     {review_page.SAVE_ATTEMPT_HEADER: attempt, review_page.DELIVERY_RESULT_HEADER: "1"})
+    form.update(outcome="answer", feedback=words)
+    headers = {review_page.SAVE_ATTEMPT_HEADER: attempt, review_page.DELIVERY_RESULT_HEADER: "1"}
+    first = request(server, review_page.PAGE_PATH, form, headers)
+    proof.check("Studio confirms the saved words", first.get("words_saved") is True, 0)
+    repeated = request(server, review_page.PAGE_PATH, form, headers)
+    proof.check("the repeated Studio form confirms the saved words", repeated.get("words_saved") is True, 0)
+    receipt = {"row": form["row"], "token": form["token"], "feedback": words, "failure_attempt": attempt,
+               "reason": "Check the receipt after a repeat."}
+    result = request(server, review_page.SAVE_FAILURE_PATH, receipt, {})
+    proof.check("the Studio receipt confirms the attempt", result.get("outcome") == "saved", 0)
     closed = list_records.load(keeper, opened.id)
     assert closed.conversation is not None
     answer = closed.conversation.replies().get(conversation.first)
-    proof.check("the Studio form saves one answer", result.get("outcome") == "saved" and answer is not None
-                and answer.request == "review/" + attempt and answer.words == words
+    proof.check("the answer belongs to the Studio request", answer is not None and answer.request == "review/" + attempt, 0)
+    proof.check("the Studio form saves one answer", answer is not None and answer.words == words
                 and sum(message.words == words for message in closed.conversation.messages) == 1, 0)
     registered = update_registration.read_question_record(path)
     proof.check("the answer closes the new question", closed.state is list_records.ItemState.CLOSED
@@ -398,6 +437,13 @@ def main() -> int:
         print("family_move_proof: run this file on a sealed copy (list_copy.py run)", file=sys.stderr)
         return 2
     family = Family(sys.argv[-1])
+    if sys.argv[1] == "undo-stop":
+        undo_stop(family)
+        return 0
+    if sys.argv[1] == "held-release":
+        return 0 if release_with_hold(family, sys.argv[2], sys.argv[3]) else 1
+    if sys.argv[1] == "recover":
+        return list_stop.main(["recover"])
     if sys.argv[1] == "die":
         die(family, APPROVED, sys.argv[2])
         return 1
