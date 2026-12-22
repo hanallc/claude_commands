@@ -25,8 +25,8 @@ from typing import Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, 
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.build_queue import placement
-from scripts.buildlog.parse import NOT_RESULT
-from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
+from scripts.buildlog.parse import NOT_RESULT, SUMMARY, summary_counts
+from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT
 from scripts.copies import copies
 from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
@@ -624,15 +624,6 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         return subprocess.CompletedProcess(command, 127, "", f"{error}\n")
 
 
-# A nextest failure row: `FAIL [  12.2s] (1012/1067) <binary> <test>`.
-NEXTEST_FAIL = re.compile(r"^\s+FAIL \[[^]]*\] \([^)]*\) \S+ (\S+)\s*$", re.MULTILINE)
-
-
-def failed_tests(output: str) -> frozenset[str]:
-    """Return unique names of tests that nextest reports as failed."""
-    return frozenset(NEXTEST_FAIL.findall(output))
-
-
 NEXTEST_FLAKY = re.compile(r"^[ \t]*FLAKY \d+/\d+ (\[[^\r\n]+)", re.MULTILINE)
 VERIFY_MEMORY_RETRY = re.compile(r"^killed for memory: (.+); retrying once$", re.MULTILINE)
 TERMINAL_COLOR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -650,6 +641,38 @@ def verify_retry_names(output: str) -> frozenset[str]:
             if status in NEXTEST_PASSED and (flaky or (attempt and int(attempt) > 1)):
                 names.add(f"{binary} {test}")
     return frozenset(names)
+
+
+def _nextest_failures(output: str, retried: frozenset[str]) -> dict[str, str]:
+    """Keep one final failure row per binary and test."""
+    failures: dict[str, str] = {}
+    for line in output.splitlines():
+        row = NEXTEST_RESULT.match(TERMINAL_COLOR.sub("", line))
+        if not row:
+            continue
+        _, status, _, progress, binary, test = row.groups()
+        if (status in NEXTEST_PASSED or status in NOT_RESULT or status == "SLOW"
+                or (progress and "/" not in progress)):
+            continue
+        name = f"{binary} {test}"
+        if name not in retried:
+            failures[name] = line
+    return failures
+
+
+def _filter_names(failures: Mapping[str, str]) -> frozenset[str]:
+    return frozenset(name.partition(" ")[2] for name in failures)
+
+
+def failed_tests(output: str) -> frozenset[str]:
+    """Return the test names that Verify can use as filters."""
+    return _filter_names(_nextest_failures(output, verify_retry_names(output)))
+
+
+def _summary_failures(output: str) -> int:
+    """Count failures across all nextest runs. No summary gives zero."""
+    return sum(summary_counts(match[2])["failed"] for line in TERMINAL_COLOR.sub("", output).splitlines()
+               if (match := SUMMARY.match(line)))
 
 
 # The gate starts its headings at column 0 and indents module output.
@@ -876,6 +899,14 @@ def nextest_package(name: str) -> str:
     return name.partition(" ")[0].partition("::")[0]
 
 
+class JoinedPackageFailure(subprocess.CompletedProcess[str]):
+    """Keep the shared summary check with the failure rows for one package."""
+
+    def __init__(self, step: CheckpointTestStep, status: int, rows: Mapping[str, str], complete: bool) -> None:
+        super().__init__(step.command, status, "\n".join(rows.values()) + "\n", "")
+        self.complete: bool = complete
+
+
 class PackageResult(NamedTuple):
     step: CheckpointTestStep
     result: subprocess.CompletedProcess[str]
@@ -907,24 +938,18 @@ def package_rounds(packages: Sequence[CheckpointTestStep], folder: Path,
             yield [PackageResult(step, result, frozenset(retries[key])) for key, step in current.items()]
             return
         failures: dict[str, dict[str, str]] = {}
-        for line in output.splitlines():
-            row = NEXTEST_RESULT.match(TERMINAL_COLOR.sub("", line))
-            if not row:
-                continue
-            _, status, _, progress, binary, test = row.groups()
-            if (status in NEXTEST_PASSED or status in NOT_RESULT or status == "SLOW"
-                    or (progress and "/" not in progress)):
-                continue
-            name = f"{binary} {test}"
+        final = _nextest_failures(output, retried)
+        for name, line in final.items():
             package = nextest_package(name)
-            if package in current and name not in retried:
+            if package in current:
                 failures.setdefault(package, {})[name] = line
         if not failures:
             break
+        complete = _summary_failures(output) == len(_filter_names(final))
         reds: list[PackageResult] = []
         for key, step in current.items():
             if rows := failures.get(key):
-                red = subprocess.CompletedProcess(step.command, result.returncode, "\n".join(rows.values()) + "\n", "")
+                red = JoinedPackageFailure(step, result.returncode, rows, complete)
                 reds.append(PackageResult(step, red, frozenset(retries[key]), frozenset(rows)))
         yield reds
         packages = [step for key, step in current.items() if key not in failures]
@@ -1003,19 +1028,6 @@ GATE_DID_NOT_START = re.compile(
     r"^--- \S+ (?:rerun alone )?exit=124 ---\r?\ndid not start before the time limit$"
     + r"|^[^:\n]+: RED \(did not start\)$", re.MULTILINE,
 )
-NEXTEST_FAILURE = NEXTEST_TIMED_OUT | {"FAIL"}
-
-
-def _nextest_failures(output: str) -> frozenset[str]:
-    names: set[str] = set()
-    for line in output.splitlines():
-        result = NEXTEST_RESULT.match(line)
-        if result is None:
-            continue
-        _, status, _, progress, binary, test = result.groups()
-        if status in NEXTEST_FAILURE and (not progress or "/" in progress):
-            names.add(f"{binary} {test}")
-    return frozenset(names)
 
 
 def restore_test_tree(checkout: Path, tip: str, log: Path, label: str) -> None:
@@ -1168,7 +1180,7 @@ def _full_step_result(step: CheckpointTestStep, result: subprocess.CompletedProc
         alone = frozenset(match[1] for match in GATE_RED_ALONE.finditer(output) if match["status"] != "0")
         names = failure.names if isinstance(failure, merge_bisect.Failed) else frozenset[str]()
         return CommandRun(step, failure, retried, names & alone)
-    names = _nextest_failures(output) - retried
+    names = frozenset(_nextest_failures(output, retried))
     if names:
         return CommandRun(step, merge_bisect.Failed(names), retried)
     words = gate_command_words(step.command)
@@ -1209,14 +1221,17 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
     failed: list[tuple[RedStep, frozenset[str]]] = []
     count = 0
     for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head, batch=not retry_failed_steps), 1):
-        output_text = result.stdout + result.stderr
+        output_text = result.stdout + "\n" + result.stderr
         rerun_red: frozenset[str] = frozenset() if retry_failed_steps else gate_rerun_red(step.command, output_text)
         if not test_passed(result) or rerun_red:
             names = red_names(step.command, output_text)
             if not retry_failed_steps:
                 report("test", "ok", f"{count} commands ran; 1 red; log {log}")
                 raise unit_red((RedStep(step, names | rerun_red),), log)
-            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), failed_tests(output_text)))
+            tests = failed_tests(output_text)
+            complete = (result.complete if isinstance(result, JoinedPackageFailure)
+                        else _summary_failures(output_text) == len(tests))
+            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), tests if complete else frozenset()))
     red_steps: list[RedStep] = []
     for first, tests in failed:
         step = first.step

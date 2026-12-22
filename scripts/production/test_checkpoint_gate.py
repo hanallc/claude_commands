@@ -871,6 +871,78 @@ class CheckpointPackageTests(unittest.TestCase):
         self.assertIn("Package tests passed for solo", output)
         self.assertIn(f"Example failed in {package}", output)
 
+    def test_filtered_retry_requires_all_failure_names(self) -> None:
+        fixture = PackageStepFixture(self)
+        step = fixture.steps[0]
+        known = "        FAIL [   0.010s] (1/2) alpha known\n"
+        one = "     Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 0 skipped\n"
+        two = "     Summary [   0.100s] 2 tests run: 0 passed, 2 failed, 0 skipped\n"
+        recovered = "  FLAKY 2/2 [   0.010s] alpha crash\n"
+        for case, status, output, filtered in (
+            ("leak", 100, known + " FAIL + LEAK [   0.020s] (2/2) alpha leak\n" + two, False),
+            ("second run", 100, recovered + known + " SIGSEGV [   0.020s] (2/2) alpha crash\n" + two, False),
+            ("cut", 137, known, False),
+            ("missing", 100, known + two, False),
+            ("same name", 100, known.replace("alpha ", "alpha::first ")
+             + " SIGSEGV [   0.020s] (2/2) alpha::second known\n" + two, False),
+            ("two summaries", 100, known + one + known + one, False),
+            ("known", 100, known + one, True),
+        ):
+            with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+                subprocess.CompletedProcess([], status, output, ""), subprocess.CompletedProcess([], 0, "", ""),
+            ]) as run:
+                _ = checkpoint_gate.run_test_steps(fixture.production, [step], frozenset({"alpha"}),
+                                                   frozenset({"known"}), fixture.log)
+                expected = [*step.command, "--filter", "known"] if filtered else step.command
+                self.assertEqual(run.call_args_list[-1].args[0], expected)
+
+    def test_joined_retry_checks_the_shared_summary_before_the_split(self) -> None:
+        fixture = PackageStepFixture(self)
+        steps = fixture.steps[:2]
+        rows = " FAIL [   0.010s] (1/2) alpha known\n FAIL [   0.020s] (2/2) beta other\n"
+        passed = subprocess.CompletedProcess([], 0, "", "")
+        for failures in (2, 3):
+            summary = f" Summary [   0.100s] {failures} tests run: 0 passed, {failures} failed, 0 skipped\n"
+            with self.subTest(failures=failures), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+                subprocess.CompletedProcess([], 100, rows, summary), passed, passed,
+            ]) as run:
+                _ = checkpoint_gate.run_test_steps(fixture.production, steps, frozenset({"alpha", "beta"}),
+                                                   frozenset({"known", "other"}), fixture.log)
+                self.assertEqual([call.args[0] for call in run.call_args_list[1:]],
+                                 [[*step.command, "--filter", name] if failures == 2 else step.command
+                                  for step, name in zip(steps, ("known", "other"), strict=True)])
+
+    def test_only_known_final_failures_allow_a_filtered_retry(self) -> None:
+        fixture = PackageStepFixture(self)
+        step = fixture.steps[0]
+        known = "  FAIL [ 0.1s] (1/2) alpha known\n"
+        recovered = ("  TRY 1 FAIL [ 0.1s] (---) alpha recovered\n"
+                     + "  TRY 2 PASS [ 0.1s] (2/2) alpha recovered\n  SLOW [> 1.0s] alpha slow\n")
+        for case, extra, whole in (
+            ("signal", "  SIGABRT [ 0.1s] (2/2) alpha crash\n", True),
+            ("timeout", "  TIMEOUT [ 1.0s] (2/2) alpha timeout\n", True),
+            ("retry", recovered, False),
+            ("known", "", False),
+            ("repeated", "  TRY 2 FAIL [ 0.1s] (2/2) alpha other\n  FAIL [ 0.1s] alpha other\n", True),
+        ):
+            summary = (" Summary [   1.100s] 2 tests run: 0 passed, 2 failed, 0 skipped\n" if whole else
+                       " Summary [   1.100s] 2 tests run: 1 passed, 1 failed, 0 skipped\n")
+            with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
+                subprocess.CompletedProcess([], 1, known + extra + summary, ""), subprocess.CompletedProcess([], 0, "", ""),
+            ]) as run:
+                def check() -> str:
+                    return checkpoint_gate.run_test_steps(fixture.production, [step], frozenset(),
+                                                          frozenset({"known"}), fixture.log)
+
+                if whole:
+                    with self.assertRaises(checkpoint_gate.RedCheckpointTests) as red:
+                        _ = check()
+                    self.assertEqual(red.exception.red[0].names, {"known", extra.splitlines()[0].split()[-1]})
+                else:
+                    self.assertEqual(check(), step.label)
+                retry = step.command if whole else [*step.command, "--filter", "known"]
+                self.assertEqual([call.args[0] for call in run.call_args_list], [step.command, retry])
+
     def test_joined_reds_keep_each_crates_tests_and_status(self) -> None:
         fixture = PackageStepFixture(self)
         root = fixture.production.checkout
@@ -912,7 +984,7 @@ class CheckpointPackageTests(unittest.TestCase):
                 self.assertEqual([step for step, _ in rows], fixture.steps)
                 self.assertEqual([answer.returncode for _, answer in rows], [1, int(case == "signal"), 0])
                 self.assertEqual([checkpoint_gate.failed_tests(answer.stdout) for _, answer in rows],
-                                 [{"known"}, set(), set()])
+                                 [{"known"}, {"crash"} if case == "signal" else set(), set()])
 
     def test_batch_names_both_red_packages(self) -> None:
         fixture = PackageStepFixture(self)
@@ -964,7 +1036,8 @@ COMMAND = ["python3", "gate.py", "--tests-only"]
 
 
 REASON = "mac_linux_no_answer"
-RED_OUTPUT = "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructure.py exit=1 ---\n"
+RED_OUTPUT = ("  FAIL [  0.1s] (1/1) check known_flake\n"
+              + " Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped\n--- lib/test_infrastructure.py exit=1 ---\n")
 
 
 class BatchProbeTests(GateSuitesFixture):

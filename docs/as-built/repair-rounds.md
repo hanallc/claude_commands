@@ -163,10 +163,15 @@ After a failure, the gate records each package with a final failure row, includi
 It ignores rows for other packages and tests that passed on retry.
 It runs the remaining packages together again. If no failure row identifies a package, it tests each package separately.
 A batch notice names all packages with failure rows in the first failed call.
-The checkpoint uses only `FAIL` rows to select tests for retry. It retries those tests if all their names are known flakes.
+The checkpoint adds the failure counts from all nextest summaries, including timeouts and execution failures.
+A joined call uses the full output before the gate separates the packages.
+At least one summary must exist. The total must match the number of distinct failed test names.
+The gate retries individual tests only if the counts match and the package has only known flaky failures.
 Otherwise, it retries the whole failed package.
 A land group joins only consecutive packages in the authorized order that share a folder.
 It finishes the failed group before it stops. For separate calls, it stops at the first failure.
+The planner accepts a shorter result only for a failure on the authorized commit and tree.
+It keeps the authorized command order. Commands that did not run have no verdict or attempt in the ledger.
 Example checks and configured merge tests each keep their own step.
 
 `tested_main_push(production, tested_tip, retest, before_merge_tip, *, follow_main=True)` protects the final publication:
