@@ -7,6 +7,10 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+Each List page calls `workflow.read()` once per build.
+It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
+Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
+
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
 A List message save takes its question locks before the owner lock.
@@ -369,6 +373,21 @@ The latest start time for the current Working count selects the step. The last e
 The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
 The unit board supplies the display words. No List page uses this rule yet.
 
+The new model adds one to `working_count` each time an item enters Working.
+A type change in Working also starts a new count.
+The same write records the first step.
+
+- Code starts at `writing`.
+- A study starts at `investigating`.
+- A Task or Scheduled item starts at `task_working`.
+- A Question or Plan has no first step.
+
+A tool calls `the_list.record_step` with a `StepStarted` event.
+For a retry, the tool uses the same event ID and start time.
+The List checks the ID and saves a new event under one write lock.
+The step leaves the unread mark unchanged and sends no message.
+The old model keeps the count and adds no step events.
+
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.
 Studio hides unknown log entries. A partial display record cannot replace the full record.
@@ -486,6 +505,15 @@ Found work adds no mark. The box highlights the recommended answer.
 - **Deny it** (`deny`) answers the question without a work change.
 - **New item, work on now** (`start`) starts a related item with No ETA yet.
 - **New item, add to queue** (`queue`) puts a related item last in the owner's queue.
+
+**Add it to this item** keeps the reason in the answer log.
+Code returns to `writing` and a study returns to `investigating`.
+A Task returns to `writing` if the new work has a code type.
+It also returns to `writing` if the current count includes `writing`, `reviewing`, `testing` or `merging`.
+The `proving` step alone does not indicate code work.
+Other Tasks return to `task_working`.
+A return from a later step starts a new count.
+If the item already shows the return step, the answer keeps the count and adds no step.
 
 The related item keeps the owner and producer. It names nate as requester and skips New.
 Its description holds the original words. Its status names the item and question that led to it.
