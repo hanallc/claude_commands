@@ -706,7 +706,7 @@ class UnitFolderRename(Protocol):
 
     def hold_outputs(self, *, journal: Path | None = None) -> AbstractContextManager[None]: ...
 
-    def finish(self) -> None: ...
+    def finish(self, *, director_pids: frozenset[int] = worktree_links.NO_LIVE_DIRECTOR) -> None: ...
 
 
 def unit_folder_rename(old: Path, new: Path) -> UnitFolderRename:
@@ -887,12 +887,16 @@ def _retained_worker_panes(row: staff.StaffRow) -> frozenset[str]:
     return frozenset(state.pane for state in states.get(row.id, []) if isinstance(state, worker_panes.StoppedWorker))
 
 
-def _idle_worker_pane_shell(pid: int, panes: Callable[[], frozenset[str]]) -> bool:
-    """Tell if the process is the idle shell of a retained worker pane."""
+def _idle_retained_pane_shell(pid: int, row: staff.StaffRow, worker_panes: Callable[[], frozenset[str]]) -> bool:
+    """Accept only the idle shell of this director or a retained worker."""
     try:
         place = pane_reader.herdr_place_of(pid)
-        return (isinstance(place, herdr.HerdrPlace) and pane_record.pane_shell_pid(place) == pid
-                and not _has_children(pid) and place.pane in panes())
+        if not isinstance(place, herdr.HerdrPlace) or pane_record.pane_shell_pid(place) != pid or _has_children(pid):
+            return False
+        if place.pane in worker_panes():
+            return True
+        entry = pane_record.read(place.session).get(place.pane)
+        return entry is not None and pane_launch.reference_id(entry) in (row.id, row.current_session)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
         return False
 
@@ -909,7 +913,7 @@ def _process_name(pid: int) -> str:
 def move_processes_inside(row: staff.StaffRow, folder: Path, *,
                           preserved_workers: Iterable[staff.StaffRow] = (),
                           director: DirectorMoveProcesses | DirectorMoveRead = DirectorMoveRead.CURRENT) -> list[int]:
-    """Keep worker trees blocking while excluding the caller, the proved director pane chain and idle worker pane shells."""
+    """Keep worker trees blocking while excluding the caller, the proved director pane chain and idle retained pane shells."""
     processes = processes_inside(folder)
     if not processes:
         return []
@@ -960,8 +964,7 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
             continue
         if pid in caller or pid in director.pane_ancestors:
             continue
-        # A stopped worker keeps its pane; the pane shell that runs nothing moves with the folder.
-        if not director.roots.intersection(lineage) and not _idle_worker_pane_shell(pid, retained_panes):
+        if not director.roots.intersection(lineage) and not _idle_retained_pane_shell(pid, row, retained_panes):
             blocking.append(pid)
     return blocking
 
@@ -1016,9 +1019,10 @@ def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
     return tuple(names)
 
 
-def worktree_busy(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path) -> bool:
+def worktree_busy(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
+                  director: DirectorMoveProcesses) -> bool:
     """Require live process evidence before a rename defers its move."""
-    processes = move_processes_inside(row, folder, preserved_workers=record.children(row.id, "worker"))
+    processes = move_processes_inside(row, folder, director=director, preserved_workers=record.children(row.id, "worker"))
     return bool(running_work(row, record, folder, folder_move_runs(row, record), processes))
 
 
@@ -1137,20 +1141,22 @@ def move_idle_folder(
         use_paths = (source.parent, destination.parent) if rename_unit else (folder,)
         inputs = (tuple(child for path in use_paths if path.is_dir() for child in path.iterdir())
                   if rename_unit else use_paths)
+        director = _director_move_processes(row)
         if (not hold_snapshot_inputs(inputs, move_locks)
-                or any(worktree_busy(row, record, path) for path in use_paths)):
+                or any(worktree_busy(row, record, path, director) for path in use_paths)):
             print(f"{row.name}: folder and branch kept while work runs in the worktree; rerun rename when idle")
             return False
+        original_folder = folder
         if not isinstance(transaction, NoUnitFolderRename):
             with transaction.hold_outputs(journal=rename_move_path(unit) if pending is not None else None):
                 if folder.exists():
                     git_dir = checkout_folders(folder).git_dir
                     _ = _lock_move(folder, unit)
-                    transaction.finish()
+                    transaction.finish(director_pids=director.roots)
                     if checkout_folders(destination).git_dir != git_dir:
                         raise RenameRefused(f"{destination}: the unit rename changed the Git worktree entry")
                 else:
-                    transaction.finish()
+                    transaction.finish(director_pids=director.roots)
             folder = destination
             current = staff.authority_snapshot().by_id(unit)
             if current is None or current.worktree not in (location, replace(location, path=destination)):
@@ -1185,6 +1191,8 @@ def move_idle_folder(
         live_members = cast(Callable[[Iterable[staff.StaffRow], staff.StaffSnapshot], list[staff.StaffRow]], restart.live_members)
         members = [row, *record.children(row.id, "worker")]
         live = {member.id for member in live_members(members, record)}
+        if director.roots:
+            live.add(row.id)
         _report_stopped_members(members, live)
         changed = rename_unit
         push_finished = False
@@ -1198,6 +1206,8 @@ def move_idle_folder(
                 folder = apply_move()
                 moved_source = True
                 changed = True
+            if folder != original_folder and row.id in live:
+                print(f"{row.name}: the folder moved while its session runs; run agents restart --only {row.id}")
             current_branch = checked_out_branch(folder)
             if pending is not None and current_branch not in (pending.source_branch, pending.branch):
                 raise RenameRefused(f"{row.name}: pending rename to {pending.name} found branch {current_branch!r} at {folder}")
