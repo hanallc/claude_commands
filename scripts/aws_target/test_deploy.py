@@ -1478,6 +1478,14 @@ sys.exit(7)
                      cpu_images: bool = False, prompt: bool = False
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
+        if prompt:
+            credentials = subject.admin.get()
+
+            def unlock() -> admin_secrets.AdminCredentials:
+                print('Admin passphrase:')
+                return credentials
+
+            _ = self.enterContext(mock.patch.object(subject.admin, 'get', side_effect=unlock))
         self.set_clock(self.now + 1)
         self.configure_gate('machines=m7a.8xlarge cpu 32, m7a.4xlarge cpu 16\n'
             + 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8\n'
@@ -1510,8 +1518,6 @@ sys.exit(7)
 
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
-            if prompt and not commands:
-                print('Admin passphrase:')
             commands.append(args)
             region_index = args.index('--region')
             region = args[region_index + 1]
@@ -1694,13 +1700,15 @@ sys.exit(7)
         _ = self.enterContext(mock.patch.object(ledger, '_send_cost_notice', return_value=True))
         return subject, commands
 
-    def gate_command(self, subject: deploy.Deployment, code: int, *, approved: bool = True) -> str:
+    def gate_command(self, subject: deploy.Deployment, code: int, *, approved: bool = True,
+                     refresh: Callable[[], None] = lambda: None) -> str:
         argv = ['deploy.py', 'up', '--workload', 'gates']
         if approved:
             argv.append('--approve-resources')
 
         def notice(_args: deploy.DeploymentArguments) -> None:
             print('Page refresh notice', file=sys.stderr)
+            refresh()
 
         with (mock.patch.object(deploy, 'Deployment', return_value=subject), mock.patch.object(sys, 'argv', argv),
               mock.patch.object(deploy, '_refresh_image_page', side_effect=notice),
@@ -1873,6 +1881,7 @@ sys.exit(7)
             output = self.gate_command(subject, 0)
         self.assertNotRegex(output, 'kept|remov|skip|superseded', output)
         self.assertEqual(re.sub(r'done in \d+ s', 'done in N s', output), """Admin passphrase:
+Gates clone the repository.
 cloud-gate: checking the network and image in 1 regions: expected total is not yet measured
 cloud-gate: us-west-2: checking the network and image (1 of 1)
 cloud-gate: us-west-2: checking the network and image done in N s
@@ -1907,12 +1916,84 @@ CPU gate image: us-east-2: available
 CPU gate image: us-west-2: available
 CPU gate images: 2 of 2 regions
 Page refresh notice
+Gates now use the packed files.
 Deploy passed.
 """)
+
+    def test_gate_command_source(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        pack: dict[str, object] = {'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous']}
+        subject, _ = self.gate_fixture(cpu_images=True)
+
+        def check(output: str, start: str, end: str) -> None:
+            lines = output.splitlines()
+            self.assertEqual([line for line in lines if line.startswith('Gates ')], [start, end])
+            self.assertEqual(lines[-2], end)
+
+        packed = 'Gates use the packed files.'
+        clone = 'Gates clone the repository.'
+        with self.subTest('pack stays'):
+            cloud_gate.save(path, pack)
+            check(self.gate_command(subject, 0), packed, 'Gates still use the packed files.')
+        with self.subTest('setup fails'), mock.patch.object(subject, '_probe_gate_gpu', return_value=False):
+            cloud_gate.save(path, pack)
+            check(self.gate_command(subject, 1), packed, 'Gates now clone the repository.')
+        with self.subTest('clone stays'), mock.patch.object(subject, '_probe_gate_gpu', return_value=False):
+            path.unlink(missing_ok=True)
+            check(self.gate_command(subject, 1), clone, 'Gates still clone the repository.')
+        with self.subTest('refusal'), mock.patch.object(gate_source, 'prepare_tools',
+                                                       side_effect=gate_source.GateToolsUnavailable('fixture')):
+            cloud_gate.save(path, pack)
+            check(self.gate_command(subject, 1), packed, 'Gates still use the packed files.')
+        for error, code in ((RuntimeError('fixture'), 1), (KeyboardInterrupt(), 130)):
+            with self.subTest(error=error), mock.patch.object(subject, '_fill_prices', side_effect=error):
+                cloud_gate.save(path, pack)
+                check(self.gate_command(subject, code), packed, 'Gates now clone the repository.')
+
+    def test_gate_command_last_save(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+        save = cloud_gate.save
+
+        def replace(path: Path, row: dict[str, object]) -> None:
+            save(path, row)
+            if 'source_tool_paths' in row:
+                raise atomic_file.AtomicDurabilityUnconfirmed('folder sync failed')
+
+        with mock.patch.object(cloud_gate, 'save', side_effect=replace):
+            output = self.gate_command(subject, 1)
+        self.assertEqual(output.splitlines()[-2:], ['Gates now use the packed files.',
+                                                   'Deploy failed: folder sync failed. Exit code 1.'])
+
+    def test_gate_command_refresh_interrupt(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+
+        def interrupt() -> None:
+            raise KeyboardInterrupt
+
+        output = self.gate_command(subject, 130, refresh=interrupt)
+        self.assertEqual(output.splitlines()[-3:], ['Page refresh notice', 'Gates now use the packed files.',
+                                                   'Deploy failed: interrupted. Exit code 130.'])
+        self.assertEqual(output.count('Gates now'), 1)
+
+    def test_gate_command_unreadable_end(self) -> None:
+        subject, _ = self.gate_fixture(cpu_images=True)
+
+        def fail() -> None:
+            write_text_atomic(self.state / 'gate-deployment.json', '{')
+            raise RuntimeError('original failure')
+
+        output = self.gate_command(subject, 1, refresh=fail)
+        self.assertIn('Gates clone the repository.', output)
+        self.assertIn('aws_deploy: cannot read the final gate source.', output)
+        self.assertEqual(output.splitlines()[-1], 'Deploy failed: original failure. Exit code 1.')
 
     def test_gate_command_needs_approval(self) -> None:
         subject = self.deployment()
         output = self.gate_command(subject, 1, approved=False)
+        self.assertNotIn('Gates ', output)
+        with mock.patch.object(subject.admin, 'get', side_effect=KeyboardInterrupt):
+            stopped = self.gate_command(subject, 130)
+        self.assertEqual(stopped, 'Deploy failed: interrupted. Exit code 130.\n')
         self.assertEqual(output.splitlines()[-1],
                          'Deploy failed: the user must pass --approve-resources at their terminal. Exit code 1.')
 
@@ -4403,10 +4484,11 @@ Deploy passed.
             self.assertEqual(deploy.main(), 1)
         self.assertEqual(output.getvalue().splitlines()[-1],
                          'Deploy failed: us-west-2: no registration: run the image step. Exit code 1.')
-        self.assertEqual(output.getvalue().splitlines()[-4:-1], [
+        self.assertEqual(output.getvalue().splitlines()[-5:-1], [
             f'CPU gate image: {east}: available',
             f'CPU gate image: {west}: none (no registration: run the image step)',
             'CPU gate images: 1 of 2 regions',
+            'Gates still clone the repository.',
         ])
         self.assertNotIn('cloud-gate: the stacks and images are ready', output.getvalue())
         self.assertNotIn('kept:', output.getvalue())

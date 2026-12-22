@@ -1030,11 +1030,15 @@ The deployed ledger still uses version 2.
 
 Gate deployment verifies the pinned Linux tool paths in the Nix binary cache.
 It prints Nix diagnostics on stderr only when the Nix command fails.
+After the administrator enters the passphrase, `deploy.py up` shows which source new gates use.
+Before the final verdict, it reads the record again and shows whether the source changed.
 A refusal before the first save leaves the previous `gate-deployment.json` unchanged.
 The deployment omits `source_tool_paths` from each save before the Spot price read and setup checks.
 After the price read, the deployment saves the verified paths once if the setup checks pass and no gate failure occurred.
 New gates then use form C to transfer the current files in a source pack.
-If the deployment fails after the first save, the record keeps the new deployment data without `source_tool_paths`.
+Between the first save and the final file replacement, a failure leaves the new deployment data without `source_tool_paths`.
+If the final save replaces the file but cannot confirm directory synchronization, the deployment reports failure.
+New gates then use the packed files.
 Without these paths, new gates use the public clone at `clone_url`.
 For these deployments, the controller sends an incremental bundle for commits beyond `origin/main`.
 Saved launches keep their source method.

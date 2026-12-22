@@ -556,6 +556,7 @@ class Deployment:
         self.mode = mode
         self.image_removal = teardown.ImageRemovalList(image_removal)
         self.gate_failure = ''
+        self.initial_gate_source = ''
         self.admin: admin_secrets.AdminSecretSession = admin_secrets.AdminSecretSession(settings_path)
 
     def _deployment_id(self) -> str:
@@ -2090,14 +2091,38 @@ class Deployment:
         if not self.gate_failure:
             self.gate_failure = cause
 
+    def gate_source_action(self) -> str:
+        try:
+            record = remote.read_record(self.directory / 'gate-deployment.json')
+        except FileNotFoundError:
+            record = {}
+        if isinstance(gate_source.deployment_source(record), gate_source.CurrentFilesSource):
+            return 'use the packed files.'
+        return 'clone the repository.'
+
+    def report_gate_source(self) -> None:
+        if not self.initial_gate_source:
+            return
+        try:
+            current = self.gate_source_action()
+        except (OSError, ValueError):
+            print('aws_deploy: cannot read the final gate source.', file=sys.stderr)
+            return
+        change = 'still' if current == self.initial_gate_source else 'now'
+        print(f'Gates {change} {current}', flush=True)
+
     def gate_up(self, *, approve_resources: bool = False) -> bool:
         """Deploy the gate resources and report CPU image coverage."""
         from scripts.aws_target import aws_trial, cloud_gate
 
         self.gate_failure = ''
+        self.initial_gate_source = ''
         self._require_resource_approval(approve_resources)
         with self._require_account_stack('up --workload gates'):
             self._check_credentials()
+            _ = self.admin.get()
+            self.initial_gate_source = self.gate_source_action()
+            print(f'Gates {self.initial_gate_source}', flush=True)
             values = cloud_gate.settings()
             settings = read_deployment_settings(self.settings_path)
             regions = gate_regions(settings.region)
@@ -2863,22 +2888,27 @@ def _gate_command(args: DeploymentArguments) -> int:
             passed = deploy.gate_up(approve_resources=args.approve_resources)
             if args.approve_resources:
                 _refresh_image_page(args)
-        if passed:
-            print('Deploy passed.', flush=True)
-            return 0
+        code = 0 if passed else 1
         cause = deploy.gate_failure
     except KeyboardInterrupt:
-        print('Deploy failed: interrupted. Exit code 130.', flush=True)
-        return 130
+        code = 130
+        cause = 'interrupted'
     except Exception as error:
         message = str(error) or type(error).__name__
         diagnostic = deploy.admin.redact(message) if deploy else admin_secrets.redact(message)
         print('aws_deploy: ' + diagnostic, file=sys.stderr)
         cause = (deploy.gate_failure if deploy else '') or diagnostic
+        code = 1
+    finally:
+        if deploy and not args.trial_instance_types_only:
+            deploy.report_gate_source()
+    if code == 0:
+        print('Deploy passed.', flush=True)
+        return 0
     reason = admin_secrets.redact(cause).strip().splitlines()
     first = reason[0].rstrip('. ') if reason else 'gate setup failed'
-    print(f'Deploy failed: {first}. Exit code 1.', flush=True)
-    return 1
+    print(f'Deploy failed: {first}. Exit code {code}.', flush=True)
+    return code
 
 
 def main() -> int:
