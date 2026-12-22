@@ -190,6 +190,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 4. The wire word `test-role` names the claim form of an authority command. The authority accepts it for every staff member. When an old authority refuses it, the peer writes the pin with the base command and the hand move continues at once. Test both update orders for admission, pin writes, Retry and Clear.
 5. Test live names through the pane and native moves, a paused member included.
 6. Correct `docs/as-built/accounts.md` and `docs/as-built/staff-accessors.md`.
+7. `_local_member_pin` also reads the old Codex pin of a live worker from `test_member_pins` (`legacy_profile`). Step 3 of List 2400 removes this read and the matching clear in `pin_member`, when `test_member_pins` holds no live worker.
 
 **Not in this phase:** the page and form refusals, the Claude/Codex switch, the role default and the timed moves. They are the later steps of List 2400. The rare race cases that the reviews of Phases 2, 3, 8 and 9 listed get no guard (nate).
 

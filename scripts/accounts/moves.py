@@ -2486,11 +2486,16 @@ def native_group_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim 
 
 def member_move_claim(member: staff.StaffId, identity: str) -> MemberMoveClaim | NoAdmittedMemberMove:
     claim = read_member_move_claims(member).admitted
-    if isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity):
-        with suppress(FileNotFoundError, conf.Unusable):
-            if _read_admitted_claim_lease(_member_move_claim_path(member)).is_fresh():
-                return claim
+    if (isinstance(claim, MemberMoveClaim) and move_claim_matches_member(claim.request, member, identity)
+            and member_move_claim_is_fresh(member)):
+        return claim
     return NoAdmittedMemberMove.NONE
+
+
+def member_move_claim_is_fresh(member: staff.StaffId) -> bool:
+    with suppress(FileNotFoundError, conf.Unusable):
+        return _read_admitted_claim_lease(_member_move_claim_path(member)).is_fresh()
+    return False
 
 
 @dataclass(frozen=True)

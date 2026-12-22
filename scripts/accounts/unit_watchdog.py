@@ -394,21 +394,28 @@ def _restart(label: str, identity: str, source: str, generation: int = 0) -> str
 
             claim = moves.read_member_move_claims(member.id).admitted
             recovery: tuple[str, moves.PendingMoveRequest] | None = None
-            if isinstance(claim, moves.MemberMoveClaim):
-                if claim.request.driver != moves.NativeGroupMove(member.id, identity):
-                    return RecoveryPending()
+            shared_conflict = False
+            other_driver = (isinstance(claim, moves.MemberMoveClaim)
+                            and claim.request.driver != moves.NativeGroupMove(member.id, identity))
+            if isinstance(claim, moves.MemberMoveClaim) and not other_driver:
                 request = moves.read_pending_move_request(identity)
                 if isinstance(request, moves.PendingMoveRequest) and request.request.request_id == claim.request.operation:
                     recovery = claim.request.account, request
-            if recovery is None and isinstance(ownership, staff.StaffOwner):
+            if recovery is None and not other_driver and isinstance(ownership, staff.StaffOwner):
                 shared = accounts.shared_recovery_move(member)
                 if isinstance(shared, moves.PendingMoveRequest):
                     request = _restore_move_request(shared)
-                    if not isinstance(request, moves.PendingMoveRequest):
-                        return RecoveryPending()
-                    recovery = shared.request.target, request
-            if recovery is None and isinstance(claim, moves.MemberMoveClaim):
-                return RecoveryPending()
+                    if isinstance(request, moves.PendingMoveRequest):
+                        recovery = shared.request.target, request
+                    else:
+                        shared_conflict = True
+            if recovery is None and (shared_conflict or isinstance(claim, moves.MemberMoveClaim)):
+                if moves.member_move_claim_is_fresh(member.id):
+                    return RecoveryPending()
+                # An ended launch can leave the old claim target in the queued job.
+                if not generation:
+                    label = (moves.test_member_account("units").label if member.kind == "test_unit"
+                             else accounts.role_account("unit").label)
 
             now = datetime.now(timezone.utc)
             family = ownership.family if isinstance(ownership, staff.StaffOwner) else "claude"

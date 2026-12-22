@@ -992,7 +992,10 @@ To write a move test:
 The unit watchdog reads current names, parents, sessions, and folders from staff.
 It checks whether the unit still runs.
 If the native claim and the pending request have the same ID, the watchdog uses the account in the claim.
-Otherwise, an open claim keeps recovery pending unless the watchdog can restore the shared request.
+The watchdog can also restore a shared request unless a newer local request exists.
+If the watchdog cannot continue the move, a fresh claim keeps recovery pending.
+After the lease expires, the watchdog uses normal recovery or quota recovery.
+It keeps the claim for the next move or profile switch retry.
 Without a recovery request, the watchdog uses the configured account.
 A unit start that fails during a move starts its recovery at once, with no grace pass.
 It saves pending jobs before it starts detached recovery services.

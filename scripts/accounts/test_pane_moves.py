@@ -13,10 +13,25 @@ from scripts.agents import restart, stop_results, stop_resume
 from scripts.herdr import herdr, worker_panes
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
+    def test_wrong_codex_account_refuses_the_move_before_admission(self) -> None:
+        fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
+        row = fixture.worker(family="codex")
+        fixture.dispatch(row)
+        row = staff.by_id(row.id)
+        assert row is not None
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture selection.",
+                                                     datetime.now(timezone.utc).isoformat()))
+        pin = moves.member_pin(row.id, "workers", test_member=False)
+        result = pane_moves.move_worker(row, staff.snapshot(), "codex2", "Hand move.", fixture.run_dir)
+        self.assertEqual(result, accounts.SessionMoveRefused(row.id, "codex2 is not the configured worker account codex1"))
+        self.assertEqual(moves.read_member_move_claims(row.id), moves.MemberMoveClaims())
+        self.assertEqual(moves.member_pin(row.id, "workers", test_member=False), pin)
+
     def test_retry_starts_a_stopped_worker_after_the_selection_changes(self) -> None:
         for stage in ("queued", "admitted", "launched"):
             with self.subTest(stage=stage), ExitStack() as scope:
@@ -86,6 +101,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
 
     def test_next_pane_move_completes_the_claim_after_host_loss(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
+        _ = write_config_fixture(fixture.root / "conf/accounts.conf", "move.admitted_claim_lease_seconds=30\n")
         worker = fixture.worker("i1716-gomez-2-pane-host-loss")
         fixture.dispatch(worker)
         worker = staff.set_home(worker.id, staff.SessionHome(fixture.account_home("claude1")))
