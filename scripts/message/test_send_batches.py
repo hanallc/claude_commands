@@ -29,6 +29,7 @@ from threading import Event
 from typing import Protocol, final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
+from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
@@ -1945,8 +1946,10 @@ class SendTests(SendFixture):
         owner = self.staff_rows["owner"]
         self.staff_rows["owner"] = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         producer = self.staff_rows.pop("recipient")
-        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused",
-                     "accepted", "incomplete", "shared receipt", "expired"):
+        absent = ("removed sender", "present first", "partial first", "two holders")
+        for case in ("sender", "legacy", "already late", "shutdown", *absent, "refused",
+                     "accepted", "incomplete", "shared receipt", "expired", "mixed",
+                     "group-delay:", "missing-recipient:", "stop"):
             with self.subTest(case=case):
                 self.relayed.clear()
                 shown = "shutdown" if case == "shutdown" else "fixture · unit director"
@@ -1958,7 +1961,7 @@ class SendTests(SendFixture):
                     "notice_at": at.timestamp() + 120,
                 }
                 if case != "shutdown":
-                    item["sender_staff_id"] = "removed" if case == "removed sender" else "fixture"
+                    item["sender_staff_id"] = "removed" if case in absent else "fixture"
                 messages = [item]
                 if case in ("shared receipt", "expired"):
                     del item["sender_staff_id"]
@@ -1966,6 +1969,10 @@ class SendTests(SendFixture):
                     if case == "shared receipt":
                         del item["message_id"]
                         messages.append(dict(item, key="producer-handoff:known", sender_staff_id="fixture"))
+                if case == "mixed":
+                    messages.append(dict(item, key="detached-run:done", message_id="done"))
+                if case.endswith(":"):
+                    item["key"] = case + "earlier"
                 saved = json.dumps({
                     "typed_at": None, "messages": messages, "releasing": None, "ready": False,
                     "timer": {"unit": timer.unit, "epoch": at.timestamp() + 60}, "paused": [],
@@ -1973,6 +1980,35 @@ class SendTests(SendFixture):
                 })
                 write_text_atomic(key.state_path, saved)
                 with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                    if case.endswith(":"):
+                        send.report_overdue_messages(key)
+                        self.assertEqual(self.relayed, [])
+                        self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                        continue
+                    if case in ("present first", "partial first", "two holders"):
+                        rows = tuple(self.staff_rows.values())
+                        first = staff.StaffSnapshot((*rows, producer))
+                        if case == "partial first":
+                            first = staff.StaffSnapshot(rows, completeness=staff.StaffCompleteness.INCOMPLETE)
+                        if case == "two holders":
+                            second = replace(owner, id=staff.StaffId("second"), name="second",
+                                             duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+                            first = staff.StaffSnapshot((*rows, second))
+                        with mock.patch.object(staff, "authority_snapshot", return_value=first):
+                            send.report_overdue_messages(key)
+                        self.assertEqual(self.relayed, [])
+                        self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                    if case == "stop":
+                        with mock.patch.object(send, "send", side_effect=SystemExit), self.assertRaises(SystemExit):
+                            send.report_overdue_messages(key)
+                        self.assertFalse(send.once_accepted("group-delay:stop"))
+                        self.assertNotIn("group-delay:stop", send.read_key_states())
+                    if case == "mixed":
+                        send.report_overdue_messages(key)
+                        ordinary, result = self.relayed
+                        self.assertIn("missed the release time", result.text)
+                        self.assertIn("has no staff record", ordinary.text)
+                        continue
                     if case == "shared receipt":
                         send.report_overdue_messages(key)
                         known, = self.relayed
@@ -2055,7 +2091,7 @@ class SendTests(SendFixture):
                     continue
                 self.assertEqual(len(self.relayed), 1)
                 notice, = self.relayed
-                reader = "owner" if case in ("shutdown", "removed sender") else "fixture"
+                reader = "owner" if case == "shutdown" or case in absent else "fixture"
                 self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
                 self.assertEqual(notice.key, f"group-delay:{case}")
                 if case in ("legacy", "already late", "incomplete"):
@@ -2063,6 +2099,9 @@ class SendTests(SendFixture):
                 else:
                     self.assertIn(shown, notice.text)
                     self.assertIn("recipient has no staff record", notice.text)
+                    self.assertEqual(notice.summary, "Recipient has no staff record")
+                    self.assertIn("A removed staff member", notice.text)
+                    self.assertTrue(send.once_accepted(f"group-delay:{case}"))
                     self.assertIn("not delivered", notice.text)
                     self.assertIn("stays saved", notice.text)
                     self.assertIn("returns", notice.text)
@@ -4891,6 +4930,88 @@ class SendTests(SendFixture):
         self.assertNotIn(temporary, send.read_key_states())
         self.assertEqual([(item["key"], item["event"], item.get("entry_id")) for item in self.batch_events()],
                          [(batch, "release", None), (batch, "relay", "original-entry")])
+
+    def test_group_notice_storage_stops_at_the_delivery_limit(self) -> None:
+        self.check_notice_limit(send.delivery_copy_limit(), 30)
+
+    def test_group_notice_storage_stops_after_the_notice_deadline(self) -> None:
+        self.check_notice_limit(2, 16 * 60)
+
+    def check_notice_limit(self, limit: int, interval: int) -> None:
+        def accept(*args: object, before_request: Callable[[], None], **kwargs: object) -> codex_daemon.Queued:
+            before_request()
+            return codex_daemon.Queued()
+
+        at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=1\nsession_batch_minutes=15")
+        entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
+        (self.root / "sessions/recipient.json").unlink()
+        self.staff_member(fixture_runtime_id("author"), "author")
+        key = review_hold.BatchRecipientKey("recipient")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.UnknownClient("scan timeout")),
+              mock.patch.object(codex_daemon, "queue", side_effect=accept) as queue,
+              mock.patch.object(send, "queue_arrival_notice", side_effect=OSError("disk full")) as notice,
+              redirect_stderr(io.StringIO()) as errors):
+            result = send.send(local_options(["--to", "codex:recipient", "--from", "author", "--text", "Report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            for attempt in range(limit + 1):
+                with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60 + interval * attempt)):
+                    _ = send.release_producer_batch(key)
+            queue.assert_called_once()
+            self.assertEqual(notice.call_count, limit)
+            self.assertIn("disk full", errors.getvalue())
+            self.assertIsInstance(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch)
+
+    def test_codex_producer_warns_each_sender(self) -> None:
+        at = self.producer_batch()
+        entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
+        (self.root / "sessions/recipient.json").unlink()
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(pane_reader, "codex_process_scan", side_effect=TimeoutError("The scan timed out.")),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            for sender in ("first", "second"):
+                self.staff_member(fixture_runtime_id(sender), sender)
+                result = send.send(local_options(["--to", "codex:recipient", "--from", sender,
+                                                  "--text", "Report from " + sender]))
+                self.assertEqual(result.outcome, "kept")
+            callback, = FakeProducerTimers(self.root).active_callbacks()
+            self.run_producer_callback(at + timedelta(seconds=60), callback)
+            queue.assert_called_once()
+            for sender in ("first", "second"):
+                rows = send.read_queue(send.queue_path("staff:" + fixture_runtime_id(sender)))
+                self.assertEqual(len(rows), 1)
+                self.assertIn("Report from " + sender, rows[0]["text"])
+                self.assertIn("Arrival is not sure for codex:recipient", rows[0]["text"])
+
+    def test_late_codex_receipt_warns_the_original_sender_once(self) -> None:
+        receipts = iter((codex_daemon.BatchReceipt.UNKNOWN, codex_daemon.BatchReceipt.RECEIVED))
+        author = fixture_runtime_id("author")
+        self.staff_member(author, "author")
+        with (mock.patch.object(send, "default_sender", return_value="author"),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.UnknownClient("scan timeout"))):
+            at, key, submitted = self.codex_batch_receipts(lambda: next(receipts), confirm_second=False)
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+                path = send.queue_path("staff:" + author)
+                self.assertFalse(send.read_queue(path))
+                record = send.record_once
+
+                def interrupt(receipt: str) -> None:
+                    record(receipt)
+                    raise InterruptedError("after confirmation")
+
+                with mock.patch.object(send, "record_once", side_effect=interrupt), self.assertRaises(InterruptedError):
+                    _ = send.release_producer_batch(key)
+                self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+                _ = send.release_producer_batch(key)
+                self.assertEqual(len(submitted), 1)
+                rows = send.read_queue(path)
+                self.assertEqual(len(rows), 1)
+                self.assertIn("scan timeout", rows[0]["text"])
 
     def test_codex_daemon_records_batch_arrival(self) -> None:
         key = "producer-batch:" + "a" * 32
