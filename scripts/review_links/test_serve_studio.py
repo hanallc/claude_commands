@@ -566,6 +566,32 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys),
                                  frozenset() if expected == 200 else keys)
 
+    def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
+        case, recipient, body = self.held_new_item()
+        self.server.verified_tailscale_address = "127.0.0.1"
+        _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
+            with self.list_stop():
+                status, _, first = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
+                self.assertEqual(status, 202, first)
+                _ = self.enterContext(patch.object(self.server, "new_item_token", "new token"))
+                for path in serve.NEW_ITEM_PATHS:
+                    self.assertEqual(self.held_http("POST", path, body)[::2], (
+                        403, {"code": "stale_token", "error": serve.STALE_NEW_ITEM_TOKEN}))
+                fresh = json.dumps({**json.loads(body), "token": self.server.new_item_token}).encode()
+                status, _, second = self.held_http("POST", review_page.NEW_ITEM_PATH, fresh)
+                self.assertEqual(status, 202, second)
+                self.assertEqual(investigation.records(recipient.id), [])
+            for held in (first, second):
+                result = self.server.send_holds.result(str(held["hold"]), wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse)
+                self.assertEqual(result.status, 200, result.body)
+            self.finish_new_item_posts()
+            self.assertEqual(len(investigation.records(recipient.id)), 1)
+            send.assert_called_once()
+
     def test_a_direct_save_in_a_list_stop_applies_one_time_after_a_restart(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"
         _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1\n")

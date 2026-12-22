@@ -5984,6 +5984,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise ValueError("The send is incomplete.")
             token = self.json_token(body)
             if token is not None and not self.valid_request_token(token):
+                if route.path in NEW_ITEM_PATHS:
+                    self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
+                    return
                 raise PermissionError("The console token expired. Refresh the page.")
             if route.path == for_you_page.CLEAR_PATH:
                 _ = self.for_you_clear_form(body)
