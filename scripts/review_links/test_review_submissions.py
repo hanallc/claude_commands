@@ -805,7 +805,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                         answered, = self.questions()
                         self.assertNotIn("followup", answered.item)
                         self.assertEqual(answered.item.get("followups"), [
-                            {"followup": request().words, "reply": "An answer"}])
+                            {"followup": request().words, "reply": "An answer", "replied_at": answered.item.get("answered_at")}])
                     case submissions.SubmissionKind.PROPOSAL:
                         issue, = self.proposals()
                         self.assertEqual(proposal_issue.review_log(issue)[-1].words, "Answer: An answer")

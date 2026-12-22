@@ -142,10 +142,11 @@ class VaultTests(ConfiguredTestCase):
             with self.subTest(value=value):
                 self.assertEqual(vault.normalize_area(value), "ui")
 
-    def test_open_loader_skips_closed_style_and_directory_entries(self) -> None:
+    def test_open_loader_skips_closed_style_question_and_directory_entries(self) -> None:
         ordinary = self.issue("Ordinary issue", body="Read [[ui|the UI]].\n")
         _ = self.issue("Style issue", fields='style_rule: "global:rust/names.md"\n')
         _ = self.issue("Legacy style", fields='style_rules: ["global:rust/names.md"]\n')
+        _ = self.issue("Question", fields="record_type: question\n")
         closed = self.issue("Closed issue")
         _ = closed.write_text(closed.read_text().replace("status: open", "status: closed"))
         (self.root / "Directory.md").mkdir()
