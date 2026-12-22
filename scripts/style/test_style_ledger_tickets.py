@@ -2699,6 +2699,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertIn(reason, result.stderr)
                     replies.append((result.returncode, result.stdout, result.stderr))
             self.assertEqual(copy.finding_needs(identity, acquired_only=True), (path,))
+            self.assertEqual(copy.finding_needs(identity, _computed=("first", path, "first")), ("first", path))
+            copy.finding_need(identity, "./" + path)
 
         self.compare_ticket_writers(seed, ("finding-need", "finding-need"), exercise)
         self.assertEqual(replies[:4], replies[4:])

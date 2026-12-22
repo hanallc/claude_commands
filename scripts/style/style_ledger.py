@@ -5124,6 +5124,9 @@ class Ledger:
             request = self._finding_results().facts.rust
             assert request is not None
             return tuple(cast(list[str], request("lookup-footprint-paths", finding_id, _computed)))
+        if self._ticket_writer is not None:
+            return tuple(cast(list[str], _decision(self._ticket_writer, "reservation-finding-paths",
+                                                    finding_id, acquired_only, _computed)))
         query = "SELECT path FROM finding_needs WHERE finding_id=:id"
         if not acquired_only:
             query += " UNION SELECT path FROM blocked_finding_needs WHERE finding_id=:id"
@@ -5133,25 +5136,22 @@ class Ledger:
 
     def finding_need(self, finding_id: str, path: str) -> None:
         """Record an edit path and acquire it if the finding's assigned ticket can hold it."""
-        path = self._path(path)
+        if self._ticket_writer is None:
+            path = self._path(path)
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             if self._ticket_writer is not None:
-                decision = cast(tuple[bool, str | None, str | None] | None,
+                decision = cast(tuple[str, bool, str | None, dict[str, object] | None] | None,
                                 _decision(self._ticket_writer, "reservation-need", finding_id, path))
                 if decision is None:
                     return
-                blocked, unit, data = decision
-                encoded = None
-                if data is not None:
-                    saved = self._decode_reservation(data)
-                    entries = saved.entries | {ReservedPath(path, ReservationRole.NEED)}
-                    encoded = self._reservation_json(replace(saved, entries=entries))
+                path, blocked, unit, data = decision
+                encoded = self._reservation_json(self._decode_reservation(data)) if data is not None else None
                 self._apply_rust_ticket("finding-need", {
                     "revision": self.revision(), "identity": finding_id, "path": path,
                     "blocked": blocked, "recorded_at": _now(), "plan": encoded,
                 })
-                if not blocked and unit is not None:
+                if unit is not None:
                     self._check_ticket_pipelines(unit)
                 return
             finding = self._held(finding_id)
