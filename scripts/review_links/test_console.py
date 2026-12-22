@@ -136,8 +136,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(payload.get("partial", False), not saved_mac_path)
         studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
         source = console.render((studio,), console.UnavailablePage())
-        counts = {**payload, "go_count": 0, "needs_me_count": 0}
-        setup = b"<script>const fixture=" + json.dumps(counts).encode() + br""";
+        setup = b"<script>const fixture=" + json.dumps(payload).encode() + br""";
 const nativeFetch=window.fetch.bind(window);
 window.fetch=(url,options)=>String(url).includes('for-you.json')
  ? Promise.resolve(Response.json(fixture))
@@ -1265,13 +1264,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  try{
   await flush();
   check(badge(document).hidden,'The first failed read leaves the count hidden.');
-  answer=Response.json({available:true,count:0,go_count:0,needs_me_count:0,entries:[]});
+  answer=Response.json({available:true,count:0,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'A confirmed zero leaves the count hidden.');
-  answer=Response.json({available:true,count:3,go_count:0,needs_me_count:0,entries:[]});
+  answer=Response.json({available:true,count:3,entries:[]});
   dispatchEvent(new Event('focus'));await flush();
   check(show(document,3),'A complete read shows the count.');
-  answer=Response.json({available:true,count:0,go_count:0,needs_me_count:0,entries:[],stale:true,partial:true});
+  answer=Response.json({available:true,count:0,entries:[],stale:true,partial:true});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'The count hides when the current count is zero.');
   const frame=document.createElement('iframe');
@@ -1315,10 +1314,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
             studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
             source = console.render((studio,), console.UnavailablePage())
-        fixture = json.dumps({"confirmed": confirmed, "interim": {**interim, "go_count": 0, "needs_me_count": 0}, "failure": failure, "expected": expected})
+        fixture = json.dumps({"confirmed": confirmed, "interim": interim, "failure": failure, "expected": expected})
         setup = b"<script>const fixture=" + fixture.encode() + br""";
 const nativeFetch=window.fetch.bind(window);
-let answer={available:true,count:fixture.confirmed,go_count:0,needs_me_count:0,entries:[]};
+let answer={available:true,count:fixture.confirmed,entries:[]};
 let finishRead;
 const nextRead=()=>new Promise(resolve=>{finishRead=resolve;});
 const firstRead=nextRead();
@@ -1388,7 +1387,7 @@ window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
   const payload=unavailable ? {available:false}
-   : {available:true,count:mode==='zero'?0:2,go_count:mode==='zero'?0:3,needs_me_count:mode==='zero'?0:1,entries:[]};
+   : {available:true,count:mode==='zero'?0:6,entries:[]};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1412,7 +1411,7 @@ try{
  check(badge.hidden,'A failed first read leaves the count hidden.');
  check(header?.hidden,'A failed first read leaves the header control hidden.');
  mode='good';dispatchEvent(new Event('focus'));await flush();
- check(!badge.hidden && badge.textContent==='6','The Studio entry shows the sum of the three counts.');
+ check(!badge.hidden && badge.textContent==='6','The Studio entry shows the Studio count.');
  check(!header?.hidden && header?.querySelector('b').textContent==='6','The header control shows the same count.');
  check(Boolean(header?.getBoundingClientRect().width)===(innerWidth<=680),'Only the phone displays the header control.');
  check(document.querySelector('[data-page=review]'),'Review stays in navigation.');

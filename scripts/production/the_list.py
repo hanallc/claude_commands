@@ -9773,19 +9773,31 @@ def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ..
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
 
 
-def go_request_count() -> int:
-    """Count the open Go requests on the List for the console menu."""
-    members = staff.snapshot()
-    return sum(len(go_requests(row.studio.display, members)) for row in list_projections().rows)
+def needs_nate(item: ListItem, members: staff.StaffSnapshot, moment: datetime, *, asked_after_park: bool) -> bool:
+    """Use the published parking history and the current question turn for the Needs me filter."""
+    if item.state is ItemState.CLOSED or (parking_active(item.parked_until, moment) and not asked_after_park):
+        return False
+    if ItemMark.NEEDS_ME in item.marks or needs_me_asks(item, members):
+        return True
+    if item.conversation is not None:
+        return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
+    return has_open_question_to_nate(item)
 
 
-def needs_me_count() -> int:
-    """Count the open items with the Needs me mark or an open ask, for the Studio count in the console menu."""
-    members = staff.snapshot()
+def studio_count(open_actions: int, question_keys: set[str], members: staff.StaffSnapshot) -> int:
+    """Count each action, each Go request and each remaining item that needs nate."""
+    scan = list_projections()
+    if scan.unreadable or scan.unindexed:
+        raise IncompleteListScan("The Studio count needs a complete List.")
     moment = now()
-    return sum(1 for row in list_projections().rows
-               if (item := row.studio.display).state is not ItemState.CLOSED and not parking_active(item.parked_until, moment)
-               and (ItemMark.NEEDS_ME in item.marks or needs_me_asks(item, members)))
+    total = open_actions
+    for row in scan.rows:
+        item = row.studio.display
+        total += len(go_requests(item, members))
+        if (f"{row.summary.keeper}/{item.id}" not in question_keys
+                and needs_nate(item, members, moment, asked_after_park=row.studio.facts["asked_after_park"])):
+            total += 1
+    return total
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

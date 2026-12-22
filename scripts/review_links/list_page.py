@@ -3825,6 +3825,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(list_records.item_type(item)),
         "state": item.state.value, "marks": json.dumps(list_records.ordered_marks(item.marks)),
+        "needs-me": str(the_list.needs_nate(item, names.members, today, asked_after_park=asked_after_park)).lower(),
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
         "open-question": str(open_question).lower(), "reply-chip": reply.chip.value, "reply-pill": pill or "",
         "unpark-reply-chip": unparked_reply.chip.value, "unpark-reply-pill": unparked_reply.state_pill or "",
@@ -4072,6 +4073,7 @@ class SavedActionState(TypedDict):
     unread_sort: float
     item_state: str
     item_marks: NotRequired[str]
+    needs_me: NotRequired[str]
     parked: str
     parked_until: str
     check_html: str
@@ -4180,6 +4182,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "item_state": item.state.value,
                                "late_reason": the_list.late_reason(item, local_today, zone=zone),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
+                               "needs_me": str(the_list.needs_nate(item, members, today, asked_after_park=asked_after_park)).lower(),
                                "parked": str(parked).lower(), "parked_until": parked_until,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
@@ -7439,10 +7442,11 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 function listRowChip(data){
  if(data.state==='Closed') return data.replyChip==='answered' ? 'answered' : 'closed';
- if(data.replyChip) return data.replyChip;
+ if(data.replyChip && data.replyChip!=='needs-me') return data.replyChip;
  const parked=isParked(data) && data.askedAfterPark!=='true';
  if(parked) return 'parked';
- return itemMarks(data).map(mark=>chipByMark[mark]).find(Boolean) ?? chipByState[data.state];
+ if(data.needsMe==='true') return 'needs-me';
+ return itemMarks(data).map(mark=>chipByMark[mark]).find(value=>value && value!=='needs-me') ?? chipByState[data.state];
 }
 // Keep the row in place, but count it under its current state.
 function listFilterMatch(data,chips,show){
@@ -7453,16 +7457,21 @@ function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
  const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
- if(data.conversationChip || data.state==='Closed') return chips;
- const parked=isParked(data) && data.askedAfterPark!=='true';
- if(data.agentQuestion==='true'){
-  if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
-  else if(chip==='answered' && (data.openAsk==='true' || !parked)){
-   chips[0]='question';
-   if(data.openAsk==='true') chips.push('needs-me');
+ if(data.state==='Closed') return chips;
+ if(!data.conversationChip){
+  const parked=isParked(data) && data.askedAfterPark!=='true';
+  if(data.agentQuestion==='true'){
+   if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
+   else if(chip==='answered' && (data.openAsk==='true' || !parked)) chips[0]='question';
   }
+  if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  }
- if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
+ if(data.needsMe==='true' && chip!=='parked'){
+  // A refusal has its own question row. A Go on the same item is a separate decision.
+  const repeated=stops.section?.querySelector('[data-list-key="'+CSS.escape(data.key)+'"]:not([hidden]):not([data-action^="list-go/"])');
+  if(repeated) return chips.filter(value=>value!=='needs-me');
+  if(!chips.includes('needs-me')) chips.push('needs-me');
+ }
  return chips;
 }
 const questionType=''' + json.dumps(type_value(list_records.ItemType.QUESTION)) + r''';
@@ -8646,6 +8655,7 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 }
 
 function applyListReply(item,result){
+ if(typeof result.needs_me==='string') item.dataset.needsMe=result.needs_me;
  if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
  if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
  if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
@@ -9060,6 +9070,20 @@ const tableView=createRecordTable({content:()=>content,
   const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
   if(needsMe && stops.count()) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+stops.count());
   const waiting=active.show==='needs-me';
+  if(waiting && stops.count()){
+   const byKey=new Map(rows.map(row=>[row.dataset.key,row.dataset]));
+   const cards=stops.section.querySelectorAll('[data-action]:not([hidden])');
+   for(const name of ['producer','type']){
+    const buttons=filterControl.buttons(filterControl.row(content,name));
+    for(const card of cards){
+     const data=byKey.get(card.dataset.listKey);
+     const value=name==='producer' ? staffChipPrefix+data?.producer : data?.itemType;
+     for(const button of buttons){
+      if(['all',value].includes(filterControl.value(button))) filterControl.setCount(button,Number(button.dataset.filterCount)+1);
+     }
+    }
+   }
+  }
   stops.show(waiting);
   waitsHeading().hidden=!waiting;
   waitsHeading().querySelector('[data-waits-count]').textContent=String(count);
@@ -9095,15 +9119,15 @@ const tableView=createRecordTable({content:()=>content,
   return listFilterMatch(data,listFilterChips(data),show);
  },
  filterFacets,
- counts:(items,count,{counts,keys})=>{
-  // A question that stops work now also has its own row. Count it once, as a row that stops work now.
-  const stopKeys=stops.listKeys(),waitChips=['needs-me','question','answered'];
-  const twice=items.filter(item=>stopKeys.has(item.dataset.key) && !closedHidden(item.dataset) &&
-   listFilterChips(item.dataset).some(chip=>waitChips.includes(chip))).length;
-  const waits=Math.max(0,waitChips.reduce((sum,chip)=>sum+(counts.show[chip] ?? 0),0)-twice),now=stops.count();
-  return count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
-   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+
-   (now+waits)+' need you'+(now ? ': '+now+' stop work now · '+waits+' wait for you' : '');
+ counts:(items,count,{show,keys})=>{
+  const now=stops.count(),waiting=show==='needs-me';
+  const waits=waiting ? count : items.filter(item=>listFilterChips(item.dataset).includes('needs-me')).length;
+  const total=now+waits;
+  const urgent=now ? ' · '+now+' stop work now' : '';
+  if(waiting) return (total===1 ? '1 thing needs you' : total+' things need you')+urgent;
+  const all=items.filter(item=>!closedHidden(item.dataset)).length+
+   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length);
+  return count+' of '+all+' items shown · '+total+' need you'+urgent;
  },
 });
 function listOwnsFocus(){
@@ -9659,6 +9683,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
+   if(typeof result.needs_me==='string') item.dataset.needsMe=result.needs_me;
    if(confirmed.state==='Closed' || result.parked==='true'){
     delete item.dataset.unparkShow;
     delete item.dataset.unparkMatch;

@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import staff
+from scripts.production import staff, the_list
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -847,29 +847,33 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
     return payload
 
 
-def for_you_payload() -> ForYouPayload:
+def for_you_payload(*, delivery_status: change_page.DeliveryStatus | None = None) -> ForYouPayload:
     """Read the cards and count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
-    snapshot = for_you.read_for_console()
+    snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
     unavailable = list(dict.fromkeys(source.source for source in snapshot.unavailable))
     if isinstance(count, for_you.UnavailableOpenCount):
         if unavailable:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
+    # Use every open row for the count. The preview shows only the first two.
+    actions = snapshot.open_rows
+    questions = {f"{target.keeper}/L{target.number}" for row in actions if (target := row.question_target) is not None}
+    total = the_list.studio_count(count.value, questions, snapshot.members)
     entries: list[ForYouEntry] = []
-    for row in snapshot.open_rows[:2]:
+    for row in actions[:2]:
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
                         "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
     payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
     if isinstance(count, for_you.PartialOpenCount):
-        payload = {"available": True, "count": count.value, "stale": True, "partial": True,
+        payload = {"available": True, "count": total, "stale": True, "partial": True,
                    "kept_parts": count.affected_parts, "entries": entries}
     elif isinstance(count, for_you.StaleOpenCount):
-        payload = {"available": True, "count": count.value, "stale": True, "kept_parts": count.kept_parts,
+        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts,
                    "entries": entries}
     else:
-        payload = {"available": True, "count": count.value, "entries": entries}
+        payload = {"available": True, "count": total, "entries": entries}
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -1039,10 +1043,9 @@ function createNavBadges(showNavLabel){
    const response=await fetch('/console/for-you.json'+(quota || alertMark ? '?view=console' : ''),{cache:'no-store'});
    const value=await response.json();
    drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
-   const parts=[value?.count,value?.go_count,value?.needs_me_count];
-   if(!response.ok || value?.available!==true || !parts.every(part=>Number.isSafeInteger(part) && part>=0))
+   if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0)
     throw Error('Invalid count.');
-   count=parts.reduce((sum,part)=>sum+part,0);
+   count=value.count;
    const comparisonOnly=Array.isArray(value.kept_parts) &&
     value.kept_parts.length===1 && value.kept_parts[0]==='rebuild comparison';
    stale=(value.stale===true || value.partial===true) && !comparisonOnly;

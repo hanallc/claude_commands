@@ -2018,13 +2018,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == "/console/for-you.json":
             extra: dict[str, object] = {}
-            if route.query != "view=count":
-                try:
-                    with server.staff_read_scope():
-                        extra["go_count"] = the_list.go_request_count()
-                        extra["needs_me_count"] = the_list.needs_me_count()
-                except (OSError, ValueError) as error:
-                    print(f"review-links Go count: {error}", file=sys.stderr)
             if route.query in ("view=console", "view=badges"):
                 extra["accounts_quota"] = {"level": accounts_page.QuotaLevel.NONE, "name": ""}
                 try:
@@ -2042,7 +2035,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     if route.query == "view=count":
                         payload = console.for_you_count_view(for_you.read_for_status_line(include_reasons=True))
                     else:
-                        payload = console.for_you_payload()
+                        payload = console.for_you_payload(delivery_status=server.delivery_status)
             except (OSError, ValueError) as error:
                 print(f"review-links actions: {error}", file=sys.stderr)
                 self.json_response(503, {"available": False, **extra})
