@@ -465,9 +465,7 @@ The main checkouts are `~/.claude`, each Git checkout in `~/rust`, and each `mai
 A checkout gives its name only when it is the main worktree of its repository and its origin gives the same repo word, with the configured alias.
 The origin lookup clears inherited Git variables and uses the configured Git timeout.
 The guard applies the same build forms to `claude` as to other repositories.
-The guard accepts current and former names from `unit` and `test_unit` rows for `<unit>`.
-Staff keeps the names of removed `test_unit` rows in `retired_test_unit_names` for the detached sweep.
-Staff drops a saved name when a live unit uses it. Staff does not save names from removed live units.
+The `<unit>` part accepts current and former names from unit rows.
 The guard reserves the unit name `scratch` and refuses legacy paths under `claude/scratch`.
 The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
 
