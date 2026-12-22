@@ -2930,12 +2930,12 @@ const until=async(test,message)=>{
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-        self.assertEqual(json.loads(body), {**payload, "go_count": 0, "needs_me_count": 0})
+        self.assertEqual(json.loads(body), payload)
         self.assertEqual(read.call_count, 1)
         with patch.object(console, "for_you_payload", side_effect=OSError("Fixture read failed.")):
             reply = self.request("/console/for-you.json")
         self.assertEqual(reply.status, 503)
-        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0, "needs_me_count": 0})
+        self.assertEqual(json.loads(reply.body), {"available": False})
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,

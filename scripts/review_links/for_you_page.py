@@ -549,8 +549,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enabled=true}){
- if(!enabled) return {section,count:()=>0,listKeys:()=>new Set(),show(){}};
+function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedGo,enabled=true}){
+ if(!enabled) return {section,count:()=>0,show:()=>0};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
  const sent=section.querySelector('[data-for-you-answer-sent]');
@@ -561,7 +561,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
  const countLabel=section.querySelector('[data-stops-count]');
  const path=section.dataset.stopsPath,reviewPath=section.dataset.reviewPath;
  const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
- let shown=false,count=0,heldCount=0,keys='',reading=null,applied=0;
+ let count=0,reading=null,applied=0;
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
  }
@@ -572,20 +572,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
    (id!==undefined && (pending.has(id) || cleared.has(id)));
  }
  function drawCards(){
-  let visible=0,hidden=0;
-  for(const card of cards.querySelectorAll('[data-action]')){
-   card.hidden=held(card);
-   if(card.hidden) hidden++;
-   else visible++;
-  }
-  countLabel.textContent=String(visible);
-  section.hidden=!shown || (!visible && unavailable.hidden && notice.hidden && sent.hidden);
-  // The console count leaves out the held rows, so a row and its count leave at the press.
-  const shownKeys=[...cards.querySelectorAll('[data-list-key]:not([hidden])')].map(card=>card.dataset.listKey).join('\n');
-  if(visible!==count || hidden!==heldCount || shownKeys!==keys){
-   count=visible;heldCount=hidden;keys=shownKeys;
-   changed({held:hidden});
-  }
+  const rows=[...cards.querySelectorAll('[data-action]')];
+  count=rows.filter(card=>!held(card)).length;
+  const questions=rows.filter(card=>card.dataset.listKey && !card.dataset.action.startsWith('list-go/'));
+  changed({held:rows.length-count,questions:questions.map(card=>card.dataset.listKey)});
  }
  async function readFailure(status){
   if(loadingFailures.has(status)) return;
@@ -779,7 +769,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
    report(failure,'Not sent: '+reason);
   },message=>report(notice,message));
   pending.delete(key);
-  if(result) cleared.add(key);
+  if(result){
+   cleared.add(key);
+   if(card.dataset.listKey) savedGo(card.dataset.listKey,result);
+  }
   drawCards();
   if(result) void refresh();
  }
@@ -832,12 +825,15 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
   section,
   /** The rows that stop work now and that nate has not answered yet. */
   count:()=>count,
-  /** The keys of the List rows that a shown row that stops work now repeats. */
-  listKeys:()=>new Set(keys ? keys.split('\n') : []),
-  show(value){
-   if(shown===value) return;
-   shown=value;
-   drawCards();
+  show(shown,matches){
+   let visible=0;
+   for(const card of cards.querySelectorAll('[data-action]')){
+    card.hidden=held(card) || !matches(card.dataset.listKey);
+    if(!card.hidden) visible++;
+   }
+   countLabel.textContent=String(visible);
+   section.hidden=!shown || (!visible && unavailable.hidden && notice.hidden && sent.hidden);
+   return visible;
   },
  };
 }
