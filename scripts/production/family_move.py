@@ -505,7 +505,7 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
 
 FAMILY_MOVES = {
     Family.PROPOSALS: FamilyMove(
-        moved_fields=frozenset(("report", "later_reports", "record_details", "filed_exchanges")),
+        moved_fields=proposal_move.MOVED_FIELDS,
         records=proposal_move.records, digest=proposal_move.digest,
         read=lambda context: proposal_move.read(context.planned, context.item),
         compare=lambda context, rows: Comparison(HistoryComplete.MATCH if proposal_move.compare(context.item, rows) else rows),

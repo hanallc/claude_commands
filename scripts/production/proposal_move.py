@@ -37,6 +37,8 @@ class Proposal:
 
 type Proposals = tuple[Proposal, ...]
 
+MOVED_FIELDS = frozenset(("report", "later_reports", "record_details", "filed_exchanges"))
+
 
 def records() -> Iterable[tuple[str, Path, bool]]:
     docs = Path.home() / "rust/hanadocs/issues"
@@ -201,8 +203,9 @@ def describe(proposals: Proposals) -> str:
 
 
 def verify(row: ProposalSource, original: ListItem, item: ListItem) -> bool:
+    """Check the fields that the move writes. The inventory check reads the other fields during the stop."""
     expected = _merge(original, read(row, original))
-    return item == expected
+    return all(getattr(item, name) == getattr(expected, name) for name in MOVED_FIELDS)
 
 
 def change_source(planned: ProposalSource) -> None:

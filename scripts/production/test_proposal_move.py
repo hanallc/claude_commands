@@ -124,6 +124,10 @@ class ProposalMoveTests(ListPageFixture):
                 self.assertEqual(path.read_bytes(), originals[path])
         for check in family_move.check(FAMILY):
             self.assertTrue(check.passed, check)
+        for before in (item for (_, item), _ in cases if item.state is not ItemState.CLOSED):
+            _ = the_list.update(MORTY.id, before.id, {"title": f"{before.title} later"}, source="nate")
+        for check in family_move.check(FAMILY):
+            self.assertTrue(check.passed, check)
 
     def test_proposal_move_leaves_found_answer_for_recovery(self) -> None:
         from scripts.production.test_list_questions import WORK
