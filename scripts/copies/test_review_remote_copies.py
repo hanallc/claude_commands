@@ -424,6 +424,31 @@ class RemoteEntryTests(unittest.TestCase):
         self.assertFalse((actual / "repository").exists(), diagnostic)
         self.assertTrue(link.is_symlink())
 
+    def test_mirror_removal_accepts_the_configured_scratch_link_even_after_removal(self) -> None:
+        scratch_root = copy_record.root()
+        tree = scratch_root / "gate-mac-gate-X"
+        mirror = self.mirror_record(path=tree)
+        self.assertEqual(publish_mirror(mirror), 0)
+        real = scratch_root.rename(self.root / "real-scratch")
+        scratch_root.symlink_to(real, target_is_directory=True)
+        payload = tree / "payload"
+        _ = payload.write_text("mirror")
+        args = mirror_arguments(mirror, "mirror-remove")
+        for present in (True, False):
+            with self.subTest(present=present):
+                before = set(real.iterdir())
+                args.check = True
+                self.assertEqual(copies.mirror_remove(args), 0)
+                self.assertEqual(set(real.iterdir()), before)
+                if present:
+                    self.assertEqual(payload.read_text(), "mirror")
+                args.check = False
+                self.assertEqual(copies.mirror_remove(args), 0)
+                self.assertFalse(tree.exists())
+                if not present:
+                    self.assertEqual(set(real.iterdir()), before)
+                self.assertTrue(scratch_root.is_symlink())
+
     def test_mirror_receive_and_remove_refuse_an_alias_outside_the_build_root(self) -> None:
         build = build_folders.build_root()
         build.mkdir(parents=True, exist_ok=True)
