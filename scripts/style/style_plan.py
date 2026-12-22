@@ -4569,6 +4569,29 @@ class SplitMeasurementExpired(TypedDict):
     expired: Literal[True]
 
 
+_SPLIT_PREFIX = "style-split-"
+
+
+def _remove_stopped_splits() -> None:
+    """Remove split folders only when their lease owners have exited."""
+    from scripts.lib import build_folders
+
+    try:
+        parent = build_folders.inherited_temporary_parent()
+        names = os.listdir(parent)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(_SPLIT_PREFIX) or not name.endswith(".lease.json"):
+            continue
+        try:
+            _ = build_folders.remove_build_folder(
+                parent / name.removesuffix(".lease.json"), wait=False,
+                prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED)
+        except (OSError, ValueError, RuntimeError):
+            continue
+
+
 def keep_split_measurement(unit: str, repo: Path, measured_at: str, deadline: SplitDeadline,
                            caller: IO[bytes], reply: TextIO) -> None:
     """Own the temporary files until the scan ends or the caller exits."""
@@ -4577,7 +4600,7 @@ def keep_split_measurement(unit: str, repo: Path, measured_at: str, deadline: Sp
 
     try:
         _ = deadline.remaining_seconds()
-        with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-split-")) as directory:
+        with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder(_SPLIT_PREFIX)) as directory:
             def work() -> None:
                 os.environ["TMPDIR"] = str(directory)
                 tempfile.tempdir = str(directory)
@@ -4706,6 +4729,8 @@ def main(argv: list[str]) -> int:
     _ = ticket_widen.add_argument("--by", required=True)
     _ = ticket_widen.add_argument("--session-dir", default="")
     args = cast(PlanArguments, parser.parse_args(argv))
+    if args.command in ("split", "next-phase"):
+        _remove_stopped_splits()
     if args.command == "split":
         began = time.monotonic()
         try:

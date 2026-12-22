@@ -34,6 +34,7 @@ from scripts.style import unit_plans
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board, build_folders
+from scripts.lib.descendants import adopt_descendants
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.style import rules
@@ -42,6 +43,105 @@ from scripts.production import style_units
 
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
 from scripts.style.style_config import StyleUnitAssignment
+
+
+@final
+class SplitCleanupTests(unittest.TestCase):
+    parent: Path = Path()
+
+    @property
+    def args(self) -> list[str]:
+        return ["split", "--unit", "names", "--repo", str(self.parent.parent)]
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.parent = root / "split-parent"
+        self.parent.mkdir()
+        _ = self.enterContext(build_folders.use_build_root(root / "build"))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, TMPDIR=str(self.parent))))
+        _ = self.enterContext(mock.patch.object(build_folders, "inherited_temporary_parent", return_value=self.parent))
+
+    def run_split_command(self) -> None:
+        recorded = style_ledger.RecordedSplit(0, 0, 0, 0, "now")
+        with mock.patch.object(style_plan, "split", return_value=recorded), redirect_stdout(io.StringIO()):
+            self.assertEqual(style_plan.main(self.args), 0)
+
+    def test_split_removes_the_folder_after_sigkill_stops_all_split_processes(self) -> None:
+        parent = self.parent
+
+        def run_split() -> int:
+            caller = os.getpid()
+
+            def stop_scan(*_arguments: object) -> None:
+                keeper = os.getppid()
+                os.kill(caller, signal.SIGSTOP)
+                os.kill(keeper, signal.SIGKILL)
+                os.kill(caller, signal.SIGKILL)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            location = style_ledger.LedgerLocation(parent, parent / "ledger.sqlite")
+            with (mock.patch.object(style_ledger, "ledger_location", return_value=location),
+                  mock.patch.object(style_plan, "measure_split", side_effect=stop_scan)):
+                return style_plan.main(self.args)
+
+        def supervise() -> int:
+            adopted = adopt_descendants()
+            with ForkChildren() as children:
+                result = children.start(run_split).result()
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                if adopted:
+                    for _ in range(2):
+                        _, status = os.waitpid(-1, 0)
+                        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+            return 0
+
+        with ForkChildren() as children:
+            result = children.start(supervise).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        entries = set(parent.iterdir())
+        folder, = (path for path in entries if path.is_dir())
+        self.assertEqual(entries, {folder, build_folders.lease_path(folder), folder.with_suffix(".lock")})
+        self.run_split_command()
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_split_keeps_a_live_owner_with_a_free_lock(self) -> None:
+        with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-split-"),
+                                                 keep_on_exit=lambda: True) as folder:
+            entries = set(self.parent.iterdir())
+        self.run_split_command()
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(set(self.parent.iterdir()), entries)
+
+    def test_split_keeps_an_unknown_owner(self) -> None:
+        folder = self.parent / "style-split-unknown"
+        folder.mkdir()
+        _ = build_folders.lease_path(folder).write_text("{}")
+        self.run_split_command()
+        self.assertTrue(folder.is_dir())
+
+    def test_split_keeps_another_prefix_after_its_owner_exits(self) -> None:
+        def allocate() -> int:
+            _ = build_folders.create_build_folder(build_folders.UniqueBuildFolder("style-other-"))
+            return 0
+
+        with ForkChildren() as children:
+            result = children.start(allocate).result()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        entries = set(self.parent.iterdir())
+        self.assertEqual(len(entries), 3)
+        self.run_split_command()
+        self.assertEqual(set(self.parent.iterdir()), entries)
+
+    def test_next_phase_checks_split_leases_and_accepts_a_removal_failure(self) -> None:
+        folder = self.parent / "style-split-stopped"
+        folder.mkdir()
+        build_folders.lease_path(folder).touch()
+        with (mock.patch.object(build_folders, "remove_build_folder", side_effect=OSError) as remove,
+              mock.patch.object(style_plan, "next_phase", return_value=style_plan.RepairFirst()),
+              mock.patch.object(style_ledger, "record_refill"), redirect_stdout(io.StringIO())):
+            self.assertEqual(style_plan.main(["next-phase", "--plan", "plan", *self.args[1:]]), 0)
+        remove.assert_called_once_with(folder, wait=False, prepare_locked=mock.ANY)
 
 
 @final
