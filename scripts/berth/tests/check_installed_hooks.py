@@ -104,7 +104,11 @@ class HookWrapperTests(InstalledFrontEndFixture):
         self.assertIn("cargo-berth reserved src/lib.rs", str(after_command()["systemMessage"]))
         claimed = reservations()
         self.assertEqual(len(cast(list[object], claimed)), 1)
-        self.assertEqual((after_command(), reservations()), ({}, claimed))
+        # The released file is still changed. A read must not claim it again.
+        for reservation in cast(list[str], claimed):
+            _ = self.engine_command(repository, ["release", reservation, "--json"], session_id="fixture-worker")
+        released = reservations()
+        self.assertEqual((after_command(), reservations()), ({}, released))
 
         holder = self.fixture_root / "holder"
         _ = self.git_command(repository, ["worktree", "add", "--quiet", "-b", "holder", str(holder)])

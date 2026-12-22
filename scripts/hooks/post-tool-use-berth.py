@@ -14,8 +14,8 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
 4. When cargo-berth exits 0 and prints nothing, the hook claims nothing. It reads the board, which claims no path.
-   It gives the earlier check only the changed paths that a reservation blocks, so that a refusal still stops
-   the worker's turn.
+   It gives the earlier check only the changed paths that a reservation of another worktree blocks, so that a
+   refusal still stops the worker's turn.
 5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
    readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
@@ -113,7 +113,11 @@ def _legacy_stop(reason: str) -> None:
 
 
 def _blocked_paths(root: str, paths: list[str]) -> list[str] | None:
-    """Keep the paths that a reservation blocks, from the board, which claims no path; None without a board."""
+    """Keep the paths that a reservation of another worktree blocks, from the board, which claims no path.
+
+    A reservation of this worktree never counts: after its release at a checkpoint, the earlier check claims
+    its path again. None without a board.
+    """
     from pathlib import Path
 
     from scripts.lib import berth_board
@@ -123,7 +127,7 @@ def _blocked_paths(root: str, paths: list[str]) -> list[str] | None:
         return None
     home = Path(root).resolve()
     return [path for path in paths
-            if any(entry.blocks(path) if entry.holder_worktree_root == home else entry.blocks_foreign(path)
+            if any(entry.holder_worktree_root != home and entry.blocks_foreign(path)
                    for entry in board.reservations())]
 
 
