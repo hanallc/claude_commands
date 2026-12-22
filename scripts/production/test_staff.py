@@ -78,6 +78,15 @@ class UnreadRequestIsolationTests(unittest.TestCase):
             self.assertEqual(Path(environment["HOME"]), Path.home())
         self.assertFalse(self.outside.exists())
 
+    def test_staff_keeps_messages_private_without_a_report(self) -> None:
+        environment = {"HOME": str(self.outside)}
+        with (private_report(str(self.outside)), mock.patch.dict(os.environ),
+              mock.patch.object(tempfile, "tempdir", str(self.outside))):
+            del os.environ["DEVTOOLS_TEST_MESSAGE_REPORT"]
+            with isolated_staff_file(self.private / "staff.json", environment):
+                self.assertEqual(Path(environment["HOME"]), self.private.resolve())
+                self.assertTrue(review_hold.message_state_directory().is_relative_to(self.private.resolve()))
+
     def test_relative_state_stays_private_after_a_child_changes_directory(self) -> None:
         link = self.private / "alias"
         link.symlink_to(self.private, target_is_directory=True)
@@ -140,10 +149,12 @@ os.execv(sys.executable, [sys.executable, "-c", "import sys; open(sys.argv[1], '
 command = [sys.executable, "-I", "-S", "-c", "import sys; open(sys.argv[1], 'w').close()", sys.argv[2]]
 if sys.argv[1] == "exec":
     os.execve(sys.executable, command, {})
+if sys.argv[1] == "keywords":
+    os.execve(path=sys.executable, argv=command, env={})
 pid = os.posix_spawn(sys.executable, command, {})
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 """
-        for operation in ("exec", "spawn"):
+        for operation in ("exec", "keywords", "spawn"):
             with self.subTest(operation=operation):
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(target)):
                     result = subprocess.run([sys.executable, "-c", program, operation, str(target)],
@@ -240,6 +251,21 @@ unittest.main()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(list(folder.iterdir()), [])
 
+        shim = Path(__file__).parents[1] / "lib/py"
+        isolated = """import subprocess, sys
+subprocess.run([sys.argv[1], "-c", "import os, sys; os.mkdir(sys.argv[1])", sys.argv[2]],
+               env={"DEVTOOLS_TEST_MESSAGE_GUARD": "1", "HOME": sys.argv[3], "CLAUDE_PYTHON": sys.executable}, check=True)
+"""
+        for target in (self.outside / "message", review / ".pause-holds"):
+            with self.subTest(target=target), private_report():
+                child = dict(os.environ, DEVTOOLS_TEST_LIVE_STATE=str(self.outside),
+                             DEVTOOLS_TEST_LIVE_PAUSE=str(review / ".pause-holds"))
+                result = subprocess.run([str(shim), "-c", """import subprocess, sys
+subprocess.run([sys.executable, "-I", "-c", *sys.argv[1:]], env={}, check=True)
+""", isolated, str(shim), str(target), str(self.private)], env=child, capture_output=True, text=True)
+                self.assertIn("Unsafe message write", result.stderr)
+                self.assertFalse(target.exists())
+
     def test_child_cannot_change_live_file_attributes(self) -> None:
         if not hasattr(os, "setxattr"):
             self.skipTest("This platform has no os.setxattr")
@@ -331,6 +357,24 @@ except AssertionError:
                 self.assertFalse(self.outside.exists())
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
                     check_failures()
+
+        shim = Path(__file__).parents[1] / "lib/py"
+        for case in ("missing", "exhausted"):
+            with self.subTest(case=case), private_report():
+                child = startup_environment()
+                child["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+                if case == "missing":
+                    del child["DEVTOOLS_TEST_MESSAGE_REPORT"]
+                result = subprocess.run([str(shim), "-c", """import resource, sys
+if sys.argv[2] == "exhausted":
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+try:
+    open(sys.argv[1], "w").close()
+except (AssertionError, OSError):
+    print("caught")
+""", str(self.outside), case], env=child, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "caught", result.stderr)
+                self.assertFalse(self.outside.exists())
 
         self.assertEqual(replacement.read_text(), "private")
 

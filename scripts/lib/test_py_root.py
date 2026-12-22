@@ -392,6 +392,7 @@ class PythonRootTests(unittest.TestCase):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         shim = self.checkout(base / "selected", "selected")
         proof = shim.parent / "python_startup/runtime_test_proof.py"
+        source = proof.read_text()
         _ = proof.write_text("raise RuntimeError('proof import failed')\n")
         target = base / "message"
         _ = target.write_text("original")
@@ -399,6 +400,14 @@ class PythonRootTests(unittest.TestCase):
                                 env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
                                 capture_output=True, text=True)
         self.assertIn("proof import failed", result.stderr)
+        self.assertEqual(target.read_text(), "original")
+        self.assertNotEqual(result.returncode, 0)
+
+        _ = proof.write_text(source + "\ndel GATE_PARENT_SOURCE_FD\n")
+        result = subprocess.run([str(shim), "-c", "open('message', 'w').close()"], cwd=base,
+                                env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
+                                capture_output=True, text=True)
+        self.assertIn("GATE_PARENT_SOURCE_FD", result.stderr)
         self.assertEqual(target.read_text(), "original")
         self.assertNotEqual(result.returncode, 0)
 
