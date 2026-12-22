@@ -4337,6 +4337,27 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIn(action, detached_runs.prune_finished(path.parent))
                 self.assertFalse(path.exists())
 
+    def test_a_successful_second_result_does_not_delay_the_first(self) -> None:
+        row = self.fixture.worker("pair", family="codex")
+        retries: dict[staff.StaffId, float] = {}
+        at = send.now()
+        with patch.object(send, "now", return_value=at) as clock:
+            send.queue_run_result(row.id, "A", "Detached run: A")
+            deliver = send.send_worker_result
+
+            def arrive(member: staff.StaffRow, entry: send.QueuedMessage, receipt: str) -> send.Result:
+                send.queue_run_result(row.id, "B", "Detached run: B")
+                clock.return_value = at + timedelta(seconds=3)
+                return deliver(member, entry, receipt)
+
+            with (worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)),
+                  patch.object(send, "send_worker_result", arrive),
+                  patch.object(detached_runs, "retry_pane_change", return_value=False)):
+                send.release_kept(row.id, retries, ready=True)
+            clock.return_value = at + timedelta(seconds=65)
+            send.release_kept(row.id, retries, ready=True)
+            self.assertCountEqual([body for target, body in self.inputs], ["Detached run: B", "Detached run: A"])
+
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
         for case in ("unowned", "launch", "restored-launch", "retry-launch", "changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
                      "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",

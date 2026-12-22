@@ -2412,7 +2412,8 @@ class SendTests(SendFixture):
                     arguments = shlex.split(command[0].removeprefix(send.REMOTE))
                     if "--result-context" in arguments:
                         return 2, "", "send.py: error: unrecognized arguments: --result-context {}"
-                    remote = send.parse(arguments)
+                    with mock.patch.dict(os.environ, {"SSH_CONNECTION": "origin 1 receiver 2"}):
+                        remote = send.parse(arguments)
                     self.assertTrue(remote.forwarded_kept)
                     self.assertEqual(remote.to, target)
                     self.assertFalse(remote.peer_receipt.startswith("run-result-v1:"))
