@@ -165,7 +165,7 @@ bash ~/.claude/scripts/direct/assign.sh --role review --to "<full-worker-name>" 
   --prompt "${SESSION_DIR}/architect_prompt_<phase>.md" --pass <pass_index>
 ```
 
-If every open worker is busy, replace `--to "<full-worker-name>"` with `--new-worker review`.
+If every open worker is busy, replace `--to "<full-worker-name>"` with `--new-worker <free review name>`.
 For a phase review outside a unit run, omit both worker options.
 
 - Set `--pass` to one past the phase's last code review index.
