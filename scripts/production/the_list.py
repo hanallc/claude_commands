@@ -32,7 +32,7 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import BinaryIO, IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -1685,28 +1685,62 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         return InvalidListRevision.REJECTED, False
     entry = _projection_path(path.parent, path.stem)
     try:
-        data = None
+        saved = None
+        index_stamp = record_store.MISSING_STAMP
         if path in _decoded_projections:
-            # Tell the Studio source recorder about the index, because a row from memory opens no file.
+            # Studio tracks the index even when the cache supplies the row.
             sys.audit("open", str(entry), "rb", os.O_RDONLY)
-            data = _kept_projection(store, path, record_store.file_stamp(entry), limit)
-        if data is None:
+            index_stamp = record_store.file_stamp(entry)
+            saved = _kept_projection(store, path, index_stamp, limit)
+        if (saved is None or saved.stamp != stamp or saved.zone != zone
+                or saved.allowance_stamp not in (record_store.MISSING_STAMP, allowance_stamp)):
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
-                revision = (stamp, allowance_stamp, zone) if repair else None
-                data = _load_list_projection(store, path, index_stamp, stream, limit, repair_revision=revision)
-        if data is UnindexedListRevision.MISSING:
-            return data, True
-        pending = (tuple(data.stamp) != stamp
-                   or tuple(data.allowance_stamp) not in (record_store.MISSING_STAMP, allowance_stamp))
-        if data.zone != zone:
-            return UnindexedListRevision.MISSING, True
-        return data.row, pending
+                data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
+            if data["version"] not in (6, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+                return UnindexedListRevision.MISSING, True
+            publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
+            pending = False
+            allowed = tuple(data["allowance_stamp"]) in (record_store.MISSING_STAMP, allowance_stamp)
+            if not allowed or data["version"] == 6 or tuple(data["stamp"]) != stamp:
+                content = path.read_bytes()
+                if record_store.file_stamp(path) != stamp:
+                    return UnindexedListRevision.MISSING, True
+                revision = hashlib.sha256(content).hexdigest()
+                # A saved unread mark must agree with the Studio unread time.
+                unread = data["fields"]["unread_since"]
+                if (allowed and revision == data["studio_facts"]["revision"]
+                        and (not unread or unread == data["studio_facts"]["unread_at"])
+                        and (data["version"] != 6 or _compatible_version_six(content))):
+                    data["version"] = _LIST_PROJECTION_VERSION
+                    data["stamp"] = stamp
+                else:
+                    data = _build_list_projection(store, path, stamp, allowance_stamp, zone, content, revision)
+                    pending = True
+                publication = data
+            required = (record_store.MISSING_STAMP if tuple(data["allowance_stamp"]) == record_store.MISSING_STAMP
+                        else allowance_stamp)
+            saved = ValidatedListProjection(_load_list_projection(store, data), stamp, required, zone, publication, pending)
+            _cache_projection(path, index_stamp, saved, limit)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, zlib.error):
-        kept = _decoded_projections.get(path)
-        if kept is not None and kept[1].zone == zone and kept[1].row.summary.keeper == store.owner:
-            return kept[1].row, True
         return UnindexedListRevision.MISSING, True
+    if repair and isinstance(saved.publication, dict):
+        written = _write_list_projection(path, saved.publication, index_stamp)
+        if written == record_store.MISSING_STAMP:
+            return saved.row, True
+        saved = replace(saved, publication=ProjectionPublication.CURRENT, pending=False)
+        _cache_projection(path, written, saved, limit)
+    return saved.row, saved.pending
+
+
+def _compatible_version_six(content: bytes) -> bool:
+    """Version 6 omits the design and later reports from the display fields."""
+    header = content.partition(b"\n---")[0]
+    return b"\ndesign: " not in header and b"\nlater_reports: " not in header
+
+
+class ProjectionPublication(Enum):
+    CURRENT = "the disk entry matches the record stamp"
 
 
 @dataclass(frozen=True)
@@ -1715,6 +1749,8 @@ class ValidatedListProjection:
     stamp: record_store.FileStamp
     allowance_stamp: record_store.FileStamp
     zone: str
+    publication: ProjectionPublication | _SavedListProjection
+    pending: bool
 
 
 _list_cache_lock = threading.Lock()
@@ -1742,21 +1778,7 @@ def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stam
     return kept[1]
 
 
-def _load_list_projection(store: record_store.NumberedRecords, path: Path,
-                          index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int, *,
-                          repair_revision: tuple[record_store.FileStamp, record_store.FileStamp, str] | None
-                          ) -> ValidatedListProjection | UnindexedListRevision:
-    kept = _kept_projection(store, path, index_stamp, limit)
-    if kept is not None:
-        return kept
-    data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-    if data["version"] != _LIST_PROJECTION_VERSION:
-        raise ValueError("List projection version changed")
-    if repair_revision is not None:
-        stamp, allowance_stamp, zone = repair_revision
-        if (tuple(data["stamp"]) != stamp or data["zone"] != zone
-                or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance_stamp)):
-            return UnindexedListRevision.MISSING
+def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListProjection:
     keeper = store.owner
     fields = data["fields"]
     owner = fields["owner"]
@@ -1780,14 +1802,16 @@ def _load_list_projection(store: record_store.NumberedRecords, path: Path,
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
     projected = _studio_display_item(store, data)
-    row = ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
-                         StudioRow(projected, data["studio_facts"]))
-    saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
+    return ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
+                          StudioRow(projected, data["studio_facts"]))
+
+
+def _cache_projection(path: Path, index_stamp: record_store.FileStamp,
+                      saved: ValidatedListProjection, limit: int) -> None:
     with _list_cache_lock:
         _ = _decoded_projections.pop(path, None)
         _decoded_projections[path] = index_stamp, saved
         _trim_projections(limit)
-    return saved
 
 
 def _studio_display_item(store: record_store.NumberedRecords, data: _SavedListProjection) -> ListItem:
@@ -1827,23 +1851,29 @@ def _projection_allowance_stamp() -> record_store.FileStamp:
 
 def _project_list_revision(store: record_store.NumberedRecords, path: Path,
                            allowance_stamp: record_store.FileStamp, zone: str) -> None:
-    if not stat.S_ISREG(record_store.file_stamp(path)[0]):
+    stamp = record_store.file_stamp(path)
+    if not stat.S_ISREG(stamp[0]):
         return
+    index_stamp = record_store.file_stamp(_projection_path(path.parent, path.stem))
+    content = path.read_bytes()
+    if record_store.file_stamp(path) != stamp:
+        return
+    try:
+        data = _build_list_projection(store, path, stamp, allowance_stamp, zone, content,
+                                      hashlib.sha256(content).hexdigest())
+    except (ValueError, RecursionError) as error:
+        _projection_rejections[path] = (stamp, allowance_stamp, zone)
+        print(f"List projection {path}: {error}", file=sys.stderr)
+        return
+    _ = _write_list_projection(path, data, index_stamp)
+
+
+def _build_list_projection(store: record_store.NumberedRecords, path: Path, stamp: record_store.FileStamp,
+                           allowance_stamp: record_store.FileStamp, zone: str, content: bytes,
+                           revision: str) -> _SavedListProjection:
     allowance = AllowanceRead()
-    with path.open(encoding="utf-8", newline="") as stream:
-        stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
-        if not stat.S_ISREG(stamp[0]):
-            return
-        try:
-            text = stream.read()
-            fields, body = store.parse_text(path.stem, text)
-            item = read_item(store, path.stem, fields, body, allowance=allowance)
-        except (ValueError, RecursionError) as error:
-            _projection_rejections[path] = (stamp, allowance_stamp, zone)
-            print(f"List projection {path}: {error}", file=sys.stderr)
-            return
-        if record_store.stat_stamp(os.fstat(stream.fileno())) != stamp:
-            return
+    fields, body = store.parse_text(path.stem, content.decode())
+    item = read_item(store, path.stem, fields, body, allowance=allowance)
     replies = unread_reply_times(item)
     kind = item_type(item)
     projection = {
@@ -1862,7 +1892,6 @@ def _project_list_revision(store: record_store.NumberedRecords, path: Path,
                 isinstance(source.answerer, list_exchange.RecordedAnswerer),
                 source.answered.isoformat() if isinstance(source.answered, datetime) else "")
                for target, source in new_item_sources(store.owner, item)]
-    revision = hashlib.sha256(text.encode()).hexdigest()
     project_studio = cast(Callable[[staff.StaffId, ListItem, str], tuple[StudioRowFacts, ClosedRowDisplay | None]],
                          import_module("scripts.review_links.list_page").project_studio_row)
     facts, closed = project_studio(store.owner, item, revision)
@@ -1881,15 +1910,24 @@ def _project_list_revision(store: record_store.NumberedRecords, path: Path,
         "studio_next_step": item.next_step if item.state is not ItemState.CLOSED or bool(replies) else "",
         "studio_facts": facts,
     }
+    return data
+
+
+def _write_list_projection(path: Path, data: _SavedListProjection,
+                           index_stamp: record_store.FileStamp) -> record_store.FileStamp:
     entry = _projection_path(path.parent, path.stem)
     entry.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    content = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    compressed = zlib.compress(content, level=1)
     with exclusive(entry.parent / ".write.lock"):
-        if (record_store.file_stamp(path) == stamp
-                and (not allowance.read or _projection_allowance_stamp() == allowance_stamp)
-                and user_zone().key == zone):
-            content = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
-            write_rebuildable_locked_atomic(entry, zlib.compress(content, level=1), mode=0o600)
-            _ = _projection_rejections.pop(path, None)
+        if (record_store.file_stamp(path) != data["stamp"] or record_store.file_stamp(entry) != index_stamp
+                or (tuple(data["allowance_stamp"]) != record_store.MISSING_STAMP
+                    and _projection_allowance_stamp() != tuple(data["allowance_stamp"]))
+                or user_zone().key != data["zone"]):
+            return record_store.MISSING_STAMP
+        write_rebuildable_locked_atomic(entry, compressed, mode=0o600)
+        _ = _projection_rejections.pop(path, None)
+        return record_store.file_stamp(entry)
 
 
 def _studio_display_fields(item: ListItem) -> dict[str, str]:
@@ -2091,7 +2129,7 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
             if not store.valid_id(path.stem):
                 continue
             row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps, repair=repair)
-            if repair and pending:
+            if repair and row is UnindexedListRevision.MISSING:
                 _project_list_revision(store, path, allowance, zone)
                 row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
             if pending and isinstance(source_stamps, ListProjectionSources):

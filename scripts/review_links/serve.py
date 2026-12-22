@@ -6621,7 +6621,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._image_requests_started: deque[str] = deque(maxlen=256)
         with self.list_store_access(wait=True):
             self.send_holds.recover()
-            self.publish_list_projections()
+            if mode is ServerMode.LIST_FIXTURE:
+                self.publish_list_projections()
             try:
                 _ = self.image_answer_maintenance.refresh(images.images_root(self.root))
             except (OSError, ValueError) as error:
@@ -6683,6 +6684,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self._startup_workers.append(capture_recovery)
         except (OSError, RuntimeError) as error:
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
+
+        self.refresh_list_projections()
 
     def start_image_request(self, request_id: str) -> None:
         with self._image_request_lock:
