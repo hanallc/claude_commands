@@ -72,7 +72,7 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         calls = self.root / "calls"
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertFalse(calls.exists())
-        for value in ("{", '{"unknown":1}', '{"messages":[{}]}', '{"paused":[{}]}', '{"releasing":{"id":"saved"}}'):
+        for value in ("{", '{"messages":[],"paused":[]}', '{"unknown":1}', '{"messages":[{}]}', '{"paused":[{}]}', '{"releasing":{"id":"saved"}}'):
             with self.subTest(value=value):
                 _ = path.write_text(value)
                 _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)

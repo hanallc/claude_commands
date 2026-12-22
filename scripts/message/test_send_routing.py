@@ -278,6 +278,50 @@ class SendTests(SendFixture):
         self.assertIn("Report during the empty scan.", delivered.text)
         self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
 
+    def test_scan_reports_each_directory_failure_on_every_attempt(self) -> None:
+        _ = self.director_batch()
+        entries = Path.iterdir
+        for folder in (send.STATE / "queue", shutdown.retirement_journal_folder()):
+            def denied(path: Path) -> Iterator[Path]:
+                if path == folder:
+                    raise PermissionError(f"cannot list {folder}")
+                yield from entries(path)
+
+            with self.subTest(folder=folder), mock.patch.object(Path, "iterdir", denied):
+                for _attempt in range(2):
+                    with redirect_stderr(io.StringIO()) as errors:
+                        self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+                    self.assertIn(str(folder), errors.getvalue())
+
+    def test_scan_reports_unfinished_owners_before_the_last_join(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Delayed report.").outcome, "kept")
+        stopped = Event()
+        join = threading.Thread.join
+        recover = send.recover_director_groups
+        errors = io.StringIO()
+        reports: list[str] = []
+
+        def delayed(row: staff.StaffRow) -> send.Result:
+            if not stopped.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The scan did not release the test owner.")
+            return recover(row)
+
+        def finish(thread: threading.Thread, timeout: float | None = None) -> None:
+            if timeout is None:
+                reports.append(errors.getvalue())
+                stopped.set()
+                join(thread)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(send, "recover_director_groups", delayed),
+              mock.patch.object(threading.Thread, "join", finish), redirect_stderr(errors)):
+            result = shutdown.scan_director_group_recovery()
+        self.assertIn("recipient", reports[0])
+        self.assertNotEqual(result, 0)
+        delivered, = self.relayed
+        self.assertIn("Delayed report.", delivered.text)
+
     def test_scan_cutoff_preserves_a_reservation_during_delivery(self) -> None:
         at = self.director_batch()
         key = review_hold.BatchRecipientKey.director("recipient")
@@ -344,7 +388,9 @@ class SendTests(SendFixture):
             with (review_hold.try_pause_lock(staff.StaffId("other")) as held,
                   mock.patch.object(send, "recover_director_groups", simultaneous)):
                 self.assertTrue(held)
-                self.assertNotEqual(shutdown.main(["_scan-director-groups"]), 0)
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+                self.assertNotIn("retry pending", errors.getvalue())
                 delivered, = self.relayed
                 self.assertIn("First director.", delivered.text)
             self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
@@ -497,9 +543,18 @@ class SendTests(SendFixture):
                     self.assertNotEqual(shutdown.main(scanner.callback), 0)
                     self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
                     self.assertEqual(send.read_queue(queue), [original])
-                with redirect_stderr(io.StringIO()) as scan_errors:
-                    scanned = shutdown.main(scanner.callback)
-                self.assertEqual(scanned, 0, scan_errors.getvalue())
+                entries = Path.iterdir
+
+                def no_queue_listing(path: Path) -> Iterator[Path]:
+                    if path == queue.parent:
+                        raise PermissionError(f"cannot list {path}")
+                    yield from entries(path)
+
+                with mock.patch.object(Path, "iterdir", no_queue_listing), redirect_stderr(io.StringIO()) as scan_errors:
+                    self.assertNotEqual(shutdown.main(scanner.callback), 0)
+                self.assertIn(str(queue.parent), scan_errors.getvalue())
+                self.assertEqual(send.read_queue(queue), [])
+                self.assertEqual(shutdown.main(scanner.callback), 0)
                 self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
                 self.assertEqual(send.read_queue(queue), [])
                 self.assertEqual(shutdown.main(scanner.callback), 0)

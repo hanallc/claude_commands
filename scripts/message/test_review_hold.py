@@ -492,6 +492,7 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
         command = callback.arguments[callback.arguments.index(str(shell)):]
         self.assertEqual(command, [str(shell), "--scan"])
+        self.assertIn(f"--property=RuntimeMaxSec={2 * review_hold.batch_retry_seconds()}s", callback.arguments)
         self.assertIn("--on-active=30.000000s", callback.arguments)
         self.assertIn(f"--on-unit-active={review_hold.batch_retry_seconds()}s", callback.arguments)
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
@@ -531,22 +532,27 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertTrue(callback.arguments[-2].endswith("/director_group_recovery.sh"))
         self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
 
-    def test_old_scan_keeps_its_retry_if_the_interval_change_fails(self) -> None:
+    def test_old_scan_keeps_its_retry_if_registration_fails(self) -> None:
+        from scripts.agents import shutdown
+
         self.director_config(4096)
-        review_hold.arm_director_group_retry()
-        scan, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
-        timer = self.root / f"{scan.unit}.timer"
+        timer = self.root / "director-group-scan-linux.timer"
         interval = review_hold.batch_retry_seconds()
         _ = timer.write_text(f"--on-unit-inactive={interval}s")
         refuse = self.root / "refuse-producer-timer"
         refuse.touch()
-        with self.assertRaises(OSError):
-            review_hold.arm_director_group_retry()
-        self.assertEqual(timer.read_text(), f"--on-unit-inactive={interval}s")
-        refuse.unlink()
-        review_hold.arm_director_group_retry()
-        self.assertIn(f"--on-unit-active={interval}s", timer.read_text())
-        self.assertIn(f"--on-unit-inactive={interval}s", timer.read_text())
+        with (mock.patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(())),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertNotEqual(shutdown.main(["_scan-director-groups"]), 0)
+            self.assertEqual(timer.read_text(), f"--on-unit-inactive={interval}s")
+            self.assertIn("director-group-scan-linux", errors.getvalue())
+            refuse.unlink()
+            self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
+        self.assertFalse(timer.exists())
+        callback, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
+        self.assertEqual(callback.unit, "director-group-retry-linux")
+        self.assertIn(f"--on-unit-active={interval}s", callback.arguments)
+        self.assertIn(f"--on-unit-inactive={interval}s", callback.arguments)
 
     def test_old_timer_retries_an_unknown_stop_state(self) -> None:
         from scripts.agents import shutdown
