@@ -26,7 +26,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -1021,7 +1021,7 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                        local_only: bool = False) -> str:
     """Check staff and Git for worktrees that use the branch."""
     from scripts.agents import remote
-    from scripts.production import session_staff, staff
+    from scripts.production import development_roles, session_staff, staff
 
     if branch == "main":
         return "main is long-lived"
@@ -1032,7 +1032,8 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
         if row.id == retiring:
             continue
         # A producer's worktree is its launch folder; it holds no branch of this repository.
-        if row.kind != "producer" and isinstance(row.worktree, staff.PresentWorktree):
+        # A test producer is a producer here too.
+        if development_roles.base_kind(row.kind) != "producer" and isinstance(row.worktree, staff.PresentWorktree):
             if local_only:
                 owner_tree = resolver.unit_worktree(row)
                 if isinstance(owner_tree, staff.PresentWorktree) and owner_tree.machine != local_machine:
@@ -5183,21 +5184,28 @@ def _apply_migration(selection: MigrationSelection, snapshot: staff.StaffSnapsho
 
 
 
-class DeletionLocalIdentity(TypedDict):
+class DeletionTarget(TypedDict):
     worktree_path: str
     repository: str
     common_dir: str
     branch_ref: str
+
+
+class DeletionLocalIdentity(DeletionTarget):
     local_commit: str
 
 
+class BranchWithoutLocalRef(DeletionTarget):
+    local_status: Literal["absent"]
+
+
 class DeletionApproval(TypedDict):
-    local: DeletionLocalIdentity
     created_at: int
     expires_at: int
 
 
 class WorktreeDeletionPreview(DeletionApproval):
+    local: DeletionLocalIdentity
     scope: Literal["worktree"]
     push_urls: list[str]
     remote_ref: str
@@ -5209,6 +5217,7 @@ class WorktreeDeletionPreview(DeletionApproval):
 
 
 class BranchOnlyDeletionPreview(DeletionApproval):
+    local: DeletionLocalIdentity | BranchWithoutLocalRef
     scope: Literal["branch-only"]
     push_url: str
     origin_commit: str
@@ -5235,7 +5244,7 @@ def deletion_local_identity(path: Path, repository: Path, branch: str) -> Deleti
                                  common_dir=str(local.common_dir), branch_ref=ref, local_commit=tip)
 
 
-def branch_only_identity(path: Path | None, repository: Path, ref: str) -> DeletionLocalIdentity:
+def branch_only_identity(path: Path | None, repository: Path, ref: str) -> DeletionLocalIdentity | BranchWithoutLocalRef:
     from scripts.production import production_doc
 
     if path is not None:
@@ -5270,9 +5279,14 @@ def branch_only_identity(path: Path | None, repository: Path, ref: str) -> Delet
         raise Refused(1, f"{ref}: a registered worktree holds this branch")
     common = git_files.at(repository).common_dir
     reject_branch_in_use(common, branch)
-    tip = git(repository, "show-ref", "--verify", "--hash", ref).stdout.strip()
-    return DeletionLocalIdentity(worktree_path=str(path) if path is not None else "", repository=str(repository),
-                                 common_dir=str(common), branch_ref=ref, local_commit=tip)
+    target = DeletionTarget(worktree_path=str(path) if path is not None else "", repository=str(repository),
+                            common_dir=str(common), branch_ref=ref)
+    result = git(repository, "show-ref", "--verify", "--hash", ref, check=False)
+    if result.returncode == 0:
+        return DeletionLocalIdentity(**target, local_commit=result.stdout.strip())
+    if path is None and git(repository, "show-ref", "--exists", ref, check=False).returncode == 2:
+        return BranchWithoutLocalRef(**target, local_status="absent")
+    raise Refused(1, failure_detail(result))
 
 
 def reject_branch_in_use(common: Path, branch: str) -> None:
@@ -5368,38 +5382,116 @@ def deletion_preview(path: Path, directory: Path, ttl: int) -> dict[str, object]
     }
 
 
-def branch_only_origin(repo: Path, ref: str) -> tuple[str, str]:
+@dataclass(frozen=True)
+class BranchOrigin:
+    push_url: str
+    tip: str
+    default_ref: str
+    heads: dict[str, str]
+
+    def require_holder(self, repo: Path, ref: str) -> dict[str, str]:
+        """Prove that another branch on the push destination contains the tip."""
+        if not self.tip:
+            raise Refused(1, f"{ref}: no local or origin branch")
+        environment = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
+                       "GIT_NO_LAZY_FETCH": "1"}
+        tips = sorted(set(self.heads.values()))
+        objects = git(repo, "cat-file", "--batch-check", input_text="".join(f"{tip}\n" for tip in tips),
+                      env=environment).stdout
+        missing = [tip for tip, line in zip(tips, objects.splitlines(), strict=True) if line == f"{tip} missing"]
+        if missing:
+            _ = git(repo, "-c", "fetch.bundleURI=", "fetch", "--stdin", "--no-tags", "--no-prune",
+                    "--no-prune-tags", "--no-write-fetch-head", "--refmap=", "--no-recurse-submodules",
+                    "--no-auto-gc", "-q", "--", self.push_url, env=environment,
+                    input_text="".join(f"{tip}\n" for tip in missing))
+        others = sorted(self.heads.keys() - {ref}, key=lambda name: (name != self.default_ref, name))
+        checked: set[str] = set()
+        for name in others:
+            tip = self.heads[name]
+            if tip in checked:
+                continue
+            result = git(repo, "merge-base", "--is-ancestor", self.tip, tip, check=False, env=environment)
+            if result.returncode == 0:
+                return {"branch": name.removeprefix("refs/heads/"), "tip": tip}
+            if result.returncode != 1:
+                raise Refused(1, failure_detail(result))
+            checked.add(tip)
+        exclusions = "".join(f"^{tip}\n" for tip in checked)
+        count = int(git(repo, "rev-list", "--count", self.tip, "--stdin",
+                        input_text=exclusions, env=environment).stdout)
+        unit = "commit" if count == 1 else "commits"
+        raise Refused(1, f"{ref}: no other origin branch holds {count} {unit} from this branch")
+
+
+def branch_only_origin(repo: Path, ref: str, *, all_heads: bool) -> BranchOrigin:
     if reason := origin_retention(ref):
         raise Refused(1, reason)
     urls = origin_push_urls(repo)
     if not urls:
-        return "", ""
+        return BranchOrigin("", "", "", {})
     url = single_push_url(urls)
     check_push_destination(repo, url)
-    lines = git(repo, "ls-remote", "--symref", "--", url, "HEAD", ref).stdout.splitlines()
-    refs = {name: value for value, name in (line.split("\t", 1) for line in lines)}
-    if f"ref: {ref}\tHEAD" in lines:
-        raise Refused(1, f"{ref}: protected origin default branch")
-    return url, refs.get(ref, "")
+    # A server that falls back to v0 hides symbolic refs other than HEAD.
+    output = git(repo, "-c", "protocol.version=2", "ls-remote", "--symref", "--", url,
+                 "HEAD", "refs/heads/*").stdout
+    return parse_branch_origin(url, ref, output, all_heads=all_heads)
+
+
+def parse_branch_origin(url: str, ref: str, output: str, *, all_heads: bool) -> BranchOrigin:
+    heads: dict[str, str] = {}
+    links: dict[str, str] = {}
+    for line in output.split("\n"):
+        if not line:
+            continue
+        value, name = line.split("\t", 1)
+        if value.startswith("ref: "):
+            links[name] = value.removeprefix("ref: ")
+        elif name.startswith("refs/heads/") and (all_heads or name == ref):
+            heads[name] = value
+
+    default_ref = ""
+    for start in links:
+        name = start
+        seen: set[str] = set()
+        while name in links:
+            if name in seen:
+                raise Refused(1, f"{name}: origin symbolic ref cycle")
+            seen.add(name)
+            name = links[name]
+            if start == "HEAD" and name == ref:
+                raise Refused(1, f"{ref}: protected origin default branch")
+        if start == "HEAD":
+            if not name.startswith("refs/heads/"):
+                raise Refused(1, f"{ref}: the origin default branch chain leaves refs/heads")
+            default_ref = name
+        elif all_heads:
+            _ = heads.pop(start, None)
+    return BranchOrigin(url, heads.get(ref, ""), default_ref, heads)
 
 
 def branch_only_preview(path: Path | None, repo: Path, ref: str, directory: Path, ttl: int) -> dict[str, object]:
     identity = branch_only_identity(path, repo, ref)
+    repo = Path(identity["repository"])
     branch = ref.removeprefix("refs/heads/")
-    local_only = int(git(Path(identity["repository"]), "rev-list", "--count", identity["local_commit"], "--not",
-                         f"--exclude={branch}", "--branches").stdout)
-    url, tip = branch_only_origin(Path(identity["repository"]), ref) if path is None else ("", "")
+    origin = (branch_only_origin(repo, ref, all_heads="local_status" in identity)
+              if path is None else BranchOrigin("", "", "", {}))
+    details: dict[str, object]
+    if "local_commit" in identity:
+        local = identity["local_commit"]
+        local_only = int(git(repo, "rev-list", "--count", local, "--not", f"--exclude={branch}", "--branches").stdout)
+        details = {"local_commit": local, "local_only_count": local_only}
+    else:
+        details = {"local_status": "absent", "held_by": origin.require_holder(repo, ref)}
     now = int(time.time())
     record = BranchOnlyDeletionPreview(
-        push_url=url, origin_commit=tip,
+        push_url=origin.push_url, origin_commit=origin.tip,
         local=identity, scope="branch-only", created_at=now, expires_at=now + ttl,
     )
     return {
         "status": "success", "preview_id": save_deletion_preview(directory, record),
         "worktree_path": identity["worktree_path"], "repository": identity["repository"],
-        "branch_ref": ref, "local_commit": identity["local_commit"],
-        "local_only_count": local_only,
-        **({"origin_commit": tip, "origin_action": "delete" if tip else "absent"} if path is None else {}),
+        "branch_ref": ref, **details,
+        **({"origin_commit": origin.tip, "origin_action": "delete" if origin.tip else "absent"} if path is None else {}),
     }
 
 
@@ -5470,26 +5562,30 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
     if preview["local"] != identity:
         raise Refused(1, "the local branch identity changed after preview")
     repo = Path(identity["repository"])
-    local = identity["local_commit"]
-    if path is None:
-        from scripts.lib import origin_deletion
+    with move_lock() if path is None else nullcontext():
+        if path is None:
+            from scripts.lib import origin_deletion
 
-        url, tip = branch_only_origin(repo, ref)
-        if (url, tip) != (preview["push_url"], preview["origin_commit"]):
-            raise Refused(1, "the origin branch or push destination changed after preview")
-        with move_lock():
+            origin = branch_only_origin(repo, ref, all_heads="local_status" in identity)
+            if (origin.push_url, origin.tip) != (preview["push_url"], preview["origin_commit"]):
+                raise Refused(1, "the origin branch or push destination changed after preview")
+            if "local_status" in identity:
+                _ = origin.require_holder(repo, ref)
             if branch_only_identity(None, repo, ref) != identity:
                 raise Refused(1, "the local branch identity changed after preview")
-            record_discard(ref.removeprefix("refs/heads/"), local, tip)
-            if tip:
-                result = origin_deletion.delete(repo, "origin", ref, tip, expected_push_url=url)
+            # A dash in discarded.log means that the local branch was absent.
+            record_discard(ref.removeprefix("refs/heads/"), identity.get("local_commit", "-"), origin.tip)
+            if origin.tip:
+                result = origin_deletion.delete(repo, "origin", ref, origin.tip, expected_push_url=origin.push_url)
                 if isinstance(result, origin_deletion.Kept):
                     raise Refused(1, result.reason)
+                if "local_status" in identity:
+                    print(f"Deleted origin ref {ref}.")
+                    return
                 if branch_only_identity(None, repo, ref) != identity:
                     raise Refused(1, "the local branch changed during origin deletion")
-            _ = git(repo, "update-ref", "--no-deref", "-d", ref, local)
-    else:
-        _ = git(repo, "update-ref", "--no-deref", "-d", ref, local)
+        if "local_commit" in identity:
+            _ = git(repo, "update-ref", "--no-deref", "-d", ref, identity["local_commit"])
     print(f"Deleted local ref {ref}.")
 
 

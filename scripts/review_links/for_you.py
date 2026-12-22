@@ -479,11 +479,9 @@ def _unreadable_studio_item(identity: str, error: Exception) -> UnavailableSourc
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                            unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
                            requesters: Requesters | None, question_headers_only: bool = False) -> list[ForYouRow]:
-    from scripts.production import the_list
-
     rows: list[ForYouRow] = []
     closed: dict[Path, update_registration.QuestionRecord] = {}
-    now = the_list.now()
+    now = None
     for path in _refusal_question_paths(sources, unavailable):
         try:
             owner = "" if update_registration.list_question_path(path) else path.parent.parent.name
@@ -505,6 +503,10 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             continue
         if question.status != "open":
             continue
+        from scripts.production import the_list
+
+        if now is None:
+            now = the_list.now()
         key = update_registration.staff_question_source_key(question)
         episode = update_registration.staff_question_exchange_id(question.item)
         href = ""
@@ -554,6 +556,15 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     return rows
 
 
+def comparison_path(actions: Path, machine: str) -> Path:
+    """Keep existing generations. New comparisons must not create the watched action folder."""
+    name = f"{machine}-occurrence"
+    previous = actions / "cleared-rebuilds" / name
+    if previous.is_file():
+        return previous
+    return actions.with_name(actions.name + "-rebuilds") / name
+
+
 def source_paths(config: Path | None = None) -> tuple[Path, ...]:
     """Watch the native action sources and the rebuild comparison."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -563,7 +574,9 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
         _ = _refusal_question_paths(questions, [])
     except OSError:
         pass
-    paths = (actions, actions / "cleared-rebuilds", needs, completed, config, *questions)
+    cleared = actions / "cleared-rebuilds"
+    occurrences = (comparison_path(actions, machine) for machine in rebuild_row.MACHINES)
+    paths = (actions, cleared, *occurrences, needs, completed, config, *questions)
     try:
         cache = rebuild_row.cache_path(config)
         return (*paths, cache, rebuild_row.changes_path(cache))
@@ -724,30 +737,67 @@ def rebuild_occurrence(machine: str, records: tuple[need.NeedRecord, ...]) -> st
     return f"rebuild/{machine}/{hashlib.sha256(facts.encode()).hexdigest()}"
 
 
-def comparison_occurrence(machine: str, expected_path: str, *, closed: bool,
-                          watch: need.SourceWatch | None = None) -> str:
-    """Keep the comparison card ID until a probe confirms closure."""
-    initial = rebuild_occurrence(machine, ())
-    folder = ActionStore().folder / "cleared-rebuilds"
-    generation = folder / f"{machine}-occurrence"
+@dataclass(frozen=True)
+class RebuildOccurrence:
+    card_id: str
+    found_at: str = ""
 
-    def current() -> str:
+
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool,
+                          watch: need.SourceWatch | None = None) -> RebuildOccurrence:
+    """Keep the first detection time with the comparison card until the need ends."""
+    generation = comparison_path(ActionStore().folder, machine)
+
+    def current() -> tuple[str, RebuildOccurrence]:
         try:
-            return generation.read_text(encoding="utf-8").strip()
+            saved = generation.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
-            return initial
+            saved = rebuild_occurrence(machine, ())
+        # The first line alone gives the generation in older records and after closure.
+        stamp, _, detection = saved.partition("\n")
+        digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
+        card_id = f"rebuild/{machine}/{digest}"
+        previous, _, found_at = detection.partition("\n")
+        if closed and previous:
+            return stamp, RebuildOccurrence(previous, found_at)
+        return stamp, RebuildOccurrence(card_id, found_at if previous == card_id else "")
 
-    if watch is not None:
-        watch.watch(generation)
-    stamp = current()
-    digest = hashlib.sha256(json.dumps((stamp, expected_path)).encode()).hexdigest()
-    card_id = f"rebuild/{machine}/{digest}"
-    receipt = rebuild_clear_path(card_id)
-    if closed and receipt is not None and receipt.is_file():
-        with file_lock.exclusive(generation.with_suffix(".lock")):
-            if current() == stamp:
-                atomic_file.write_text_atomic(generation, card_id + "\n", new_file_mode=0o600)
-    return card_id
+    if read_only:
+        if watch is not None:
+            watch.watch(generation)
+        return current()[1]
+
+    def needs_save(card: RebuildOccurrence) -> bool:
+        if not closed:
+            return not card.found_at
+        if card.found_at:
+            return True
+        receipt = rebuild_clear_path(card.card_id)
+        return receipt is not None and receipt.is_file()
+
+    # Avoid a lock file for an idle machine. A page can reuse an open card without a lock.
+    if closed or watch is None:
+        _, card = current()
+        if not needs_save(card):
+            if watch is not None:
+                watch.watch(generation)
+            return card
+
+    generation.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(generation.with_suffix(".lock")):
+        stamp, card = current()
+        if needs_save(card):
+            if closed:
+                atomic_file.write_text_atomic(generation, card.card_id + "\n", new_file_mode=0o600)
+                card = RebuildOccurrence(card.card_id)
+            else:
+                found_at = datetime.now(timezone.utc).isoformat()
+                atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
+                card = RebuildOccurrence(card.card_id, found_at)
+        # Record the version that the status line uses before another writer can change it.
+        if watch is not None:
+            watch.watch(generation)
+        return card
 
 
 def read(config: Path | None = None, *,
@@ -842,11 +892,11 @@ def read(config: Path | None = None, *,
 
     machines = {request.machine for request in pending} | compared
     records_by_machine = {summary.newest["machine"]: summary.records for summary in needs}
-    occurrences: dict[str, str] = {}
+    occurrences: dict[str, RebuildOccurrence] = {}
     cleared: set[str] = set()
     for machine in rebuild_row.MACHINES:
         if machine in records_by_machine:
-            occurrences[machine] = rebuild_occurrence(machine, records_by_machine[machine])
+            occurrences[machine] = RebuildOccurrence(rebuild_occurrence(machine, records_by_machine[machine]))
         else:
             comparison = rebuild_row.machine_rebuild_need(answer, machine)
             closed = (not read_only and isinstance(requests_count, CurrentCountPart)
@@ -857,12 +907,13 @@ def read(config: Path | None = None, *,
             if not expected_path and (saved := answer.evaluated_system_paths.get(machine)) is not None:
                 expected_path = saved.path
             try:
-                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed, watch=watch)
+                occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed,
+                                                             read_only=read_only, watch=watch)
             except (OSError, ValueError) as error:
                 unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
                 continue
         try:
-            receipt = rebuild_clear_path(occurrences[machine])
+            receipt = rebuild_clear_path(occurrences[machine].card_id)
         except (OSError, ValueError) as error:
             unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
             continue
@@ -886,6 +937,7 @@ def read(config: Path | None = None, *,
     visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
     rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
+        occurrence = occurrences.get(machine, RebuildOccurrence(""))
         active = tuple(sorted((request for request in pending if request.machine == machine),
                               key=lambda request: need.request_time(request.created_at)))
         requesters = {request.requester_reference for request in active if request.requester_reference}
@@ -899,10 +951,10 @@ def read(config: Path | None = None, *,
             f"rebuild/{machine}", "rebuild", f"Rebuild {machine}", "rebuild", machine, working_directories.get(machine, ""),
             ", ".join(dict.fromkeys(request.requested_by for request in active if request.requested_by)),
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
-            active[0].created_at if active else "", "open", "automatic", "", active,
+            active[0].created_at if active else occurrence.found_at, "open", "automatic", "", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
             requesters=senders, running_revision=running_revision, card_kind=REBUILD_CARD,
-            occurrence=occurrences.get(machine, "")))
+            occurrence=occurrence.card_id))
     uses_retained_store_count = isinstance(actions_count, KeptCountPart) or isinstance(requests_count, KeptCountPart)
     count = _open_count(actions_count, requests_count, compared_count)
     if not isinstance(count, UnavailableOpenCount):

@@ -6,6 +6,8 @@ from collections.abc import Iterator
 from typing import NamedTuple
 import unittest
 
+from scripts.lib.ast_walk import append_children, child_nodes
+
 
 ALLOW_LIST: dict[tuple[str, str], str] = {
     ("scripts/direct/pass_record.py", "_main_identity_from_codex"):
@@ -29,7 +31,7 @@ class DirectTranscriptEnumeration(NamedTuple):
 
 
 def function_scopes(node: ast.AST, prefix: str = "") -> Iterator[tuple[str, list[ast.stmt]]]:
-    for child in ast.iter_child_nodes(node):
+    for child in child_nodes(node):
         name = prefix
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             name = f"{prefix}.{child.name}" if prefix else child.name
@@ -45,7 +47,7 @@ def scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         yield node
-        pending.extend(ast.iter_child_nodes(node))
+        append_children(node, pending)
 
 
 def names_transcript_folder(text: str) -> bool:

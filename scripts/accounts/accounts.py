@@ -2174,6 +2174,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         raise AccountsError(str(error)) from error
             if tool == "codex":
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
+                    operation="interactive" if isinstance(codex_settings, member_launch.ConfiguredLaunch) else "options",
                     environment=environment)
                 program, argv, environment = command.program, command.argv, command.environment
             else:
@@ -3279,11 +3280,12 @@ def checked_named_accounts(*, allow_shared_repair: bool = True) -> list[NamedAcc
             ), AccountDirectoryReady)]
 
 
-def account_identity(config_dir: Path | agent_accounts.ClaudeConfigHome) -> agent_accounts.AccountIdentity:
+def account_identity(config_dir: Path | agent_accounts.ClaudeConfigHome, *,
+                     read: Callable[[Path], account.Account | None] | None = None) -> agent_accounts.AccountIdentity:
     """Distinguish a numbered destination from an unnoted or unreadable login."""
     if isinstance(config_dir, Path):
         directory = config_dir
-        identity = account.claude_account(directory)
+        identity = (read or account.claude_account)(directory)
     else:
         directory = config_dir.directory
         login = agent_accounts.claude_on_disk(config_dir).email
@@ -3376,20 +3378,21 @@ def claude_account_selection(*, usage_only: bool = False) -> agent_accounts.Clau
     """Freeze readable accounts; usage-only selection repairs no links and reads no sessions."""
     from scripts.message import sessions
 
-    default = account_identity(main_config_dir())
+    read = cache(account.claude_account)
+    default = account_identity(main_config_dir(), read=read)
     home_state = (account.LegacyHomeLogin(account.Account("claude", default.login,
                   default.label if isinstance(default, agent_accounts.NumberedAccount) else default.login))
                   if isinstance(default, (agent_accounts.NumberedAccount, agent_accounts.UnnotedLogin))
                   else account.ConfigOnlyHome())
     named_accounts: list[agent_accounts.CheckedNamedClaudeAccount] = []
     for named in checked_named_accounts(allow_shared_repair=not usage_only):
-        identity = account_identity(named.dir)
+        identity = account_identity(named.dir, read=read)
         if isinstance(identity, agent_accounts.NumberedAccount):
             named_accounts.append(agent_accounts.CheckedNamedClaudeAccount(note_file.canonical_label(named.label), named.dir, identity))
     live_logins: set[str] = set()
     live_directories: dict[Path, None] = {}
     for session in (() if usage_only else sessions.live_sessions()):
-        identity = account.account_of(session["pid"], home_state=home_state)
+        identity = account.account_of(session["pid"], home_state=home_state, read=read)
         setting = account.process_account_directory(account.process_config_dir(session["pid"]), home_state=home_state)
         directory = setting.path if isinstance(setting, account.ConfiguredClaudeFolder) else None
         if identity is not None:
@@ -7267,6 +7270,10 @@ class SessionModelUnknown:
     """The session lacks a full model ID or a known effort."""
 
 
+class CodexBeforeFirstTurn(SessionModelUnknown):
+    """The verified rollout has no profile from this process yet."""
+
+
 SessionModel = ObservedSessionModel | SessionModelUnknown
 
 
@@ -7350,6 +7357,7 @@ class StatusRow:
     read_at: datetime | StatusUnavailable
     read_outcome: agent_accounts.UsageReadOutcome
     attempted_at: datetime | StatusUnavailable
+    usage_read_pending: bool = field(default=False, kw_only=True)
     role_counts: tuple[RoleSessionCounts | NoRoleCount | UnknownRoleCounts, ...] = ()
     role_counts_by_machine: dict[str, dict[str, RoleSessionCountsDocument]] = field(default_factory=dict)
     selected_roles: tuple[str, ...] = ()
@@ -7900,6 +7908,7 @@ def _status_row(
         read_at, usage_store.latest_read_outcome(usage or usage_store.StoredUsage()) if login
         else agent_accounts.UsageReadOutcome.OK,
         _stored_time((usage or {}).get("attempted_at", "")) or StatusUnavailable(),
+        usage_read_pending=bool(tool == "claude" and usage and "attempted_at" in usage and "attempt_outcome" not in usage),
         login_ends_at=_stored_claude_login_end(usage)
         if login and tool == "claude" else agent_accounts.LoginEndUnknown(),
         fable_left_percent=fable_left, limit_reset_count=limit_reset_count, fable_reset_count=fable_reset_count,
@@ -8278,7 +8287,9 @@ def models_board(reading: StatusReading, colors: dict[str, str]) -> ModelsBoard:
         return model.model if isinstance(model, ObservedSessionModel) else "unknown"
 
     def effort_order(model: SessionModel) -> int:
-        return MODEL_EFFORTS.index(model.effort) if isinstance(model, ObservedSessionModel) else len(MODEL_EFFORTS)
+        if isinstance(model, ObservedSessionModel) and model.effort in MODEL_EFFORTS:
+            return MODEL_EFFORTS.index(model.effort)
+        return len(MODEL_EFFORTS)
 
     def count_cells(counts: Counter[str]) -> dict[str, list[BoardSpan]]:
         values = {key: counts[key] for key in model_roles}
@@ -8502,6 +8513,7 @@ class StatusProblem:
     state_source: ObservedStateCause | NoObservedStateCause = field(default_factory=NoObservedStateCause)
     affected_roles: tuple[str, ...] = ()
     login_state_unknown: bool = False
+    usage_failure: status_note.UsageFailure = status_note.UsageAlertRule.HOLD_ONLY
 
 
 HAND_STEP_KINDS: frozenset[ProblemKind] = frozenset(
@@ -8607,9 +8619,15 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 ProblemCause("usage", f"last good read at {stamp(row.read_at)}"),
                 ProblemStep("run accounts.py status to refresh usage"), True))
         return reading_problems
+    failure: status_note.UsageFailure = status_note.UsageAlertRule.HOLD_ONLY
+    if isinstance(row.attempted_at, datetime) and row.read_outcome in (
+            agent_accounts.UsageReadOutcome.RATE_LIMITED_429, agent_accounts.UsageReadOutcome.REFUSED_401,
+            agent_accounts.UsageReadOutcome.ERROR):
+        # A claim changes the attempt time before it replaces the previous result.
+        failure = status_note.UsageAlertRule.READ_IN_PROGRESS if row.usage_read_pending else row.attempted_at
     return [*reading_problems, StatusProblem(subject, "usage unavailable", ProblemCause("usage", cause),
         ProblemStep(step) if step else NoUserStep(), True,
-        login_state_unknown=bool(failed_probe) and _label_is(row.label, "claude"))]
+        login_state_unknown=bool(failed_probe) and _label_is(row.label, "claude"), usage_failure=failure)]
 
 
 def render_status_table(reading: StatusReading, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -9108,7 +9126,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         _observe_status_problem(problem)
     merged = merge_status_problems(problems)
     notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
-        login_state_unknown=problem.login_state_unknown) for problem in merged]
+        login_state_unknown=problem.login_state_unknown, usage_failure=problem.usage_failure) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     if local_sessions.claude_registry_unreadable:
         rows = tuple(
@@ -10149,11 +10167,20 @@ class SessionModelReader:
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
             return ()
 
-    def claude(self, identity: str, *, staff_pane: str = "") -> SessionModel:
+    def claude(self, identity: str, *, staff_pane: str = "", home: Path | None = None,
+               pid: int = 0, started: str = "") -> SessionModel:
+        key = WorkerModelKey(str(home), identity, "claude", pid, started) if home and pid and started else None
+        if key and self._recorder is not None:
+            self._recorder.observe(key)
+            if not self._recorder.read_footers:
+                return self._recorder.models.get(key) or SessionModelUnknown()
         shown = session_footer.current_claude_model(self._footer(identity, codex=False, staff_pane=staff_pane))
         model = f"claude-{shown.model}"
         if _full_session_model(model) and shown.effort in MODEL_EFFORTS:
             return ObservedSessionModel(model, shown.effort)
+        if key:
+            saved = self._saved_worker_models if self._recorder is None else self._recorder.models
+            return saved.get(key) or SessionModelUnknown()
         return SessionModelUnknown()
 
     def codex(self, home: Path, identity: str, *, staff_pane: str = "",
@@ -10331,13 +10358,16 @@ class WorkerModelRecorder:
                             or effort and later_effort and effort != later_effort):
                         break
                     if live:
-                        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and effort in ("none", "minimal", *MODEL_EFFORTS):
+                        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model) and _live_codex_effort(model, effort):
                             return ObservedSessionModel(model, effort)
                         break
                     if _full_session_model(model) and effort in MODEL_EFFORTS:
                         return ObservedSessionModel(model, effort)
                     later_model = later_model or model
                     later_effort = later_effort or effort
+                else:
+                    if live:
+                        return CodexBeforeFirstTurn()
         except TimeoutError:
             raise
         except _CodexRolloutPending:
@@ -10346,6 +10376,14 @@ class WorkerModelRecorder:
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             pass
         return SessionModelUnknown()
+
+
+def _live_codex_effort(model: str, effort: str) -> bool:
+    if effort in ("none", "minimal", *MODEL_EFFORTS):
+        return True
+    return bool(effort) and any(row.section == "codex.agents" and row.key == model
+                                and effort in map(str.strip, row.value.split(","))
+                                for row in models_registry.current_launch_snapshot().rows)
 
 
 class _CodexRolloutPending(OSError):
@@ -10371,11 +10409,31 @@ def _stable_codex_rollout(source: Path) -> Generator[None]:
         raise _CodexRolloutPending()
 
 
+@contextmanager
+def live_codex_profile(home: Path, identity: str, started: datetime, *, retry_rollout: bool) -> Generator[SessionModel]:
+    """Retry a changing rollout within the deadline for the pane check."""
+    from scripts.herdr import pane_reader, herdr
+
+    deadline = time.monotonic() + operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
+    with operation_deadline.within(deadline) if retry_rollout else nullcontext():
+        while True:
+            try:
+                profile = WorkerModelRecorder().codex_transcript_model(
+                    home, identity, started, live=True, report_change=retry_rollout)
+                break
+            except _CodexRolloutPending:
+                remaining = deadline - time.monotonic()
+                if remaining <= herdr.PANE_POLL_SECONDS:
+                    profile = SessionModelUnknown()
+                    break
+                time.sleep(herdr.PANE_POLL_SECONDS)
+        yield profile
+
+
 def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
                       footer: tuple[str, ...], *, retry_rollout: bool = False,
                       owner_kind: staff.Kind | None = None) -> set[session_footer.ScreenModel]:
     """Read the checked footer. Use the Codex rollout if a cut hides the profile."""
-    from scripts.herdr import pane_reader, herdr
     from scripts.production import staff
     from scripts.production.development_roles import is_test_kind
 
@@ -10406,18 +10464,7 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
     started = session_started_at(launch.pid, launch.process.started)
     if not isinstance(started, datetime):
         return set()
-    deadline = time.monotonic() + operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
-    with operation_deadline.within(deadline) if retry_rollout else nullcontext():
-        while True:
-            try:
-                profile = WorkerModelRecorder().codex_transcript_model(
-                    home, identity, started, live=True, report_change=retry_rollout)
-                break
-            except _CodexRolloutPending:
-                remaining = deadline - time.monotonic()
-                if remaining <= herdr.PANE_POLL_SECONDS:
-                    return set()
-                time.sleep(herdr.PANE_POLL_SECONDS)
+    with live_codex_profile(home, identity, started, retry_rollout=retry_rollout) as profile:
         if not isinstance(profile, ObservedSessionModel):
             return set()
         current = owner()
@@ -10720,7 +10767,11 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return not isinstance(location, staff.PresentWorktree) or location.machine == machine
 
     def record_claude_model(directory: Path, identity: str) -> None:
-        if include_models and isinstance(model := model_reader.claude(identity), ObservedSessionModel):
+        if not include_models:
+            return
+        record = live[identity]
+        model = model_reader.claude(identity, home=directory, pid=record["pid"], started=record.get("procStart", ""))
+        if isinstance(model, ObservedSessionModel):
             models[directory, identity] = model
 
     worker_pane_ids: dict[str, str] = {}

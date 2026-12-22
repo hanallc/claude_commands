@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import cache
+import importlib.util
 from itertools import takewhile
 from pathlib import Path
 import os
@@ -73,6 +74,30 @@ def helper_files(folders: tuple[str, ...]) -> tuple[Path, ...]:
     selected = tuple(Path(name).parts for name in ("scripts/lib", *folders))
     return tuple(relative for relative in runtime_files()
                  if any(relative.parts[:len(folder)] == folder for folder in selected))
+
+
+@cache
+def verify_bytecode_files() -> dict[Path, list[str]]:
+    """Group the gate's compiled helpers once for all private homes."""
+    files: dict[Path, list[str]] = {}
+    for relative in helper_files(VERIFY_HELPERS):
+        if relative.suffix != ".py":
+            continue
+        folder = relative.parent / "__pycache__"
+        names = files.setdefault(folder, [])
+        name = Path(importlib.util.cache_from_source(relative.name)).name
+        if (SOURCE / folder / name).is_file():
+            names.append(name)
+    return files
+
+
+def link_verify_bytecode(home: Path) -> None:
+    """Keep cache folders private so a child can replace a link without changing the checkout."""
+    for folder, names in verify_bytecode_files().items():
+        destination = home / ".claude" / folder
+        destination.mkdir()
+        for name in names:
+            (destination / name).symlink_to(SOURCE / folder / name)
 
 
 def copy_helpers(home: Path, *folders: str) -> Path:

@@ -8430,7 +8430,9 @@ class WorkerCommandTests(unittest.TestCase):
             code, output, errors = self.command("add", "review")
         self.assertEqual((code, output), (2, ""))
         self.assertIn("caller is not a unit or showrunner", errors)
-        self.assertIn(staff.ASTRA_REVIEW_HELP, errors)
+        self.assertIn("~/.claude/scripts/direct/assign.sh --role designer", errors)
+        self.assertIn("/astra_review", errors)
+        self.assertIn("~/.claude/docs/direct/ad_hoc_design_roles.md", errors)
         self.assertEqual(len(staff.snapshot().find(kind="worker", parent=self.fixture.parent.id)), 1)
 
     def test_add_and_assign_refuse_in_no_worker_mode(self) -> None:

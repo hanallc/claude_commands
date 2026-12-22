@@ -64,7 +64,12 @@ Removal rescues work under the removal lease and retains the rescue in the sourc
 The rescue includes clean local branches, tags, and every stash reflog entry.
 When no local source remains, removal exports the rescue into a sibling bare repository named `<workspace-root>-rescues.git`.
 Removal verifies the exported rescue before it deletes the workspace.
-`clone()` keeps its task-owned return-a-path API and uses the maker outside the numbered copy root.
+`copies.py clone` creates a task folder directly under `roots.build` and returns its path.
+The clone and its `target/` stay together, even when the caller has a session folder.
+The maker uses the `scratch` pattern. Each clone has one task hold.
+`scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
+The folder audit only lists task clones in the build root. It keeps the clone and its `target/` even when the Mac needs space.
+`scratch.py new` still uses the session folder when the caller has one.
 Its Git children inherit the destination lease and busy lock.
 A Git child that only reads the source checkout takes no exclusive hold on it.
 A Git child that changes a checkout waits up to `locks.probe_wait_seconds` for a short hold of another run.
@@ -77,7 +82,7 @@ The clone record stays for later leases.
 The guard probes the folder lock without delay.
 It refuses only when the folder lease proves that the holder ended or the PID was reused.
 The refusal lists each path and gives one `copies.py mirror-remove` command for it.
-Removal uses the scratch coordinator for clones in both the scratch root and session folders.
+The scratch coordinator handles removal of build clones and older clones in the scratch root or session folders.
 The saved-work check trusts cached remote-tracking refs when they cover all local commits.
 Otherwise, removal runs `git ls-remote` in the clone once per named remote.
 Git uses the named remote's configured transport.
@@ -131,7 +136,7 @@ A first removal records source evidence after these helpers.
 Linked checkout creation refuses a source with a removal mark.
 Recursive removal checks the busy locks and recorded borrowers of existing descendant clones.
 Busy marks and copy records must be regular files.
-Task cleanup removes the clone and clears the removal marks before it tries to remove the lease file and lock file.
+Explicit removal clears the clone and the removal marks first. It then tries to remove the lease file and lock file.
 Cleanup holds the lock and checks the identities of those two files before it removes either file.
 Recovery leaves the files if the clone is already absent when recovery starts.
 

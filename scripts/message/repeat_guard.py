@@ -564,14 +564,30 @@ def record_event(root: Path, attempt: Attempt, outcome: str) -> None:
     append_jsonl(root / "transports.jsonl", entry)
 
 
+def write_jsonl_row(descriptor: int, entry: object) -> None:
+    """Append one row. A short write can leave a fragment before another writer's row."""
+    row = (json.dumps(entry) + "\n").encode("utf-8")
+    while True:
+        written = start = end = 0
+        while written < len(row):
+            count = os.write(descriptor, row[written:])
+            if not count:
+                raise OSError("Incomplete write to the message log")
+            # Each open file has its own offset. Other writers cannot advance it.
+            end = os.lseek(descriptor, 0, os.SEEK_CUR)
+            if not written:
+                start = end - count
+            written += count
+        # Retry on a fresh line if this row followed a fragment or another writer split it.
+        if end - start == len(row) and (start == 0 or os.pread(descriptor, 1, start - 1) == b"\n"):
+            return
+
+
 def append_jsonl(path: Path, entry: object, *, durable: bool = False) -> None:
-    """One append owner and one nonblocking file lock for every message event."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _ = handle.write(json.dumps(entry) + "\n")
+    with path.open("a+b", buffering=0) as handle:
+        write_jsonl_row(handle.fileno(), entry)
         if durable:
-            handle.flush()
             os.fsync(handle.fileno())
 
 

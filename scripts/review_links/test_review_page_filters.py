@@ -517,9 +517,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
             change_page.deliver(delivery, self.status)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
-        send.assert_called_once()
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(len({cast(str, call.kwargs["key"]) for call in send.call_args_list}), 1)
         alert.assert_called_once()
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertEqual(len(errors.getvalue().splitlines()), 3)
         self.assertIn("Offline", errors.getvalue())
         self.assertIn("Disk full", errors.getvalue())
         snapshot = review_page.build_snapshot(self.root)
@@ -3611,13 +3612,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                         self.assertEqual(sends_before_recovery, 1)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
-                self.assertEqual(original_sends, sends_before_recovery)
+                # Each start sends the question again. The team gets one alert.
+                self.assertEqual(original_sends, 3 if action == "question" else sends_before_recovery)
                 alerts = [(target, message) for target, _, message in self.fixture.messages if words in message]
                 self.assertEqual(len(alerts), 1)
                 target, message = alerts[0]
                 self.assertEqual(target, "page-owner")
                 self.assertIn('Last error: fixture recipient offline', message)
-                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
+                self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict,
+                                      change_page.DeliveryIntent if action == "question" else change_page.NoDelivery)
 
     @legacy_question_store()
     def test_recovery_reuses_the_send_key_when_the_result_write_fails(self) -> None:
@@ -3675,7 +3678,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                                 self.assertEqual(replayed.attempt, delivery.attempt)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
-                self.assertEqual(seen, [send_key] if case == "response" else [send_key] * 2)
+                self.assertEqual(seen, [send_key] * 2)
                 if case == "investigation":
                     self.assertEqual(sum(words in message for message in sent.values()), 1)
                 self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
@@ -3715,7 +3718,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     change_page.recover_pending(self.status)
                     change_page.recover_pending(self.status)
                     self.assertEqual(len(self.fixture.messages), 1)
-                    self.assertIn(change_page.UNSENT_QUESTION, self.fixture.messages[0][2])
                     self.assertIn(words, self.fixture.messages[0][2])
                     self.assertEqual(self.status.slots(check.page, row).question,
                                      replace(pending, delivery=change_page.NoDelivery()))

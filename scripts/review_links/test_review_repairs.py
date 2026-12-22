@@ -234,7 +234,7 @@ class ReviewRepairsTests(unittest.TestCase):
                         with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
                             _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'FIRST_REQUEST', 'SECOND_REQUEST'
-                        expected_state = review_items.ReviewState.OPEN
+                        expected_state = review_items.ReviewState.WAITING
                     else:
                         _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'SECOND_REQUEST', 'FIRST_REQUEST'
@@ -243,13 +243,10 @@ class ReviewRepairsTests(unittest.TestCase):
                     with patch.object(change_page, "alert_delivery_failures") as alert:
                         change_page.recover_pending(restarted)
                     messages = tuple(case.fixture.messages)
-                    if kind == review_items.ReviewType.CHANGE:
-                        alert.assert_called_once()
-                        self.assertEqual(messages, ())
-                    else:
-                        self.assertEqual(len(messages), 1)
-                        self.assertIn(expected_text, messages[0][2])
-                        self.assertNotIn(excluded_text, messages[0][2])
+                    alert.assert_not_called()
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn(expected_text, messages[0][2])
+                    self.assertNotIn(excluded_text, messages[0][2])
                     assert isinstance(old, change_page.MessageDelivery)
                     change_page.deliver(old, case.status)
                     change_page.recover_pending(restarted)
@@ -257,7 +254,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     updated = next(item for item in review_items.read(case.root) if item.key == key)
                     self.assertEqual(updated.state, expected_state)
                     if kind == review_items.ReviewType.CHANGE:
-                        self.assertEqual(updated.actions, ('question',))
+                        self.assertNotIn('question', updated.actions)
                 finally:
                     case.doCleanups()
 
@@ -292,9 +289,10 @@ class ReviewRepairsTests(unittest.TestCase):
                     restarted = change_page.DeliveryStatus(case.root)
                     with patch.object(change_page, "alert_delivery_failures") as alert:
                         change_page.recover_pending(restarted)
-                    alert.assert_called_once()
-                    self.assertEqual(case.fixture.messages, [])
-                    self.assertTrue(change_page.review_question_failed(restarted, page, page.rows[0], slots.question))
+                    alert.assert_not_called()
+                    self.assertEqual(len(case.fixture.messages), 1)
+                    self.assertIn('--question '+identity, case.fixture.messages[0][2])
+                    self.assertFalse(change_page.review_question_failed(restarted, page, page.rows[0], slots.question))
                     self.assertEqual(case.status.slots(page, page.rows[0]).question, slots.question)
                 finally:
                     case.doCleanups()

@@ -3691,11 +3691,9 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         roles_table = markup.split('<h2>Roles</h2>', 1)[1]
         units, other, _ = roles_table.split(">units</span>", 1)[1].split("</tr>", 2)
         self.assertIn('data-color-text="account.claude2">claude2</span></td>', units)
-        self.assertIn('<td class="left next-cell"><span class="default bold" style="color:#af875f" '
-                      + 'data-color-text="account.claude1">claude1</span></td>', units)
+        self.assertNotIn("next-cell", units + other)
         self.assertTrue(other.startswith('<tr>' + '<td class="left"></td>' * 3))
         self.assertIn('<span class="default bold" style="color:#af875f">claude1</span>', other)
-        self.assertIn('<td class="left next-cell"><span class="next-muted">none</span></td>', other)
         self.assertNotIn("data-color-text", other)
         self.assertNotIn("data-role-counts", units + other)
         self.assertIn("4 not running: 4 exited (report, 3 names unknown)", units)
@@ -3732,8 +3730,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                          [f'<span class="default">{n}</span>' for n in (2, 20, 22)] + ["0"]))
         # The 17 leftover Codex processes are not workers when workers have no capacity.
         workers, counts, total = table(True)
-        self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>'
-                      + '<td class="left next-cell"><span class="next-muted">—</span></td>', workers)
+        self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>', workers)
+        self.assertNotIn("next-cell", workers)
         self.assertNotIn("codex1", workers)
         self.assertEqual((counts, total), (["0", "0", "0", "0"],
                          [f'<span class="default">{n}</span>' for n in (2, 3, 5)] + ["0"]))
@@ -3834,7 +3832,6 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         self.assertIn('data-color-text="account.claude1">claude1</span>', units)
         self.assertIn('data-color-key="role.unit-director"', units)
         self.assertIn('aria-label="units busy sessions, last 24 hours"', units)
-        self.assertIn('<td class="left next-cell"><span class="next-muted">none</span></td>', units)
         self.assertEqual(re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", units)),
                          ["1", "0", "1", "0"])
         self.assertNotIn("data-role-counts", units)
@@ -3862,32 +3859,13 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                            NOT_RUNNING_SLOT.sub("", other))
         self.assertEqual(cells, [("claude1: unknown", ""), ("claude1: unknown", ""), ("claude1: unknown", "unknown")])
 
-    def test_roles_next_column_shows_each_target_as_text_without_a_control(self) -> None:
-        rows = (
-            replace(status_row("claude1"), roles=("showrunners", "units"), selected_roles=("units", "showrunners")),
-            replace(status_row("claude2"), roles=("producers",), selected_roles=()),
-            replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",)),
-        )
-        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
-                                         first_next_moves=first_moves(claude_move("units", "claude2")))
-        markup = accounts_page.board(reading)
+    def test_only_accounts_has_the_next_column(self) -> None:
+        markup = accounts_page.board(sort_reading())
         account_table, roles_table = markup.split('aria-label="Roles"', 1)
         self.assertIn('data-next-button', account_table)
         self.assertNotIn('data-next-button', roles_table)
-        heads = re.findall(r'<th class="[a-z]+"(?: data-role-sort="([^"]*)")?', roles_table.split("</thead>", 1)[0])
-        self.assertEqual(heads[:5], ["role", "", "", "account", "next"])
-        def next_cell(role: str) -> str:
-            row = roles_table.split(f">{role}</span>", 1)[1].split("</tr>", 1)[0]
-            match = re.search(r'<td class="left next-cell">(.*?)</td>', row)
-            assert match is not None
-            return match.group(1)
-        self.assertEqual(re.sub(r"<[^>]+>", "", next_cell("units")), "claude2")
-        self.assertIn('class="default bold"', next_cell("units"))
-        self.assertEqual(re.sub(r"<[^>]+>", "", next_cell("showrunners")), "none")
-        self.assertEqual(next_cell("producers"), accounts_page.DASH)
-        self.assertEqual(re.sub(r"<[^>]+>", "", next_cell("workers")), "auto")
-        orders = rendered_sort_orders(markup, "roles")
-        self.assertEqual(orders["next"], [3, 2, 1, 0])
+        self.assertNotIn('next-cell', roles_table)
+        self.assertNotIn("next", rendered_sort_orders(markup, "roles"))
 
     def test_roles_shows_a_total_without_accounts(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)
@@ -3914,20 +3892,20 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         roles_table = accounts_page.board(sort_reading()).split('aria-label="Roles"', 1)[1]
         heads = cast(list[str], re.findall(r'<th class="[a-z]+"[^>]*>(.*?)</th>', roles_table.split("</thead>", 1)[0]))
         self.assertEqual([re.sub(r"<[^>]+>|▲", "", head) for head in heads],
-                         ["role", "", "busy, last 24 h", "account", "next", "busy", "idle", "total", "code mode"])
+                         ["role", "", "busy, last 24 h", "account", "busy", "idle", "total", "code mode"])
         self.assertNotIn("paused", roles_table.split("</thead>", 1)[0])
         self.assertNotIn("exited", roles_table.split("</thead>", 1)[0])
         rows = cast(list[str], re.findall(r"<tr(?: data-summary)?>(.*?)</tr>", roles_table.split("<tbody>", 1)[1], re.S))
         for row in rows[:-1]:
             cells = cast(list[str], re.findall(r"<td[^>]*>(.*?)</td>", row, re.S))
-            self.assertEqual(len(cells), 9)
+            self.assertEqual(len(cells), 8)
             if cells[0]:
                 self.assertTrue(cells[2].startswith('<svg class="busy-line" width="288" height="35" viewBox="-4 0 296 35" role="img"'))
             else:
                 self.assertEqual(cells[:3], ["", "", ""])
         summary = cast(list[str], re.findall(r'<td class="[^"]+">(.*?)</td>', rows[-1], re.S))
-        self.assertEqual(len(summary), 9)
-        self.assertEqual(summary[1:5], [""] * 4)
+        self.assertEqual(len(summary), 8)
+        self.assertEqual(summary[1:4], [""] * 3)
 
     def test_busy_line_joins_close_samples_and_breaks_at_a_missing_role_or_a_time_gap(self) -> None:
         def sample(minutes_ago: int, **busy: int) -> role_activity.RoleBusySample:
@@ -4179,9 +4157,9 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                          ["account", "left", "Fable left", "used / hour", "empty at", "role", "next",
                           "resets", "reset count", "Fable resets", "credits", "enabled"])
         self.assertEqual(re.findall(r'data-role-sort="([^"]+)"', markup),
-                         ["role", "account", "next", "busy", "idle", "total", "code mode"])
-        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 19)
-        self.assertEqual(markup.count('class="sort-arrow"'), 19)
+                         ["role", "account", "busy", "idle", "total", "code mode"])
+        self.assertEqual(len(re.findall(r'<th [^>]*tabindex="0"', markup)), 18)
+        self.assertEqual(markup.count('class="sort-arrow"'), 18)
         self.assertIn('<th class="left">busy, last 24 h</th>', markup)
         self.assertIn('data-account-sort="account" tabindex="0" aria-sort="ascending"', markup)
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', markup)
@@ -5100,10 +5078,12 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
  const checkUnits=()=>{
   const units=rows('roles').find(row=>row.cells[0].textContent==='units');
   const other=units?.nextElementSibling;
-  check(units?.cells[4].textContent==='claude1' && units.cells[6].textContent==='2' &&
-   other?.cells[4].textContent==='claude2' && other.cells[6].textContent==='9' &&
+  check(units?.cells[4].textContent==='claude1' && units.cells[5].textContent==='2' &&
+   other?.cells[4].textContent==='claude2' && other.cells[5].textContent==='9' &&
    [...other.cells].slice(0,4).every(cell=>!cell.firstChild),
    'the second units account stays under the selected row');
+  check(rows('roles').every(row=>row.cells.length===table('roles').tHead.rows[0].cells.length),
+   'each role row matches the headings with max context');
   check(rows('roles').at(-1).hasAttribute('data-summary'),'the roles summary remains last');
  };
  try{
@@ -5413,7 +5393,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
    'claude-fable-5-1::max,claude-opus-5-5::low,::high,gpt-6.2-sol::medium,unknown::-,total::',
    'model IDs and efforts are grouped');
   check(rows().at(-1).cells[7].textContent===document.querySelector('[data-sort-table=roles] tbody')
-   .lastElementChild.cells[8].textContent,'both tables show the same total');
+   .lastElementChild.cells[7].textContent,'both tables show the same total');
   check(rows()[0].cells[4].querySelector('.inactive').textContent==='0','zero has a muted tone');
   check(table().querySelectorAll('[data-color-key="model.claude-opus-5-5"]').length===1,'each model has one swatch');
   check(header('model').getAttribute('aria-sort')==='ascending','model ascending is the default');
@@ -5633,6 +5613,7 @@ window.fetch=async()=>({ok:true,text:async()=>FRESH_PAGE});
             with self.subTest(saved=saved, denied=denied):
                 setup = '''<script>
 Date.now=()=>200000;const realFetch=fetch;
+localStorage.setItem('roles-sort',JSON.stringify({column:'next',reverse:true}));
 localStorage.setItem('accounts-sort',JSON.stringify({column:SAVED_COLUMN,reverse:false}));
 if(DENIED) Object.defineProperty(window,'localStorage',{get:()=>{throw new Error('Storage denied');}});
 </script>'''.replace("SAVED_COLUMN", json.dumps(saved)).replace("DENIED", str(denied).lower())
@@ -5641,6 +5622,8 @@ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
 try{
  const selected=document.querySelector('th[aria-sort="ascending"]');
  const key=EXPECTED_COLUMN;
+ check(document.querySelector('[data-role-sort="role"]').getAttribute('aria-sort')==='ascending',
+  'the default role sort replaces a saved next sort');
  check(selected?.dataset.accountSort===key,'the stored choice or default renders');
  if(key==='resets') check(selected.textContent.includes('weekly reset'),'the saved reset sort still uses the date');
  document.querySelector('[data-role-sort="busy"]').click();
@@ -6044,10 +6027,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             with self.subTest(first=first):
                 markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first))
                 account_table, roles_table = markup.split('aria-label="Roles"', 1)
-                role_cells = cast(list[str], re.findall(r'<td class="left next-cell">(.*?)</td>', roles_table, re.S))
-                self.assertFalse(any('<button' in cell for cell in role_cells))
-                if isinstance(first, accounts.NextMovesUnavailable):
-                    self.assertEqual(sum('>unavailable</span>' in cell for cell in role_cells), 3)
+                self.assertNotIn("next-cell", roles_table)
                 cells = cast(list[str], re.findall(r'<td class="left next-cell">(.*?)</td>', account_table, re.S))
                 self.assertEqual(len(cells), 6)
                 units, showrunners, unselected, spare, workers, codex_spare = cells
@@ -8400,7 +8380,7 @@ window.fetch=async path=>{if(path===PAGE_SAVE_REPORT) return {ok:true,json:async
    'the swatch column without a heading sits between account and left');
   check(heads.slice(4,13).join(',')==='Fable left,used / hour,empty at,role,,next,weekly reset,resets,Fable resets',
    'Accounts keeps the quota, role, and reset columns in order');
-  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,next,busy,idle,total,code mode',
+  check(roleHeads.map(head=>head.trim()).join(',')==='role,,max context,busy, last 24 h,account,busy,idle,total,code mode',
    'Roles shows the max context column and the code mode column');
   check(getComputedStyle(cell).textAlign==='left' && getComputedStyle(swatch).marginLeft==='0px' &&
    Math.abs(swatch.getBoundingClientRect().left-cell.getBoundingClientRect().left-parseFloat(getComputedStyle(cell).paddingLeft))<1,

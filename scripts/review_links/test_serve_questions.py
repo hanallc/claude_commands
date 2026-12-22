@@ -1302,10 +1302,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertFalse(status.question_jobs)
                     change_page.recover_review_messages(change_page.DeliveryStatus(recovery_root))
                 self.assertIn("The result lock is unavailable.", errors.getvalue())
-                transport.assert_called_once_with(morty.id, interrupted.message, interrupted.message_id)
+                self.assertEqual([call.args for call in transport.call_args_list],
+                                 [(morty.id, interrupted.message, interrupted.message_id)] * 2)
                 self.assertEqual(len(deliveries), 1)
-                self.assertEqual(change_page.read_question_attempt(path), interrupted)
+                self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 self.assertEqual(status.request_attempts, {})
+
+    def test_the_server_sends_a_failed_list_question_again(self) -> None:
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, "Check the queue", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        status = self.server.delivery_status
+        request = list_records.PageRequest(uuid4().hex, "question", "Which check passed?")
+        pending = list_question_delivery.ask_question(keeper, item.id, request, status)
+        assert isinstance(pending, change_page.PageQuestionSend)
+        refused = question_outcome("refused", "producer offline")
+        with (patch.object(change_page, "send_question", side_effect=[refused, refused, question_outcome()]) as send,
+              patch.object(status, "alert_studio_failure"), redirect_stderr(StringIO()),
+              patch.object(serve, "loaded_module_stamps", return_value={})):
+            change_page.deliver(pending, status)
+            for _ in range(2):
+                self.server.next_code_check = 0
+                self.server.next_question_resend = 0
+                serve.ReviewLinksServer.service_actions(self.server)
+                thread = self.server.question_resend
+                assert thread is not None
+                thread.join(TEST_HANG_GUARD_SECS)
+                self.assertFalse(thread.is_alive())
+        saved = change_page.read_question_attempt(status.path(pending.page, pending.row))
+        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
+        self.assertEqual([call.args for call in send.call_args_list], [(keeper, saved.message, saved.message_id)] * 3)
 
     def test_list_question_claim_failure_and_explicit_new_ask(self) -> None:
         keeper = self.configure_list_keeper().id
@@ -1339,12 +1364,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 pending.job.release()
             change_page.recover_deferred_studio_notices(restarted)
             send.assert_not_called()
-            with patch.object(restarted, "alert_studio_failure") as alert:
-                change_page.recover_review_messages(restarted)
-                change_page.recover_review_messages(restarted)
-            alert.assert_called_once()
-            send.assert_not_called()
-            self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
+            change_page.recover_review_messages(restarted)
+            change_page.recover_review_messages(restarted)
+            send.assert_called_once()
             fresh = list_records.PageRequest(uuid4().hex, "question", words)
             change_page.deliver(list_question_delivery.ask_question(keeper, item.id, fresh, restarted), restarted)
         send.assert_called_once()

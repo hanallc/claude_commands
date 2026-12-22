@@ -28,6 +28,10 @@ READ_SIZE = 65536
 PR_SET_PDEATHSIG = 1
 # The helper waits here between calls. A call can remove the folder that the helper started in.
 HELPER_DIRECTORY = "/"
+# Keep the form and end marker in sync with verify_helper in verify.sh.
+REQUEST_FORM = "verify-request-2"
+REQUEST_END = "=verify-request-end"
+ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # A top-level main marks a program that the helper runs inside the helper process.
 TOP_LEVEL_MAIN = re.compile(rb"^def main\(", re.MULTILINE)
 
@@ -115,9 +119,11 @@ class LoadedSources:
             if name == "__main__" or name in self.untracked:
                 continue
             path = module_source_path(module)
+            if path in self.stamps:
+                continue
             if not path.endswith(".py") or os.path.realpath(path).startswith(self.installation):
                 self.untracked.add(name)
-            elif path not in self.stamps:
+            else:
                 stamp = source_stamp(path)
                 changed = isinstance(stamp, SourceStamp) and stamp.modified >= started
                 self.stamps[path] = ChangedDuringCall() if changed else stamp
@@ -163,21 +169,48 @@ class FieldReader:
         self.start = end + 1
         return value
 
-    def fields(self) -> list[str]:
-        values: list[str] = []
-        while value := self.field():
-            values.append(value)
-        return values
+
+@dataclass(frozen=True)
+class IncompleteRequest:
+    """An unknown form has no reliable end, so the helper must stop after its reply."""
+
+    unknown_form: bool = False
 
 
-def read_call(source: FieldReader) -> HelperCall:
-    program, directory = source.field(), source.field()
-    count = int(source.field())
-    arguments: list[str] = []
-    while len(arguments) < count:
-        arguments.append(source.field())
-    environment = dict(value.split("=", 1) for value in source.fields())
-    return HelperCall(program, directory, arguments, environment, source.field(), source.fields())
+def read_call(source: FieldReader) -> HelperCall | IncompleteRequest:
+    form = source.field()
+    while not form:
+        form = source.field()
+    if form != REQUEST_FORM:
+        return IncompleteRequest(unknown_form=True)
+    fields: list[str] = []
+    while not (field := source.field()).startswith(REQUEST_END + " "):
+        if field == REQUEST_FORM:
+            # The previous writer stopped before it sent the end marker.
+            fields.clear()
+        else:
+            fields.append(field)
+    if field != REQUEST_END + " 0" or not fields or fields[-1]:
+        return IncompleteRequest()
+    return parse_request(fields)
+
+
+def parse_request(fields: list[str]) -> HelperCall | IncompleteRequest:
+    # The forwarded entries and the environment each need an empty final field.
+    if len(fields) < 6 or not fields[2].isascii() or not fields[2].isdecimal():
+        return IncompleteRequest()
+    try:
+        stdin_index = 3 + int(fields[2])
+        forwarded_end = fields.index("", stdin_index + 1, -1)
+    except ValueError:
+        return IncompleteRequest()
+    environment: dict[str, str] = {}
+    for entry in fields[forwarded_end + 1:-1]:
+        name, separator, value = entry.partition("=")
+        if separator and name != "_" and ENVIRONMENT_NAME.fullmatch(name):
+            environment[name] = value
+    return HelperCall(fields[0], fields[1], fields[3:stdin_index], environment,
+                      fields[stdin_index], fields[stdin_index + 1:forwarded_end])
 
 
 def load_program(path: str) -> LoadedProgram | SeparateProcess:
@@ -355,6 +388,16 @@ def main() -> int:
                 call = read_call(reader)
             except EOFError:
                 break
+            if isinstance(call, IncompleteRequest):
+                if call.unknown_form:
+                    source.close()
+                    with suppress(OSError):
+                        os.close(0)
+                _ = reply.write(b"fallback\0\0\0")
+                reply.flush()
+                if call.unknown_form:
+                    break
+                continue
             if sources is None:
                 sources = LoadedSources()
             sources.refresh(programs)

@@ -18,6 +18,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.production import list_records
+from scripts.agents import cast as producer_cast
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import pane_reader, herdr, pane_launch
@@ -232,6 +233,42 @@ class CreateProducerTests(unittest.TestCase):
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--model") + 1], model)
                 self.assertEqual(readme.read_text(), "# dwight\n\nPlan the next work\n")
                 self.assertEqual(sent, [OPENING_TEXT[world.kind]] * (2 if rollout == "malformed-only" else 1))
+
+    def test_adoption_records_the_proved_home_before_pane_publication(self) -> None:
+        name = "i1716-adoption"
+        for account_changes in (False, True):
+            with self.subTest(account_changes=account_changes), producer_first_fixture("codex") as world:
+                world.folder = world.folder.rename(world.folder.with_name(name))
+                registry = world.case.root / "configuration/models.conf"
+                _ = write_registry(registry, {"roles": {f"producer.{name}": "codex:gpt-test:"}}, update=True)
+                configuration = models_registry.launch_snapshot()
+                settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
+                _ = world.open_tab("agents", "producers", name, str(world.folder), {"CODEX_HOME": str(world.home)})
+                world.record_start(world.pane, ["--model", settings.model])
+                arguments = [world.kind, *world.arguments[-1]]
+                process = pane_reader.native_process(456, world.kind)
+                foreground = herdr.ForegroundLaunch(process, 456, str(world.folder), arguments)
+                if account_changes:
+                    # The publication reads the process again after the initial proof.
+                    world.environment = {**world.environment, "CODEX_HOME": str(world.case.root / ".codex2")}
+
+                def adopt() -> stop_resume.ClaudeUp:
+                    return stop_resume.adopt_named_producer(
+                        stop_resume.ProducerFirstStart(name, world.folder), world.identity, world.pane, world.case.client,
+                        settings=settings, configured_home=world.home, configuration=configuration)
+
+                with (patch.object(world.case.client, "foreground_launch", return_value=foreground),
+                      patch.object(pane_record, "process_arguments", return_value=arguments),
+                      redirect_stderr(io.StringIO()) as errors):
+                    if account_changes:
+                        with self.assertRaisesRegex(ValueError, "producer publication uses another account"):
+                            _ = adopt()
+                    else:
+                        self.assertEqual(adopt().session_id, world.identity)
+                        self.assertNotIn("session home is unknown", errors.getvalue())
+                row = staff.initial_snapshot().by_current_session(world.identity)
+                assert row is not None
+                self.assertEqual(row.home, staff.SessionHome(world.home))
 
     def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
@@ -850,6 +887,31 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
         self.assertEqual(list_records.load(keeper.id, item.id).producer, list_recipient.id)
 
+    def test_retirement_removes_only_the_admitted_cast_for_this_producer(self) -> None:
+        keeper = self.list_producer()
+        for match in ("started", "admitted", "resumed", "other"):
+            with self.subTest(match=match):
+                row = self.producer("dwight-" + match)
+                journal = producer_creation.cast_path(row.name)
+                settings = models_registry.LaunchSettings("codex", "gpt-test", "medium", "")
+                target = producer_cast.Target("w1:p1", row.name, row.current_session, settings, self.root, "codex1")
+                if match == "started":
+                    target.record(journal, row.name, "", producer_cast.CastStage.STARTED)
+                else:
+                    stage = producer_cast.CastStage.ADMITTED if match == "admitted" else producer_cast.CastStage.RESUMED
+                    owner = keeper.id if match == "other" else row.id
+                    target.record(journal, row.name, "", producer_cast.StaffCast(stage, owner))
+                saved = producer_creation.read_record(journal)
+                if match == "admitted":
+                    replacement = staff.native_id(fixture_runtime_id("new conversation"))
+                    _ = staff.update_current_session(row.current_session, replacement)
+                _ = (self.root / "documents" / row.name / "handoff.md").write_text("No work.")
+                with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"),
+                      patch.object(restart_support, "send_message", return_value={"kind": "sent"})):
+                    code, _, errors = command("retire", row.name)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(producer_creation.read_record(journal), saved if match == "other" else {})
+
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")
         owner = fixture_member("showrunner", name="show")
@@ -1213,10 +1275,89 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(creation.exists())
         self.assertIsNone(staff.snapshot().by_id(row.id))
 
+    def test_retirement_removes_only_private_test_producer_documents(self) -> None:
+        _ = self.list_producer()
+        root = self.root / "documents"
+        for case in ("private", "no-handoff", "extra", "directory", "link", "outside", "nested", "shared", "worktree",
+                     "alias", "pending", "relative", "creation", "cast", "clone", "retry"):
+            with self.subTest(case=case):
+                name = "i1716-" + case
+                parent = self.root if case == "outside" else root / "group" if case == "nested" else root
+                folder = parent / ("previous" if case == "pending" else name)
+                if case == "alias":
+                    folder.symlink_to(self.root / "target", target_is_directory=True)
+                    folder.resolve().mkdir()
+                else:
+                    folder.mkdir(parents=True)
+                for file in ("README.md", ".gitignore", "handoff.md"):
+                    _ = (folder / file).write_text(file)
+                if case == "no-handoff":
+                    (folder / "handoff.md").unlink()
+                elif case == "extra":
+                    _ = (folder / "notes").write_text("keep")
+                elif case == "directory":
+                    (folder / "notes").mkdir()
+                elif case == "link":
+                    (folder / "README.md").unlink()
+                    (folder / "README.md").symlink_to("handoff.md")
+                elif case == "shared":
+                    _ = fixture_member("producer", name="other", doc=staff.LiveDoc("natedev", folder / "other"))
+                elif case == "worktree":
+                    _ = fixture_member("producer", name="neighbour", worktree=staff.PresentWorktree("natedev", folder))
+                elif case == "relative":
+                    shared = root / "morty" / ".." / name
+                    _ = fixture_member("producer", name="reader", doc=staff.LiveDoc("natedev", shared))
+                elif case in ("creation", "cast"):
+                    journal = producer_creation.record_path(name) if case == "creation" else producer_creation.cast_path(name)
+                    producer_creation.write_record(journal, {"staff": "another"})
+                elif case == "pending":
+                    _ = stop_resume.producer_admission_record(folder.name).write_text("{}")
+                before = set(folder.iterdir())
+                row = fixture_member("test_producer", name=name, doc=staff.LiveDoc("natedev", folder),
+                                     worktree=staff.PresentWorktree("natedev", self.root))
+                if case == "clone":
+                    _ = producer_creation.admit_clone("copy", fixture_runtime_id("copy"), staff.ProducerClone(row.id),
+                        staff.PresentWorktree("natedev", self.root), staff.SessionHome(self.root / ".claude3"))
+                receipt = pane_record.record_directory() / f".producer-retire-{row.id}"
+                with patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"):
+                    if case == "retry":
+                        unlink = os.unlink
+
+                        def interrupt(path: str | Path, *, dir_fd: int | None = None) -> None:
+                            unlink(path, dir_fd=dir_fd)
+                            if dir_fd is not None and path == ".gitignore":
+                                raise OSError("interrupted removal")
+
+                        with patch.object(os, "unlink", interrupt):
+                            code, output, errors = command("retire", name)
+                        self.assertNotEqual(code, 0, output)
+                        self.assertIn(f"agents retire {name}", errors)
+                        self.assertIn(str(folder), errors)
+                        self.assertIn("interrupted removal", errors)
+                        self.assertIsNone(staff.snapshot().by_id(row.id))
+                        self.assertTrue(receipt.is_file())
+                        self.assertFalse((folder / ".gitignore").exists())
+                    with patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send:
+                        code, output, errors = command("retire", name)
+                    send.assert_not_called()
+                self.assertEqual(code, 0, errors)
+                self.assertIsNone(staff.snapshot().by_id(row.id))
+                self.assertFalse(receipt.exists())
+                self.assertFalse(list(receipt.parent.glob(".producer-retired-*")))
+                if case in ("private", "no-handoff", "retry"):
+                    self.assertFalse(folder.exists())
+                else:
+                    self.assertEqual(set(folder.iterdir()), before)
+                    if case == "alias":
+                        self.assertTrue(folder.is_symlink())
+                self.assertIn(str(folder), output)
+
     def test_producer_retirement_cleans_up_after_the_handoff(self) -> None:
         _ = self.list_producer()
         row = self.producer("dwight")
         handoff = self.root / "documents/dwight/handoff.md"
         _ = handoff.write_text("No items.\n", encoding="utf-8")
+        _ = (handoff.parent / ".gitignore").write_text("media/")
         self.assert_retirement_cleans_up(row)
         self.assertTrue(handoff.is_file())
+        self.assertEqual({path.name for path in handoff.parent.iterdir()}, {"README.md", ".gitignore", "handoff.md"})

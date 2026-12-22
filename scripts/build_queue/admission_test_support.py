@@ -52,7 +52,7 @@ from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
@@ -590,7 +590,7 @@ class AdmissionFixture(ExitStack):
             _ = os.environ.pop("BUILD_TARGETS_STATE_DIR", None)
             (self.root / ".local/state").mkdir(parents=True, exist_ok=True)
             # Use private settings for socket allocation. AF_UNIX limits the path length.
-            self.socket_dir: Path = Path(self.enter_context(short_socket_directory()))
+            self.socket_dir: Path = Path(self.enter_context(shared_socket_directory()))
             self.socket_path: Path = self.socket_dir / "admission.sock"
             os.environ["ADMISSION_SOCKET"] = str(self.socket_path)
             if not (self.root / "build_admission.conf").exists():

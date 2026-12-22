@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import cast
 
 
+from scripts.list_stop.admission import admitted
 from scripts.console_text import check as console_text
 
 from scripts.lib import atomic_file, urgency  # noqa: E402
@@ -207,6 +208,7 @@ class NoProposalSubmissionReply:
 _NO_SUBMISSION_REPLY = NoProposalSubmissionReply()
 
 
+@admitted
 def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, today: date, who: str = "nate", *,
                   check: Callable[[], object] | None = None, waiting_why: str = "", check_state: Callable[[], None] = lambda: None,
                   new_reply_proof: reply_tokens.ReplyTokenProof | reply_tokens.MintReplyProof = reply_tokens.MINT_REPLY_PROOF,
@@ -466,6 +468,7 @@ def _numbered_proposal(issue: Issue, text: str, identity: str, today: date, *,
     return ProposalNumbering(issue.path, owner, identity, numbered)
 
 
+@admitted
 def number(paths: list[Path], today: date) -> list[str]:
     """Review and number existing proposal records."""
     paths = sorted({path.resolve() for path in paths})
@@ -518,6 +521,7 @@ def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.Sta
     _ = file_report(path, members, owner)
 
 
+@admitted
 def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
     """Review a private draft and publish it with a proposal number."""
     path = path.parent.resolve() / path.name
@@ -589,16 +593,11 @@ def find_review_proposal(folders: Path | tuple[Path, ...], recipient: staff.Staf
     return None
 
 
+@admitted
 def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, words: str, waiting_why: str,
                          details: new_item_dialog.ReviewSubmission, *,
                          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Issue:
     """File the user's proposal with a P number in the existing vault."""
-    key = console_text.key_for_identity("proposal", f"{recipient}/{details.request_id}")
-    from_command = isinstance(details.notice, new_item_dialog.SubmissionNotice) and details.notice.from_command
-    if not from_command:
-        first_line = words.lstrip().partition("\n")[0].strip()
-        review_title = first_line if first_line.startswith(title) else title
-        console_text.require(words.strip(), "proposal", identity=key, title=review_title, refusal=Refusal)
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
     why = review_events.require_waiting_why(waiting_why)
@@ -630,15 +629,11 @@ def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, wor
                                 or PROPOSAL_TAG not in found.fields.get("tags", []) or not numbers.number(saved_id)):
                             raise OSError(f"Cannot read a saved proposal at {path}.") from None
                         before_write(saved_id, path)
-                        if not from_command:
-                            console_text.clear_refusal(key)
                         return found
             except record_store.OccupiedRecordPath:
                 names.add(path.name)
                 identity = numbers.next_id_after_collision(identity, path)
                 continue
-            if not from_command:
-                console_text.clear_refusal(key)
             lines = text.splitlines()
             return Issue(path, header_fields(lines[1:_closing_fence(lines, path)]))
 
@@ -668,6 +663,7 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
     return save
 
 
+@admitted
 def edit_rules(path: Path, urls: list[str], today: date) -> list[str]:
     with issue_lock(path):
         text, changed = set_list_fields(read_issue(path), {"style_rules": sorted(set(urls))}, path)
@@ -701,6 +697,7 @@ def write_issue(path: Path, text: str, *, preview: bool = False) -> None:
         _replace_issue(path, text, preview=preview)
 
 
+@admitted
 def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun) -> int:
     with issue_lock(path, existing_only=run.dry_run):
         text = record_store.read_note_for_proof_move(path)
@@ -763,6 +760,7 @@ def _clear_waiting_mark(text: str, path: Path) -> tuple[str, list[str]]:
     return remove_fields(text, (REVIEW_MARK_FIELD,), path)
 
 
+@admitted
 def edit(path: Path, fields: dict[str, str], today: date, *, check: Callable[[], object] | None = None) -> list[str]:
     """Set the fields and date_modified in the issue at path. Returns the keys whose lines changed."""
     with issue_lock(path):
@@ -776,6 +774,7 @@ def edit(path: Path, fields: dict[str, str], today: date, *, check: Callable[[],
         return [*removed, *changed]
 
 
+@admitted
 def reopen(path: Path, today: date) -> list[str]:
     """Remove the close fields and set status open. The answer stays, and an approved one is in progress."""
     with issue_lock(path):
@@ -843,12 +842,14 @@ def approver(issue: Issue) -> str:
     return SHOWRUNNER if issue.value("approved_by") == SHOWRUNNER else USER
 
 
+@admitted
 def approve(path: Path, fields: dict[str, str], by: str, approved_in: str, today: date) -> list[str]:
     """Record the approval and stage active. A showrunner approval keeps the approver of a user one."""
     with issue_lock(path):
         return _approve(path, fields, by, approved_in, today)
 
 
+@admitted
 def approve_from_review(path: Path, unit: staff.StaffId, today: date,
                         words: tuple[str, ...], *, check: Callable[[], object] | None = None) -> None:
     """Save the user's approval and Review answer in one write."""
@@ -867,6 +868,7 @@ def approve_from_review(path: Path, unit: staff.StaffId, today: date,
         _ = _write_approval(issue, read_issue(path), fields, today, review_words=words)
 
 
+@admitted
 def approve_unanswered(path: Path, fields: dict[str, str], by: str, approved_in: str, today: date) -> list[str]:
     """Approve as approve does, only while no answer is recorded, read under the same lock as the write."""
     with issue_lock(path):
@@ -906,6 +908,7 @@ def _write_approval(issue: Issue, text: str, fields: dict[str, str], today: date
     return [*removed, *changed]
 
 
+@admitted
 def unapprove(path: Path, approved_in: str, today: date, *, dry_run: bool) -> list[str]:
     """Set a proposal a showrunner approved in `approved_in` back to waiting for approval.
 
@@ -931,6 +934,7 @@ def unapprove(path: Path, approved_in: str, today: date, *, dry_run: bool) -> li
 REVIEW_FIELDS = ("review_urgency", "review_due", "review_marked")
 
 
+@admitted
 def set_urgency(path: Path, level: urgency.Urgency, today: date) -> list[str]:
     """Store the proposal's level for the user's review; normal stores nothing."""
     with issue_lock(path):
@@ -1054,6 +1058,7 @@ class MoveRefused:
 MoveOutcome = Moved | LeftAlone | MoveRefused
 
 
+@admitted
 def _move_one(path: Path, today: date, *, dry_run: bool) -> MoveOutcome:
     """Set stage active on the issue when it still qualifies under the lock.
 
@@ -1085,6 +1090,7 @@ def move_approved(folder: Path, today: date, *, dry_run: bool) -> Iterator[MoveO
             yield _move_one(issue.path, today, dry_run=dry_run)
 
 
+@admitted
 def area_style(folder: Path, today: date, *, dry_run: bool) -> Iterator[Path]:
     """Set the style area on current and legacy style issues with no area or the unfiled area."""
     if not folder.is_dir():
@@ -1128,6 +1134,7 @@ def require_generated_body(path: Path) -> None:
     _ = _generated_span(read_issue(path), path)
 
 
+@admitted
 def refresh_decision(path: Path, count: int, body: str, ranking: str, today: date) -> list[str]:
     """Replace the generated body and style_count, and the ranking while the decision is unanswered.
 
@@ -1150,6 +1157,7 @@ def refresh_decision(path: Path, count: int, body: str, ranking: str, today: dat
         return ["body", *changed, *dates]
 
 
+@admitted
 def fill_ranking(path: Path, ranking: str) -> bool:
     """Fill an empty Proposed ranking line. Write the file only when its bytes change; True when it does."""
     with issue_lock(path):
@@ -1205,6 +1213,7 @@ def decision_file(path: Path, *, rule: str, crate: str, rule_blob: str, owner: s
             or DecisionNotFiled(path))
 
 
+@admitted
 def ensure_decision_list_report(path: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
     """Confirm the List row for a decision found in the production's folders."""
     members = staff.snapshot()
@@ -1218,6 +1227,7 @@ class DecisionReportTiming(Enum):
     AFTER_STYLE_UPDATE = "let the style command file the List report after the state update"
 
 
+@admitted
 def create(path: Path, project: str, short: str, proposed_by: str, tags: list[str],
            rule: str, crate: str, rule_blob: str, count: int, body: str, template: Path,
            today: date, proposed_ranking: str = "", rule_urls: tuple[str, ...] = (), *,
@@ -1368,6 +1378,7 @@ def _main_move_approved(folder: Path, today: date, *, dry_run: bool) -> int:
     return 2 if refused else 0
 
 
+@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     verbs = parser.add_subparsers(dest="verb", required=True)

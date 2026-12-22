@@ -753,6 +753,8 @@ def retry_decision(destination: PlacementDestination, reason: str | execution_id
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
+    if destination.target == "cargo-aws":
+        return DoNotRetry(reason)
     if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
         return DoNotRetry(reason)
     if kind == "run_ends":

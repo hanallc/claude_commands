@@ -1142,5 +1142,24 @@ class KeptBranchReceiverTests(unittest.TestCase):
                              "Send this line to the showrunner: the kept-branches holder is unknown: "
                              + "natedev not reached second line. Check it with: agents duty list")
 
+
+class BranchKeepReasonTests(unittest.TestCase):
+    def test_a_test_producer_launch_folder_keeps_no_branch(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout, launch = root / "checkout", root / "launch"
+            checkout.mkdir()
+            launch.mkdir()
+            _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            for kind in ("producer", "test_producer"):
+                with self.subTest(kind=kind):
+                    row = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000c1"), kind, "ada",
+                                         staff.StaffRoot(),
+                                         current_session=staff.StaffId("00000000-0000-4000-8000-0000000000c2"),
+                                         worktree=staff.PresentWorktree(remote.local_machine(), launch))
+                    self.assertEqual(worktrees.branch_keep_reason(checkout, "feature", staff.StaffSnapshot((row,))), "")
+
+
 if __name__ == "__main__":
     _ = unittest.main()

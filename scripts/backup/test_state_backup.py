@@ -745,10 +745,9 @@ os.execvp("mv", sys.argv)
         return forked_main(run, [str(PEER_TOOL), *arguments], self.env, self.root, timeout=20)
 
     def export_fixture(self, source: Path, rows: tuple[staff.StaffRow, ...],
-                       work_order: str = "phases/3/work-order.md", *, fork: bool = False) -> subprocess.CompletedProcess[str]:
+                       work_order: str = "phases/3/work-order.md") -> subprocess.CompletedProcess[str]:
         selectors = [argument for row in rows for argument in ("--member", row.id)]
-        run = self.fork_peer if fork else self.command_line
-        return run("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
+        return self.fork_peer("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
 
     def test_peer_restore_keeps_the_work_folders_of_a_unit(self) -> None:
         self.use_private_recovery_config()
@@ -763,7 +762,9 @@ os.execvp("mv", sys.argv)
         self.recorder_fixture(source, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
         self.recorder_fixture(target, unit, reviewer, key, False, pass_record.AssignmentDeliveryState.PREPARED)
         work = source.parent / "task-3"
-        result = self.export_fixture(source, (*rows[:2], unit, reviewer), str(work / "work-order.md"))
+        result = self.command_line("peer-export", "--run", str(source),
+                                   *(argument for row in (*rows[:2], unit, reviewer) for argument in ("--member", row.id)),
+                                   "--work-order", str(work / "work-order.md"))
         self.assertEqual(result.returncode, 0, result.stderr)
         shutil.rmtree(work)
         restored = self.command_line("peer-restore", str(self.peer_archive(1)), "--into", str(target),
@@ -839,9 +840,9 @@ os.execvp("mv", sys.argv)
                 _ = (target_phase / phase_reservation.WORKTREE_FILE).write_bytes(f"{checkout}\n".encode())
                 final_diff = target / "artifacts/final.diff"
                 for _attempt in range(2):
-                    restored = self.command_line("peer-restore", str(archive), "--into", str(target),
-                                                 "--completion-id", key.completion_id,
-                                                 "--map", str(phase / "final.diff"), str(final_diff))
+                    restored = self.fork_peer("peer-restore", str(archive), "--into", str(target),
+                                              "--completion-id", key.completion_id,
+                                              "--map", str(phase / "final.diff"), str(final_diff))
                     self.assertEqual(restored.returncode, 0, restored.stderr)
                     self.assertIn("prepared", restored.stdout)
                 self.assertEqual(final_diff.read_bytes(), b"final diff bytes\n")
@@ -1001,8 +1002,8 @@ fixture-peer.hosts = fixture-peer
         failed = self.export_fixture(source, rows, "phases/3/private-draft")
         self.assertEqual(failed.returncode, 1, failed.stderr)
         self.assertIn("select the work orders saved in the recorder passes", failed.stderr)
-        missing = self.command_line("peer-export", "--run", str(source),
-                                    *(argument for row in rows for argument in ("--member", row.id)))
+        missing = self.fork_peer("peer-export", "--run", str(source),
+                                 *(argument for row in rows for argument in ("--member", row.id)))
         self.assertEqual(missing.returncode, 2, missing.stderr)
         self.assertIn("--work-order", missing.stderr)
         self.assertFalse(self.ssh_log.exists())
@@ -2443,7 +2444,7 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                 proof = state.ACCEPTED if name == "expired" else state.PREPARED
                 self.recorder_fixture(source, unit, reviewer, key, True, proof)
                 self.recorder_fixture(target, unit, reviewer, key, False, proof)
-                exported = self.export_fixture(source, rows, fork=True)
+                exported = self.export_fixture(source, rows)
                 self.assertEqual(exported.returncode, 0, exported.stderr)
                 if name == "newer":
                     reviewer = replace(reviewer, ownership=staff.RecordedOwnership(2, "claude", "natedev"))

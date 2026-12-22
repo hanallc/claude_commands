@@ -28,7 +28,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
-from scripts.lib.source_scan_test_support import repository_scan, selected_nodes
+from scripts.lib.source_scan_test_support import selected_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
 from scripts.whoami import note_file
@@ -527,10 +527,30 @@ def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[in
     return found, scopes
 
 
-def codex_launch_bypasses(path: str, source: str) -> list[str]:
+def codex_launch_files(root: Path) -> set[Path]:
+    """Select tracked production scripts across the whole repository."""
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
+    selected: set[Path] = set()
+    for relative in filter(None, os.fsdecode(files).split("\0")):
+        path = root / relative
+        if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
+                or not path.is_file()):
+            continue
+        if path.suffix not in {".py", ".sh", ".bash", ".zsh"}:
+            if path.suffix or not path.stat().st_mode & 0o111:
+                continue
+            with path.open("rb") as script:
+                if not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", script.readline()):
+                    continue
+        selected.add(path)
+    return selected
+
+
+def codex_launch_bypasses(path: str, source: str, tree: ast.Module | None = None) -> list[str]:
     lines = source.splitlines()
     if path.endswith(".py") or (lines and re.match(r"^#!.*\bpython[0-9.]*\b", lines[0])):
-        tree = ast.parse(source)
+        if tree is None:
+            tree = ast.parse(source, filename=path)
         found, scopes = _python_launch_lines(tree, path)
     else:
         scopes = _shell_scopes(lines)
@@ -543,34 +563,6 @@ def codex_launch_bypasses(path: str, source: str) -> list[str]:
 
 
 class CodexCommandTests(unittest.TestCase):
-    @repository_scan()
-    def test_one_module_builds_codex_start_arguments(self) -> None:
-        """Check tracked production Python and sh, Bash, and Zsh scripts.
-
-        Check command vectors, direct process calls, shell commands, and Python here documents.
-        Check visible aliases and CodexCommand construction.
-        Report shell commands that exceed the nesting limit.
-        Generated commands and indirect uses can escape this scan. They must use the builder.
-        """
-        root = Path(__file__).resolve().parents[2]
-        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
-        script_suffixes = {".py", ".sh", ".bash", ".zsh"}
-        bypasses: list[str] = []
-        for relative in filter(None, os.fsdecode(files).split("\0")):
-            path = root / relative
-            if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
-                    or not path.is_file() or (path.suffix not in script_suffixes
-                                              and (path.suffix or not path.stat().st_mode & 0o111))):
-                continue
-            with path.open("rb") as script:
-                header = script.readline()
-                if path.suffix not in script_suffixes and not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", header):
-                    continue
-                source = header + script.read()
-            if source:
-                bypasses.extend(codex_launch_bypasses(relative, source.decode("utf-8")))
-        self.assertEqual(bypasses, [], "\n".join(bypasses))
-
     def test_guard_finds_commands_with_different_program_forms(self) -> None:
         examples = (
             ("launcher.py", 'command = ("codex", "resume", thread)', 1),
@@ -788,6 +780,24 @@ class CodexCommandTests(unittest.TestCase):
                 source = f"python3 - {operator}\n{indent}{command}\n{indent}{marker}\n"
                 self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:2: {command}"])
 
+    def test_interactive_launch_adds_the_flag_once_and_preserves_subcommands(self) -> None:
+        for request in ([], ["resume", "thread"], ["fork", "thread"], ["--no-daemon"], ["-c", "a=b"]):
+            with self.subTest(request=request):
+                command = member_launch.codex_command(request, operation="interactive")
+                self.assertEqual(command.arguments.count("--no-daemon"), 1)
+        for request in (["exec", "task"], ["--model", "m", "mcp", "list"], ["--version"], ["app-server"]):
+            with self.subTest(request=request):
+                self.assertEqual(member_launch.codex_command(request, operation="interactive").arguments, request)
+
+    def test_noninteractive_codex_commands_keep_their_arguments(self) -> None:
+        for name in ("exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app",
+                     "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help",
+                     "plugin", "remote-control", "doctor", "queue", "archive", "delete", "migrate-rollouts",
+                     "migrate-nfs-db", "unarchive", "exec-server"):
+            with self.subTest(name=name):
+                command = member_launch.codex_command([name], operation="interactive")
+                self.assertEqual(command.argv, ["codex", name])
+
     def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
         home = Path("/fixture/selected-home")
@@ -914,6 +924,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         # Check the Bash 3.2 expansion when this test runs on a newer Bash.
         self.assertNotIn('"${agent_args[@]}"', script.read_text().replace('${agent_args[@]+"${agent_args[@]}"}', ""))
         self.assertTrue(self.record.is_file())
+        self.assertIn("--no-daemon", self.record.read_text())
 
     def test_a_shell_local_dry_run_prints_the_exported_preview(self) -> None:
         local = self.exec_script("AGENT_EXEC_DRY_RUN=1")
@@ -1291,7 +1302,7 @@ gpt-test=medium,high
                                       "--model", "fable", "-c", "model_reasoning_effort=high"])
                     self.assertEqual(len(output), starts + 1)
                     self.assertEqual(json.loads(output[-1]), [
-                        ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
+                        ["--no-daemon", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
                         str(home),
                     ])
                     self.assertIn("configured codex2, gpt-6.2-sol, medium", errors.getvalue())

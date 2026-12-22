@@ -1796,6 +1796,8 @@ function trackHeldRequest(key,id,releaseOnPageHide){
  heldRequests.set(key,request);
  return request;
 }
+// The console menu does not load again while a send of this page has no result.
+document.sendActive=()=>heldRequests.size>0;
 function createSendToast(){
  const host=sendUndoHost(),view=host.defaultView;
  if(!view.getSendUndoStack){

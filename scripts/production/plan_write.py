@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve plan edits for one Codex designer over MCP stdio."""
+"""Serve plan edits and staff messages for one Codex job over MCP stdio."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -8,6 +8,7 @@ except FileNotFoundError:
 
 import json
 import stat
+import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -15,22 +16,29 @@ from typing import cast
 
 from scripts.astra import astra_work
 from scripts.lib import atomic_file, file_lock
+from scripts.message import address, session_send
+from scripts.production import staff
+from scripts.production.development_roles import base_kind, document_job_caller_kind
 
 SERVER_NAME = "plan_write"
 PROTOCOL_VERSION = "2025-06-18"
 
 
-def _tool(name: str, description: str, *fields: str) -> dict[str, object]:
-    properties = {field: {"type": "string"} for field in ("path", *fields)}
+def _tool(name: str, description: str, *fields: str, **flags: bool) -> dict[str, object]:
+    properties: dict[str, dict[str, object]] = {field: {"type": "string"} for field in fields}
+    for flag, default in flags.items():
+        properties[flag] = {"type": "boolean", "default": default}
     return {"name": name, "description": description,
             "inputSchema": {"type": "object", "properties": properties,
-                            "required": list(properties), "additionalProperties": False}}
+                            "required": list(fields), "additionalProperties": False}}
 
 
 TOOLS = [
-    _tool("edit_plan", "Replace one unique passage in a listed plan. Use an absolute path.", "old_text", "new_text"),
-    _tool("write_plan", "Create or replace a complete listed plan. Use an absolute path.", "text"),
+    _tool("edit_plan", "Replace one unique passage in a listed plan. Use an absolute path.", "path", "old_text", "new_text"),
+    _tool("write_plan", "Create or replace a complete listed plan. Use an absolute path.", "path", "text"),
 ]
+MESSAGE_TOOL = _tool("send_message", "Send a message to a producer, showrunner or unit by staff name or ID.",
+                     "to", "text", urgent=False)
 
 
 def _check_path(path: Path) -> None:
@@ -55,7 +63,9 @@ def _write(folder: Path, name: object, arguments: Mapping[str, object]) -> int:
     job = astra_work.read_document_job(folder)
     if not isinstance(job.outcome, astra_work.JobStillRunning):
         raise ValueError("The job has finished.")
-    if job.brief.role != "designer" or job.profile.family != "codex":
+    if job.brief.role == "reviewer" and job.profile.family == "codex":
+        require_producer_job(job, staff.snapshot(), "Only a Codex designer can write plans.")
+    elif job.profile.family != "codex":
         raise ValueError("Only a Codex designer can write plans.")
     value = _text(arguments, "path")
     path = Path(value)
@@ -82,15 +92,83 @@ def _write(folder: Path, name: object, arguments: Mapping[str, object]) -> int:
     return size
 
 
+def producer_job(job: astra_work.DocumentJob, caller_kind: staff.Kind) -> bool:
+    return (isinstance(job.outcome, astra_work.JobStillRunning) and job.profile.family == "codex"
+            and base_kind(caller_kind) == "producer")
+
+
+def require_producer_job(job: astra_work.DocumentJob, record: staff.StaffSnapshot,
+                         refusal: str = "Only a job that a producer started can use this tool.") -> None:
+    """Require an active Codex job that a producer started."""
+    if not isinstance(job.outcome, astra_work.JobStillRunning):
+        raise ValueError("The job has finished.")
+    if job.profile.family != "codex":
+        raise ValueError("This tool requires a Codex job.")
+    caller = record.rows_by_id.get(staff.StaffId(job.brief.caller))
+    if caller is None or not producer_job(job, caller.kind):
+        raise ValueError(refusal)
+
+
+def _message_job(folder: Path) -> tuple[astra_work.DocumentJob, staff.StaffSnapshot]:
+    record = staff.snapshot()
+    with file_lock.exclusive(folder / "document-job.lock"):
+        job = astra_work.read_document_job(folder)
+    require_producer_job(job, record)
+    return job, record
+
+
+def _recipient(record: staff.StaffSnapshot, target: str) -> staff.StaffRow:
+    if address.reserved_recipient(target):
+        raise ValueError(f"The address {target} is reserved.")
+    if record.completeness is staff.StaffCompleteness.INCOMPLETE:
+        raise ValueError("The staff record is incomplete.")
+    matches = [row for row in record.rows if target in (row.id, row.name) and row in staff.active(record, row.kind)]
+    if not matches:
+        raise ValueError(f"Unknown staff name or ID: {target}")
+    if len(matches) != 1:
+        raise ValueError(f"Ambiguous staff name: {target}. Use a staff ID.")
+    row = matches[0]
+    if not document_job_caller_kind(row.kind):
+        raise ValueError(f"Cannot send to a {base_kind(row.kind)}. Choose a producer, showrunner or unit.")
+    return row
+
+
+def _send_message(folder: Path, fields: Mapping[str, object]) -> str:
+    job, record = _message_job(folder)
+    if not isinstance(job.launch, astra_work.DocumentJobClient) or not job.launch.native_id.strip():
+        raise ValueError("The job has no native ID.")
+    urgent = fields.get("urgent", False)
+    if not isinstance(urgent, bool):
+        raise ValueError("Supply urgent as a boolean.")
+    row = _recipient(record, _text(fields, "to"))
+    command = session_send.send_argv(
+        "--to", row.id, "--recipient-kind", row.kind, "--from", job.name, "--text", _text(fields, "text"),
+        urgent=urgent, python_interpreter=session_send.PYTHON_LAUNCHER)
+    env = session_send.notice_environment()
+    env["CODEX_THREAD_ID"] = job.launch.native_id
+    _ = env.pop("CLAUDE_CODE_SESSION_ID", None)
+    done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    lines = (done.stdout or done.stderr).splitlines()
+    if not lines:
+        raise ValueError(f"send.py returned no output (exit {done.returncode}).")
+    if done.returncode:
+        raise ValueError(lines[0])
+    return lines[0]
+
+
 def call(folder: Path, name: object, arguments: object) -> dict[str, object]:
     fields: Mapping[str, object] = cast(Mapping[str, object], arguments) if isinstance(arguments, dict) else {}
     try:
-        with file_lock.exclusive(folder / "document-job.lock"):
-            size = _write(folder, name, fields)
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        reason = f"{fields.get('path', '<missing path>')}: {error}"
+        if name == "send_message":
+            text = _send_message(folder, fields)
+        else:
+            with file_lock.exclusive(folder / "document-job.lock"):
+                size = _write(folder, name, fields)
+            text = f"Wrote {size} bytes."
+    except Exception as error:
+        reason = str(error) if name == "send_message" else f"{fields.get('path', '<missing path>')}: {error}"
         return {"content": [{"type": "text", "text": " ".join(reason.splitlines())}], "isError": True}
-    return {"content": [{"type": "text", "text": f"Wrote {size} bytes."}], "isError": False}
+    return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
 def answer(folder: Path, message: Mapping[str, object]) -> dict[str, object] | None:
@@ -108,7 +186,13 @@ def answer(folder: Path, message: Mapping[str, object]) -> dict[str, object] | N
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        try:
+            # The launcher holds the job lock while the client discovers its tools.
+            require_producer_job(astra_work.read_document_job(folder), staff.snapshot())
+        except Exception:
+            result = {"tools": TOOLS}
+        else:
+            result = {"tools": [*TOOLS, MESSAGE_TOOL]}
     elif method == "tools/call":
         result = call(folder, params.get("name"), params.get("arguments"))
     else:

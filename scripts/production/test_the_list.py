@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zlib
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -29,7 +30,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.production import list_destination
+from scripts.production import list_design, list_destination, list_settings
 from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
@@ -61,6 +62,7 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+LIST_ROW_EXAMPLES = Path(__file__).with_name("fixtures") / "list_rows"
 LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
 
@@ -477,6 +479,147 @@ class TheListTests(unittest.TestCase):
             limit.assert_called_once_with()
         self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
 
+    def test_refresh_repairs_damaged_index_entries(self) -> None:
+        item = self.add("Recover this title")
+        folder = list_records.folder(MORTY.id)
+        entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+        complete = entry.read_bytes()
+        cache: dict[Path, tuple[record_store.FileStamp, the_list.ValidatedListProjection]] = {}
+        for damage, content in (("empty", b""), ("short", complete[:len(complete) // 2]),
+                                ("zeros", bytes(len(complete)))):
+            with self.subTest(damage=damage), patch.object(the_list, "_decoded_projections", cache):
+                _ = entry.write_bytes(content)
+                cache.clear()
+                scan = the_list.list_projections()
+                self.assertTrue(scan.unindexed)
+                self.assertEqual(scan.rows, ())
+                self.assertFalse(the_list.refresh_list_projections().unindexed)
+                cache.clear()
+                row, = the_list.list_projections().rows
+                self.assertEqual((row.number, row.summary.title), (item.number, item.title))
+
+    def test_record_save_flushes_to_disk_but_index_refresh_does_not(self) -> None:
+        flushed: list[os.stat_result] = []
+        fsync = os.fsync
+
+        def observe(fd: int) -> None:
+            flushed.append(os.fstat(fd))
+            fsync(fd)
+
+        def was_flushed(path: Path) -> bool:
+            saved = path.stat()
+            return any(os.path.samestat(saved, observed) for observed in flushed)
+
+        with patch.object(os, "fsync", observe):
+            item = self.add()
+            folder = list_records.folder(MORTY.id)
+            self.assertTrue(was_flushed(folder / f"{item.id}.md"))
+            self.assertTrue(was_flushed(folder))
+            entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+            self.assertFalse(was_flushed(entry))
+            self.assertFalse(was_flushed(entry.parent))
+            flushed.clear()
+            entry.unlink()
+            _ = entry.with_name(f".{entry.name}.0.locked.tmp").write_bytes(b"interrupted")
+            row, = the_list.refresh_list_projections().rows
+            self.assertEqual(row.number, item.number)
+            self.assertFalse(was_flushed(entry))
+            self.assertFalse(was_flushed(entry.parent))
+
+    def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        for version, change, decodes in ((7, "copy", 0), (6, "copy", 0), (6, "same", 0),
+                                          (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
+            with self.subTest(version=version, change=change):
+                item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
+                                    changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW},
+                                    mockup=list_design.MockupChoice.FIRST if change == "design"
+                                    else list_records.NoDesign.ABSENT)
+                if change == "later_reports":
+                    for key in ("runner/C14", "runner/C13"):
+                        _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
+                    item = list_records.load(MORTY.id, item.id)
+                path = folder / f"{item.id}.md"
+                entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+                if version == 6:
+                    data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+                    data["version"] = 6
+                    fields = cast(dict[str, str], data["studio_fields"])
+                    _ = fields.pop("design", None)
+                    _ = fields.pop("later_reports", None)
+                    _ = entry.write_bytes(zlib.compress(json.dumps(data).encode()))
+                if change == "copy":
+                    atomic_file.write_bytes_atomic(path, path.read_bytes())
+                if change == "title":
+                    _ = path.write_text(path.read_text().replace("Old title", "New title"))
+                expected = "New title" if change == "title" else item.title
+                with patch.object(the_list, "read_item", wraps=list_records.read_item) as decode:
+                    for scan in (the_list.list_projections(), the_list.list_projections()):
+                        row, = (row for row in scan.rows if row.number == item.number)
+                        self.assertEqual(row.summary.title, expected)
+                        self.assertEqual(row.studio.display.design, item.design)
+                        if change == "later_reports":
+                            later, = row.studio.display.later_reports
+                            self.assertEqual(later.evidence_key, "runner/C13")
+                        self.assertEqual(scan.unindexed, bool(decodes))
+                    self.assertEqual(decode.call_count, decodes)
+                    self.assertFalse(the_list.refresh_list_projections().unindexed)
+                    self.assertEqual(decode.call_count, decodes)
+                repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+                self.assertEqual(repaired["version"], 7)
+                self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
+                self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
+                if change == "later_reports":
+                    self.assertIn("runner/C13", cast(dict[str, str], repaired["studio_fields"])["later_reports"])
+                stamp = record_store.file_stamp(entry)
+                _ = the_list.refresh_list_projections()
+                self.assertEqual(record_store.file_stamp(entry), stamp)
+
+    def test_command_uses_copied_projections_without_a_full_read(self) -> None:
+        items = (self.add("First"), self.add("Second"))
+        for item in items:
+            path = list_records.folder(MORTY.id) / f"{item.id}.md"
+            atomic_file.write_bytes_atomic(path, path.read_bytes())
+        with patch.object(the_list, "read_item", wraps=list_records.read_item) as decode:
+            titles = the_list.display_projected_list_records(
+                lambda row: row.summary.title, lambda keeper, item, row: self.fail(f"Full read of {keeper}/{item.id} with {row}"))
+            self.assertCountEqual(titles, [item.title for item in items])
+            decode.assert_not_called()
+
+    def test_save_between_repairs_and_resume_after_a_stop(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        first, second, third = self.add("First"), self.add("Second"), self.add("Third")
+        entries: list[Path] = []
+        for item in (first, second, third):
+            path = folder / f"{item.id}.md"
+            atomic_file.write_bytes_atomic(path, path.read_bytes())
+            entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
+            entries.append(entry)
+        before = [record_store.file_stamp(entry) for entry in entries]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def stop_after_save() -> bool:
+                if record_store.file_stamp(entries[0]) == before[0]:
+                    return False
+                if record_store.file_stamp(entries[1]) == before[1]:
+                    save = pool.submit(the_list.update, MORTY.id, second.id, {"title": "Saved"}, source="nate")
+                    self.assertEqual(save.result(timeout=10).title, "Saved")
+                return True
+
+            self.assertTrue(the_list.refresh_list_projections(stopping=stop_after_save).unindexed)
+        stopped = [record_store.file_stamp(entry) for entry in entries]
+        self.assertNotEqual(stopped[0], before[0])
+        self.assertNotEqual(stopped[1], before[1])
+        self.assertEqual(stopped[2], before[2])
+        for entry, title in zip(entries, ("First", "Saved", "Third"), strict=True):
+            self.assertEqual(json.loads(zlib.decompress(entry.read_bytes()))["fields"]["title"], title)
+        scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        self.assertCountEqual([row.summary.title for row in scan.rows], ["First", "Saved", "Third"])
+        resumed = [record_store.file_stamp(entry) for entry in entries]
+        self.assertEqual(resumed[:2], stopped[:2])
+        self.assertNotEqual(resumed[2], stopped[2])
+
     def test_projection_repair_decodes_only_the_new_projection(self) -> None:
         item = self.add("Old title")
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
@@ -517,6 +660,49 @@ class TheListTests(unittest.TestCase):
                 _ = the_list.refresh_list_projections()
             self.assertFalse(cache.current(pending))
             self.assertEqual(cache.read("").body, b"")
+
+    def saved_example_rows(self) -> dict[str, dict[str, object]]:
+        """Save the rows of the example records, and read them without the file stamps."""
+        folder = list_records.folder(MORTY.id)
+        folder.mkdir(parents=True, exist_ok=True)
+        records = sorted(LIST_ROW_EXAMPLES.glob("*.md"))
+        for record in records:
+            _ = shutil.copyfile(record, folder / record.name)
+        self.assertFalse(the_list.refresh_list_projections().unindexed)
+        rows: dict[str, dict[str, object]] = {}
+        for record in records:
+            entry = the_list._projection_path(folder, record.stem)  # pyright: ignore[reportPrivateUsage]
+            row = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
+            del row["stamp"], row["allowance_stamp"]
+            rows[record.stem] = row
+        return rows
+
+    def test_a_changed_row_needs_a_new_row_version(self) -> None:
+        """List 5838: the saved rows kept an old unread mark because the row rule changed without a new version."""
+        example = LIST_ROW_EXAMPLES / "rows.json"
+        rows = json.dumps(self.saved_example_rows(), ensure_ascii=False, indent=1) + "\n"
+        self.maxDiff = None
+        order = "Add 1 to _LIST_PROJECTION_VERSION in the_list.py, so that each saved row is made again."
+        self.assertEqual(rows, example.read_text(),
+                         f"\nThe saved List rows changed. {order} Then put this text in {example}:\n{rows}")
+
+    def test_a_row_from_an_older_version_is_made_again(self) -> None:
+        rows = self.saved_example_rows()
+        folder = list_records.folder(MORTY.id)
+        entry = the_list._projection_path(folder, "L103")  # pyright: ignore[reportPrivateUsage]
+        saved = cast(dict[str, dict[str, object]], json.loads(zlib.decompress(entry.read_bytes())))
+        self.assertEqual(saved["fields"]["unread_since"], "")
+        version = the_list._LIST_PROJECTION_VERSION  # pyright: ignore[reportPrivateUsage]
+        old = {**saved, "version": version - 1,
+               "fields": {**saved["fields"], "unread_since": START.isoformat()}}
+        _ = entry.write_bytes(zlib.compress(json.dumps(old).encode()))
+        the_list._decoded_projections.clear()  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(the_list.list_projections().unindexed)
+        scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        self.assertEqual({row.number: row.summary.unread_since for row in scan.rows}[103],
+                         list_records.NoTimestamp.UNSET)
+        self.assertEqual(self.saved_example_rows(), rows)
 
     def test_the_list_reports_each_missing_cache_limit(self) -> None:
         item = self.add()
@@ -704,6 +890,28 @@ class TheListTests(unittest.TestCase):
         self.assertIs(list_records.load(MORTY.id, follower.id).state, list_records.ItemState.WORKING)
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
+
+    def test_server_start_sends_a_saved_follower_notice_once_after_a_stop(self) -> None:
+        first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
+        follower = self.add("Waits", changes={
+            "marks": frozenset({list_records.ItemMark.BLOCKED}),
+            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        self.send_patch.stop()
+        with patch.object(change_page, "send_to_staff", side_effect=SystemExit) as stopped, self.assertRaises(SystemExit):
+            _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+        saved = list_records.load(MORTY.id, follower.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertNotIn(list_records.ItemMark.BLOCKED, saved.marks)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for _ in range(2):
+                list_page.recover_pending(self.root / "reviews")
+                sent.assert_called_once()
+            self.assertEqual(sent.call_args, stopped.call_args)
+            self.assertTrue(sent.call_args.kwargs["key"])
+            self.assertEqual(sent.call_args.args[0], RUNNER.id)
+            self.assertEqual(sent.call_args.args[2], f"Item {follower.number} can start: Waits\n"
+                             + f"The items before it are done: item {first.number} (First item). The item is Working now.")
+        self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, follower.id)))
 
     def test_a_start_delay_schedules_the_follower_and_a_new_wait_moves_its_start(self) -> None:
         """List 1126: the clock starts when the items before are complete; the item starts the wait later."""
