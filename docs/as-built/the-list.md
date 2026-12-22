@@ -254,10 +254,15 @@ A record without a verified message order stays in the archive if the writer can
 See the history move instructions in `review-links.md`.
 
 Staff, Studio and refusal cards use the List writer when they create a question.
-The item stores the Q number and the first message together.
-If the system cannot assign a Q number, the refusal command reports the error and stops.
-The refusal stays pending. Retry the command after you correct the error.
-The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+The question route determines the number.
+
+- On the `source` route, the item stores a Q number with the first message.
+  If the system cannot assign a Q number, the refusal command reports the error and stops.
+  The refusal stays pending. Retry the command after you correct the error.
+- On the `moved` route, a new question uses its List number (`L<number>`) for the registration, saved submissions and replies.
+  The writer does not use the Q sequence. Each old Q number still identifies its original question.
+
+The owner index at `list-question-links/<owner>/<question number>` contains the store owner and filename.
 Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
 The same writer records replies there. Review gives no public List receipt while the keeper is absent.
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
@@ -293,7 +298,13 @@ For both directions, Studio shows each question and answer once in the card or l
 If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
-The command prints the native ID for the answer command.
+The route for investigations selects the number for the command and the New item forms.
+With `source`, the investigation has an `I<n>` number and a separate List item.
+With `moved`, the List item is the record. The command prints only `L<n>`.
+The forms for an Investigation, Bug, Enhancement, Feature and Task use the same rule.
+The report key is `investigation/<owner>/L<n>`.
+The optional `record_details` header stores a JSON object by record key.
+An investigation entry holds the waiting reason and the form submission, if present.
 An interrupted command with the same words resumes the filing until it prints the ID.
 `investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
 The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
@@ -458,6 +469,12 @@ No command changes these settings in this release.
   The owner receives the message. A closed item stays closed.
   For a closed record without an item, the server files a New item and sends it to the usual recipient.
   The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
+- On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
+- On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
+  The List stores the proposal under `proposal/<owner>/L<n>`.
+- On `source`, a new efficiency candidate gets its E number from its line in the ledger.
+  On `moved`, a new candidate gets only an L number. The List stores it as a Proposal with the `efficiency` tag.
+  The nightly command prints the L number and title. Existing ledger lines keep their E numbers.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.

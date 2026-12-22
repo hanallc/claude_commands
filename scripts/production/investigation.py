@@ -27,7 +27,8 @@ from scripts.notify import review
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, new_item_answer, record_store, staff
+from scripts.production import list_records, list_settings
+from scripts.production import change_routing, delivery_state, new_item_answer, new_records, record_store, staff
 from scripts.production.issues import Issue, header_fields, located_numbered_note
 from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import ReviewLog
@@ -168,6 +169,7 @@ class Investigation:
 
 
 _NO_REVIEW_SUBMISSION = new_item_dialog.NoReviewSubmission()
+_NO_LIST_FILING = new_records.NoListFiling()
 _held_recipients: ContextVar[frozenset[Path]] = ContextVar("investigation_locks", default=frozenset())
 
 
@@ -296,17 +298,118 @@ def _record_path(store: Investigations, identity: str, *, strict: bool = True) -
     return paths[0]
 
 
+def investigation_paths(owner: staff.StaffId, identity: str) -> list[Path]:
+    rows = list_records.scan_list_records(only_items=frozenset((identity,)))
+    return [list_records.item_store(row.keeper).path(identity) for row in rows
+            if f"investigation/{owner}/{identity}" in row.item.record_details]
+
+
+def list_paths_by_owner(*, sources: list[Path] | None = None) -> dict[staff.StaffId, list[Path]]:
+    """Group new investigations by the fixed owner in the report key."""
+    paths: dict[staff.StaffId, list[Path]] = {}
+    if not list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources):
+        return paths
+    for row in list_records.scan_list_records():
+        report = row.item.report
+        if not isinstance(report, list_records.ListReport) or report.evidence_key not in row.item.record_details:
+            continue
+        family, _, value = report.evidence_key.partition("/")
+        if family == "investigation":
+            owner = staff.StaffId(value.partition("/")[0])
+            paths.setdefault(owner, []).append(list_records.item_store(row.keeper).path(row.item.id))
+    return paths
+
+
+class NoListSubmission(Enum):
+    ABSENT = "No List investigation matches this request."
+
+
+def find_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: str
+                    ) -> tuple[Path, Investigation] | NoListSubmission:
+    for row in list_records.scan_list_records():
+        item = row.item
+        if f"investigation/{owner}/{item.id}" not in item.record_details:
+            continue
+        scope = new_item_dialog.submission_key(new_item_dialog.SubmissionKind(kind.value), owner, item.id, request_id)
+        if isinstance(item.report, list_records.ListReport) and item.report.submission_scope == scope:
+            path = list_records.item_store(row.keeper).path(item.id)
+            return path, read_investigation(path)
+    return NoListSubmission.ABSENT
+
+
+def read_investigation(path: Path, sources: list[Path] | None = None) -> Investigation:
+    keeper = staff.StaffId(path.parent.parent.name)
+    item = list_records.load(keeper, path.stem, sources=sources)
+    report = item.report
+    if not isinstance(report, list_records.ListReport) or report.evidence_key not in item.record_details:
+        raise InvestigationError(f"{item.id}: no investigation for owner {item.owner}")
+    key = report.evidence_key
+    owner = staff.StaffId(key.split("/")[1])
+    fields = new_records.investigation_details(item.record_details, key)
+    purpose = InvestigationPurpose
+    purposes = {list_records.ReportKind.INVESTIGATION: purpose.LIST_INVESTIGATION,
+                list_records.ReportKind.BUG: purpose.BUG_REPORT,
+                list_records.ReportKind.ENHANCEMENT: purpose.ENHANCEMENT,
+                list_records.ReportKind.FEATURE: purpose.FEATURE,
+                list_records.ReportKind.TASK: purpose.TASK}
+    kind = (InvestigationKind.BUG if report.kind is list_records.ReportKind.BUG
+            else InvestigationKind.INVESTIGATION)
+    submission: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
+    log: tuple[ReviewLog, ...] = ()
+    if "review_submission" in fields:
+        submission = new_item_dialog.read_submission(fields["review_submission"])
+        proof = reply_proofs.read(submission.proof_identity(item.id))
+        submission = submission.with_reply_proof(proof.reply)
+        if isinstance(item.opened, datetime):
+            log = (ReviewLog(item.opened, "nate", "Sent"),)
+    state = InvestigationState.OPEN
+    answer = answered = ""
+    if conversation := item.conversation:
+        reply = conversation.replies().get(conversation.first)
+        if reply and reply.sender == item.owner:
+            state = InvestigationState.ANSWER_READY
+            answer = reply.words
+            if isinstance(reply.time, datetime):
+                answered = reply.time.isoformat()
+    if item.state is list_records.ItemState.CLOSED:
+        state = InvestigationState.READ
+    return Investigation(
+        item.id, owner, item.title, state, list_records.time_text(item.opened), answered,
+        list_records.time_text(item.closed), report.words, answer, log, fields["waiting_why"],
+        kind, submission, ListDestination(keeper, item.number), purposes[report.kind])
+
+
+def save_submission(path: Path, key: str, submission: new_item_dialog.ReviewSubmission) -> None:
+    keeper = staff.StaffId(path.parent.parent.name)
+    store = list_records.item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, path.stem)
+        fields = new_records.investigation_details(item.record_details, key).copy()
+        fields["review_submission"] = new_item_dialog.stored_submission(submission)
+        save = cast(Callable[[record_store.NumberedRecords, list_records.ListItem], None],
+                    import_module("scripts.production.the_list").save_item)
+        save(store, replace(item, record_details={**item.record_details, key: fields}))
+
+
 def review_record_path(owner: staff.StaffId, identity: str) -> Path:
+    if identity.startswith("L"):
+        for path in investigation_paths(owner, identity):
+            return path
+        raise InvestigationError(f"{identity}: no investigation for owner {owner}")
     return _record_path(_store(owner), identity)
 
 
 def load(owner: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> Investigation:
     """Read the investigation with this owner and stored ID."""
+    if identity.startswith("L"):
+        return read_investigation(review_record_path(owner, identity), sources)
     store = _store(owner)
     return _load(store, identity, _record_path(store, identity, strict=False), sources=sources)
 
 
 def review_owner(path: Path) -> staff.StaffId:
+    if new_records.list_path(path):
+        return read_investigation(path).owner
     path = path.resolve()
     state = state_root().resolve()
     if not path.is_relative_to(state):
@@ -323,6 +426,8 @@ class InvestigationRead(Enum):
 
 def read_review_record(path: Path, *, content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK
                        ) -> Investigation:
+    if new_records.list_path(path):
+        return read_investigation(path)
     store = _store(review_owner(path))
     identity = (content.fields['id'] if isinstance(content, record_store.RecordText)
                 else store.field(path.stem, 'id', path=path))
@@ -342,6 +447,11 @@ def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Inv
 def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, request_id: str
                            ) -> tuple[Path, Investigation] | None:
     """Find a request in one owner's native store, including its archive."""
+
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        found = find_submission(owner, kind, request_id)
+        if not isinstance(found, NoListSubmission):
+            return found
     for path in review_record_paths(owner, strict=True):
         item = read_review_record(path)
         if (item.kind == kind and isinstance(item.submission, new_item_dialog.ReviewSubmission)
@@ -400,13 +510,18 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
     store = _store(owner)
     items: list[Investigation] = []
     roots = record_store.known_folders(record_store.RecordKind.INVESTIGATION, owner)
-    for path in record_store.stored_paths(roots, sources=sources):
+    listed = list_paths_by_owner(sources=sources)
+    for path in (*record_store.stored_paths(roots, sources=sources), *listed.get(owner, ())):
         if sources is not None:
             sources.append(path)
         if "archive" in path.parts and not _record_id(path):
             continue
         try:
-            if not selected or store.field(path.stem, "state", path=path) in selected:
+            if new_records.list_path(path):
+                record = read_review_record(path)
+                if not selected or record.state in selected:
+                    items.append(record)
+            elif not selected or store.field(path.stem, "state", path=path) in selected:
                 items.append(read_review_record(path))
         except (OSError, ValueError, KeyError) as error:
             print(f"investigation: {path}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
@@ -457,6 +572,9 @@ def _save(store: Investigations, item: Investigation, path: Path,
 
 def write_review_submission(path: Path, item: Investigation, details: new_item_dialog.ReviewSubmission) -> None:
     """Update the submission fields while the caller holds the record lock."""
+    if new_records.list_path(path):
+        save_submission(path, investigation_record_key(item), details)
+        return
     store = _store(item.owner)
     _require_moved(store, item.id, path)
     _write_submission_fields(store, item.id, path, new_item_dialog.stored_submission(details))
@@ -537,15 +655,55 @@ def file(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = 
     return load(owner, filed)
 
 
+@dataclass(frozen=True)
+class NewInvestigation:
+    owner: staff.StaffId
+    title: str
+    words: str
+    reason: str
+    kind: InvestigationKind
+    purpose: InvestigationPurpose
+    submission: new_item_dialog.SubmissionOrigin
+    before_write: Callable[[str, Path], None]
+    route: new_records.ListFilingRoute | new_records.NoListFiling
+
+    def file(self) -> Investigation:
+        publish = cast(Callable[[NewInvestigation], Investigation],
+                       import_module("scripts.production.the_list").file_new_investigation)
+        return publish(self)
+
+    @contextmanager
+    def publication(self, destination: ListDestination, key: str, path: Path) -> Generator[new_records.ReservedRecord]:
+        identity = path.stem
+        self.before_write(identity, path)
+        fields: new_records.InvestigationDetails = {"waiting_why": self.reason}
+        if isinstance(self.submission, new_item_dialog.ReviewSubmission):
+            fields["review_submission"] = new_item_dialog.stored_submission(self.submission)
+            proof = reply_proofs.NoteProof(reply=self.submission.reply_proof)
+            with reply_proofs.publishing(self.submission.proof_identity(identity), proof, published=path.is_file):
+                yield new_records.ReservedRecord(destination, {key: fields})
+        else:
+            yield new_records.ReservedRecord(destination, {key: fields})
+
+
 def write_record(owner: staff.StaffId, title: str, question: str, *, waiting_why: str = "",
          kind: InvestigationKind = InvestigationKind.INVESTIGATION,
          submission: new_item_dialog.SubmissionOrigin = _NO_REVIEW_SUBMISSION,
-         before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Investigation:
+         before_write: Callable[[str, Path], None] = lambda _id, _path: None,
+         route: new_records.ListFilingRoute | new_records.NoListFiling = _NO_LIST_FILING) -> Investigation:
     """Save the native record for a filing that manages its List row."""
     _ = _filing_title(title)
     if not question.strip():
         raise InvestigationError("question must not be empty")
     reason = review_events.require_waiting_why(waiting_why)
+
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        with recipient_locks(owner):
+            saved = NewInvestigation(owner, title, question, reason, kind, _filing_purpose.get(),
+                                      submission, before_write, route).file()
+            if isinstance(submission, new_item_dialog.NoReviewSubmission):
+                new_records.command_reservation(owner, title, question, reason).unlink()
+            return saved
     store = _store(owner)
     with store.locked(), investigation_numbers() as numbers:
         identity = numbers.next_id(store.folder())
@@ -585,6 +743,19 @@ def cli_filing(owner: staff.StaffId, title: str, question: str, reason: str, *, 
     """Resume an unfinished CLI filing with the same words."""
     reason = review_events.require_waiting_why(reason)
     requested = _cli_filing_words(title, question, reason)
+
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        check_title(requested.title)
+        if not question.strip():
+            raise InvestigationError("question must not be empty")
+        with recipient_locks(owner):
+            report = NewInvestigation(
+                owner, title, question, reason, InvestigationKind.INVESTIGATION,
+                InvestigationPurpose.LIST_INVESTIGATION, _NO_REVIEW_SUBMISSION, lambda _id, _path: None,
+                _NO_LIST_FILING).file()
+            yield review_record_path(owner, report.id), report
+            new_records.command_reservation(owner, title, question, reason).unlink()
+        return
     store = _store(owner)
     with store.locked():
         roots = record_store.known_folders(record_store.RecordKind.INVESTIGATION, owner, strict=True)
@@ -1009,7 +1180,7 @@ def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    create = subcommands.add_parser("file")
+    create = subcommands.add_parser("file", description="Print I<n> for the source route or L<n> for the moved route.")
     _ = create.add_argument("--title", required=True)
     _ = create.add_argument("--question", required=True)
     _ = create.add_argument("--waiting-why", default="")

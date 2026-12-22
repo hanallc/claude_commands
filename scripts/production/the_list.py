@@ -44,7 +44,7 @@ from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.production import list_design, list_questions, list_settings, list_workflows, step_events
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, new_records
 from scripts.production.list_records import (
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
     AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
@@ -1270,6 +1270,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
     if item.question_history:
         fields["question_history"] = item.question_history
+    if item.record_details:
+        fields["record_details"] = new_records.encode(item.record_details)
     if item.question_registration:
         fields["question_registration"] = item.question_registration
     if item.conversation is not None:
@@ -4800,10 +4802,58 @@ def report_from_investigation(record: investigation.Investigation, kind: ReportK
     return ListReport(kind, key, words, record.submission_scope or NoReportScope.NATIVE_RECORD)
 
 
+def reserve_record_path(keeper: staff.StaffId, reservation: Path) -> tuple[list_destination.ListDestination, Path]:
+    destination = reserve_record_number(keeper, reservation)
+    return destination, item_store(destination.keeper).path(f"L{destination.number}")
+
+
+def file_new_investigation(filing: investigation.NewInvestigation) -> investigation.Investigation:
+    from scripts.review_links import review_submissions
+
+    members = staff.snapshot()
+    owner, route = filing.owner, filing.route
+    if isinstance(filing.submission, new_item_dialog.ReviewSubmission):
+        reservation = review_submissions.list_filing_reservation(filing.submission)
+        source = "nate via New item"
+    else:
+        reservation = new_records.command_reservation(owner, filing.title, filing.words, filing.reason)
+        member = members.by_id(owner)
+        source = f"{member.name if member else owner} via investigation file"
+    with record_store.list_destination_lock():
+        keeper = route["keeper"] if isinstance(route, dict) else report_route(owner, members).keeper
+        destination, path = reserve_record_path(keeper, reservation)
+        identity = path.stem
+        if record_store.saved_path_exists(path):
+            filing.before_write(identity, path)
+            return investigation.read_review_record(path)
+        record = investigation.Investigation(
+            identity, owner, filing.title, investigation.InvestigationState.OPEN, "", "", "", filing.words, "",
+            waiting_why=filing.reason, kind=filing.kind, submission=filing.submission, purpose=filing.purpose)
+        kind = investigation_report_kind(record)
+        if isinstance(kind, NoListReport):
+            kind = ReportKind.BUG if filing.kind is investigation.InvestigationKind.BUG else ReportKind.INVESTIGATION
+        with filing.publication(destination, investigation.investigation_record_key(record), path) as reserved:
+            _ = file_investigation_report(record, kind, members, route=route, reservation=reserved, source=source)
+        return investigation.read_review_record(path)
+
+
+def reserve_record_number(keeper: staff.StaffId, reservation: Path) -> list_destination.ListDestination:
+    """Reserve the List number before the writer makes the record key."""
+    store = item_store(keeper)
+    with _list_allocation(store):
+        current = review_reservation(reservation)
+        if isinstance(current, list_destination.ListDestination):
+            return current
+        number = store.next_number()
+        store.reserve_number(number)
+        reservation.parent.mkdir(parents=True, exist_ok=True)
+        return _save_review_reservation(reservation, list_destination.ListDestination(keeper, number))
+
+
 def file_investigation_report(
     record: investigation.Investigation, report_kind: ReportKind, members: staff.StaffSnapshot, *,
     route: review_submissions.ListFilingRoute | review_submissions.NoListFiling,
-    reservation: Path | NextNumber, source: str,
+    reservation: Path | NextNumber | new_records.ReservedRecord, source: str,
 ) -> list_destination.ListDestination:
     if isinstance(route, dict):
         keeper, owner, producer, unit = route['keeper'], route['owner'], route['producer'], route['unit']
@@ -5076,7 +5126,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
 def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner: ItemOwner,
                 producer: staff.StaffId, unit: str | ReviewListUnit, source: str,
                 reservation: Path | NextNumber | list_destination.ListDestination |
-                             investigation.PendingListMove | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
+                             investigation.PendingListMove | new_records.ReservedRecord | NewReportItem | _ChangeVerdictFiling = NextNumber.AVAILABLE,
                 state: ItemState = ItemState.NEW,
                 retry: ReportRetry = ReportRetry.KEEP,
                 before_write: Callable[[list_destination.ListDestination], None] | None = None,
@@ -5103,6 +5153,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             if isinstance(reserved, NextNumber) and not verified and isinstance(existing, ScannedListRow) and (
                     list_folder_identity(existing.keeper) != list_folder_identity(keeper)):
                 raise ListError("The report link conflicts with the saved List route.")
+        elif isinstance(reservation, new_records.ReservedRecord):
+            reserved = reservation.destination
         elif isinstance(reservation, investigation.PendingListMove):
             reserved = (reservation.destination if isinstance(reservation.destination, list_destination.ListDestination)
                         else NextNumber.AVAILABLE)
@@ -5113,7 +5165,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 raise ListError("The selected List destination conflicts with the saved report.")
             keeper = reserved.keeper
             identity = f"L{reserved.number}"
-            may_create = isinstance(reservation, (Path, investigation.PendingListMove))
+            may_create = isinstance(reservation, (Path, investigation.PendingListMove, new_records.ReservedRecord))
             candidates = ((list_records.load(keeper, identity),) if not may_create
                           or record_store.saved_path_exists(item_store(keeper).path(identity)) else ())
         elif isinstance(existing, ScannedListRow):
@@ -5184,12 +5236,16 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             members = staff.authority_snapshot()
             unit_name = _review_unit_name(unit, members) if isinstance(unit, ReviewListUnit) else unit
             new_fields: ItemChanges = {"producer": producer, "unit": unit_name, "state": state}
+            if isinstance(reservation, new_records.ReservedRecord) and report.kind is ReportKind.EFFICIENCY:
+                new_fields["tags"] = (EFFICIENCY_TAG,)
             if list_records.TYPE_BY_REPORT[report.kind] is ItemType.TASK and _new_model(keeper):
                 new_fields = _task_start(keeper, ItemType.TASK, owner, {"producer": producer, "unit": unit_name})
             elif state is ItemState.WORKING:
                 new_fields["eta"] = EtaStatus.NO_ETA_YET
             item = replace(_new_item(chosen, title, owner, keeper, source, new_fields,
                                      reviews=reviews, requested_by=requested_by), report=report)
+            if isinstance(reservation, new_records.ReservedRecord):
+                item = replace(item, record_details=reservation.details)
             if _new_model(keeper):
                 _require_proposal_request(item)
             if report.kind in (ReportKind.BUG, ReportKind.ENHANCEMENT, ReportKind.FEATURE):
