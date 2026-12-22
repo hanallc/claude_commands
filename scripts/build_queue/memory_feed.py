@@ -4975,7 +4975,10 @@ def outside_queue_processes(inputs: admission_records.QueueInputs, staff_members
 def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget | kill_action.ProcessTarget]:
     """Read the current outside rows and their registered owners."""
     limit = direct_test_time_limit_seconds()
-    if limit is None or host_name() != "natedev":
+    if limit is None or host_name() != LOCAL_TARGET:
+        return {}
+    local = gate_targets.local_gate_name()
+    if local != LOCAL_TARGET:
         return {}
     members = reads.members
     commands = outside_commands(outside_queue_inputs(reads.view), FeedStaff(members), limit, for_table=True)
@@ -4986,7 +4989,7 @@ def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_ac
             continue
         candidate = kill_action.OutsideKillCandidate(row["pid"], row["start_time"], row["command"])
         if caller is None:
-            targets[candidate.reference] = kill_action.ProcessTarget(candidate, kill_action.RowProcess("natedev"), "Unknown")
+            targets[candidate.reference] = kill_action.ProcessTarget(candidate, kill_action.RowProcess(local), "Unknown")
             continue
         route = kill_action.outside_stop_route(candidate, caller.id)
         if not isinstance(route, kill_action.NoStopRoute):
