@@ -94,7 +94,8 @@ With no remit, `recorded_plan` reads the mode from the unit worktree's `.unit.to
   A rerun must use the recorded mode. `recorded_mode` reads the commit subject, plan, then stub source.
   A missing stub means brief mode. The worktree path must be free or already use the requested branch.
   Existing local or origin branches require the corresponding row and worktree.
-  A plan path remit must exist on the merge branch. A plain resume accepts the existing row's recorded plan and transcript.
+  A plan inside the repository must exist on the merge branch.
+  An outside plan must exist as a file. Use its absolute path. A plain resume accepts the existing row's recorded plan and transcript.
   A resume with a different plan refuses. An existing brief stub must contain the same words.
   Preflight returns `UnitLaunch(identity=UnitIdentity(unit, session), ...)` with the row and director.
   `session` is the requested launch name and is not recorded.
@@ -106,7 +107,25 @@ With no remit, `recorded_plan` reads the mode from the unit worktree's `.unit.to
   The shared launch writes trust in the selected account before starting Claude.
   A failed trust write prints one anomaly and prevents the start.
 
-- **Steps**, each skipped when already done: the brief stub beside the production doc at `<its directory>/<branch>.md` (`## Source`, a zone stamp and the user's words); the unit staff row and its `.unit.toml`; commit `production(<showrunner name>): add unit <unit> (<plan|brief|standby|permanent>)` on the merge branch for a brief stub or a brief-to-plan switch, which is not pushed here and goes out with the next merge push (user, 2026-10-08); `git worktree add` from the local merge branch, with no push of the unit branch (the unit's first checkpoint push sets its upstream), plus `branch.<branch>.cargoBerthTarget` when the repo has `.claude/config/berth.toml`; the herdr session (Launch below); the wait for `/remote-control is active` (default 90 s, last 15 pane lines on timeout); one LOG line `added <unit> (<mode>), worktree <path>`. It prints `<unit> started: herdr session attach <name>`. Shutdown restart resumes the staff session directly.
+The command skips completed steps.
+
+1. Create the unit worktree from `origin/main` or the separate local merge branch and write `.unit.toml`.
+   The first checkpoint push sets the upstream for the unit branch.
+   A repository with `.claude/config/berth.toml` uses `branch.<branch>.cargoBerthTarget`.
+2. For a brief, write the `.md` file beside the production document. `unit_names.branch` and `unit_names.stem` give its name.
+   The `## Source` section contains the local date, time, time zone, and the user's words.
+3. Record the brief or the switch to a plan with `production(<showrunner name>): add unit <unit> (<mode>)`.
+   The switch to a plan uses an empty commit.
+   On a separate merge branch, the next merge pushes the local commit.
+   On `main`, the command builds the commit on `origin/main` with only the requested paths.
+   It pushes under the main push lock before it advances the live checkout.
+   If publication fails, the command stops before launch and prints the command to retry.
+4. Advance the unit worktree to the admission commit and start the herdr session.
+5. Wait for `/remote-control is active`. The default limit is 90 seconds.
+   On timeout, the command prints the last 15 pane lines.
+6. Record `added <unit> (<mode>), worktree <path>` in the log.
+   The command prints `<unit> started: herdr session attach <name>`.
+
 - **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
  A new unit takes its test status from the parent showrunner.
  The launcher uses the configured units account for a live unit and the saved test route for a test unit.
@@ -218,7 +237,12 @@ It returns `TimerConfigurationUnreadable`, `TimerTargetUnresolved`, `TimerScratc
 ### Unit work queue
 
 `/unit:queue add <text>`, `done`, `clear`, and `show` call `scripts/production/unit_queue.py`.
-The list uses `UNIT_QUEUE_STATE_DIR/<staff id>.json`, default `~/.local/state/unit-queue/`.
+The queue uses `UNIT_QUEUE_STATE_DIR`, which defaults to `~/.local/state/unit-queue/`.
+When `<staff id>.list.json` exists, `unit_queue_list.py` runs the commands on List items.
+The map keeps the rows in order. Each command completes pending rows before it acts.
+A unit rename skips the map and the old queue of that owner.
+
+Without a map, the commands use `<staff id>.json`.
 `add` appends one normalized text item. `add --after <work>` stores `{"text", "after"}`; an item without a wait stays a string.
 `read_items` returns `QueuedItem(text, after)`; `read` returns the texts.
 `waits_on.state` finds the state of the work, and does not fetch:
@@ -254,7 +278,10 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 `docs/direct/phase_end.md` defines `<PhaseEnd/>`, the one order a loop or verbose phase ends in: (1) code commit (`<CheckpointCommit/>`, with the phase `status: done` and its Work Order still in place); (2) the code-ready notice, whose hash is mergeable now; (3) the plan review, where a defect in the committed phase becomes a follow-up phase run next; (4) the add-on check; (5) worker cleanup and `finish-phase`; (6) the next phase's launch; (7) the shrink beside the next phase's workers, its commit and the shrink notice. With no phase left, step 7 runs, then `<FinalGate/>`. A due `<PeriodicCI/>` point outside a production runs step 7 before step 6, so CI sees a clean tree. The other phase-end docs point to it in one line.
 
-- `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan doc and an approved next-items file, refuses any other staged path, commits `shrink(<plan-slug>): phase N — <title>`, runs `<PushCheckpoint/>` and owns no reservation.
+- For an outside plan, the unit stages neither the plan nor its `-next.md` file and skips the shrink commit.
+  For a plan inside the repository, `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan and an approved next-items file.
+  It refuses any other staged path. It commits `shrink(<plan-slug>): phase N — <title>` and runs `<PushCheckpoint/>`.
+  It holds no reservation.
 - The shrink notice is `phase <N> shrink <hash> — plan doc only.` or `… — plan doc and <next-items path>.`
 - A failed shrink blocks only `<ShrinkCommit/>`; the next `<CheckpointCommit/>` refuses while an earlier `done` phase still has a Work Order.
 - **Closing work in the recorder** (`scripts/direct/progress_history.py`). `start-activity` succeeds whenever the run is active and a phase has been started in it, still active or already closed by `finish-phase`, so work after step 5 with no next phase started (the last phase's `shrink` activity) keeps its row. On a closed phase `activity_started` and `activity_finished` carry that phase's `phase_instance_id`, and the phase's status, `finished_at` and elapsed time stay as `finish-phase` left them; `finish-activity` records status, result and elapsed seconds as it does inside a phase. `start-activity` exits 1 with `Start a phase before starting an activity` when the run has no phase, and with `Cannot start an activity: the run is finished` after `finish-run`.
@@ -367,7 +394,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      An as-built commit passes when every changed path is Markdown and the commit changes or deletes `<plan folder>/<slug>.md`, from its `docs(<slug>): as-built` subject.
      The plan folder is the folder of the plan in `.unit.toml`, for example `docs/cargo-tile` in a cargo-liner unit.
      When the as-built step has pointed that plan at an as-built doc, the plan folder is beside the as-built folder: `docs/plans` for `docs/as-built`, `docs/<crate>` for `docs/<crate>/as-built`.
-     A standby or permanent unit uses `docs/plans`. A shrink finds its plan in the same folder.
+     A standby unit, a permanent unit or a unit with an outside plan uses `docs/plans`. A shrink finds its plan in the same folder.
      It also passes when that plan is absent on the production's merge branch and every changed path matches `docs/as-built/*.md`.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
@@ -393,8 +420,15 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      After a failure, the gate runs packages without a final failure row together again.
      If no failure row identifies a selected package, the gate tests each package separately.
      A land group joins only consecutive packages in the authorized order that share a folder.
-     It records each retry with its package. The first package receives retries without a matching package.
-     The checkpoint retries individual tests if it finds names in `FAIL` rows and all those names are known flakes.
+     After a failure, the planner accepts only commands from the authorized gate in their original order.
+     It records no pass or attempt for commands that did not run.
+     The land group records each retry with its package. The first package receives retries without a matching package.
+     The checkpoint requires one nextest run and one summary for a filtered retry.
+     A partial count such as `3/10` prevents a filtered retry.
+     The gate reads the final failure rows after the summary. It counts distinct test names without the binary names.
+     The count must match all failures in the summary, including timeouts and execution failures.
+     For a joined call, the gate checks the count before it separates the packages.
+     If these checks pass, the gate retries individual tests only when all failures in that package name known flaky tests.
      Otherwise, it retries the whole failed package.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
@@ -425,7 +459,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
-     If every nextest `FAIL` row names a Known flaky test, run only those tests again.
+     Use a filtered retry only when the complete summary and final rows meet the rules in step 6.
      Use `verify.sh test [<package>[,<package>...]] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
@@ -1275,11 +1309,10 @@ Pane labels do not identify a consultation.
   A legacy queue without `pulls` represents one default `~/.claude` pull.
   `ZONE_SSH`, `ZONE_BROADCAST`, and `ZONE_STATE` select private test dependencies.
   A repeated request commits an uncommitted zone even when its stored value already matches.
-- **Status line assignment.** `scripts/statusline/assignment.py` puts the assignment of every staff session in the shared rows of the status line.
-  `statusline.jq` selects the entry of the native session ID. See `docs/as-built/statusline.md`.
+- **Status line assignment.** `scripts/statusline/statusline.jq` finds the staff row of the native session ID in `staff.json` at each draw. See `docs/as-built/statusline.md`.
   The row supplies the current name, kind, and parent name.
   A showrunner displays `<name> showrunner`; a worker displays `worker`.
-  A producer displays `<name> producer`.
+  A producer displays `<name> the producer`.
   A unit displays `<name> unit`, with `for <parent>` when the parent exists.
   Its first line displays `<assignment> | <folder> | <branch>` when the branch is available.
   Branch lookup starts at `workspace.current_dir`, else `cwd`, else the process folder from `--arg pwd`.
@@ -1302,7 +1335,7 @@ Pane labels do not identify a consultation.
   It gets the account label from the local Codex home and account notes.
   The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `statusline.sh` reads the shared rows, as for the Claude footer.
+  `statusline.sh` takes the account label from the shared rows. The Claude footer uses only the age and the comparison time of those rows.
   The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read that waits for new shared rows can take over five seconds under load.

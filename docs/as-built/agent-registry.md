@@ -76,8 +76,11 @@ The `claude_account` launch option selects the Claude account for a task.
 Use `claude_account.<subtask>` for a task override.
 The default is `workers`. A `caller` task uses the caller's account.
 
-The resolver and saved launches use internal task IDs.
+The resolver uses internal task IDs. Saved launcher commands keep their original arguments.
 The command accepts the role names in the first column.
+New pass records and agent files use these settings names.
+The history report calls `recorded_role_name` to group old and current names for each role.
+The report leaves old records and unknown names unchanged.
 
 | Role or tool | Internal task ID |
 | --- | --- |
@@ -359,25 +362,30 @@ Reviews can run in parallel after submission.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
-Synchronization adds Codex models and efforts and advances family aliases.
-It preserves existing catalog entries and unrelated rows.
-It requires `jq` and reads the selected model from the Codex config.
-It reads visible models and supported reasoning efforts from the Codex model cache.
-A selected model absent from the visible list is included with its available cache efforts.
+The shell entry starts one Python process through `scripts/lib/py`.
+The process reads the selected model from the top level of the Codex config.
+It reads one complete cache snapshot for visible models, reasoning efforts and family targets.
+It also includes the selected model with its available efforts when the visible list omits it.
 
-The synchronizer skips slugs that do not match `^[[:alnum:]][[:alnum:]./_-]*$` and prints a warning.
-Parsed task assignments identify models that a refresh would remove.
-The synchronizer preserves each assigned model's previous catalog row and warns with an editor command.
-An assigned missing model without a previous row produces an error.
-Missing Claude aliases produce warnings without automatic edits.
-Unavailable Claude help produces no alias warning.
+The sync warns about slugs outside `^[[:alnum:]][[:alnum:]./_-]*$` and skips them.
+A visible model without efforts keeps its previous efforts if available.
+Otherwise the sync omits that model.
+Each family uses the latest visible release with known efforts.
+The sync compares numeric version components and resolves ties by slug order.
 
-Synchronization takes `sync.lock` before its registry snapshot and parses that snapshot once.
-Transformations use `MODELS_REGISTRY_BASE`.
-Both generated sections use one parse of the temporary result.
-Publication uses `store_registry` with additive replay.
-A complete successful synchronization updates `CODEX_CATALOG_SYNC_STATE_FILE`. An incomplete catalog leaves the freshness gate open for the next synchronization.
-`--check` reports stale data with exit 1 and publishes nothing.
+The sync warns about missing assigned models and gives a correction command for each assignment.
+It preserves the previous row or reports an error if that row does not exist.
+It checks Claude aliases in `claude --help` and warns about missing aliases without changing them.
+Unavailable help produces no warning.
+
+The writer takes `sync.lock` before it reads the registry and CLI settings.
+A second writer skips the sync. The writer removes an empty lock after five minutes.
+The sync uses the same registry snapshot for assignments and the catalog merge.
+It compares catalog rows in memory and calls `store_registry` even for a current catalog to recover unpublished changes.
+Additive replay preserves peer models, efforts, newer family targets and unrelated rows.
+Only a complete successful sync updates `CODEX_CATALOG_SYNC_STATE_FILE`.
+`--check` skips the lock and writes nothing. It returns 1 for stale catalog data.
+`--registry PATH` selects the registry for a write.
 
 The launchd job `com.natemccoy.codex-agent-catalog-sync.plist` runs at login and every 300 seconds.
 Fresh `launch_configuration` and `edit_base` reads also check catalog freshness before taking their snapshot.

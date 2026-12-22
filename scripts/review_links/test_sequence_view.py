@@ -10,7 +10,7 @@ from datetime import timedelta
 from typing import cast
 from unittest.mock import patch
 
-from scripts.production import list_records, staff, the_list
+from scripts.production import list_records, staff, the_list, workflow
 from scripts.review_links import list_page, sequence_view, studio_page
 from scripts.review_links.list_page_test_support import (
     ListPageFixture, MORTY, NOW, OWNER, WAIT_FOR_LIST_CHANGE, load_tests as load_tests, sequence_numbers, sequence_section,
@@ -141,7 +141,7 @@ class SequenceViewTests(ListPageFixture):
 
         def opened_plan(number: int) -> str:
             entry = list_page.ListRecord(MORTY.id, replace(base, part_of=number))
-            section = sequence_section(list_page.sequence_html(entry, first, staff.snapshot(), "secret"))
+            section = sequence_section(list_page.sequence_html(entry, first, staff.snapshot(), "secret", definition=workflow.FIXED))
             heading = section.find("h3")
             assert heading is not None
             self.assertIn(f"part of plan #{number}", "".join(heading.itertext()))
@@ -233,7 +233,7 @@ class SequenceViewTests(ListPageFixture):
                 heading = sequence.find("h3")
                 assert heading is not None
                 self.assertEqual("".join(heading.itertext()), f"Sequence · step {current} of 2")
-                self.assertEqual(sequence.findtext("p"), sequence_view.SEQUENCE_NOTE)
+                self.assertEqual(sequence.findtext("p"), sequence_view.sequence_note(workflow.FIXED))
                 self.assertEqual([step.text for step in sequence.findall(".//span[@data-step-number]")], ["1", "2"])
                 self.assertEqual([item.get("data-sequence-number") for item in sequence.findall(
                     ".//ol[@class='sequence-line']/li/ol/li[@aria-current='true']")], [str(entry.number)])
@@ -432,7 +432,7 @@ window.sequenceFocus=[];
         plan = replace(self.add("Plan the checks", number=2), item_type=list_records.ItemType.PLAN)
         entries = [list_page.ListRecord(MORTY.id, item) for item in (scheduled, plan)]
         links = list_page.ListLinks.of_records(entries)[list_records.list_folder_identity(MORTY.id)]
-        markup = list_page.sequence_html(entries[0], links.group(scheduled, NOW), staff.snapshot(), "secret")
+        markup = list_page.sequence_html(entries[0], links.group(scheduled, NOW), staff.snapshot(), "secret", definition=workflow.FIXED)
         self.check_open_sequence(1, markup, """
  const section=recordDetails(row).querySelector('[data-sequence]');
  const clock=section.querySelector('[data-sequence-number="1"] [aria-label="Scheduled"] svg circle');
@@ -470,7 +470,7 @@ window.sequenceFocus=[];
         ):
             links = list_page.ListLinks.of_records(records, {folder: holds})[folder]
             entry = records[-2]
-            cases[case] = list_page.sequence_html(entry, links.group(entry.item, NOW), staff.snapshot(), "secret")
+            cases[case] = list_page.sequence_html(entry, links.group(entry.item, NOW), staff.snapshot(), "secret", definition=workflow.FIXED)
         return cases
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

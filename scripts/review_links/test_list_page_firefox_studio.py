@@ -277,7 +277,7 @@ class ListPageFirefoxTests(ListPageFixture):
   };
   if(lostReply) typeWords(draft);
   form().querySelector('[value="remove"]').click();
-  const scope=document.querySelector('.list-schedule-dialog[open]');
+  const scope=document.querySelector('.schedule-dialog[open]');
   scope.querySelector('[value="this"]').click();
   scope.querySelector('[data-done]').click();
   await studioUntil(()=>finishPost,'Remove starts for the last run.');

@@ -298,7 +298,7 @@ def blocking_run(
     """Check the Mac block for every run kind: shot, install, probe and run."""
     paths = claim_state.state_paths()
     try:
-        block = mac_test.blocking_claim_block(paths, owner)
+        block = mac_test.blocking_claim_block(paths, owner, claim_state.local_lineage(os.getpid()))
     except (OSError, claim_state.StateReadError):
         if args.is_mac_run:
             return mac_test.unreadable_claim(paths.block)

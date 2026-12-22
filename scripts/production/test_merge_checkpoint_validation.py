@@ -487,7 +487,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         rows = "".join(f"        FAIL [  12.202s] ({count}/1067) cargo-tile::unit_tests {test}\n"
                        for count, test in ((1012, reader), (1013, locale)))
         # nextest prints each failure again after its Summary line.
-        _ = (self.state / "fail-rows").write_text(rows + "     Summary [ 80.1s] 1067 tests run\n" + rows)
+        _ = (self.state / "fail-rows").write_text(rows + "     Summary [ 80.100s] 1067 tests run: 1065 passed, 2 failed, 0 skipped\n" + rows)
         sha = self.checkpoint()
         self.known_flaky_tests = f"`{reader}`"
         self.production_doc(merge_tests_line="- **Merge tests:** `verify.sh test cargo-tile`")

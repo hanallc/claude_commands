@@ -10,9 +10,12 @@ from datetime import datetime
 from functools import cached_property
 from typing import NamedTuple
 
-from scripts.production import list_records, the_list
+from scripts.production import list_records, the_list, workflow
 
-SEQUENCE_NOTE = "Items in one step can run in parallel. The next step starts when all items before it are Delivered."
+
+def sequence_note(definition: workflow.Definition) -> str:
+    delivered = definition.word(list_records.ItemState.DELIVERED)
+    return f"Items in one step can run in parallel. The next step starts when all items before it are {delivered}."
 
 
 class Hold(NamedTuple):
@@ -101,16 +104,19 @@ def card_html(card: Card | MissingCard, *, here: bool, linked: bool, held: bool)
             + card.check + '</li>')
 
 
-def stack_html(steps: int, expanded: bool) -> str:
+def stack_html(steps: int, expanded: bool, definition: workflow.Definition) -> str:
+    states = (definition.word(list_records.ItemState.DELIVERED)
+              + f" and {definition.word(list_records.ItemState.CLOSED).lower()}")
     hidden = '' if steps else ' hidden="hidden"'
-    return (f'<button type="button" class="sequence-stack" data-sequence-stack{hidden}'
+    return (f'<button type="button" class="sequence-stack" data-sequence-stack{hidden} data-completed-states="{html.escape(states)}"'
             + f' aria-expanded="{str(expanded).lower()}"><span class="sequence-label"></span>'
             + '<span class="sequence-pile"><b></b><small></small></span>'
             + '<span class="sequence-toggle"></span></button>')
 
 
 def sequence_html(sequence: SequenceGroup, cards: Mapping[int, Card | MissingCard], number: int,
-                  plan: int | list_records.NoPlan, request: str, token: str) -> str:
+                  plan: int | list_records.NoPlan, request: str, token: str,
+                  definition: workflow.Definition) -> str:
     held = {hold.number for hold in sequence.held_unlinks}
     visible = [tuple(n for n in step if n not in held) for step in sequence.steps]
     shown = [step for step in visible if step]
@@ -121,7 +127,7 @@ def sequence_html(sequence: SequenceGroup, cards: Mapping[int, Card | MissingCar
             break
         completed += 1
     expanded = 0 < current <= completed
-    stack = stack_html(completed, expanded)
+    stack = stack_html(completed, expanded, definition)
     steps: list[str] = []
     index = 0
     for step, active in zip(sequence.steps, visible, strict=True):
@@ -148,7 +154,7 @@ def sequence_html(sequence: SequenceGroup, cards: Mapping[int, Card | MissingCar
             + f' data-sequence-holds="{holds}" data-sequence-version="{sequence.version}:{plan_number}"'
             + f' data-unlink-request="{html.escape(request)}" data-unlink-token="{token}">'
             + f'<h3>Sequence <span data-sequence-place>{place}</span><span>{parent}</span></h3>'
-            + f'<p class="sequence-note">{SEQUENCE_NOTE}</p><div class="sequence-frame">'
+            + f'<p class="sequence-note">{html.escape(sequence_note(definition))}</p><div class="sequence-frame">'
             + '<div class="sequence-scroll" tabindex="0" role="region" aria-label="Sequence">'
             + stack + '<ol class="sequence-line">' + ''.join(steps) + '</ol>' + SEQUENCE_PICKER + '</div>'
             + '<div class="sequence-fade"></div></div><p data-unlink-error role="status" hidden></p></section>')
@@ -351,7 +357,7 @@ function layoutSequence(section){
  section.querySelector('[data-sequence-place]').textContent=current ? '· step '+current+' of '+count : '';
  stack.hidden=!completed;
  stack.querySelector('.sequence-label').textContent=!completed ? '' : completed===1 ? 'Step 1' : 'Steps 1 to '+completed;
- stack.querySelector('small').textContent=completed ? 'Delivered and closed' : '';
+ stack.querySelector('small').textContent=completed ? stack.dataset.completedStates : '';
  stack.querySelector('b').textContent=!items ? '' : items===1 ? '1 item' : items+' items';
  const target=completed===1 ? 'the completed step' : 'the '+completed+' completed steps';
  stack.querySelector('.sequence-toggle').textContent=!completed ? '' : expanded ? 'Hide '+target+' ‹' : 'Show '+target+' ›';

@@ -95,11 +95,7 @@ class StudioPageTests(unittest.TestCase):
         # Firefox uses bits for coarse (1), fine (2) and hover (4).
         pointer(f'Services.prefs.setIntPref("ui.primaryPointerCapabilities",{6 if hover else 1})')
         _ = self.enterContext(browser.page(page.as_uri(), 960, 480, reduced_motion=True))
-        _ = browser.command("WebDriver:ExecuteAsyncScript", {"script": """
-const done=arguments[0];
-if(document.readyState==="complete") done();
-else window.addEventListener("load",()=>done(),{once:true});
-""", "args": []})
+        browser.wait_for_load(page.as_uri())
         return browser
 
     def point_at(self, browser: MarionetteFirefox, selector: str) -> None:
