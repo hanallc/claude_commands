@@ -1815,19 +1815,32 @@ print('two homes isolated; recorder lock retained; caller restored')
         refused = self.run_failing_command(*arguments, at=1_700_000_000)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(str(plan), refused.stderr)
-        _ = plan.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        target = self.root / "target.md"
+        _ = target.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        plan.symlink_to(target)
         relative = tuple(os.path.relpath(plan, self.working_dir) if arg == str(plan) else arg for arg in arguments)
         refused = self.run_failing_command(*relative, at=1_700_000_001)
         self.assertIn("inside the working directory", refused.stderr)
         _ = self.run_command(*arguments, at=1_700_000_001)
         state = self.read_state(unit_runs.RUN_ROOT / "outside-plan")
-        self.assertEqual(state["project_plan_doc"], str(plan.resolve()))
+        self.assertEqual(state["project_plan_doc"], str(target.resolve()))
         config = unit_config.read(self.working_dir)
         assert isinstance(config, unit_config.UnitConfig)
-        self.assertEqual(config.plan, unit_config.PlanFile(plan.resolve()))
+        self.assertEqual(config.plan, unit_config.PlanFile(plan))
         plan.unlink()
         refused = self.run_failing_command(*arguments, at=1_700_000_002)
         self.assertIn(f"Missing plan file: {plan}", refused.stderr)
+
+    def test_start_run_reuses_a_relative_outside_plan_for_a_run_without_a_unit(self) -> None:
+        plan = self.root / "outside.md"
+        _ = plan.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        session_dir = self.root / "run-without-unit"
+        for at in (1_700_000_000, 1_700_000_001):
+            _ = self.run_command(
+                "start-run", "--session-dir", str(session_dir), "--working-dir", str(self.working_dir),
+                "--plan-doc", os.path.relpath(plan, self.working_dir),
+                "--main-family", "codex", "--main-model", "gpt-main", "--main-effort", "xhigh", at=at)
+        self.assertEqual(self.read_state(session_dir)["project_plan_doc"], str(plan.resolve()))
 
     def test_start_run_assigns_its_plan_to_the_registered_unit(self) -> None:
         unit = recorded_unit("Example", "unit-a", self.working_dir,
