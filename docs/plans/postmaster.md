@@ -535,6 +535,10 @@ On main, a send can still fail and require manual recovery.
 2. Second row (phase laterun2, postmaster-laterun2-r1 965d06f15d) is on main f7ea600960: each unmatched stopped run reports its reason and one director notice; worker results stay after staff read errors; one director attempt per drain.
 3. morty's low points L1 and L2 are in phase laterun3.
 
+## Phase retire — a message to a removed recipient reaches a person (List 5893)  · status: done (on main 2c878c230e)
+1. Cut (phase retire2, postmaster-retire2-r1 60da10732c, main 2c878c230e): when a saved group has no staff recipient, Send uses its late notice to tell the sender. A sender with no staff row gives the notice to the holder of `MESSAGE_OWNER_NOTICES`.
+2. Second row (phase retire3, postmaster-retire3-r1 31d531d02c) is in the merge line. The last repair (a notice text for each message, and a waiting notice for a removed reader) is in work.
+
 ## Phase waittest — release log rows of two recipients are not lost (List 5857)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
 2. Second row (phase waittest2, postmaster-waittest2-r3 c2f9e3dc40) is on main d76c4ea928: each message log row is one os.write to an O_APPEND file with no lock and no time limit; a short write is completed and a broken row boundary repaired.
