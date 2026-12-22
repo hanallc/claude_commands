@@ -781,6 +781,9 @@ def run_joins(path: Path, *, undo: bool = False) -> int:
             try:
                 join_row(entry, links, undo=undo)
             except (OSError, ValueError, KeyError) as error:
+                # All remaining links need the same scan.
+                if not undo and isinstance(error, list_records.IncompleteListScan):
+                    raise
                 print(entry["key"], entry["item"], error, file=sys.stderr)
                 errors += 1
         return int(bool(errors))

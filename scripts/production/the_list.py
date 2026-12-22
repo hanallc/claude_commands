@@ -4865,7 +4865,7 @@ class LockedReviewLinks:
         self._check_lock()
         if self._holders:
             raise RuntimeError("The review links are already loaded.")
-        rows = _scan_change_links(self._keys)
+        rows = list_records.scan_list_records(require_root=True)
         self._holders = {key: [] for key in self._keys}
         for row in rows:
             for key in self._keys.intersection(row.item.reviews):
@@ -4878,7 +4878,7 @@ class LockedReviewLinks:
             _ = self.initial_rows()
         return tuple(row for key in keys for row in self._holders[key])
 
-    def linked(self, keeper: staff.StaffId, item: ListItem, keys: tuple[str, ...]) -> None:
+    def reserve(self, keeper: staff.StaffId, item: ListItem, keys: tuple[str, ...]) -> None:
         self._check_lock()
         for key in keys:
             self._holders[key] = [ScannedListRow(keeper, item)]
@@ -5001,6 +5001,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                 return UnchangedEdit(item)
             changed = replace(changed, log=(*item.log, ItemChange(moment, what, source)))
             validate_item(changed)
+            if isinstance(review_links, LockedReviewLinks):
+                review_links.reserve(keeper, changed, review_keys)
             _save(store, changed, previous_producer=item.producer)
             return SavedEdit(item, changed)
         conversation = changed.conversation
@@ -5152,6 +5154,9 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                     if isinstance(request, PageRequest):
                         changed = _save_page_request(store, keeper, changed, request)
                     else:
+                        if isinstance(review_links, LockedReviewLinks):
+                            # A handoff can fail after the item already holds the keys.
+                            review_links.reserve(keeper, changed, review_keys)
                         _save_ask_changes(store, item, changed)
             except update_registration.RegistrationFailure as error:
                 if refusal is None:
@@ -7710,11 +7715,8 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
     with nullcontext() if isinstance(review_links, LockedReviewLinks) else record_store.list_destination_lock():
         if keep_unread or isinstance(review_links, LockedReviewLinks):
             _require_available_reviews(keeper, identity, chosen, review_links)
-        item = _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
+        return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
                        review_keys=chosen, review_links=review_links, keep_unread=keep_unread).item
-        if isinstance(review_links, LockedReviewLinks):
-            review_links.linked(keeper, item, chosen)
-        return item
 
 
 def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...],

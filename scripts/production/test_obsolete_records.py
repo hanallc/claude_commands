@@ -193,6 +193,41 @@ class ObsoleteRecordsTests(unittest.TestCase):
             self.assertEqual(archive.run_joins(path, undo=True), 0)
             self.assertEqual(scan.call_count, 0)
 
+        recovery = self.join_list("resume", "P571", "P800", item=item.id)
+        with recovery.open("a") as plan:
+            _ = plan.write(f"proposal\t{self.key('P570')}\tL1\tjoin\tEvidence\n")
+        self.interrupt_join(recovery, 0)
+        holder = list_records.item_store(OTHER.id).path("L1")
+        original = holder.read_text()
+        _ = holder.write_text(original.replace('state: "Closed"', 'state: "Broken"'))
+        with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as scan:
+            with self.assertRaisesRegex(list_records.IncompleteListScan, f"{OTHER.id}/L1"):
+                _ = archive.run_joins(recovery)
+            self.assertEqual(scan.call_count, 1)
+        self.assertEqual(list_records.load(OTHER.id, item.id).reviews, ())
+        _ = holder.write_text(original)
+        self.assertEqual(archive.run_joins(recovery), 0)
+        self.assertEqual(list_records.load(OTHER.id, item.id).reviews, (self.key("P571"), self.key("P800")))
+
+    def test_join_refuses_a_damaged_duplicate_before_it_selects_a_keeper(self) -> None:
+        path = self.join_list("duplicate")
+        with path.open("a") as plan:
+            _ = plan.write("change\tlinus/C1\tL1\tjoin\tEvidence\n")
+        target = list_records.item_store(OTHER.id).path("L1")
+        duplicate = list_records.item_store(MORTY.id).path("L1")
+        duplicate.parent.mkdir(parents=True, exist_ok=True)
+        original = target.read_text()
+        _ = duplicate.write_text(original)
+        _ = target.write_text(original.replace('state: "Closed"', 'state: "Broken"'))
+        with self.assertRaisesRegex(list_records.IncompleteListScan, f"{OTHER.id}/L1"):
+            _ = archive.run_joins(path)
+        self.assertEqual(duplicate.read_text(), original)
+        self.assertFalse(path.with_name(path.name + ".recovery.json").exists())
+        duplicate.unlink()
+        _ = target.write_text(original)
+        self.assertEqual(archive.run_joins(path), 0)
+        self.assertIn("linus/C1", list_records.load(OTHER.id, "L1").reviews)
+
     def test_join_keeps_another_items_link_and_continues(self) -> None:
         item = the_list.add(OTHER.id, "Second", owner=OTHER.id, source="test", changes={})
         path = self.join_list("conflict", "P571", "P570", "P800", item=item.id)
@@ -205,10 +240,18 @@ class ObsoleteRecordsTests(unittest.TestCase):
     def test_join_checks_new_holders_only_within_the_original_lock(self) -> None:
         item = the_list.add(OTHER.id, "Second", owner=OTHER.id, source="test", changes={})
         keys = ("linus/C1", "linus/C2")
-        with the_list.LockedReviewLinks.hold(keys) as links:
+        with the_list.LockedReviewLinks.hold((*keys, self.key("P571"))) as links:
             _ = the_list.link(OTHER.id, "L1", keys[:1], source=archive.JOIN_SOURCE, keep_unread=True, review_links=links)
             with self.assertRaisesRegex(list_records.ListError, "another List item already holds linus/C1"):
                 _ = the_list.link(OTHER.id, item.id, keys[:1], source=archive.JOIN_SOURCE, keep_unread=True, review_links=links)
+            proposal = (self.key("P571"),)
+            with (patch.object(the_list, "_record_handoffs", side_effect=OSError("handoff failed")),
+                  self.assertRaisesRegex(OSError, "handoff failed")):
+                _ = the_list.link(OTHER.id, "L1", proposal, source=archive.JOIN_SOURCE, review_links=links)
+            self.assertIn(proposal[0], list_records.load(OTHER.id, "L1").reviews)
+            with self.assertRaisesRegex(list_records.ListError, "another List item already holds"):
+                _ = the_list.link(OTHER.id, item.id, proposal, source=archive.JOIN_SOURCE, review_links=links)
+            _ = the_list.link(OTHER.id, "L1", proposal, source=archive.JOIN_SOURCE, review_links=links)
         _ = the_list.link(OTHER.id, "L1", keys[1:], source="person")
         with self.assertRaisesRegex(RuntimeError, "original List destination lock"):
             _ = the_list.link(OTHER.id, item.id, keys[1:], source=archive.JOIN_SOURCE, keep_unread=True, review_links=links)
