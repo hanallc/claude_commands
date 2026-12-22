@@ -2911,7 +2911,8 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
     from scripts.message import send
 
     try:
-        send.request_result_delivery(worker)
+        if not send.request_result_delivery(worker):
+            print(f"detached_runs: {path.stem}: result queued but wake failed: no release owner", file=sys.stderr)
     except (Exception, SystemExit) as error:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 

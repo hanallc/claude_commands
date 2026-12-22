@@ -1979,10 +1979,10 @@ class SendTests(SendFixture):
         source = send.queue_path("staff:recipient")
         row, = send.read_queue(source)
         retries: dict[staff.StaffId, float] = {}
-        with (mock.patch.object(send, "now", return_value=datetime.fromtimestamp(row["kept_notice_at"], timezone.utc)) as clock,
-              mock.patch.object(send, "_send", self.busy_director),
-              mock.patch.object(review_hold, "request_kept_delivery", return_value=True)):
-            send.deliver_kept(worker.id)
+        with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(row["kept_notice_at"], timezone.utc)) as clock:
+            with (mock.patch.object(send, "_send", self.busy_director),
+                  mock.patch.object(review_hold, "request_kept_delivery", return_value=True)):
+                send.deliver_kept(worker.id)
             with mock.patch.object(review_hold, "request_kept_delivery", return_value=False):
                 send.release_kept(worker.id, retries, ready=True)
                 deadline = retries[worker.id]
@@ -2295,11 +2295,11 @@ class SendTests(SendFixture):
 
                 stream_options = options._replace(text=None)
                 complete = body + "\nLog: /private/peer.log"
-                with mock.patch.object(sys, "stdin", io.StringIO(body[:20])):
-                    self.assertEqual(send.send(stream_options).outcome, "sent")
-                with mock.patch.object(sys, "stdin", io.StringIO(complete)):
-                    self.assertEqual(send.send(stream_options).outcome, "sent")
-                self.assertIn(complete, self.relayed[-1].text)
+                # Distinct messages with the same receipt must each reach the recipient.
+                for payload in (body[:20], complete):
+                    with mock.patch.object(sys, "stdin", io.StringIO(payload)):
+                        self.assertEqual(send.send(stream_options).outcome, "sent")
+                    self.assertIn(payload, self.relayed[-1].text)
 
     def test_peer_proves_the_complete_result_before_the_sender_confirms_it(self) -> None:
         _ = self.result_mailboxes()

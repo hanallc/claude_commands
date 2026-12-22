@@ -8261,6 +8261,10 @@ def remote(message: Message, host: str, options: Options) -> Result:
     budget = send_budget.remote_seconds(options.timeout)
     code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
     if isinstance(message.result_context, dict) and code == 2 and "--result-context" in err:
+        if message.result_context["role"] == "source" and not stopped_result(message.result_context):
+            # Older workers use the ordinary kept transport. The source still owns retries.
+            return remote(replace(message, result_context=OrdinaryMessage.ORDINARY), host,
+                          options._replace(result_context=OrdinaryMessage.ORDINARY))
         return Result("retry", "The peer cannot accept the result policy.")
     receiver, err = recipient_report(err)
     ambiguous = "SEND_RECIPIENT_AMBIGUOUS" in err.splitlines()
@@ -8328,6 +8332,9 @@ def remote(message: Message, host: str, options: Options) -> Result:
             return UncertainRelayDelivery("pending", f"ssh {host}: {why}", failure)
         return UncertainRelayDelivery("failed", f"ssh {host}: {why}", failure)
     parsed = outcome.header
+    if parsed.outcome == "sent" and peer_receipt.startswith("run-result-v1:"):
+        if "RESULT_RECEIVED " + peer_result_proof(target, peer_receipt, message.text) not in error_lines:
+            return Result("retry", "The peer did not confirm the complete result.")
     if parsed.outcome == "absent" and not options.skip_closed:
         return Result("failed", f"ssh {host}: unexpected ABSENT result")
     detail = parsed.detail
@@ -8981,11 +8988,17 @@ def result_peer_key(target: str, key: str, text: str) -> str:
     return "run-result-v1:" + text_hash(json.dumps([target, key, text]))
 
 
+def peer_result_proof(target: str, receipt: str, body: str) -> str:
+    return text_hash(json.dumps([target, receipt, body]))
+
+
 def submit_peer_copy(options: Options) -> Result:
     """Keep the count on the submitting host even when SSH loses the reply."""
     if options.peer_receipt.startswith("run-result-v1:"):
         try:
-            if read_result_context(options.result_context)["role"] != "handoff":
+            context = read_result_context(options.result_context)
+            if context["role"] == "source" and (context["after_stop"] or
+                    (options.key or "").startswith(("kept-handoff:", "director-attempt:"))):
                 return Result("retry", "The director needs a handoff.")
         except ValueError as error:
             return Result("retry", str(error))
@@ -8998,15 +9011,23 @@ def submit_peer_copy(options: Options) -> Result:
         state = records.get(key, {"last": {}})
         previous = records.get("peer-results", {"last": {}}).get("peer_results", {}).get(options.peer_receipt)
         if options.peer_receipt.startswith("run-result-v1:"):
-            options = options._replace(text=body_text(options))
-            proof = text_hash(json.dumps([target, options.peer_receipt, options.text]))
+            body = body_text(options)
+            proof = peer_result_proof(target, options.peer_receipt, body)
             if state.get("director_proof") == proof:
-                return Result("sent", "The peer confirmed this director result.")
-            attempt = "director-attempt:" + uuid.uuid4().hex
-            result = send(options._replace(peer_receipt="", key=attempt, delivery_id=attempt, prior_copies=0))
-            if result.outcome == "sent":
-                with key_states(require_readable=True) as states:
-                    states.setdefault(key, {"last": {}})["director_proof"] = proof
+                result = Result("sent", "The peer confirmed this result.")
+            else:
+                attempt = "director-attempt:" + uuid.uuid4().hex
+                policy = options.result_context
+                if isinstance(policy, dict) and policy["role"] == "source":
+                    # The original worker queue owns the source. The peer carries only the message.
+                    policy = OrdinaryMessage.ORDINARY
+                result = send(options._replace(peer_receipt="", text=body, key=attempt, delivery_id=attempt,
+                                               prior_copies=0, result_context=policy))
+                if result.outcome == "sent":
+                    with key_states(require_readable=True) as states:
+                        states.setdefault(key, {"last": {}})["director_proof"] = proof
+            if options.report_recipient and result.outcome == "sent":
+                print("RESULT_RECEIVED " + proof, file=sys.stderr)
             return result
         if state.get("once_accepted"):
             settle_peer_copy(options.peer_receipt, "accepted")
@@ -11391,7 +11412,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         }, durable=True)
                         sync_folder(STATE)
                     with suppress(OSError, ValueError):
-                        print(report, file=sys.stderr)
+                        print("RESULT_RECEIVED " + proof, file=sys.stderr)
                     remove_undeliverable_director_queue(session, owner, batch.receipt)
                     notice_complete = report_undeliverable_director_batch(remaining, archive, result.detail, recipients)
                     if notice_complete and recipients_complete:
@@ -11636,7 +11657,9 @@ def recover_result_wake(identity: staff.StaffId, timer: bool) -> bool:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return not retries or published
+            if not retries:
+                return True
+            return published and review_hold.wake_release_owner(folder) or review_hold.arm_kept_timer(identity, retries[identity])
         # Even an empty inbox needs the release loop's check after unlock.
         return run_release_worker(folder, owner.fileno(), recovery=retries) == 0
 
@@ -12298,6 +12321,7 @@ class ResultRetrySchedule:
     owner: str
     next_attempt: float
     earliest_deferred: float = math.inf
+    due_siblings: int = 0
 
 
 _result_retries: ContextVar[ResultRetrySchedule | None] = ContextVar("result_retries", default=None)
@@ -12347,7 +12371,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                     deadline = float(saved[retry_key])
                     if deadline > at:
                         # The director owns a queued copy. Only separate duty work needs a source timer.
-                        if entry.get("duty_due") or not queued_result_transport(entry):
+                        if entry["kept_id"] in saved or entry.get("duty_due") or not queued_result_transport(entry):
                             schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
                         other_claims[retry_key] = saved[retry_key]
                         if entry["kept_id"] in saved:
@@ -12402,6 +12426,8 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             first = group(entries[0])
             selected = [entry for entry in entries if group(entry) == first]
             if len(selected) != len(entries):
+                if schedule:
+                    schedule.due_siblings = sum(1 for item in entries if result_message(item) and group(item) != first)
                 review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
                 entries = selected
         receipts = {entry.get("kept_receipt", "") for entry in entries}
@@ -15046,6 +15072,14 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             token = _result_retries.set(schedule)
             try:
                 delivery = deliver_kept(identity)
+                # Limit this sweep to the results that were due at the first claim.
+                for _ in range(schedule.due_siblings):
+                    if not delivery or not schedule.due_siblings:
+                        break
+                    schedule.due_siblings = 0
+                    following = deliver_kept(identity)
+                    if isinstance(following, KeptBatchRetry):
+                        delivery = following
             finally:
                 _result_retries.reset(token)
             if isinstance(delivery, KeptBatchRetry):

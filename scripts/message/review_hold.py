@@ -1960,12 +1960,22 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     return state
 
 
+def wake_release_owner(folder: Path) -> bool:
+    """Only a running release worker reads the pipe."""
+    try:
+        with os.fdopen(os.open(folder / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
+            _ = wake.write(b"x")
+        return True
+    except OSError:
+        return False
+
+
 def _start_release(command: list[str]) -> bool:
     # The release runs in its own scope. In the caller's scope, a caller over its memory limit
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
 
-    saved = False
+    saved = awake = False
     try:
         with ExitStack() as resources:
             descriptor = subprocess.DEVNULL
@@ -1973,16 +1983,15 @@ def _start_release(command: list[str]) -> bool:
                 path, payload = release_request(command)
                 write_text_atomic(path, payload)
                 saved = True
-                with suppress(OSError):
-                    with os.fdopen(os.open(path.parent / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
-                        _ = wake.write(b"x")
+                awake = wake_release_owner(path.parent)
             if command[2:3] in (["deliver-kept"], ["release-producer-batch"], ["check-reply-timers"]):
                 lock_name = "reply-timer-check" if command[2] == "check-reply-timers" else "owner"
                 owner = resources.enter_context((release_inbox() / lock_name).open("a"))
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return saved
+                    # A launcher holds the same lock before it starts the worker.
+                    return awake if command[2] == "deliver-kept" else saved
                 descriptor = owner.fileno()
             environment = os.environ.copy()
             if descriptor != subprocess.DEVNULL:
