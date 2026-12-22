@@ -67,6 +67,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
@@ -3442,6 +3443,7 @@ def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) ->
     retirement_list_ownership(previous, owner, write=True)
 
 
+@admitted
 def retirement_list_ownership(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> None:
     if sys.platform == "darwin":
         arguments = ["_retire-list-owner", previous, owner]
@@ -4365,19 +4367,12 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
         if authority.completeness is not staff.StaffCompleteness.COMPLETE or not unit_machine_is_local(
                 showrunner_retirement_machine(row)):
             raise ValueError("cannot verify the test showrunner retirement on this machine")
-        # Open the root without links. Use only the full staff ID below this descriptor.
-        with ExitStack() as stack:
-            try:
-                root = stack.enter_context(session_move.open_directory(showrunner_state.state_root()))
-                _ = os.stat(identity, dir_fd=root, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                if not confirmed:
-                    raise ValueError("the test showrunner state has no retirement receipt")
-                mount = session_move.mount_identity(root)
-                with session_move.child_directory(root, identity, mount=mount) as folder:
-                    session_move.remove_tree(root, identity, folder, mount)
+
+        def require_receipt() -> None:
+            if not confirmed:
+                raise ValueError("the test showrunner state has no retirement receipt")
+
+        session_move.remove_retired_folder(showrunner_state.state_root(), identity, allowed=None, before_remove=require_receipt)
     staff.finish_unit_retirement(row.id, members.token, restart_members=restart_members)
     if row.id in staff.authority_snapshot().retirement_cleanup:
         raise ValueError("the showrunner cleanup receipt remains")
@@ -5209,6 +5204,7 @@ def _review_rename_path(identity: staff.StaffId) -> Path:
     return rename_notice_path(identity).with_name("rename-review.json")
 
 
+@admitted
 def _finish_test_review_rename(row: staff.StaffRow) -> bool:
     from scripts.production import change_review
 

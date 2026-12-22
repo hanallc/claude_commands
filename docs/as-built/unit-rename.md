@@ -76,6 +76,11 @@ In the legacy layout, the command replaces a trailing `-<old name>` in the folde
 An unmatched legacy folder name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
+The Claude project and session temp folders that the live director uses keep their old paths.
+The next resume moves its conversation to the new checkout's project folder.
+The idle shell of the director's saved pane does not delay the move.
+Restart the live director once after the move because its start folder is gone.
+If both paths have real project or temp folders, a unit rename keeps both folders in place.
 It sends the director and each worker one message with the new director name.
 The command uses the shared send path and stable staff IDs.
 The sender is `agents rename`.
