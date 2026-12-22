@@ -652,6 +652,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 worktree=staff.PresentWorktree(machine, folder),
                 doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
                 producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
+            if row.home != home:
+                row = staff.set_home(row.id, home)
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
@@ -669,11 +671,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                             or not publication.get("producer_binding", False)
                             or publication.get("profile_revision", "") != expectation.revision):
                         raise ValueError("producer adoption needs pane publication; retain its native conversation")
-                    if row.home != home:
-                        row = staff.set_home(row.id, home)
                 client.remember_row_tab(str(row.id), entry["pane_id"])
-            else:
-                row = staff.set_home(row.id, home)
             _producer_admission_path(request.name).unlink(missing_ok=True)
             label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
             return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
