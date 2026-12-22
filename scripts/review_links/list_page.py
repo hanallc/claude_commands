@@ -10198,8 +10198,7 @@ function bindFeedbackForm(form,view=tableView){
     if(item.dataset.state==='Delivered'){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
     view.applyAction();
    };
-   // An item that stays open after the action stays in its place.
-   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!unparking && !rejectsRepair && action!=='tell',undoPressed(){
+   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!unparking && !rejectsRepair,undoPressed(){
     if(rejectsRepair){
      if(stateBeforeRepair!==undefined) showListState(item,stateBeforeRepair);
      view.applyAction();
@@ -10230,7 +10229,7 @@ function bindFeedbackForm(form,view=tableView){
     item.dataset.unreadAnswer='false';
     showListState(item,'Working');
    }else if(rejectsRepair) showRepair();
-   else if(action==='tell'){
+   else if(action==='tell' && view===tableView){
     // Hide the submitted words but keep the priority action available.
     hold.preview(words);
    }else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||

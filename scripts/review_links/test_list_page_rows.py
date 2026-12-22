@@ -72,11 +72,12 @@ HOLD_REVIEW_REFRESH = r"""
   }
   return original(path,options);
  };
- const checkSaved=async(card,button)=>{
+ const checkSaved=async(card,button,inPlace)=>{
   button.click();
   await refreshing;
   try{
-   check(card.isConnected && !card.getClientRects().length,'The old card stays hidden during the read.');
+   check(card.isConnected && Boolean(card.getClientRects().length)===inPlace,
+         'The old card '+(inPlace ? 'stays in its place' : 'stays hidden')+' during the read.');
    button.click();
    check(posts===1,'A second press cannot repeat the save.');
   }finally{release();}
@@ -157,7 +158,7 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(self.firefox_probe(markup.replace('</body>', probe+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_linked_verdict_stays_hidden_until_the_new_card_arrives(self) -> None:
+    def test_linked_verdict_stays_in_place_until_the_new_card_arrives(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         with self.studio_linked_changes_fixture():
             self.check_studio_linked_changes(r"""
@@ -166,7 +167,7 @@ class ListPageTests(ListPageFixture):
  const replacement=url=>url.pathname===location.pathname && !url.search;
  const save=(path,options)=>original(path,options);
 """ + HOLD_REVIEW_REFRESH + r"""
- await checkSaved(change(1),thumb(1,'works'));
+ await checkSaved(change(1),thumb(1,'works'),true);
  await until(()=>thumb(1,'works')?.getAttribute('aria-pressed')==='true');
  check(change(1).getClientRects().length,'The refreshed change shows the saved verdict.');
 """)
@@ -186,7 +187,7 @@ class ListPageTests(ListPageFixture):
  const button=ask(),form=button.form;
  form.elements.feedback.value='Can the wide layout fit?';
  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
- await checkSaved(form,button);
+ await checkSaved(form,button,false);
  await until(()=>ask()?.getClientRects().length);
  check(ask().form!==form,'The new form replaces the submitted form.');
 """)
@@ -248,7 +249,9 @@ class ListPageTests(ListPageFixture):
  words.dispatchEvent(new Event('input',{bubbles:true}));
  for(const action of ['not works','works']){
   submit(action);
-  check(!row.getClientRects().length,action+' hides the delivery before the reply.');
+  if(action==='works') check(!row.getClientRects().length,'Works hides the delivery before the reply.');
+  else check(row.getClientRects().length && row.dataset.state==='Working',
+             'Not fixed shows Working in its place before the reply.');
   finishPost({reason:action+' failed.'});
   await changed(()=>row.getClientRects().length && !form.dataset.sending);
   check(row.dataset.state==='Delivered' && row.textContent.includes(action+' failed.'),action+' restores the delivery.');
@@ -315,9 +318,9 @@ class ListPageTests(ListPageFixture):
  await openChange(5);
  const card=change(5),words=button(5,'feedback').form.elements.feedback;
  press(5,'feedback','Keep this draft.');
- check(posts===1 && !card.getClientRects().length,'Feedback leaves before the reply.');
+ check(posts===1 && card.getClientRects().length,'The change stays in its place before the reply.');
  reply();
- await until(()=>card.getClientRects().length && card.querySelector('[data-change-notice]').textContent.includes('Disk full.'));
+ await until(()=>card.querySelector('[data-change-notice]').textContent.includes('Disk full.'));
  check(words.value==='Keep this draft.','The failed feedback keeps the draft.');
 """)
 

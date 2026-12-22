@@ -189,8 +189,7 @@ class ListPageDeliveryTests(ListPageFixture):
                 self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
                               True)
                 release.set()
-                self.studio_wait("repairStatus()===''")
-                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+                self.studio_wait("repairStatus()==='' && repairForm().elements.words.value===''")
             finally:
                 release.set()
         self.assertCountEqual([call.args[0] for call in sent.call_args_list], [OWNER.id, DWIGHT.id])
@@ -412,7 +411,7 @@ class ListPageDeliveryTests(ListPageFixture):
  const first=submit('not works');
  const receipt=state=>({not_fixed_receipt:{request:first.id,state}});
  finishPost({...result,...receipt(expected ? 'delivered' : 'accepted')});
- await until(()=>row.dataset.state==='Working' && row.hidden,'The saved item did not leave Delivered.');
+ await until(()=>row.dataset.state==='Working' && row.hidden && !form.dataset.sending,'The saved item did not leave Delivered.');
  show('working');
  row.querySelector('.list-toggle').click();
  await until(()=>recordDetails(row)?.querySelector('[data-feedback-form]'),'Working did not open the saved card.');
