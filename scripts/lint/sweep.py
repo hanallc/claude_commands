@@ -6515,6 +6515,54 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             SWEEP_NOTICES.reset(token)
 
 
+UNFINISHED_REASON = "a removal of this folder started and did not end"
+
+
+@dataclass
+class UnfinishedRemovals:
+    ready: list[build_folders.ReadyStage] = field(default_factory=list)
+    kept: int = 0
+
+    def review(self, root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode) -> None:
+        for path, result in build_folders.unfinished_removals(root):
+            if isinstance(result, build_folders.StageKept):
+                print(f"kept {str(path)!r}: {result.reason}")
+                self.kept += 1
+                continue
+            if isinstance(plan, removal_guard.RemovalList):
+                if path in plan.rows:
+                    print(f"kept {str(path)!r}: another sweep row names this stage")
+                    self.kept += 1
+                    continue
+                _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, UNFINISHED_REASON)
+            else:
+                print(f"would remove {str(path)!r}: {UNFINISHED_REASON}")
+            self.ready.append(result)
+
+    def finish(self) -> int:
+        status = removed = 0
+        for stage in self.ready:
+            path = stage.path
+            if stop_requested():
+                print(f"kept {str(path)!r}: the sweep stopped")
+                continue
+            try:
+                size = build_folders.stage_bytes(path)
+            except (OSError, RecursionError) as error:
+                print(f"kept {str(path)!r}: cannot measure the stage: {removal_guard.single_line(error)}")
+                continue
+            result = build_folders.finish_removal(stage)
+            if isinstance(result, build_folders.StageKept):
+                print(f"kept {str(path)!r}: {result.reason}")
+                continue
+            removed += 1
+            print(f"removed {str(path)!r}: {UNFINISHED_REASON}")
+            if not record_sweep_removal(str(path), "copy release", size, "whole", time.time()):
+                status = 1
+        print(f"unfinished removals: {removed} removed, {self.kept + len(self.ready) - removed} stay")
+        return status
+
+
 def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.SweepScope,
                           notices: SweepNotices) -> int:
     steps = StepTimes()
@@ -6550,6 +6598,12 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
     outputs = tuple(path for path in dict.fromkeys((*finished.kept_outputs, *fixed)) if not copy_record.in_build_clone(path))
     removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
+    stages = UnfinishedRemovals()
+    full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
+    if full_linux:
+        stages.review(root, plan)
+        if not removing:
+            print(f"unfinished removals: {len(stages.ready)} ready, {stages.kept} stay")
     steps.mark("judge")
     status = 0
     # Each kind removes only with its own approval record (List 2828); a kind without one stays in report mode.
@@ -6570,8 +6624,27 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         if removing:
             with steps.step("outputs"):
                 if finished.worktree_outputs:
-                    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest(),
-                                                       stop_requested=stop_requested)
+                    digest = hashlib.sha256(listing.read_bytes()).hexdigest()
+                    if stages.ready:
+                        # Stage rows record earlier permission. The ordinary guard cannot complete them.
+                        selected = [row.path for row in plan.rows.values() if row.reason != UNFINISHED_REASON]
+                        try:
+                            guard = removal_guard.read()
+                        except removal_guard.Refused as error:
+                            if error.reason is removal_guard.RefusalReason.UNAVAILABLE_STAFF:
+                                print(f"removal list refused: {error}", file=sys.stderr)
+                                status = 1
+                            else:
+                                for path in selected:
+                                    print(f"kept {str(path)!r}: {error}")
+                        else:
+                            status = removal_guard.remove_listed_rows(
+                                listing, digest, selected, guard, removal_guard.print_row, stop_requested=stop_requested)
+                    else:
+                        status = removal_guard.remove_list(listing, digest, stop_requested=stop_requested)
+            if full_linux:
+                with steps.step("stages"):
+                    status |= stages.finish()
             status |= remove_finished_kinds(finished, worktree_rows, session_rows, cutoff, notices, steps,
                                             remove_copies=remove_copies)
         with steps.step("parts"):

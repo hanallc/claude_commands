@@ -338,6 +338,19 @@ Only the `copies-source` snapshot of `copies.py` uses it, so the run ends withou
 On other platforms and in test runs, the caller removes the folder in its own process.
 `RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
+On Linux, the full unused-folder sweep checks unfinished removals in the build root and one folder below it.
+It lists each ready stage before it removes anything.
+In remove mode, it checks each stage again under its lock and completes one removal at a time.
+A stop request leaves the remaining stages for the next sweep.
+
+The stage needs a free, marked lock and a valid lease with the device and inode of the folder.
+A keep file, a protected folder, an unsafe mount or a busy child lease prevents removal.
+If the folder is gone, the same lock and lease checks protect removal of its metadata.
+The sweep never creates a missing lease for these stages.
+
+Run `scripts/lib/py scripts/lib/build_folders.py unfinished-removals` for a read-only list.
+It shows the allocated bytes and the reason each stage stays. It does not follow symbolic links.
+
 ## Numbered copies and removal
 
 Use a numbered copy for tests and proofs that need a source copy.

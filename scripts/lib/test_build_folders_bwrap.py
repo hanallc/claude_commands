@@ -21,7 +21,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
-from scripts.lib import build_folders, removal_guard
+from scripts.lib import build_folder_lock, build_folders, removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.process_start import Gone, Started, Unreadable, proc_table_start
 from scripts.lib.removal_bwrap_test_support import (
@@ -549,6 +549,33 @@ else:
 """
 
 
+STOP_AFTER_STAGE = """
+from pathlib import Path
+import signal
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import removal_guard
+from scripts.lint import sweep
+
+stage = Path(sys.argv[2])
+
+
+def stop(event, args):
+    if event != "os.rmdir" or args[0] != stage.name:
+        return
+    folder = Path.home() / removal_guard.LIST_DIRECTORY
+    listing = folder / (folder / sweep.FULL_SWEEP_REPORT).read_text().strip()
+    rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
+    assert any(row.path == stage and sweep.row_kind(row) is None for row in rows), rows
+    signal.raise_signal(signal.SIGTERM)
+
+
+sys.addaudithook(stop)
+sys.exit(sweep.main(["--unused-folders"]))
+"""
+
+
 HOLD_STAGE_LOCK = """
 import fcntl
 import os
@@ -570,6 +597,66 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         live = sandbox.host_path(sandbox.home / ".claude")
         _ = live.rename(live.with_name("session-home"))
         return live
+
+    def test_full_sweep_completes_only_recorded_free_stages(self) -> None:
+        sandbox = self.sandbox()
+        root = sandbox.host_path(sandbox.build)
+        cases = {
+            "held": "a program holds the lock of the stage",
+            "missing": "the stage has no lease",
+            "empty": "the stage has an empty lease",
+            "wrong": "the folder is not the recorded folder",
+            "keep": "the stage has a keep file",
+        }
+        stages: dict[str, Path] = {}
+        for index, case in enumerate(("first", "second", "metadata", *cases)):
+            parent = sandbox.build if case == "first" else sandbox.build / case
+            stage = parent / f".removing-1-{index:016x}"
+            stages[case] = stage
+            local = sandbox.host_path(stage)
+            local.mkdir(parents=True)
+            info = local.stat()
+            if case == "metadata":
+                local.rmdir()
+            else:
+                self.canary(local / "output")
+            lock = self.enterContext(local.with_suffix(".lock").open("xb"))
+            build_folder_lock.mark_lock(lock.fileno())
+            if case == "held":
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            if case == "keep":
+                self.canary(build_folders.copy_keep_file(local))
+            if case != "missing":
+                record = {"device": info.st_dev, "inode": info.st_ino + int(case == "wrong")}
+                _ = build_folders.lease_path(local).write_text("" if case == "empty" else json.dumps(record))
+
+        before = inventory(root)
+        reason = "a removal of this folder started and did not end"
+        sweep = "scripts/lint/sweep.py"
+        for args, expected in ((("scripts/lib/build_folders.py", "unfinished-removals"), "ready"),
+                               ((sweep, "--unused-folders", "--dry-run"), reason)):
+            with self.subTest(command=args):
+                result = sandbox.script(*args)
+                self.assert_child_ok(result)
+                self.assertEqual(inventory(root), before)
+                for case, why in cases.items():
+                    self.assertIn(why, next(line for line in result.stdout.splitlines() if str(stages[case]) in line))
+                for case in ("first", "second", "metadata"):
+                    self.assertIn(expected, next(line for line in result.stdout.splitlines() if str(stages[case]) in line))
+
+        stopped = sandbox.python("-c", STOP_AFTER_STAGE, str(LINUX_CHECKOUT), str(stages["first"]))
+        self.assert_child_ok(stopped)
+        self.assertIn("1 removed", stopped.stdout)
+        remaining = inventory(root)
+        self.assertEqual(remaining, {name: value for name, value in before.items()
+                                     if not str(name).startswith(stages["first"].name)})
+        resumed = sandbox.script(sweep, "--unused-folders")
+        self.assert_child_ok(resumed)
+        self.assertIn("2 removed", resumed.stdout)
+        for case, why in cases.items():
+            self.assertIn(why, next(line for line in resumed.stdout.splitlines() if str(stages[case]) in line))
+        self.assertEqual(inventory(root), {name: value for name, value in remaining.items()
+                                           if len(name.parts) == 1 or name.parts[0] in cases})
 
     def test_remove_stage_after_the_verify_copy_disappears(self) -> None:
         sandbox = self.sandbox()
