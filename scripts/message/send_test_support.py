@@ -39,7 +39,7 @@ from scripts.message import failed_lookup
 from scripts.message.relay_test_support import write_relay_record
 from scripts.lib import names, operation_deadline, process_start, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.production import session_staff, staff, the_list, unit_lookup
+from scripts.production import fake_unit_host, session_staff, staff, the_list, unit_lookup
 from scripts.lib.test_names import fixture_names
 from scripts.message import rca
 from scripts.notify import pushover, review
@@ -279,6 +279,15 @@ def codex_batch_transcript(home: Path, thread: str, text: str) -> None:
     _ = path.write_text("".join(json.dumps(record) + "\n" for record in records))
 
 
+def daemon_environment(root: Path) -> dict[str, str]:
+    """Give the daemon tests a private client. A test can replace its launch arguments."""
+    home = root / ".codex2"
+    home.mkdir(exist_ok=True)
+    environment = {"HERDR_PROC": str(root / "daemon-proc"), "HERDR_PLATFORM": "linux"}
+    fake_unit_host.process(environment, 1234, 1, ["codex"], {"CODEX_HOME": str(home)})
+    return environment
+
+
 class RecipientStaffFixture:
     staff_rows: dict[str, staff.StaffRow] = {}
 
@@ -401,7 +410,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(mock.patch.object(review_hold, "_timer_output", self.timer_output))
         _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+            **daemon_environment(self.root), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "SSH_RECORD": str(self.root / "ssh.jsonl"),
             "SSH_SNAPSHOT": roster.RosterSnapshot(self.recipient_roster([], [])).encode(),

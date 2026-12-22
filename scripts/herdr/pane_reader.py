@@ -1242,22 +1242,36 @@ class CodexProcessScan:
 
     @cached_property
     def client_claims(self) -> tuple[dict[Path, dict[int, str]], list[str]]:
+        return self.read_claims(for_delivery=False)
+
+    def read_claims(self, *, for_delivery: bool) -> tuple[dict[Path, dict[int, str]], list[str]]:
         clients: dict[Path, dict[int, str]] = {}
         problems = [str(problem) for problem in self.unknown]
         for candidate, arguments in self.candidates:
-            if not _daemon_client(arguments):
+            operation_deadline.check()
+            if not _daemon_client(arguments) and not (
+                    for_delivery and "--no-daemon" in arguments and is_codex_process(arguments)):
                 continue
             try:
                 location = _client_home(process_environment(candidate))
-            except (FileNotFoundError, ProcessLookupError):
+                if not location:
+                    if for_delivery:
+                        problems.append(f"process {candidate}: unknown Codex account")
+                    continue
+                home = Path(location)
+                if for_delivery:
+                    if not home.is_absolute():
+                        raise ValueError("unknown Codex account")
+                    home = home.resolve(strict=True)
+            except (FileNotFoundError, ProcessLookupError) as error:
+                if for_delivery:
+                    problems.append(f"process {candidate}: {error}")
                 continue
-            except (OSError, HerdrFailure, ValueError) as error:
+            except (OSError, HerdrFailure, ValueError, subprocess.TimeoutExpired) as error:
                 problems.append(str(error))
                 continue
-            if not location:
-                continue
             launch = _launch_argument(candidate, arguments)
-            clients.setdefault(Path(location), {})[candidate] = launch.id if isinstance(launch, LaunchArgument) else ""
+            clients.setdefault(home, {})[candidate] = launch.id if isinstance(launch, LaunchArgument) else ""
         return clients, problems
 
 
@@ -1267,8 +1281,10 @@ def codex_process_scan() -> CodexProcessScan:
     process_root = proc_root()
     process_paths: list[Path] = []
     try:
+        operation_deadline.check()
         if platform() == "darwin":
-            for process in darwin_processes(complete=True):
+            for process in darwin_processes(complete=True, codex_only=True):
+                operation_deadline.check()
                 if isinstance(process.arguments, UnreadableProcessArguments):
                     unknown.append((process.pid, "Codex argv unknown"))
                 else:
@@ -1276,17 +1292,18 @@ def codex_process_scan() -> CodexProcessScan:
         else:
             process_paths = list(process_root.iterdir())
             for path in process_paths:
+                operation_deadline.check()
                 if not path.name.isdecimal():
                     continue
                 try:
                     if path.stat().st_uid == os.getuid():
                         candidates.append((int(path.name), process_arguments(path)))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     if path.exists():
                         unknown.append((int(path.name), "process argv unknown"))
                 except OSError:
                     unknown.append((int(path.name), "process argv unknown"))
-    except (HerdrFailure, OSError, ValueError) as error:
+    except (HerdrFailure, OSError, ValueError, subprocess.TimeoutExpired) as error:
         unknown.append(f"Codex process list unknown: {error}")
     return CodexProcessScan(process_root, candidates, process_paths, unknown)
 
@@ -2259,7 +2276,7 @@ class UserProcess:
         return UnreadableProcessArguments(f"process {self.pid}: arguments are unreadable or changed")
 
 
-def darwin_processes(*, complete: bool = False, with_terminal: bool = False,
+def darwin_processes(*, complete: bool = False, with_terminal: bool = False, codex_only: bool = False,
                       timeout: float | ProcessReadDeadline = PROGRAM_TIMEOUT_SECONDS) -> list[UserProcess]:
     result = run_program([os.environ.get("HERDR_PS", "ps"), "-U", str(os.getuid()),
                           "-o", "pid=,ppid=,uid=,tdev=,comm=" if with_terminal else "pid=,ppid=,uid=,comm="],
@@ -2273,6 +2290,7 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False,
     require_success(command_result, "user process arguments")
     commands: dict[int, str] = {}
     for line in command_result.stdout.splitlines():
+        operation_deadline.check()
         fields = line.split(maxsplit=1)
         if len(fields) == 2 and fields[0].isdecimal():
             commands[int(fields[0])] = fields[1]
@@ -2281,6 +2299,7 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False,
     processes: list[UserProcess] = []
     last = 4 if with_terminal else 3
     for line in result.stdout.splitlines():
+        operation_deadline.check()
         fields = line.split(maxsplit=last)
         if len(fields) != last + 1 or not all(field.isdecimal() for field in fields[:3]):
             if complete and line.strip():
@@ -2304,15 +2323,23 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False,
             except DarwinProcessGone:
                 continue
             except subprocess.TimeoutExpired:
-                if isinstance(timeout, ProcessReadDeadline):
+                if complete or isinstance(timeout, ProcessReadDeadline):
                     raise
                 continue
             except HerdrFailure:
                 pass
         processes.append(UserProcess(pid, parent, executable, UnparsedProcessArguments(commands.get(pid, "")),
                                       terminal))
-    if complete and set(commands) != {process.pid for process in processes}:
-        raise HerdrFailure("user process descendants changed or are incomplete")
+    if complete:
+        listed = {process.pid for process in processes}
+        if listed - commands.keys():
+            raise HerdrFailure("user process descendants changed or are incomplete")
+        for pid in commands.keys() - listed:
+            # The second list can include a new shell or the ps command itself.
+            command = commands[pid]
+            if (not codex_only or not command.strip() or is_codex_process(command.split())
+                    or re.search(r"(?:^|/|\()codex(?:\.js)?(?:\)|\s|$)", command)):
+                raise HerdrFailure("user process descendants changed or are incomplete")
     return processes
 
 
