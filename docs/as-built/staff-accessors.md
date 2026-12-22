@@ -368,6 +368,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/phase_table.py` | read | active, snapshot |
 | `scripts/direct/phase_wait_holder.py` | read | snapshot, by_id, StaffId, StaffRow; verify.sh runs it through verify_helper |
 | `scripts/direct/plan_history.py` | read | snapshot |
+| `scripts/direct/plan_tool.py` | read | snapshot, local_snapshot, by_current_session, caller_identity, StaffId |
 | `scripts/direct/prepare_run.py` | read | initial_snapshot, StaffRow, OpenRun |
 | `scripts/direct/prepare_session.sh` | write | set-run (shell); stores the prepared run path |
 | `scripts/direct/progress_history.py` | write | active, initial_snapshot, snapshot, set_worker_role, set_run, clear_run |
@@ -558,7 +559,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/unit_lookup.py` | read | snapshot |
 | `scripts/production/unit_move.py` | write | native_id, row_operation, set_doc, set_worktree, snapshot |
 | `scripts/production/unit_phases.py` | read | snapshot |
-| `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId |
+| `scripts/production/unit_queue.py` | read | local_snapshot, by_current_session, caller_identity, StaffId, StaffRow |
+| `scripts/production/unit_queue_list.py` | read | active, local_snapshot, OpenRun, PresentWorktree, StaffRow, StaffSnapshot |
+| `scripts/production/unit_queue_map.py` | read | StaffId |
 | `scripts/production/unit_status.sh` | read | snapshot |
 | `scripts/production/unit_status_test_support.py` | write | set_doc, set_worktree |
 | `scripts/production/unrouted_alert.py` | read | StaffSnapshot supplies the current duty holder after the route check. |
@@ -597,6 +600,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |
 | `scripts/review_links/review_submissions.py` | read | snapshot and by_id find the active recipient and locate the saved record for retries and replies. |
 | `scripts/review_links/new_item.py` | read | snapshot, active, by_current_session and caller_identity resolve the /new_item assignee and this session, name the active producers, and guess a name that is not known |
+| `scripts/review_links/save_receipts.py` | read | `snapshot`, `by_id` and `delivery_recorded` find the record and the owner message of a stored save. `StaffId` and `TopItem` (types) name the keeper and the top item. |
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |

@@ -333,12 +333,23 @@ Selected-row links with `--production NAME C27` still open their own signed `cha
 The console sends `Cache-Control: no-store`, a same-origin content policy, and permits same-origin framing.
 Its title is **Hana console**, followed by the selected page title.
 
-The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review, Placement disk POC, and Jack panel.
+`GET /console/loaded-revision` uses the usual address check and returns JSON.
+The server reads Git once at startup and again after each restart.
+
+- `revision` gives the full commit ID at startup, even if the checkout moves. A Git failure gives `null`.
+- `reason` gives the cause of a Git failure. Otherwise, the string is empty.
+- `started` gives the process start time in ISO 8601 with the UTC offset.
+- `files_changed` is true if any loaded module file meets one of these conditions.
+  - The server cannot read its size or modification time.
+  - Its modification time is at or after process start, even before the server records its first stamp.
+  - Its size or modification time differs from the recorded stamp.
+
+The navigation shows Accounts, Alerts, AWS, AWS Machines, Builds, Disks, Jack panel, Mockups, Placement disk POC, Review, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
 Each page centers its main column in the console frame, with a maximum width of 1124px.
-A page whose `main` has the `page-wide` class uses the full pane width instead; the Builds page is the only one.
+Builds and Workflows use the `page-wide` class on `main` to use the full pane width.
 The title starts 32px from the top and left edges of that column.
 Each navigation page places `page_frame.title()` directly above its content.
 The title, status line and content use the same centered column on all console pages.
@@ -4179,6 +4190,19 @@ The Undo toast shows **Saving.** while the Question card waits for the save.
 If the server refuses the save, the card shows **Not saved: <reason>**.
 The card keeps the notice, the words, and the selected choice when it reloads in the same Studio view.
 
+### Workflow page
+
+Select Workflows after Studio in the console menu to open `/console/workflow.html`.
+The shared heading shows the page owner and the New item button.
+The workflow examples make no changes to the List.
+Each request reads `config/workflow.conf` for the tabs, item types, steps, words and mark icons.
+The examples in `scripts/review_links/workflow_page.py` use fixed names for these words.
+
+Select a workflow and an example in the Show row.
+Use Play, the arrow buttons or the arrow keys to follow the item.
+The address ends in `#<workflow>/<scenario>/<step>`. The first step is zero.
+For example, `/console/workflow.html#code/normal/1` shows the second event.
+
 ### Mockups page
 
 `/console/images.html` shows registered images with their instructions, oldest first.
@@ -5591,3 +5615,92 @@ The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
 The console returns HTTP 409 with the current order when it detects a conflict.
+
+## Receipts for held saves
+
+`scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
+Pass the decoded body bytes and the Undo ID.
+The browser can use a different ID for the action.
+The check returns `Done` with the HTTP status and JSON fields, `NotDone` without proof, or `Partly` with the missing step.
+The check sends no message.
+
+| Page and action | Record and key | Later step |
+| --- | --- | --- |
+| Review and Studio, `answer` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. A List conversation stores `review/<attempt>`. | Check the question delivery or the feedback for the answer intent. |
+| Review and Studio, `question` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. A List conversation stores `review/<attempt>`. | Check the question delivery or the feedback for the answer intent. |
+| Review and Studio, `feedback` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `approve` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `decline` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `validate` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `works` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `not works` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `read` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. The Response log records the feedback after the reservation. | Check the native delivery result if the attempt lacks confirmation. |
+| Review and Studio, `later` | `ReviewSaveAttempts` uses the attempt header or `failure_attempt`. Studio stores `park` feedback under the form request when the user adds words. | Check the owner message even after the attempt succeeds. |
+| Review and Studio, `done` | `ActionStore` stores the status under the card key. | None |
+| Both New item paths, `question` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| Both New item paths, `proposal` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| Both New item paths, `investigation` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| Both New item paths, `bug` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| Both New item paths, `task` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| Both New item paths, `enhancement` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| Both New item paths, `feature` | The draft index or request folder holds the receipt. The native record identifies the submission. | Check the filing receipt, `first-message.json`, the owner message and the assignee copy. |
+| New item, `scheduled` | The draft receipt identifies the List item. The item stores the draft ID. | Read confirmations from the local receipt. Check the assignee feedback under the draft ID. |
+| List and Studio, `tell` | The log stores `PageFeedback.request` or `PageRequest.request`. Unpark can store `UnparkNoChangeReceipt`. | Check owner feedback and any separate words. |
+| List and Studio, `remove` | The log stores `PageFeedback.request` or `PageRequest.request`. Unpark can store `UnparkNoChangeReceipt`. | Check owner feedback and any separate words. |
+| List and Studio, `park` | The log stores `PageFeedback.request` or `PageRequest.request`. Unpark can store `UnparkNoChangeReceipt`. | Check owner feedback and any separate words. |
+| List and Studio, `unpark` | The log stores `PageFeedback.request` or `PageRequest.request`. Unpark can store `UnparkNoChangeReceipt`. | Check owner feedback and any separate words. |
+| List and Studio, `read` | The log stores `PageFeedback.request` or `PageRequest.request`. Unpark can store `UnparkNoChangeReceipt`. | Check owner feedback and any separate words. |
+| List and Studio, `unpause` | The log stores `PageFeedback.request` or `PageRequest.request`. Unpark can store `UnparkNoChangeReceipt`. | Check owner feedback and any separate words. |
+| List and Studio, `question` | The log stores `QuestionRequestReceipt`. The conversation can also store the request. | Check the delivery of the open question. |
+| List and Studio, `works` | The item log stores the action and `PageRequest.request`. | Check the words. |
+| List and Studio, `not works` | The item stores `PageFeedback` under the request ID. | Check the repair message. |
+| List and Studio, `schedule` | A `park` request stores the operation in its JSON words. | Check any separate words. |
+| List and Studio, `unschedule` | A `park` request stores the operation in its JSON words. | Check any separate words. |
+| List and Studio, `start-now` | A `park` request stores the operation in its JSON words. | Check any separate words. |
+| List and Studio, `top` | The producer stores the top item. Priority feedback identifies a request with words. | Check the priority save and delivery of the words. |
+| List and Studio, `retry-words` | The feedback uses the request with the suffix `-words` or the original notice with `carries_action_words`. | Check delivery and return the priority request and outcome for priority words. |
+| List and Studio, `clear-top` | The producer stores the top item and revision. | None |
+| List and Studio, `edit-title` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `edit-description` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `link-item` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `unlink-item` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `undo-unlink-item` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `link-order` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `start-delay` | The item log stores the action and `PageRequest.request`. | None |
+| List and Studio, `sequence-add` | The added item stores the request for After. The anchor in the selected step stores it for Related. | None |
+| List and Studio, `sequence-unlink` | Each item whose links change stores the request in its log. | None |
+| List and Studio, `work-item-bug` | The item stores its new type. | None |
+| List and Studio, `work-item-enhancement` | The item stores its new type. | None |
+| List and Studio, `work-item-investigation` | The item stores its new type and the matching tag. | None |
+| List and Studio, `work-item-proposal` | The item stores its new type and the matching tag. | None |
+| List and Studio, `work-item-efficiency` | The item stores the Proposal type and the efficiency tag. | None |
+| List and Studio, `work-item-task` | The item stores the Task type and an `action-words` notice under the request ID. | Check the assignee message. |
+| List and Studio, `add-tag` | The item stores the tag. | None |
+| List and Studio, `remove-tag` | The log source stores a hash of the request and tag. | None |
+| List and Studio, `delete-picture` | The picture folder stores the removal marker under the picture ID. | None |
+| Mockups, `delete` | The picture folder stores the removal marker under the picture ID. | None |
+| Studio, `queue-move` | The List transaction writes the order before the action and request ID in the item log. | None |
+| Studio, `queue-top` | The List transaction writes the order before the action and request ID in the item log. | None |
+| Studio, `queue-bottom` | The List transaction writes the order before the action and request ID in the item log. | None |
+| Studio, `queue-start` | The item changes to Working before the log stores `PageFeedback.request` for an assigned owner. | Complete the feedback and owner message without a second start. |
+| Studio, `Delivered seen` | The console stores the displayed keys in the Delivered scope. | None |
+| Go, `Go` | The ask stores the Go ID. The ledger stores the ask ID, item key and words. | Check each recipient, unconfirmed words and any next step feedback. |
+| Go, `status` | The ask stores the Go ID. The ledger stores the ask ID, item key and words. | Check each recipient, unconfirmed words and any next step feedback. |
+| Go, `retry` | The ask stores the Go ID. The ledger stores the ask ID, item key and words. | Check each recipient, unconfirmed words and any next step feedback. |
+| Go, `No` | The ask stores `GoClosedNo`. | Check the team receipt for the delivery key with the suffix `-no`. |
+| Builds, `QueueMoveRequest` | The admission ledger in `state.json` stores the reply under `queue-move:<request_id>`. | None |
+| Builds, `QueueUndoRequest` | The admission ledger in `state.json` stores the reply under `queue-move:<request_id>`. | None |
+| Mockups, `approved` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |
+| Mockups, `feedback` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |
+| Mockups, `retry` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |
+| Mockups, `check` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |
+| Mockups, `question` | A linked List question uses the picture key and a hash of `question_request`. Otherwise, match the words of an unanswered question. | Check the question delivery. |
+| For you, `Clear` | An action stores its status. A rebuild stores the occurrence receipt. A refusal stores the closed episode. | None |
+| Tune, `Settings` | The live setting stores the value. | None |
+| Tune, `Builds` | The live setting stores the value. | None |
+
+Before any later request runs, the present value or the last receipt proves a move, top priority, tag, setting or work item conversion.
+A later change can remove that evidence.
+The first Start write has the same limit until the feedback write.
+The check cannot reconstruct an expired receipt or the original page detail.
+A recovered List reply can set `detail_unavailable` so the page can read the item again.
