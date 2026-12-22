@@ -6,6 +6,7 @@ from datetime import datetime
 
 from scripts.lib.user_zone import user_zone
 from scripts.production import proposal_issue
+from scripts.nightly_review import candidates
 from scripts.review_links import efficiency_reviews, review_items
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewMark
 
@@ -47,11 +48,16 @@ def require_current_waiting(item: review_items.ReviewItem) -> None:
     else:
         assert isinstance(source, review_items.EfficiencySource)
         identity = efficiency_identity(item)
-        lines = source.path.read_text(encoding='utf-8').splitlines()
-        index = int(identity.removeprefix('E')) - 1
-        line = lines[index] if 0 <= index < len(lines) else ''
-        same_record = line == source.line
-        review = efficiency_reviews.read(source.path).get(identity, efficiency_reviews.EfficiencyReview())
+        if candidates.moved():
+            saved = candidates.efficiency_item(identity, source.path)
+            line, review = saved.candidate.line, saved.review
+            same_record = saved.key == item.key and line == source.line
+        else:
+            lines = source.path.read_text(encoding='utf-8').splitlines()
+            index = int(identity.removeprefix('E')) - 1
+            line = lines[index] if 0 <= index < len(lines) else ''
+            same_record = line == source.line
+            review = efficiency_reviews.read(source.path).get(identity, efficiency_reviews.EfficiencyReview())
         state = review_items.efficiency_state(review_items.split_efficiency_line(line)[2], review)
     if state != review_items.ReviewState.WAITING:
         raise NoOpenQuestion('The item is not Waiting.')
@@ -64,6 +70,8 @@ def stored_mark(item: review_items.ReviewItem) -> ReviewMark | NoMark:
     if isinstance(source, review_items.ProposalSource):
         return proposal_issue.review_mark(source.record)
     assert isinstance(source, review_items.EfficiencySource)
+    if candidates.moved():
+        return candidates.efficiency_item(efficiency_identity(item), source.path).review.mark
     return efficiency_reviews.read(source.path).get(efficiency_identity(item),efficiency_reviews.EfficiencyReview()).mark
 
 

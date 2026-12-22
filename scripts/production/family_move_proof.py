@@ -142,6 +142,8 @@ def stop_answer(plan: family_move.Plan) -> StoppedAnswer:
     store = list_records.item_store(keeper)
     registered = {row["item"] for row in plan.moved() if row["group"] == "registered"}
     for identity in (*plan.writes, *(row["item"] for row in plan.moved())):
+        if identity == "new":
+            continue
         item = list_records.load(keeper, identity)
         producer = members.by_id(item.producer)
         if (identity not in registered and item.state is not list_records.ItemState.CLOSED
@@ -581,6 +583,10 @@ def main() -> int:
         die(family, APPROVED, sys.argv[2])
         return 1
     proof = Proof()
+    first = ""
+    if family is Family.EFFICIENCY:
+        from scripts.production import efficiency_move_proof
+        first = efficiency_move_proof.command("next")
     claim = stop_answer(family_move.make_plan(family))
     plan = family_move.make_plan(family)
     before = content(family)
@@ -684,14 +690,17 @@ def main() -> int:
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
             question_writes(plan.keeper, proof, server)
         old_forms(proof)
-    elif family is Family.PROPOSALS:
-        from scripts.production import proposal_move_proof
-
+    else:
         def post_form(fields: dict[str, str], headers: dict[str, str]) -> None:
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()), page_server() as server:
                 _ = request(server, review_page.PAGE_PATH, fields, headers)
 
-        proposal_move_proof.after_release(plan, proof, post_form)
+        if family is Family.PROPOSALS:
+            from scripts.production import proposal_move_proof
+            proposal_move_proof.after_release(plan, proof, post_form)
+        elif family is Family.EFFICIENCY:
+            from scripts.production import efficiency_move_proof
+            efficiency_move_proof.after_release(family_move.read_plan(family), proof, first, post_form)
     return 0 if proof.passed else 1
 
 

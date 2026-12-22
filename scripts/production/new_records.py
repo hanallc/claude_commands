@@ -49,6 +49,10 @@ class EfficiencyDetails(TypedDict):
     gain: str
     source_unit: str
     source_report: str
+    line: NotRequired[str]
+    deferred: NotRequired[str]
+    waiting_why: NotRequired[str]
+    review_mark: NotRequired[str]
 
 
 class ChangeDetails(TypedDict):

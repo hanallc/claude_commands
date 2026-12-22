@@ -494,7 +494,10 @@ No command changes these settings in this release.
 - On `source`, a new efficiency candidate gets its E number from its line in the ledger.
   On `moved`, a new candidate gets only an L number. It keeps the `efficiency` tag.
   The new model gives it the type Enhancement and names the agent as requester. The old model gives it the type Proposal.
-  The nightly command prints the L number and title. Existing ledger lines keep their E numbers.
+  The nightly command prints the L number and title. An old E number or key selects the same item.
+  The command reads the queue from the items. The queue keeps the gain order and the pin.
+  A deferred outcome keeps the item open with its waiting reason. Each other outcome closes the item.
+  A repeat of a night report creates no second item. The ledger and its review file stay read only.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.
@@ -513,6 +516,19 @@ Opening a row starts the owner's Queued item. A start preserves the working coun
 Removing a row closes only a New or Queued item that the row created and the owner still owns.
 When only the entry changes, the item keeps its other fields and its unread mark.
 A retry repairs the queue order without a second entry.
+
+### Move the efficiency lines
+
+1. Run `family_move.py map efficiency --out FILE` for approval.
+2. Check the groups `has an item`, `new item` and `stored`.
+3. Run `family_move.py move efficiency --map FILE` with the approved map.
+4. Run `family_move.py check efficiency` before release.
+5. Run `family_move.py release efficiency` for a release or `list_stop.py recover` for a restore.
+
+The stop assigns a number to the approved open line without an item. A restore returns that number.
+Finished lines without an item stay in the ledger. Old links open them for reading only.
+Each item keeps its state and closing words. The move saves the full line and the Review history.
+The check compares the source files, destinations, saved sends, history and inventory.
 
 ## Design work on a New item
 

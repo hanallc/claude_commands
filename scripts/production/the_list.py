@@ -9863,6 +9863,29 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         return save_close()
 
 
+def prepare_efficiency_item(keeper: staff.StaffId, owner: staff.StaffId, report: ListReport,
+                            details: new_records.EfficiencyDetails, history: tuple[list_exchange.FiledExchange, ...]
+                            ) -> tuple[str, record_store.RecordText, Callable[[], None]]:
+    """Prepare the item during the stop. Allocate its number only after the backup."""
+    store = item_store(keeper)
+    route = report_route(owner, staff.snapshot())
+    with store.locked():
+        number = store.next_number()
+    changes: ItemChanges = {"state": ItemState.NEW, "producer": route.producer, "unit": route.unit,
+                            "item_type": ItemType.PROPOSAL, "tags": (EFFICIENCY_TAG,)}
+    item = _new_item(number, " ".join(report.words.split()), owner or UnassignedOwner.NOT_RECORDED,
+                     keeper, "efficiency ledger", changes, reviews=(report.evidence_key,))
+    item = replace(item, report=report, record_details={report.evidence_key: details}, filed_exchanges=history)
+    encoded = _item_record(item)
+
+    def save() -> None:
+        with store.locked():
+            store.reserve_number(number)
+            store.write(item.id, encoded.fields, encoded.body)
+
+    return item.id, encoded, save
+
+
 def save_proposal(keeper: staff.StaffId, identity: str, change: Callable[[ListItem], ListItem], *,
                   in_move: bool = False) -> None:
     """Merge one proposal with the current item. Keep the original encoding of all other fields."""
@@ -9902,6 +9925,8 @@ def _record_decision(edit: ListEdit) -> ListEdit:
         return edit
     for report in list_records.item_reports(edit.item):
         if report.kind is ReportKind.PROPOSAL and list_settings.is_moved(list_settings.Family.PROPOSALS):
+            continue
+        if report.kind is ReportKind.EFFICIENCY and list_settings.is_moved(list_settings.Family.EFFICIENCY):
             continue
         if report.kind not in DECISION_REPORTS:
             continue

@@ -2181,15 +2181,21 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      prepared_ledgers: tuple[tuple[Path, staff.StaffId], ...] | EfficiencyLedgerRead
                      = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
-    if isinstance(selection, ExactReviewRecord):
+    moved = candidates.moved()
+    if moved:
+        ledgers = ()
+    elif isinstance(selection, ExactReviewRecord):
         ledgers = () if new_records.list_path(selection.path) else ((selection.path, selection.owner),)
     elif isinstance(prepared_ledgers, EfficiencyLedgerRead):
         ledgers = tuple(production_efficiency_ledgers(members, documents, sources))
     else:
         ledgers = prepared_ledgers
-    identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) else ""
+    identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) and new_records.list_path(selection.path) else ""
+    on_list: set[str] = set()
     for saved in candidates.list_candidates(identity_filter):
-        if not selection.includes(saved.path, saved.key):
+        on_list.add(saved.key)
+        old_path = Path(saved.key.removeprefix("efficiency/").rpartition("/")[0])
+        if not selection.includes(saved.path, saved.key) and not (old_path.is_absolute() and selection.includes(old_path, saved.key)):
             continue
         if isinstance(shown_id, ReviewShownId) and (saved.path.stem.casefold() != shown_id.identity
                 or not shown_id.matches_owner(saved.owner, members)):
@@ -2206,6 +2212,14 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
             if owner_options is not None:
                 owner_options[saved.owner] = owner_name(saved.owner, members)
             found.append(item)
+    if moved and not isinstance(selection, AllReviewRecords):
+        # An old link can name a finished line that has no item.
+        requested = (selection.paths if isinstance(selection, ReviewRecordPaths)
+                     else {selection.path: frozenset({selection.key})})
+        paths = {path for path, keys in requested.items() if not new_records.list_path(path) and keys - on_list}
+        if paths:
+            ledgers = tuple((path, owner) for path, owner in production_efficiency_ledgers(members, documents, sources)
+                            if path in paths)
     for path, owner in ledgers:
         if not selection.includes(path):
             continue
@@ -2238,8 +2252,8 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                     if isinstance(shown_id, ReviewShownId) and identity.casefold() != shown_id.identity:
                         continue
                     with guard_record(path, sources, entry=identity) as readable:
-                        if (not readable or not selection.includes(path, f'efficiency/{path}/{index}')
-                                or identity in invalid):
+                        key = f'efficiency/{path}/{index}'
+                        if not readable or not selection.includes(path, key) or key in on_list or identity in invalid:
                             continue
                         review = reviews.get(identity, efficiency_reviews.EfficiencyReview())
                         if efficiency_state(row.outcome, review) not in states:
@@ -2266,7 +2280,7 @@ def efficiency_item(path: Path, index: int, line: str, review: efficiency_review
 
 def list_efficiency_item(saved: candidates.ListCandidate, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
     return efficiency_card(saved.path, saved.candidate.line, saved.key, saved.path.stem, saved.title, saved.candidate.state,
-                           saved.candidate, efficiency_reviews.EfficiencyReview(), saved.owner, members, zone)
+                           saved.candidate, saved.review, saved.owner, members, zone)
 
 
 def efficiency_card(path: Path, line: str, key: str, identity: str, title: str, result: str,

@@ -986,7 +986,7 @@ def _file_text(path: Path) -> str:
 
 def next_proposal_position(key: str, history: Iterable[list_exchange.FiledExchange]) -> int:
     positions = (int(match[1]) for entry in history if entry.source_key == key
-                 and (match := re.fullmatch(r"proposal-([0-9]+)", entry.exchange_id)))
+                 and (match := re.fullmatch(key.partition("/")[0] + r"-([0-9]+)", entry.exchange_id)))
     return max(positions, default=0) + 1
 
 
@@ -994,7 +994,7 @@ def proposal_message(key: str, position: int, who: str, words: str,
                      stamp: datetime | list_exchange.TimeNotRecorded) -> list_exchange.FiledExchange:
     nate = list_exchange.Nate.USER
     return list_exchange.FiledExchange(
-        list_exchange.Source.LIST, key, f"proposal-{position}", list_exchange.Direction.ANSWER_TO_NATE,
+        list_exchange.Source.LIST, key, f"{key.partition('/')[0]}-{position}", list_exchange.Direction.ANSWER_TO_NATE,
         words, stamp, nate if who == "nate" else staff.StaffId(who),
         list_exchange.UNRECORDED_ANSWERER if who == "nate" else nate, list_exchange.QuestionWithoutAnswer.CLOSED)
 
@@ -1009,7 +1009,7 @@ class ProposalWriter(Protocol):
     def reopen(self, keeper: staff.StaffId, identity: str, *, source: str) -> list_records.ListItem: ...
 
 
-def _writer() -> ProposalWriter:
+def list_writer() -> ProposalWriter:
     return cast(ProposalWriter, cast(object, import_module("scripts.production.the_list")))
 
 
@@ -1061,9 +1061,9 @@ def _save_text(path: Path, text: str, *, closing: str = "") -> None:
         return replace(item, record_details={**item.record_details, key: saved}, filed_exchanges=tuple(history))
 
     if closing:
-        _ = _writer().close(row.keeper, row.item.id, closing, source="proposal", proposal_change=merge)
+        _ = list_writer().close(row.keeper, row.item.id, closing, source="proposal", proposal_change=merge)
     else:
-        _writer().save_proposal(row.keeper, row.item.id, merge)
+        list_writer().save_proposal(row.keeper, row.item.id, merge)
 
 
 def write_issue(path: Path, text: str, *, preview: bool = False) -> None:
@@ -1200,7 +1200,7 @@ def reopen(path: Path, today: date) -> list[str]:
     with issue_lock(path):
         if on_list(path):
             row = _target(path)
-            opened = _writer().reopen(row.keeper, row.item.id, source="proposal")
+            opened = list_writer().reopen(row.keeper, row.item.id, source="proposal")
             return ["status"] if opened.state != row.item.state else []
         reopened = {"status": "open"}
         if isinstance(decision_answer(read_proposal(path)), ApprovedDecision):

@@ -238,6 +238,8 @@ def file_new_efficiencies(ledger: Path, report: Path, pending: list[candidates.C
 def file_efficiencies(ledger: Path, indexes: Iterable[int], lines: list[str],
                       members: staff.StaffSnapshot) -> None:
     """File each saved candidate with its stable ledger index."""
+    if candidates.moved():
+        return
     owner = efficiency_owner(ledger, members)
     reviews = efficiency_reviews.read(ledger)
     zone = user_zone()
@@ -359,7 +361,7 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
 
 
 def move(kind: str, *, write: bool) -> int:
-    if kind == "proposal" and proposal_issue.moved():
+    if (kind == "proposal" and proposal_issue.moved()) or (kind == "efficiency" and candidates.moved()):
         return 0
     decision = DECISIONS[kind]
     members = staff.snapshot()
@@ -391,6 +393,8 @@ def record_decision(item: list_records.ListItem, decision: the_list.ListDecision
 
 
 def record_efficiency_decision(item: list_records.ListItem, evidence_key: str, decision: the_list.ListDecision) -> None:
+    if candidates.moved():
+        return
     ledger_text, _, number = evidence_key.removeprefix("efficiency/").rpartition("/")
     ledger, index = Path(ledger_text), int(number)
     identity = f"E{index + 1}"
@@ -442,6 +446,8 @@ def record_proposal_decision(item: list_records.ListItem, path: Path, decision: 
 
 def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, str]]) -> tuple[bool, str]:
     """Check the List rows before saving the outcome and closing the rows."""
+    if candidates.moved():
+        return False, ""
     with efficiency_reviews.improvement_ledger_lock(ledger):
         close_items = the_list.prepare_report_closure(list_records.ReportKind.EFFICIENCY, f"efficiency/{ledger}/{index}",
                                                      source=DECISIONS["efficiency"].source)

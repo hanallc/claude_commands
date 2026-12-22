@@ -158,32 +158,37 @@ def _merge(item: ListItem, proposals: Proposals) -> ListItem:
         key = proposal.report.evidence_key
         details[key] = proposal.details
         item = list_records.with_report(item, proposal.report)
-        available = {entry.exchange_id: entry for entry in history if entry.source_key == key}
-        unmatched: list[list_exchange.FiledExchange] = []
-        for message in proposal.messages:
-            existing = available.pop(message.exchange_id, None)
-            if existing is None:
-                unmatched.append(message)
-            elif (existing.question, existing.asker, existing.asked_at) != (message.question, message.asker, message.asked_at):
-                raise ValueError(f"{key}: the item and file disagree on {message.exchange_id}")
-
-        # Match all exact words before comparing the action of any remaining entry.
-        remaining: list[list_exchange.FiledExchange] = []
-        for message in unmatched:
-            for entry in available.values():
-                if (entry.question, entry.asker, entry.asked_at) == (message.question, message.asker, message.asked_at):
-                    del available[entry.exchange_id]
-                    break
-            else:
-                remaining.append(message)
-        for message in remaining:
-            if isinstance(message.asked_at, datetime) and any(
-                    entry.asker == message.asker and entry.asked_at == message.asked_at
-                    and entry.question.partition(":")[0] == message.question.partition(":")[0]
-                    for entry in available.values()):
-                raise ValueError(f"{key}: the item and file disagree on {message.exchange_id}")
-            history.append(message)
+        merge_messages(history, key, proposal.messages)
     return replace(item, record_details=details, filed_exchanges=tuple(history))
+
+
+def merge_messages(history: list[list_exchange.FiledExchange], key: str,
+                   messages: tuple[list_exchange.FiledExchange, ...]) -> None:
+    available = {entry.exchange_id: entry for entry in history if entry.source_key == key}
+    unmatched: list[list_exchange.FiledExchange] = []
+    for message in messages:
+        existing = available.pop(message.exchange_id, None)
+        if existing is None:
+            unmatched.append(message)
+        elif (existing.question, existing.asker, existing.asked_at) != (message.question, message.asker, message.asked_at):
+            raise ValueError(f"{key}: the item and file disagree on {message.exchange_id}")
+
+    # Match all exact words before comparing the action of any remaining entry.
+    remaining: list[list_exchange.FiledExchange] = []
+    for message in unmatched:
+        for entry in available.values():
+            if (entry.question, entry.asker, entry.asked_at) == (message.question, message.asker, message.asked_at):
+                del available[entry.exchange_id]
+                break
+        else:
+            remaining.append(message)
+    for message in remaining:
+        if isinstance(message.asked_at, datetime) and any(
+                entry.asker == message.asker and entry.asked_at == message.asked_at
+                and entry.question.partition(":")[0] == message.question.partition(":")[0]
+                for entry in available.values()):
+            raise ValueError(f"{key}: the item and file disagree on {message.exchange_id}")
+        history.append(message)
 
 
 def compare(item: ListItem, proposals: Proposals) -> bool:

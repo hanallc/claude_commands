@@ -17,7 +17,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import proposal_issue, record_store
+from scripts.production import change_review, family_move, proposal_issue, record_store
 from scripts.production import investigation, staff_rows_test_support, test_investigation
 from scripts.production import list_records, list_settings, staff, the_list, update_registration as questions
 from scripts.production.list_settings import Family, Route
@@ -378,7 +378,8 @@ class OldNumbersEndTests(unittest.TestCase):
                 list_settings.write_routes(list_records.folder(keeper), {Family.EFFICIENCY: route})
                 root = record_store.state_root().parent
                 note = root / "nightly.md"
-                environment = {"NIGHTLY_REVIEW_NOTE": str(note), "NEXT_STATE_DIR": str(root / "next")}
+                environment = {"NIGHTLY_REVIEW_NOTE": str(note), "NEXT_STATE_DIR": str(root / "next"),
+                               "XDG_STATE_HOME": str(root / ".local/state")}
                 _ = cast(object, cleanup.enter_context(patch.dict(os.environ, environment)))
                 _ = write_config_fixture(conf.path("nightly_review"))
                 ledger = candidates.state_root() / "ledger.md"
@@ -403,6 +404,10 @@ class OldNumbersEndTests(unittest.TestCase):
                 if route is Route.SOURCE:
                     cards = review_items.efficiency_items(members, (doc,), zone=user_zone())
                     self.assertEqual([card.id for card in cards], ["builds/E2", "builds/E3", "builds/E4"])
+                    with patch.object(change_review, "lists_directory", return_value=root / "change-review"):
+                        plan = family_move.make_plan(Family.EFFICIENCY)
+                        for write in family_move.missing_words(plan).values():
+                            write.save()
                     list_settings.write_routes(list_records.folder(keeper), {Family.EFFICIENCY: Route.MOVED})
                     with redirect_stdout(io.StringIO()):
                         self.assertEqual(candidates.record(report), 0)
@@ -439,6 +444,13 @@ class OldNumbersEndTests(unittest.TestCase):
                 rows = table.getvalue().splitlines()[2:]
                 self.assertEqual([row.split("|")[4].strip() for row in rows], ["Reduce waits", "Save tokens", "Share labels"])
                 self.assertIn(table.getvalue(), note.read_text())
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(candidates.main(["outcome", items[0].id, "declined"]), 0)
+                closed = list_records.load(keeper, items[0].id)
+                self.assertEqual((closed.state, closed.closing_words),
+                                 (list_records.ItemState.CLOSED, "The efficiency ledger records: declined."))
+                self.assertEqual(ledger.read_text(), original)
+                self.assertEqual(efficiency_reviews.read(ledger), {})
 
     def test_changes(self) -> None:
         import tempfile

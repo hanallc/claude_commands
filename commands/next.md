@@ -134,25 +134,27 @@ Record the answer through `/showrunner:proposal`.
 
 ## efficiency
 
-The open nightly-review proposal: its line in the ledger that the `Efficiency
-ledger` line names, of the production doc (with `all-below`, also of each production below it). A
-production with no such line has no efficiency items. Each night's reports are
-in `<night>/config.md`, `<night>/rust.md` and `<night>/messages.md` beside the
-ledger. Where a cheap check exists (its measurement script, the line it cites),
-confirm the candidate still holds; record one already fixed as done.
+On `source`, read the ledger that the production document names under `Efficiency ledger`.
+With `all-below`, include each production below it. A production without a ledger has no source candidates.
+On `moved`, use the List item. A deferred item stays open with its reason.
+The reports are in `<night>/config.md`, `<night>/rust.md` and `<night>/messages.md` beside the ledger.
 
-Present only this item; never list the backlog.
-After the current-events check, give the current and proposed lines (file:line), then the measured gain and the cost.
-End with one choice line, based on that check:
-`approve (recommended — reason) / decline / defer / elaborate`.
-For a fix that belongs to another session, offer `relay` in place of `approve`.
+1. Check the finding with its measurement script or cited line when the check costs little.
+2. Record a finding that already has a fix as `done`.
+3. Present only the current finding.
+4. After the current-events check, give the current and proposed lines with the file and line number.
+5. Give the measured gain and the cost.
+6. End with `approve (recommended — reason) / decline / defer / elaborate`.
+7. Offer `relay` in place of `approve` for work that belongs to another session.
 
-Record the outcome as soon as it is decided. Never edit the ledger by hand. Run:
-`~/.claude/scripts/lib/py ~/.claude/scripts/nightly_review/candidates.py outcome E<n> <state> [--ledger <path>]`.
-`E<n>` is the item's id. `<state>` is `accepted --applied '<repo> <sha>'`,
-`declined`, `deferred`, `done` or `relayed`. Pass `--ledger` with the ledger
-that the `Efficiency ledger` line names, when it is not the nightly review's own.
-Apply an approved change; commit and push only when the user says so.
+Record the decision immediately. Never edit the ledger by hand.
+
+`~/.claude/scripts/lib/py ~/.claude/scripts/nightly_review/candidates.py outcome <id> <state> [--ledger <path>]`
+
+Use `E<n>` on `source`. Use `L<n>` on `moved`. An old E number also selects its item.
+Pass `--ledger` for a ledger other than the nightly ledger.
+The states are `accepted --applied '<repo> <sha>'`, `declined`, `deferred --waiting-why '<reason>'`, `done` and `relayed`.
+Apply an approved change. Commit and push only when the user says so.
 
 ## question
 
