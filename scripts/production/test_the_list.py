@@ -5255,6 +5255,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertTrue({call.args[1] for call in load.call_args_list}.isdisjoint(others))
         self.assertIn(f"L{destination.number}", {call.args[1] for call in load.call_args_list})
 
+    def test_a_scan_for_a_key_refuses_a_row_with_no_header(self) -> None:
+        item = self.add()
+        _ = (the_list.folder(MORTY.id) / f"{item.id}.md").write_text("Unreadable List row.")
+        with self.assertRaisesRegex(list_records.IncompleteListScan, "missing frontmatter"):
+            _ = list_records.scan_list_records(naming=("investigation/runner/I1",))
+
     def test_a_scan_for_a_key_with_an_escaped_character_reads_every_row(self) -> None:
         key = 'runner "quoted"/C1'
         item = self.add()

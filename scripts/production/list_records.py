@@ -3378,14 +3378,15 @@ def scan_list_records(*, require_root: bool = False,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
 
-    With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
-    the decode of each row. A key that JSON or the record header can escape selects every row.
+    With naming, decode only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row. A row with no
+    valid header still raises an error, because the scan cannot tell which keys the row held.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
-    wanted = tuple(key.encode() for key in naming) if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
+    wanted = naming if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
@@ -3412,11 +3413,12 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and row.stem not in only_items):
                     continue
                 location = f"{keeper}/{row.stem}"
-                if wanted:
-                    saved = row.read_bytes()
-                    if not any(key in saved for key in wanted):
-                        continue
                 try:
+                    if wanted:
+                        text = store.text(row.stem)
+                        _ = store.parse_text(row.stem, text)
+                        if not any(key in text for key in wanted):
+                            continue
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
                 except (OSError, ListError, RecursionError) as error:
                     if isinstance(error, RecursionError) and not skip_recursive_rows:
