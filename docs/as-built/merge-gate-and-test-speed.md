@@ -1489,7 +1489,8 @@ A test that needs confirmation uses the same tree.
 When main moves, the group first runs `git merge-tree` for each pending row on the new base.
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
-Then the planner checks the new main.
+When no run was red and all pending rows were green together, they run whole once on the new main. They split only after a red run.
+Otherwise the planner checks the new main.
 The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 

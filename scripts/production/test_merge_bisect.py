@@ -728,6 +728,33 @@ class MergeBisectTests(unittest.TestCase):
         self.assertEqual({(event.entry.tree, event.state.name) for event in bisect.results(plan).events},
                          {("first-tree", "UNEXPLAINED"), ("part-tree", "INTERMITTENT")})
 
+    def test_main_move_after_a_green_group_runs_the_whole_group_once(self) -> None:
+        # List 5961: a move of main after a green group run split the group, so the green rows ran again in parts.
+        fixture = _GateTable(("A", "B", "C"))
+        plan = fixture.start()
+        _ = self._publication(plan, "M+A,B,C", ("A", "B", "C"))
+        for main in ("N", "P"):
+            fixture.in_base[main] = frozenset()
+            plan = bisect.main_moved(plan, main, _SCOPE)
+            self.assertEqual(bisect.next_action(plan), bisect.Run(bisect.Purpose.BISECT, main, ("A", "B", "C")))
+            self.assertEqual(bisect.Plan.from_json(_json_round_trip(plan.to_json())), plan)
+        boundary = len(fixture.runs)
+        plan = fixture.finish(plan)
+        self.assertEqual([record.run for record in fixture.runs[boundary:]],
+                         [bisect.Run(bisect.Purpose.BISECT, "P", ("A", "B", "C"))])
+        self.assertEqual([action.rows for action in fixture.publications], [("A", "B", "C")])
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED)
+
+    def test_a_red_whole_run_after_a_main_move_splits_the_group(self) -> None:
+        fixture = _GateTable(("A", "B", "C"), table={("N", ("A", "B", "C")): (_red("X"),), ("N", ("C",)): (_red("X"),)})
+        fixture.in_base["N"] = frozenset()
+        plan = fixture.start()
+        boundary = len(fixture.runs)
+        plan = fixture.finish(bisect.main_moved(plan, "N", _SCOPE))
+        self.assertEqual([record.run for record in fixture.runs[boundary:boundary + 2]],
+                         [bisect.Run(bisect.Purpose.BISECT, "N", ("A", "B", "C")), bisect.Run(bisect.Purpose.MAIN, "N", ())])
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED, C=bisect.Outcome.SENT_BACK)
+
     def test_main_move_keeps_the_split_parts(self) -> None:
         # Group 7 (Dec 11): each move of main started the search again, so a main that moved often held the row.
         # A move keeps the split parts: each part of the level runs again on the new main.
