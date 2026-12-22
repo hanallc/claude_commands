@@ -3979,25 +3979,38 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if server.mode is not ServerMode.LIVE:
                     page = server.studio_document(query)
                 else:
-                    page = self.studio_kept_page(query, fields)
+                    page = self.studio_kept_page(query, fields, request_started)
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
         seen = self.studio_delivered_seen()
-        if isinstance(page, studio_cache.StudioPage | studio_cache.OldStudioPage):
+        if isinstance(page, studio_cache.PendingRefresh):
+            self.send_response(202)
+            self.send_header("X-Studio-Refresh", page.token)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            for name, value in self.studio_refresh_headers(delivery, seen).items():
+                self.send_header(name, value)
+            self.end_headers()
+        elif isinstance(page, studio_cache.StudioPage | studio_cache.OldStudioPage):
             self.studio_response(page, delivery, request_started, conditional="delivery" not in fields, seen=seen)
         else:
             self.html_response(200, self.with_delivered_seen(self.studio_picture_deletes(page), seen),
                                delivery_pending=delivery)
 
-    def studio_kept_page(self, query: str, fields: dict[str, list[str]]) -> studio_cache.StudioPage | studio_cache.OldStudioPage:
-        """Give a page load the kept page at once. Every other read gets a current page."""
+    def studio_kept_page(self, query: str, fields: dict[str, list[str]], request_started: float
+                         ) -> studio_cache.StudioPage | studio_cache.OldStudioPage | studio_cache.PendingRefresh:
+        """Limit the wait for a refresh, including a delivery check."""
         cache = cast(ReviewLinksServer, self.server).studio_cache
         if ("X-Studio-Rows" in self.headers
                 and (shown := cache.kept_version(self.headers.get("If-Match", ""))) is not None):
             return shown
         load = self.is_page_load() and "delivery" not in fields
+        if not load and "X-Studio-Rows" not in self.headers and fields.keys() <= {"delivery"}:
+            limit = conf.read("review_links").whole("page_request_timeout_seconds")
+            return cache.refresh(query, request_started, request_started + limit / 2,
+                                 self.headers.get("X-Studio-Refresh", ""))
         if not (fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1):
             return cache.load(query) if load else cache.read(query)
         # The browser opens a visible item. Hidden rows and deferred imports need their own render.
@@ -4027,13 +4040,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         return (f'data-render-seconds="{elapsed:.6f}" data-render-median="{median:.6f}" '
                 f'data-render-count="{count}"').encode()
 
+    @staticmethod
+    def studio_refresh_headers(delivery: bool, seen: str) -> dict[str, str]:
+        headers = {"X-Item-Delivery-Pending": str(delivery).lower()}
+        if seen:
+            headers[list_page.DELIVERED_SEEN_HEADER] = seen
+        return headers
+
     def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
                         request_started: float, *, conditional: bool, seen: str) -> None:
         """Send the Studio page, its changes, or an empty confirmation."""
         page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
-        headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
-        if seen:
-            headers[list_page.DELIVERED_SEEN_HEADER] = seen
+        headers = self.studio_refresh_headers(delivery, seen)
+        headers["ETag"] = page.etag
         if (requested := self.headers.get("X-Studio-Rows")) is not None:
             if not requested.strip() or requested.count(",") >= record_table.MAX_WINDOW_ROWS:
                 self.send_error(400)

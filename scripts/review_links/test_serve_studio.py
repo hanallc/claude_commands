@@ -165,6 +165,61 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(fresh.version, snapshot.version)
                 notify.assert_called()
 
+    def test_a_slow_studio_refresh_keeps_rendering_after_202(self) -> None:
+        cache = self.server.studio_cache
+        path = studio_page.PAGE_PATH
+        entered, release = threading.Event(), threading.Event()
+        renders: list[str] = []
+        source = self.root / "studio-source"
+        _ = source.write_bytes(b"kept page")
+
+        def build(query: str) -> bytes:
+            body = source.read_bytes()
+            if body == b"kept page":
+                return body
+            renders.append(query)
+            entered.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise ValueError("The test did not release the render.")
+            return body
+
+        limit = conf.read("review_links").whole("page_request_timeout_seconds")
+        refresh = cache.refresh
+        budgets: list[float] = []
+
+        def expire(query: str, started: float, deadline: float, continuation: str) -> studio_cache.StudioPage | studio_cache.PendingRefresh:
+            budgets.append(deadline - started)
+            return refresh(query, started, started, continuation)
+
+        with (patch.object(cache, "build", build), patch.object(self.server, "item_delivery_pending", return_value=True),
+              patch.object(serve.ReviewLinksHandler, "studio_delivered_seen", return_value='["seen"]')):
+            kept = self.request(path, headers=DOCUMENT_NAVIGATION)
+            self.assertEqual(kept.body, page_frame.complete_detail(b"kept page"))
+            for query in ("", "?delivery=receipt"):
+                with self.subTest(query=query):
+                    _ = source.write_bytes(b"new page")
+                    entered.clear()
+                    release.clear()
+                    previous = len(renders)
+                    try:
+                        with patch.object(cache, "refresh", expire):
+                            pending = self.request(path + query, headers={"Accept-Encoding": "gzip"})
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        self.assertEqual(budgets.pop(), limit / 2)
+                        self.assertEqual((pending.status, pending.body), (202, b""))
+                        self.assertEqual(pending.headers["cache-control"], "no-store")
+                        if not query:
+                            load = self.request(path, headers=DOCUMENT_NAVIGATION)
+                            self.assertEqual((load.status, load.body), (200, kept.body))
+                        self.assertEqual(pending.headers["x-item-delivery-pending"], "true")
+                        self.assertEqual(pending.headers[list_page.DELIVERED_SEEN_HEADER.lower()], '["seen"]')
+                        _ = source.write_bytes(b"later write")
+                    finally:
+                        release.set()
+                    ready = self.request(path + query, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
+                    self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"new page")))
+                    self.assertEqual(len(renders), previous + 1)
+
     def test_studio_refresh_uses_each_tabs_render_as_the_delta_base(self) -> None:
         keeper, first = self.list_keeper_item("Original first title")
         _, second = self.list_keeper_item("Original second title")

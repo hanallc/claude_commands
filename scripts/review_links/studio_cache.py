@@ -18,7 +18,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
@@ -755,12 +755,21 @@ class OldStudioPage:
     page: StudioPage
 
 
+@dataclass(frozen=True)
+class PendingRefresh:
+    """Identify the first render that can satisfy a continued read."""
+    token: str = field(default_factory=lambda: uuid4().hex)
+
+
 @dataclass
 class _QuerySlot:
     read_at: float
     read_sequence: int = 0
     page: StudioPage | None = None
     rendering: Future[StudioPage] | None = None
+    render_started: float = -math.inf
+    current_read: PendingRefresh = field(default_factory=PendingRefresh)
+    next_read: PendingRefresh = field(default_factory=PendingRefresh)
     deltas: dict[str, StudioDelta] = field(default_factory=dict)
 
     def render_bytes(self) -> int:
@@ -864,17 +873,33 @@ class StudioPageCache:
         """Stop the worker and wait for a render in progress, so that no render reads after the server closes."""
         self._stop.set()
         self.wake_worker()
+        deadline = time.monotonic() + 5
         if self._thread.ident is not None:
-            self._thread.join(5)
+            self._thread.join(max(0, deadline - time.monotonic()))
+        with self._lock:
+            pending = [slot.rendering for slot in self._slots.values() if slot.rendering is not None]
+        if pending:
+            _ = wait(pending, timeout=max(0, deadline - time.monotonic()))
 
     def read(self, query: str) -> StudioPage:
-        """Return a current page. A write to a file that the render read makes the next read render again."""
+        """Include changes that finished before this read."""
+        page = self.refresh(query, time.monotonic(), math.inf)
+        assert isinstance(page, StudioPage)
+        return page
+
+    def refresh(self, query: str, started: float, deadline: float, continuation: str = "") -> StudioPage | PendingRefresh:
+        """Leave the render running if the browser needs another request."""
         query = self.normalize_query(query)
         with self._lock:
             slot = self._read_slot(query)
-        page = self._page(query, slot, "read")
-        assert page is not None
-        return page
+            if continuation == slot.current_read.token:
+                started = max(slot.render_started, self._saved_at)
+        page = self._page(query, slot, "read", started=started, deadline=deadline)
+        if page is not None:
+            return page
+        # A later HTTP request in this refresh can use the same render even under continuous writes.
+        with self._lock:
+            return slot.current_read if slot.render_started >= started else slot.next_read
 
     @contextmanager
     def saving(self) -> Generator[None]:
@@ -1010,11 +1035,20 @@ class StudioPageCache:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
         return page.matches(self.inputs(), record_store.file_stamp)
 
-    def _page(self, query: str, slot: _QuerySlot, cause: str) -> StudioPage | None:
+    def _page(self, query: str, slot: _QuerySlot, cause: str, *, started: float = math.inf,
+              deadline: float = math.inf) -> StudioPage | None:
         """Serve a current page, wait for a render in progress, or render. Each page is checked once.
 
         A background render of a current page does not hold back a read: the read gets the kept page.
         """
+        def acceptable(page: StudioPage) -> bool:
+            if self.current(page):
+                return True
+            if not started <= page.rendered_at <= time.monotonic():
+                return False
+            self.wake_worker()
+            return True
+
         checked: StudioPage | None = None
         while True:
             with self._lock:
@@ -1022,27 +1056,45 @@ class StudioPageCache:
                     slot = self._read_slot(query)
                 kept, pending = slot.page, slot.rendering
             if kept is not None and kept is not checked:
-                if self.current(kept):
+                if acceptable(kept):
                     return kept
                 checked = kept
-            if pending is not None:
-                candidate = pending.result()
-                if candidate is not checked and self.current(candidate):
-                    return candidate
-                checked = candidate
-                continue
-            owned: Future[StudioPage] = Future()
-            with self._lock:
-                # The slot can expire or be dropped during the page check.
-                if self._slots.get(query) is not slot:
-                    if cause != "read":
-                        return None
-                    continue
-                claimed = slot.rendering is None and slot.page is kept
-                if claimed:
+            if pending is None:
+                owned: Future[StudioPage] = Future()
+                with self._lock:
+                    # The slot can expire or be dropped during the page check.
+                    if self._slots.get(query) is not slot:
+                        if cause != "read":
+                            return None
+                        continue
+                    if slot.rendering is not None or slot.page is not kept:
+                        continue
                     slot.rendering = owned
-            if claimed:
-                return self._publish(slot, query, owned, cause)
+                if not math.isfinite(deadline):
+                    return self._publish(slot, query, owned, cause)
+                pending = owned
+                worker = threading.Thread(target=self._publish_refresh, args=(slot, query, owned),
+                                          name="studio-refresh", daemon=True)
+                try:
+                    worker.start()
+                except RuntimeError as error:
+                    with self._lock:
+                        slot.rendering = None
+                    owned.set_exception(error)
+                    raise
+            if math.isfinite(deadline) and not wait((pending,), timeout=max(0, deadline - time.monotonic())).done:
+                return None
+            candidate = pending.result()
+            if candidate is not checked and acceptable(candidate):
+                return candidate
+            checked = candidate
+
+    def _publish_refresh(self, slot: _QuerySlot, query: str, owned: Future[StudioPage]) -> None:
+        try:
+            _ = self._publish(slot, query, owned, "read")
+        except Exception:
+            # _publish gives the error to all readers through the future.
+            logging.getLogger(__name__).exception("Studio refresh failed")
 
     def _render_again(self, query: str, page: StudioPage) -> None:
         """Render a current page again for its clock text. Reads get the kept page until the new page is ready."""
@@ -1065,7 +1117,10 @@ class StudioPageCache:
         try:
             slots, limit = query_slots(), render_byte_limit()
             # The start time comes before the first input read. A save that ended before it is on the page.
-            started, cpu = time.monotonic(), time.thread_time()
+            with self._lock:
+                slot.current_read, slot.next_read = slot.next_read, PendingRefresh()
+                slot.render_started = started = time.monotonic()
+            cpu = time.thread_time()
             inputs = self.inputs()
             with staff.supplied_snapshot(inputs.members), recorded_reads(inputs) as stamps:
                 body = self.build(query)

@@ -395,11 +395,18 @@ class ListPageTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
  const original=window.fetch;
- let posts=0,release,requested;
+ let posts=0,release,requested,continued=0;
  const refreshing=new Promise(resolve=>requested=resolve),held=new Promise(resolve=>release=resolve);
  window.fetch=async(path,options={})=>{
   if(options.method==='POST') posts++;
-  else if(posts && new URL(path,location.href).pathname===location.pathname){requested();await held;}
+  else if(posts && String(path).split('?')[0]===location.pathname){
+   requested();await held;
+   if(continued<2){
+    continued++;
+    check(!row(1)?.getClientRects().length,'The answer stays hidden during retry '+continued);
+    return new Response(null,{status:202});
+   }
+  }
   return original(path,options);
  };
  const item=row(1);
@@ -414,6 +421,7 @@ class ListPageTests(ListPageFixture):
  release();
  await until(()=>!row(1) || row(1)!==item || row(1).dataset.state==='Closed');
  await paint();
+ check(continued===2,'Both pending replies precede the new version.');
  check(!row(1)?.getClientRects().length,'The answered question stays off the page after the refresh.');
 """)
         saved = list_records.load(MORTY.id, item.id)

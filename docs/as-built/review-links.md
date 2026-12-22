@@ -2242,7 +2242,18 @@ A read gets the kept page while these inputs stay the same.
 - Studio checks the Review copies and inline question targets that the render used.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
-Otherwise the read renders again, so a read after a write shows the write.
+A refresh accepts a current page or a render that started at or after the read began.
+If a render started before the read, Studio checks its result. A stale result requires one more render.
+A later write does not delay that result. The cache wakes the worker for the next version.
+
+The live server waits at most half of `page_request_timeout_seconds` for a refresh or a delivery check.
+If the render still runs, the server sends an empty `202` with `Cache-Control: no-store` and the delivery headers.
+The cache continues the shared render. The browser immediately asks again with a new request timeout.
+The browser returns the `X-Studio-Refresh` header to keep the same read across requests.
+A later save sets a new lower limit on the render start time.
+It keeps the page, draft, focus, scroll position and version until it can apply the result.
+A hidden page, a save or a newer refresh stops the retries. A real request failure still shows the error.
+
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once and wakes the worker, which renders the new version.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.

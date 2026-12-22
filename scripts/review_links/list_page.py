@@ -12258,7 +12258,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   refreshAfterListSave(true);
   return false;
  };
- const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
  if(delivery) params.set('delivery',delivery.delivery);
@@ -12266,10 +12265,21 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeDialogCard &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
- const headers=etag ? {'If-None-Match':etag} : undefined;
+ let headers=etag ? {'If-None-Match':etag} : undefined;
  if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
- const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
+ let response,signal;
+ do{
+  signal=listRequestSignal();
+  response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
+  if(response.status!==202) break;
+  if(!current() || pageRefresh.pageHidden()) return;
+  const continuation=response.headers?.get('X-Studio-Refresh');
+  if(continuation) headers={...headers,'X-Studio-Refresh':continuation};
+  applyDeliveredSeen(response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''"));
+  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
+   tableView.finishDeliveryWindow(delivery);
+ }while(true);
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
@@ -12378,6 +12388,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
  refreshNeeded=false;
  resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);
@@ -13948,7 +13959,7 @@ const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,u
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
 // The server sent a kept page that is out of date. This read waits for the new version.
 if(studioStatus.dataset.studioOld!==undefined)
- void pageRefresh.refresh(true).then(()=>{delete studioStatus.dataset.studioOld;});
+ void pageRefresh.refresh(true);
 restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;

@@ -289,10 +289,10 @@ class StudioPageCacheTests(unittest.TestCase):
         page = case.cache._page  # pyright: ignore[reportPrivateUsage]
         warm = case.cache._warm_once  # pyright: ignore[reportPrivateUsage]
 
-        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage | None:  # pyright: ignore[reportPrivateUsage]
+        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str, **timing: float) -> studio_cache.StudioPage | None:  # pyright: ignore[reportPrivateUsage]
             with patch.object(time, "monotonic", return_value=301.0):
                 warm()
-                return page(query, slot, cause)
+                return page(query, slot, cause, **timing)
 
         with periods(60, warm_minutes=5):
             with (patch.object(time, "monotonic", return_value=0.0),
@@ -773,6 +773,32 @@ class StudioPageCacheTests(unittest.TestCase):
             renewed = case.cache.read("show=answered")
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
         self.assertNotEqual(renewed.etag, kept.etag)
+
+    def test_a_read_includes_a_save_even_when_each_render_changes_its_source(self) -> None:
+        case = self.fixture()
+        renderer = case.renderer
+        renderer.go.clear()
+
+        def changing(query: str) -> bytes:
+            if renderer.renders >= 2:
+                self.fail("The read asked for a third render.")
+            body = renderer.build(query)
+            if renderer.renders == 2:
+                write(case.record, "later")
+            return body
+
+        case.cache.build = changing
+        now = time.monotonic()
+        self.assertIsInstance(case.cache.refresh("", now, now), studio_cache.PendingRefresh)
+        self.assertTrue(renderer.started.wait(10))
+        with case.cache.saving():
+            write(case.record, "saved")
+        started = time.monotonic()
+        renderer.go.set()
+        page = case.cache.refresh("", started, started + 10)
+        assert isinstance(page, studio_cache.StudioPage)
+        self.assertEqual(page.body, b":saved:2")
+        self.assertFalse(case.cache.current(page))
 
     def test_a_page_load_gets_the_kept_page_at_once_while_its_new_version_renders(self) -> None:
         case = self.fixture()
