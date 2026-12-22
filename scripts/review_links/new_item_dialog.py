@@ -22,9 +22,10 @@ from uuid import UUID, uuid4
 
 from scripts.review_links.console_paths import console_place_url
 from scripts.lib import conf
+from scripts.lib.user_zone import user_zone
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
-from scripts.review_links import page_frame, reply_proofs, reply_tokens
+from scripts.review_links import page_frame, record_table, reply_proofs, reply_tokens, schedule_controls
 
 
 if TYPE_CHECKING:
@@ -1291,6 +1292,17 @@ def read_scheduled_draft_id(value: object) -> ScheduledDraftId:
     return ScheduledDraftId(value)
 
 
+class ScheduleInWords(Enum):
+    LEGACY = "Read the schedule from the instruction."
+
+
+@dataclass(frozen=True)
+class SelectedSchedule:
+    start: str
+    zone: str
+    repeat: str
+
+
 @dataclass(frozen=True)
 class ScheduledSubmission:
     request_id: ScheduledDraftId
@@ -1299,6 +1311,7 @@ class ScheduledSubmission:
     page: str
     producer_route: bool = False
     assignment: Assignment = ProducerAssigns()
+    schedule: SelectedSchedule | ScheduleInWords = ScheduleInWords.LEGACY
 
 
 def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
@@ -1309,6 +1322,15 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
             or route not in (PageRecipient.SELECTED, PageRecipient.PRODUCER)):
         raise SubmissionError("Select a recipient from the New item dialog.")
     allowed = {"kind", "page", "page_recipient", "request_id", "recipient_id", "token", "words"}
+    schedule: SelectedSchedule | ScheduleInWords = ScheduleInWords.LEGACY
+    keys = {"start", "zone", "repeat"}
+    if keys.intersection(fields):
+        allowed.update(keys)
+        start = _text(fields.get("start"), "Start", 16)
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", start):
+            raise SubmissionError("Select a date and a time.")
+        schedule = SelectedSchedule(start, _text(fields.get("zone"), "Time zone", 255),
+                                    _text(fields.get("repeat"), "Repeat", 512, allow_empty=True))
     producer_route = route == PageRecipient.PRODUCER
     if producer_route:
         allowed.add("assignee_id")
@@ -1320,7 +1342,7 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
     check_recipient_id(recipient)
     return ScheduledSubmission(read_scheduled_draft_id(fields.get("request_id")), recipient,
                                read_words(fields.get("words"), "Your words"), page, producer_route,
-                               _read_assignment(fields.get("assignee_id")))
+                               _read_assignment(fields.get("assignee_id")), schedule)
 
 
 # list_records imports this module before it defines ItemType. Resolve the member names at render time.
@@ -1365,7 +1387,15 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "",
             + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>')
 
     chips = "".join(chip(*row) for row in KINDS)
-    limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
+    try:
+        zone = {"zone": user_zone().key}
+    except (OSError, ValueError) as error:
+        # Keep the owner name and the button. The dialog reads the time zone again with its recipients.
+        print(f"review-links New item time zone: {error}", file=sys.stderr)
+        zone = {}
+    clock = record_table.park_settings(conf.read_or_repository("review_links", missing_keys_from_repository=True))
+    limits = json.dumps({"schedule": {**zone, "morning": clock["morning"], "step": clock["step"]},
+                         "types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
                          "captureDocumentBytes": settings.capture.document_bytes,
                          "captureMaxWidth": settings.capture.max_width, "captureMaxHeight": settings.capture.max_height,
@@ -1414,8 +1444,7 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "",
    </fieldset>
    <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
-   <p data-scheduled-help hidden>Enter the instruction. Then add <code>Start Mon Nov 30 09:00.</code>
-    You can add <code>Repeat every 2 weeks on Monday and Thursday.</code></p>
+   {schedule_controls.FIELDS}
    <section class="page-state-box sent-details" data-sent-details aria-labelledby="sent-details-title">
     <h4 id="sent-details-title">Sent with your words</h4>
     <div class="new-item-evidence" data-evidence hidden></div>
@@ -1462,7 +1491,8 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "",
     script = (SCRIPT.replace("__LIMITS__", limits).replace("__NEW_ITEM_ENDPOINT__", json.dumps(endpoint))
               .replace("__STUDIO_ENDPOINT__", json.dumps(studio_endpoint or endpoint))
               .replace("__STUDIO_PLACE__", json.dumps(console_place_url("studio", ""))))
-    return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
+    return (f'<script data-shared>{record_table.DATE_TIME_FIELDS_SCRIPT}</script>{schedule_controls.ASSETS}'
+            f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
             f'<script>{page_frame.HELD_SEND_SCRIPT}{script}</script>')
 
 
@@ -1509,8 +1539,8 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-body {
  display: grid; align-content: start; gap: 16px;
 }
-:is(#review-new-item,[data-new-item-draft]) fieldset { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
-:is(#review-new-item,[data-new-item-draft]) legend, :is(#review-new-item,[data-new-item-draft]) h3 {
+:is(#review-new-item,[data-new-item-draft]) fieldset:where(:not(.schedule-dialog *)) { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+:is(#review-new-item,[data-new-item-draft]) :is(legend,h3):where(:not(.schedule-dialog *)) {
  margin: 0 0 8px; padding: 0; font-size: 11px; line-height: 1.3; font-weight: 500;
  text-transform: uppercase; color: var(--ink-3, #9a988f);
 }
@@ -1538,7 +1568,6 @@ STYLE = '''
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
-:is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:not(:checked) + span svg { color: var(--item-icon); }
 :is(#review-new-item,[data-new-item-draft]) :is([data-recipients-status], [data-recipients-loading]) {
  margin: 0; color: var(--ink-2, #c3c2b7);
@@ -2029,7 +2058,16 @@ function bindDraft(dialog, fresh = false) {
  const omitButton = replaceCapture.querySelector('[data-omit-capture]');
  const laterButton = dialog.querySelector('[data-later-draft]');
  const send = dialog.querySelector('[type="submit"]'), error = dialog.querySelector('.new-item-error');
- const scheduledHelp = dialog.querySelector('[data-scheduled-help]');
+ const schedulePanel = dialog.querySelector('[data-schedule]');
+ let schedule;
+ function scheduleEditor() {
+  if (!schedule) {
+   schedule = scheduleControls.bindNew(schedulePanel, limits.schedule, editDraft);
+   schedule.restore();
+  }
+  return schedule;
+ }
+
  const kindInputs = [...form.querySelectorAll('input[name="kind"]')];
  const sendNotice = dialog.querySelector('[data-send-disabled]');
  const confirmation = dialog.querySelector('[data-saved-confirmation]'), done = dialog.querySelector('[data-done]');
@@ -2145,13 +2183,14 @@ function bindDraft(dialog, fresh = false) {
   laterButton.disabled = sending;
   sentDetails.hidden = scheduled;
   mockup.hidden = !isReportKind(form.elements.kind.value);
-  scheduledHelp.hidden = !scheduled;
-  words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
+  schedulePanel.hidden = !scheduled || (recovering && !pendingPayload().start);
+  const invalidSchedule = !schedulePanel.hidden && !recovering && !scheduleEditor().valid();
+  words.placeholder = scheduled ? 'Type the instruction.' : wordsPlaceholder;
   for (const input of kindInputs) {
    input.disabled = sending || recovering || !!savedItem ||
      (input.value === 'scheduled' && awaitingEarlierSend);
   }
-  send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
+  send.disabled = invalidSchedule || !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
     (scheduled && awaitingEarlierSend && !recovering) ||
     (!pendingPayload() && (!recipient || !words.value.trim() || words.value.length > words.maxLength));
   renewButton.disabled = sending || !token || !canCapturePage();
@@ -2354,6 +2393,10 @@ function bindDraft(dialog, fresh = false) {
   sendNotice.textContent = data.send_disabled || '';
   sendNotice.hidden = !data.send_disabled;
   includePage.closest('label').hidden = !pageContext || !sendNotice.hidden;
+  if (data.zone) {
+   limits.schedule.zone = data.zone;
+   if (!isRecovering()) schedule?.setZone(data.zone);
+  }
   recipients = data.recipients;
   assignees = ownerPage && Array.isArray(data.assignees) ? assignmentChoices(data) : null;
   const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
@@ -2995,7 +3038,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function editFields() {
-  return {kind: form.elements.kind.value, mockup: form.elements.mockup.value, recipient: selectedRecipient,
+  return {schedule: schedule?.draft(), kind: form.elements.kind.value, mockup: form.elements.mockup.value, recipient: selectedRecipient,
           assignee: selectedAssignee, words: words.value, include: includePage.checked, id: draftId};
  }
 
@@ -3012,6 +3055,7 @@ function bindDraft(dialog, fresh = false) {
   selectedRecipient = draft.recipient;
   selectedAssignee = draft.assignee || null;
   words.value = draft.words;
+  if (draft.schedule || schedule) scheduleEditor().restore(draft.schedule);
   includePage.checked = draft.include;
   replaceImages(draft.files);
   showRecipients();
@@ -3046,6 +3090,10 @@ function bindDraft(dialog, fresh = false) {
   selectedRecipient = original.recipient_id;
   selectedAssignee = original.assignee_id || null;
   words.value = original.words;
+  if (original.kind === 'scheduled') {
+   scheduleEditor().restore(original.start ? {...original, repeatState: draft.repeatState} :
+    {unfinished: {day: '', time: ''}});
+  }
   includePage.checked = draft.includeScreenshot ?? Boolean(original.capture_key);
   const url = original.page_state?.url ? new URL(original.page_state.url) : null;
   pageContext = draft.pageContext || {
@@ -3287,6 +3335,7 @@ function bindDraft(dialog, fresh = false) {
   const edit = !draftId && !keepDraft && storedEdit(source);
   if (edit) {
    form.reset();
+   schedule?.restore();
    setError('');
    imageKey = edit.imageKey;
    evidence = edit.evidence || evidence;
@@ -3313,6 +3362,7 @@ function bindDraft(dialog, fresh = false) {
   }
   if (!keepDraft) {
    form.reset();
+   schedule?.restore();
    setError('');
    form.elements.kind.value = kind;
    if (nativeListEdit && awaitingNativeRecovery && nativeListEdit.id === draftId) {
@@ -3373,6 +3423,7 @@ function bindDraft(dialog, fresh = false) {
     newDraft = true;
     ownerPage = launcherPage;
     form.reset();
+    schedule?.restore();
     form.elements.kind.value = initialKind;
     replaceImages([]);
     setError('');
@@ -3417,7 +3468,7 @@ function bindDraft(dialog, fresh = false) {
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
                    ...(isReportKind(type) && {mockup_first: form.elements.mockup.value !== 'none'})};
-  if (kind === 'scheduled') return payload;
+  if (kind === 'scheduled') return {...payload, ...scheduleEditor().payload()};
   if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
    await pageCapture.ready;
    startCapture();
@@ -3449,6 +3500,7 @@ function bindDraft(dialog, fresh = false) {
 
  form.addEventListener('submit', event => {
   event.preventDefault();
+  updateSend();
   if (!send.disabled) void submitDraft();
  });
 
@@ -3470,6 +3522,7 @@ function bindDraft(dialog, fresh = false) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
     const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
+    if (item.start) draft.repeatState = scheduleEditor().draft().repeatState;
     if (separateFromNativeDraft && nativeListEdit) {
      const files = await Promise.all(nativeListEdit.files.map(file => pastedData(file)));
      draft.nativeListEdit = {...nativeListEdit, files};
@@ -3581,6 +3634,11 @@ function bindDraft(dialog, fresh = false) {
       if (selectedRecipient === null) setError('');
       startCapture(true);
      }
+    } else if (isScheduled() && failure?.definiteRefusal) {
+     // A changed user zone refuses the Send. Show the start in the present zone.
+     const signal = opening.signal;
+     const fresh = await loadOptions(signal).catch(() => null);
+     if (!signal.aborted && fresh) setOptions(fresh);
     }
    }
   } finally {

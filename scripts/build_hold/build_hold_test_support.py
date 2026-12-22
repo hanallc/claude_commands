@@ -50,6 +50,24 @@ def fixture_hold_words() -> hold_words.HoldWords:
     return hold_words.HoldWords(FIXTURE_QUOTE, Path("/fixture/session.jsonl"), FIXTURE_SAID_AT)
 
 
+def terminal_fixture(case: unittest.TestCase) -> None:
+    """Run terminal commands without sending a notice to a live recipient."""
+    from scripts.build_queue import named_machines
+
+    _ = case.enterContext(mock.patch.object(named_machines, "hold_caller", return_value=named_machines.UserTerminal()))
+    _ = case.enterContext(mock.patch.object(build_hold, "send_holder_message", return_value=build_hold.HolderMessageSent()))
+
+
+TERMINAL_CHILD = """import sys
+from pathlib import Path
+from unittest import TestCase
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
+sys.argv = sys.argv[1:]
+from scripts.build_hold.build_hold_test_support import terminal_fixture
+terminal_fixture(TestCase())
+"""
+
+
 def invoke_hold(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
     output, errors = io.StringIO(), io.StringIO()
     with mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(output), redirect_stderr(errors):
@@ -143,6 +161,7 @@ class IsolatedBuildHoldTest(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        terminal_fixture(self)
         self.scratch = self.case
         _ = shutil.copytree(self.seed, self.scratch)
         self.addCleanup(shutil.rmtree, self.scratch)

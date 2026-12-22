@@ -1572,7 +1572,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             _ = (source / "edit.txt").write_text("Changed since placement.\n")
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
-                  mock.patch.object(treekey, "tree_key", wraps=treekey.tree_key) as key,
+                  mock.patch.object(treekey, "read_tree_key", wraps=treekey.read_tree_key) as key,
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   redirect_stderr(io.StringIO()) as errors):
                 admitted.handoff(source)
