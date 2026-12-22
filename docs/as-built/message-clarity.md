@@ -114,17 +114,21 @@ Each message retains the “release by” time that the sender saw.
 Send saves `notice_at` in each new group message.
 The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
-At or after the deadline, the worker records one notice attempt per late message before it sends the notice.
-A refusal or hold ends the notice attempt. The worker continues to retry the original message.
+At each retry, the worker checks each message with a deadline.
 The worker delivers older messages without a deadline and sends no late notice for them.
-Each producer timer retry checks for late messages.
-For an ordinary message still in the open group, the worker checks the complete staff list.
-If neither the staff ID nor the current session matches, the notice says that the recipient has no staff record.
-It names the sender and says that the message stays saved for delivery if the recipient returns.
-If the sender has no staff record, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
-If the worker cannot find the holder, it checks again on the next retry.
+It sends no late notice for another delivery notice.
+For a usual late notice, the worker records one attempt before it sends the notice.
+A refusal or hold ends that attempt. The worker continues to retry the original message.
+If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
+
+For an ordinary open message with an ID, the worker checks the complete staff list.
+If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
+The notice names the sender and says that the message stays saved for delivery if the recipient returns.
+If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
+If the worker cannot find exactly one holder, it checks again on the next retry.
+The worker records this notice after acceptance. A stop before acceptance permits another attempt.
 The same receipt prevents a second notice when the recipient leaves or returns.
-Reservations, director groups, result groups and incomplete staff lists use the usual late notice.
+Reservations, director groups, result messages and incomplete staff lists use the usual late notice.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
