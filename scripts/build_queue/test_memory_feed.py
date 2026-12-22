@@ -150,9 +150,10 @@ class MemoryFeedTests(MemoryFeedFixture):
             mock.patch.object(memory_feed, "report_reading", wraps=memory_feed.report_reading)
         ) as read:
             _ = writer.execute("CREATE TABLE events (at INTEGER)")
-            first = reports.current(scheduled=True)
+            first, read_again = reports.current(scheduled=True)
+            self.assertTrue(read_again)
             self.assertIn('"top":', first)
-            self.assertEqual(reports.current(scheduled=False), first)
+            self.assertEqual(reports.current(scheduled=False), (first, False))
             read.assert_called_once()
             _ = writer.execute("INSERT INTO events VALUES (1)")
             writer.commit()

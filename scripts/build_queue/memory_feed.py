@@ -3712,7 +3712,8 @@ class ReportRefresh:
             self.page.close()
             self.page = None
 
-    def current(self, *, scheduled: bool) -> str:
+    def current(self, *, scheduled: bool) -> tuple[str, bool]:
+        """Return the report and whether this call read it again."""
         try:
             status = index.index_path().stat()
             identity = status.st_dev, status.st_ino
@@ -3723,15 +3724,15 @@ class ReportRefresh:
                 self.version = -1
             version = cast(tuple[int], self.page.connection.execute("PRAGMA data_version").fetchone())[0]
             if not scheduled and self.version == version:
-                return self.encoded
+                return self.encoded, False
             report = report_reading(self.days, self.page)
             self.encoded = report_body(report, None)
             self.version = version if isinstance(report, ReportSections) else -1
-            return self.encoded
+            return self.encoded, True
         except (OSError, sqlite3.Error):
             # Use the ordinary provider error when the index cannot stay open.
             self.close()
-            return report_body(report_reading(self.days), None)
+            return report_body(report_reading(self.days), None), True
 
 
 def report_reading(days: int, page: charts.PageIndex | None = None) -> ReportSections | charts.IndexUnavailable:
@@ -6471,7 +6472,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
             requested = ""
         refresh_report = now >= next_report_at or requested != last_refresh_request
         if refresh_report:
-            encoded = reports.current(scheduled=now >= next_report_at)
+            encoded, read_again = reports.current(scheduled=now >= next_report_at)
             instant = int(time.time())
             try:
                 report_costs = aws_costs.read_saved_costs(instant)
@@ -6481,7 +6482,7 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                     report_costs = aws_costs.empty_costs(instant)
             body = with_aws_costs(encoded, report_costs)
             last_refresh_request = requested
-            if now >= next_report_at:
+            if read_again:
                 next_report_at = now + configuration.report_refresh_seconds
         # Keep the refresh due while the previous read is pending.
         timeline_due |= refresh_report
