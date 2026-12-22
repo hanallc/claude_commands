@@ -99,12 +99,13 @@ class ListPageDeliveryTests(ListPageFixture):
  const button=recordDetails(item()).querySelector('[value="not works"]');
  const undo=()=>Boolean(document.querySelector("[data-send-undo] button"));
  const held=()=>item().hasAttribute("data-send-held");
+ const inPlace=()=>Boolean(item().getClientRects().length) && item().dataset.state==="Working";
  let duringUndo,afterUndo;
  await new Promise((resolve,reject)=>{{
   const timer=setTimeout(()=>{{observer.disconnect();reject(new Error('Studio did not show the pending delivery.'));}},25000);
   const observer=new MutationObserver(()=>{{
-   if(undo()) duringUndo=held();
-   else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=held();
+   if(undo()) duringUndo=inPlace();
+   else if(duringUndo!==undefined && afterUndo===undefined) afterUndo=inPlace();
    const status=recordDetails(item())?.querySelector('[data-send-status]')?.textContent;
    if(!undo() && status==='Saved. Delivery is pending.'){{
     observer.disconnect();clearTimeout(timer);resolve();
@@ -127,7 +128,7 @@ class ListPageDeliveryTests(ListPageFixture):
                 self.assertTrue(not owner_receipt.done())
                 status = f'recordDetails({row})?.querySelector("[data-send-status]")?.textContent'
                 self.studio_wait(f"{status}==='Saved. Delivery is pending.'")
-                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, False])
+                self.assertEqual(result, [["Working", True, False, False, "1"], True, False, True, True])
                 self.assertFalse(owner_receipt.done())
                 self.assertEqual(self.studio_evaluate(status), "Saved. Delivery is pending.")
             finally:
@@ -188,8 +189,7 @@ class ListPageDeliveryTests(ListPageFixture):
                 self.assertIs(self.studio_evaluate("followedRepairChecks[0]===originalRepairCheck && repairPosts===1"),
                               True)
                 release.set()
-                self.studio_wait("repairStatus()===''")
-                self.assertEqual(self.studio_evaluate("repairForm().elements.words.value"), "")
+                self.studio_wait("repairStatus()==='' && repairForm().elements.words.value===''")
             finally:
                 release.set()
         self.assertCountEqual([call.args[0] for call in sent.call_args_list], [OWNER.id, DWIGHT.id])
@@ -411,7 +411,7 @@ class ListPageDeliveryTests(ListPageFixture):
  const first=submit('not works');
  const receipt=state=>({not_fixed_receipt:{request:first.id,state}});
  finishPost({...result,...receipt(expected ? 'delivered' : 'accepted')});
- await until(()=>row.dataset.state==='Working' && row.hidden,'The saved item did not leave Delivered.');
+ await until(()=>row.dataset.state==='Working' && row.hidden && !form.dataset.sending,'The saved item did not leave Delivered.');
  show('working');
  row.querySelector('.list-toggle').click();
  await until(()=>recordDetails(row)?.querySelector('[data-feedback-form]'),'Working did not open the saved card.');

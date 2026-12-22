@@ -7374,6 +7374,17 @@ class ReplyPublicationTests(unittest.TestCase):
             saved = cast(dict[str, dict[str, object]], json.loads((fixture.state_dir / "state.json").read_text()))
             self.assertEqual(saved["ledger"], json.loads(encode(dict(server.ledger))))
 
+    def test_the_state_without_replies_keeps_every_other_field(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            _ = fixture.connect(fixture.request()).replies()
+            server.ledger["fixture-reply"] = admission_state.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.persist()
+            saved = admission_state.read_state(fixture.state_dir)
+            self.assertTrue(saved.places)
+            self.assertTrue(saved.ledger)
+            self.assertEqual(admission_state.read_state_without_replies(fixture.state_dir), replace(saved, ledger={}))
+
 
 class RunnerAuthorizationTests(unittest.TestCase):
     def test_imported_mutations_validate_shared_state_and_each_reservation_path(self) -> None:

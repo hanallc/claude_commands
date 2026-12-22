@@ -331,13 +331,6 @@ def fragment(root: Path, open_id: str) -> str:
     return body
 
 
-def _start_words(keeper: staff.StaffId, item: list_records.ListItem, dated: bool) -> str:
-    if dated:
-        return f"Studio: nate started item {item.number} from your queue."
-    return (f"Studio: nate started item {item.number} from your queue. No ETA yet."
-            + f" Give it an ETA: `{the_list.start_eta_command(keeper, item.id)}`.")
-
-
 def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Save one queue action of the view. Start now sends the owner a start message."""
     fields = list_page.list_action_fields(body)
@@ -351,22 +344,8 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
             the_list.move_before(keeper, identity, words, request=request)
         else:
             _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE,
-                                    request=request)
+                                    page=request)
         return change_page.NoMessageDelivery()
     if action != "queue-start":
         raise list_records.ListError("Use a button of the queue view.")
-    item = list_records.load(keeper, identity)
-    feedback = the_list.feedback_requests(item).get(address.request)
-    if feedback is None:
-        undated = item.eta is list_records.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
-        if item.state is not list_records.ItemState.WORKING:
-            changes: the_list.ItemChanges = {"eta": list_records.EtaStatus.NO_ETA_YET} if undated else {}
-            item = the_list.start_item(keeper, identity, changes, source=list_records.PAGE_SOURCE)
-        if isinstance(item.owner, list_records.UnassignedOwner):
-            return change_page.NoMessageDelivery()
-        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-            address.request, _start_words(keeper, item, not undated), recipient=item.owner,
-            origin=list_records.PageNoticeOrigin.STUDIO))
-    if feedback.state != "pending":
-        return change_page.NoMessageDelivery()
-    return review_actions.ListFeedbackDelivery(keeper, identity, address.request)
+    return list_page.start(address, work_on_now=False)

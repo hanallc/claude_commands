@@ -1110,15 +1110,12 @@ class ProducerLifecycleTests(unittest.TestCase):
         retain_producer_pane(row)
         creation = producer_creation.record_path(row.name)
         producer_creation.write_record(creation, {"staff": row.id, "opening_confirmed": row.current_session})
-        cache = self.root / "state/counts/statusline-render-v2" / f"s-{row.id}"
-        cache.parent.mkdir(parents=True)
-        _ = cache.write_text("fixture render\n", encoding="utf-8")
         locks = staff.record_path().parent / "rows"
         keys = (row.id, f"producer-first-{row.name}", f"producer-marker-{row.name.casefold()}")
         for key in keys:
             with staff.slot_operation(key, row.name):
                 pass
-        paths = (creation, cache, *(locks / f"{key}.lock" for key in keys))
+        paths = (creation, *(locks / f"{key}.lock" for key in keys))
         self.assertTrue(all(path.is_file() for path in paths))
         self.assertIn("producer-pane", pane_record.read_strict("fixture"))
 

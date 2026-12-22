@@ -26,7 +26,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_exchange, list_records, staff, the_list, unrouted_alert
+from scripts.production import list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert
 from scripts.production.staff_test_support import fixture_member
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -186,6 +186,46 @@ class ReceiptTests(ListPageFixture):
                 start = action == "queue-start"
                 result = self.save(fields, int(start), prepare=interrupt if start else lambda: None, pending=start)
                 self.assertEqual(result, Done({"state": "saved", "delivery_pending": False}))
+
+    def test_new_model_actions(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("A bug", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        for action, words, count in (("choose-mockup", "none", 0), ("add-to-queue", "", 0), ("work-on-now", "", 1)):
+            with self.subTest(action=action):
+                fields = self.fields(list_records.load(MORTY.id, item.id), action, words=words)
+                _ = self.save(fields, count)
+                current = list_records.load(MORTY.id, item.id)
+                if action != "choose-mockup":
+                    # A stop left the queue without this action.
+                    with queue_order.locked(OWNER.id):
+                        queue_order.write(OWNER.id, () if action == "add-to-queue" else (item.id,))
+                    self.assertEqual(save_receipts.check(studio_page.PAGE_PATH, {}, urlencode(fields).encode(), ""),
+                                     NotDone())
+                    with queue_order.locked(OWNER.id):
+                        queue_order.write(OWNER.id, (item.id,) if action == "add-to-queue" else ())
+                self.assertEqual(list_records.load(MORTY.id, item.id), current)
+        question = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=False, request="view")
+        fields = self.fields(list_records.load(MORTY.id, item.id), "answer-question",
+                             question_id=question.question_id, answer="words", words="The wide view.")
+        _ = self.save(fields, 1)
+        asked = self.answered_list_question()
+        fields = self.fields(asked, "turn-into", target="Task", assignee_id=DWIGHT.id)
+        _ = self.save(fields, 2)
+
+    def test_choice_answer(self) -> None:
+        item = self.add("Choose the view")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
+                               what="Which view?", details=list_records.ChoiceDetails(("Wide", "Narrow"), "Build it."),
+                               why="Two views fit.", config=False, requester=MORTY.id, source="morty")
+        token = list_page.signed_token(list_page.form_secret(self.server.root), MORTY.id, item.id,
+                                       go_ledger.token_prefix(ask.ask_id))
+        fields = dict(id=item.id, keeper=str(MORTY.id), ask=ask.ask_id, token=token,
+                      page=list_page.PAGE_PATH, words="", answer="Wide")
+        result = repeat(self, self.server, go_ledger.GO_PATH, urlencode(fields),
+                        lambda: list_records.load(MORTY.id, item.id).asks, messages=1)
+        self.assertEqual(result.response["saved_answer"], "Wide")
+        other = urlencode({**fields, "answer": "Narrow"}).encode()
+        self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, other, ""), NotDone())
 
     def test_go_and_no(self) -> None:
         _ = write_config_fixture(conf.path("staff"), "delivery_receipt_days=7\n")
