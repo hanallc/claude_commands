@@ -61,24 +61,54 @@ class MeasureTests(unittest.TestCase):
         samples = measure.ReportSamples(cache)
         watch = report_health.SizeReportWatch(samples)
         number = registry.DISKS_REPORT_ALERT
+        state_root = folder / "services"
+        record = state_root / folder.name / "service-turned-on"
+        record.parent.mkdir(parents=True)
+        absent = subprocess.CompletedProcess([], 0, b"not-found\n")
         _ = path.write_text(json.dumps(saved))
         with (mock.patch.object(conf, "local_host_key_name", return_value="natedev"),
+              mock.patch.object(report_health, "STATE_ROOT", state_root),
+              mock.patch.object(report_health, "run", return_value=absent) as systemctl,
               mock.patch.object(report_health, "time", return_value=start + 100.0) as clock):
             self.assertIsInstance(watch.read(settings), dict)
             path.unlink()
-            self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(404, "The size report is not available.", True))
+            fault = report_health.UnavailableSizeReport(404, "The size report is not available.", "fault")
+            not_on = report_health.UnavailableSizeReport(404, "Folder sizes are not on yet.", "not_on_yet")
+            with mock.patch.object(report_health, "STATE_ROOT", config):
+                self.assertEqual(watch.read(settings), fault)
+                self.assertIn(number, active.active())
+                systemctl.assert_not_called()
+            self.assertEqual(watch.read(settings), not_on)
+            systemctl.assert_called_once_with(
+                ["systemctl", "show", "-p", "LoadState", "--value", f"{folder.name}.service"],
+                capture_output=True, timeout=2,
+            )
+            self.assertEqual(active.active(), {})
+            for result in (subprocess.CompletedProcess([], 0, b"loaded\n"),
+                           subprocess.CompletedProcess([], 1, b"not-found\n"),
+                           subprocess.CompletedProcess([], 0, b"not-found\nloaded\n"),
+                           subprocess.TimeoutExpired("systemctl", 2), FileNotFoundError()):
+                with self.subTest(result=result):
+                    systemctl.side_effect = [result, absent]
+                    self.assertEqual(watch.read(settings), fault)
+                    self.assertIn(number, active.active())
+                    self.assertEqual(watch.read(settings), not_on)
+                    self.assertEqual(active.active(), {})
+            systemctl.reset_mock(side_effect=True)
+            record.touch()
+            self.assertEqual(watch.read(settings), fault)
             first_alert = active.active()[number]
             _ = path.write_text("{")
             self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
+                             report_health.UnavailableSizeReport(503, "The size report could not be read.", "fault"))
             self.assertEqual(active.active(), {number: first_alert})
             clock.return_value = start + 101.0
             restarted_samples = measure.ReportSamples(cache)
             restarted = report_health.SizeReportWatch(restarted_samples)
             _ = path.write_text(json.dumps(saved))
             self.assertEqual(restarted.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report has not been updated.", True))
+                             report_health.UnavailableSizeReport(503, "The size report has not been updated.", "fault"))
+            systemctl.assert_not_called()
             self.assertEqual(active.active(), {number: first_alert})
             fallback = restarted_samples.last_complete(settings)
             assert isinstance(fallback, dict)
@@ -99,12 +129,12 @@ class MeasureTests(unittest.TestCase):
         watch = report_health.SizeReportWatch(samples)
         with mock.patch.object(conf, "local_host_key_name", return_value="natedev"):
             self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
+                             report_health.UnavailableSizeReport(503, "The size report could not be read.", "fault"))
             self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
         with (mock.patch.object(conf, "local_host_key_name", return_value="mac"),
               mock.patch.object(samples, "read") as read):
-            self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(404, "This host has no size report setting.", False))
+            self.assertEqual(watch.read(settings), report_health.UnavailableSizeReport(
+                404, "This host has no size report setting.", "no_setting"))
             read.assert_not_called()
             self.assertEqual(active.active(), {})
 
