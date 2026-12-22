@@ -3509,12 +3509,19 @@ class Ledger:
             if access != LedgerAccess.READ_WRITE else sqlite3.connect(database, timeout=BUSY_TIMEOUT_SECONDS))
         if access != LedgerAccess.READ_WRITE:
             try:
-                versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
-                supported = {max(MIGRATIONS)}
-                if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
-                    supported.update(range(32, max(MIGRATIONS)))
-                if len(versions) != 1 or versions[0][0] not in supported:
-                    raise LedgerError("read-only admission requires the current ledger schema; migrate separately")
+                if self._ticket_source is style_config.ReaderSource.RUST:
+                    try:
+                        self._ticket_writer = style_reader.TicketWriter(self._connection)
+                        _ = _decision(self._ticket_writer, "rule-schema", access == LedgerAccess.HELD_CORRECTION_PREVIEW)
+                    except (OSError, style_reader.ReaderError, ValueError) as error:
+                        raise LedgerError(str(error)) from error
+                else:
+                    versions = cast(list[tuple[int]], self._connection.execute("SELECT version FROM schema_version").fetchall())
+                    supported = {max(MIGRATIONS)}
+                    if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
+                        supported.update(range(32, max(MIGRATIONS)))
+                    if len(versions) != 1 or versions[0][0] not in supported:
+                        raise LedgerError("read-only admission requires the current ledger schema; migrate separately")
                 if access == LedgerAccess.HELD_CORRECTION_PREVIEW:
                     # Apply normal migrations to a memory copy. Keep the source connection read-only.
                     preview = sqlite3.connect(":memory:", timeout=BUSY_TIMEOUT_SECONDS)

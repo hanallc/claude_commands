@@ -1703,6 +1703,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 with closing(sqlite3.connect(path)) as db, db:
                     _ = db.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
                     _ = db.execute("INSERT INTO schema_version VALUES (999)")
+                for access in (style_ledger.LedgerAccess.READ_ONLY, style_ledger.LedgerAccess.HELD_CORRECTION_PREVIEW):
+                    with self.assertRaisesRegex(style_ledger.LedgerError, "read-only admission requires the current ledger schema"):
+                        _ = style_ledger.Ledger(self.repo, path, access=access)
                 message = "unsupported ledger schema version 999"
                 with self.assertRaises(style_ledger.CheckCouldNotRun) as failure:
                     _ = style_ledger.Ledger(self.repo, path)
@@ -1771,6 +1774,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                 _ = db.executescript(migration)
                         _ = db.execute("INSERT INTO schema_version VALUES (?)", (version,))
                         _ = db.execute("INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,'saved','main','then')")
+                if version:
+                    before = path.read_bytes()
+                    with mock.patch.object(style_config, "ticket_source", return_value=source):
+                        with self.assertRaisesRegex(style_ledger.LedgerError, "read-only admission"):
+                            _ = style_ledger.Ledger(self.repo, path, access=style_ledger.LedgerAccess.READ_ONLY)
+                        with style_ledger.Ledger(self.repo, path, access=style_ledger.LedgerAccess.HELD_CORRECTION_PREVIEW) as preview:
+                            self.assertEqual(preview.synced_commit(), "saved")
+                    self.assertEqual(path.read_bytes(), before)
                 for _attempt in range(2):
                     with (mock.patch.object(style_config, "ticket_source", return_value=source),
                           style_ledger.Ledger(self.repo, path), closing(sqlite3.connect(path)) as db):
