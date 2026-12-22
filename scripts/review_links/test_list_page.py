@@ -111,6 +111,9 @@ class ListPageTests(ListPageFixture):
         request_detail = self.render_sequence_detail(request)
         self.assertIn("The next item starts when all items before it are Ready.", request_detail)
         self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
+        saved = list_page.action_state(MORTY.id, bug, status=change_page.DeliveryStatus(root), include_detail=True,
+                                       top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
+        self.assertIn("The next item starts when all items before it are Ready.", saved.get("detail_html", ""))
 
         with patch.object(workflow, "read", wraps=workflow.read) as reads:
             detail = self.render_sequence_detail(question)
@@ -855,7 +858,8 @@ class ListPageTests(ListPageFixture):
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), list_page.form_secret(status.root),
                                        members=members, parking_label="", schedule=list_records.NoSchedule.UNSET,
-                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         self.assertIn('data-later-preset="soon"', form)
         self.assertNotIn("Until delivered", form)
         _, fields = self.cut_question_form(item, status)

@@ -728,7 +728,7 @@ def parking_notice_label(moment: datetime | list_records.ParkUntilDelivered, zon
 
 
 def field_html(field: str, value: object, today: datetime, names: staff_names.StaffNames,
-               *, definition: workflow.Definition = workflow.FIXED) -> str:
+               *, definition: workflow.Definition) -> str:
     if field == "marks":
         marks = list_records.ordered_marks(cast(frozenset[list_records.ItemMark], value))
         return ", ".join(html.escape(definition.word(mark)) for mark in marks) or "None"
@@ -1073,7 +1073,7 @@ def type_artwork(kind: list_records.ItemType, draw_icon: Callable[[str], str]) -
 
 def type_icon(kind: list_records.ItemType | list_records.NoItemType, *, linked_icon_id: str = "",
               draw_icon: Callable[[str], str] = page_frame.item_type_icon, model: list_settings.Model = list_settings.Model.OLD,
-              definition: workflow.Definition = workflow.FIXED) -> str:
+              definition: workflow.Definition) -> str:
     """Draw the icon before the title if the item has a type."""
     if isinstance(kind, list_records.NoItemType):
         return ""
@@ -1093,7 +1093,7 @@ def type_value(kind: list_records.ItemType | list_records.NoItemType) -> str:
 
 
 def type_chips(counts: Counter[str], *, untyped: bool, model: list_settings.Model = list_settings.Model.OLD,
-               definition: workflow.Definition = workflow.FIXED) -> list[record_table.Chip]:
+               definition: workflow.Definition) -> list[record_table.Chip]:
     """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
     for kind in list_workflows.offered_types(model):
@@ -1121,7 +1121,7 @@ class ItemBadgeLocation(Enum):
 
 def item_state_badges(item: list_records.ListItem | list_records.ListSummary, pill: ListChip | None = None, *, show_saved_answer: bool = True,
                       location: ItemBadgeLocation = ItemBadgeLocation.SUMMARY, question_late: bool = False,
-                      definition: workflow.Definition = workflow.FIXED) -> str:
+                      definition: workflow.Definition) -> str:
     """Show the marks and omit the state pill for a Blocked or Paused item."""
     hides_state = state_pill_hidden(item)
     # List 2495: nate approved the Late mark (image 53eec4561609).
@@ -1598,7 +1598,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   schedule: DisplayedSchedule, today: datetime, routing: the_list.ListQuestionRouting,
                   unread_answers: frozenset[list_records.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '',
-                  definition: workflow.Definition = workflow.FIXED) -> str:
+                  definition: workflow.Definition) -> str:
     question = the_list.question_item(entry.item) is not list_records.NoQuestionItem.ORDINARY
     menu = work_item_menu(entry, members, definition=definition)
     unread = (bool(change_read or unread_answers) or list_records.ItemMark.NEW_ANSWER in entry.item.marks
@@ -2754,7 +2754,7 @@ class SequenceGroup:
 
 def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.StaffSnapshot,
                   secret: str, *, model: list_settings.Model | Literal["read"] = "read",
-                  definition: workflow.Definition = workflow.FIXED) -> str:
+                  definition: workflow.Definition) -> str:
     """Show the linked group and its controls from this item."""
     group_model = model if isinstance(model, list_settings.Model) else list_settings.read_model(list_records.folder(entry.keeper))
 
@@ -3236,7 +3236,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  pictures: PictureLinkAccess | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
                  failed_questions: frozenset[str] = NO_FAILED_QUESTIONS, report_evidence: str = '',
                  investigations: tuple[investigation.Investigation, ...] = (),
-                 definition: workflow.Definition = workflow.FIXED) -> str:
+                 definition: workflow.Definition) -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -3283,11 +3283,11 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         stamp = " · " + time_html(status_time, today) if status_time is not None else ""
         status = ('<section class="list-field-latest_status list-lead"><div class="list-status-heading">'
                   + f'<h3>{FIELD_LABELS["latest_status"]}{stamp}</h3>' + created_line + '</div>'
-                  + field_html("latest_status", latest_status, today, names) + '</section>')
+                  + field_html("latest_status", latest_status, today, names, definition=definition) + '</section>')
     fields = ''.join(
         f'<section class="list-field-{field}"><h3>'
         + ('How to try' if field == "next_step" and awaits_check(item) else FIELD_LABELS[field]) + '</h3>'
-        + (progress.next_step_html() if field == "next_step" else field_html(field, value, today, names))
+        + (progress.next_step_html() if field == "next_step" else field_html(field, value, today, names, definition=definition))
         + '</section>'
         for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
         if (field != "next_step" or next_step_in_panel(item))
@@ -3706,7 +3706,7 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             progress: ListProgress, routing: the_list.ListQuestionRouting,
             root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY, linked_items: str = "", changes_html: str = '',
             change_keys: frozenset[str] = NO_CHANGE_KEYS, links: ListLinks | None = None,
-            definition: workflow.Definition = workflow.FIXED) -> str:
+            definition: workflow.Definition) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is list_records.ItemState.CLOSED:
@@ -3919,7 +3919,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     model = list_settings.read_model(list_records.folder(entry.keeper))
     body = details(entry, today, secret, reviews, names, visibility, replies,
-                   parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
+                   parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
                    linked_items=sequence_html(entry, links.group(item, today), names.members, secret,
@@ -4103,7 +4103,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         if facts["follow_scheduled"] and item.start_delay_hours:
             state += (f'<small data-start-delay-note>{delay_words(item.start_delay_hours)} after'
                       + f' {item_names(the_list.after_numbers(item))}</small>')
-    parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
+    parking_label = field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
     if item.state is list_records.ItemState.CLOSED and the_list.projected_import(entry.keeper, item.id, facts):
@@ -4127,7 +4127,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     eta_cell = (f'<span class="{eta_class}" id="list-eta-{row_id}" tabindex="0" title="{full_eta}">'
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
-    cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta_cell,
+    cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta_cell,
              title + row_tags(tag.text for tag in item.tags), state, progress.next_step_cell(item))
     linked_review_versions = (() if reviews is LinkedReviewRead.AFTER_RENDER
                               else tuple(reviews[key] for key in detail_keys if key in reviews))
@@ -4490,7 +4490,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         linked_items = ""
         if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
-            linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret)
+            linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret, definition=definition)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -5858,7 +5858,7 @@ def css_string(value: str) -> str:
 
 
 def top_item_band(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
-                  *, definition: workflow.Definition = workflow.FIXED) -> str:
+                  *, definition: workflow.Definition) -> str:
     item = entry.item
     eta = item_eta_text(item, today)
     progress = item_progress(item, names, schedule_display(item))
@@ -6138,7 +6138,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
                   + html.escape(list_time(datetime.fromisoformat(sent), today)) + '</small>')
     eta = (f'<span class="list-eta" id="list-eta-{html.escape(row_id)}" tabindex="0" title="—">'
            '<span class="list-eta-text">—</span><span class="list-eta-full" aria-hidden="true">—</span></span>')
-    cells = (number, owner_cell, field_html("producer", item.producer, today, names), eta,
+    cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta,
              title + row_tags(row.tags), state, "—")
     targets = resolve_prose_targets(item.keeper, links, display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""

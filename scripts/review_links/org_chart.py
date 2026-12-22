@@ -222,7 +222,7 @@ class QueueContext:
     members: staff.StaffSnapshot
     secret: str
     today: datetime
-    definition: workflow.Definition = workflow.FIXED
+    definition: workflow.Definition
 
 
 def _pills(row: QueueItem, item: list_records.ListSummary, context: QueueContext) -> str:

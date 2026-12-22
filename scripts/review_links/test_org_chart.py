@@ -501,7 +501,7 @@ class OrgChartTests(ListPageFixture):
         self.assertEqual(second - first, timedelta(hours=3))
 
     def test_an_empty_queue_says_so(self) -> None:
-        context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW)
+        context = org_chart.QueueContext({}, staff_names.StaffNames(MEMBERS), MEMBERS, "", NOW, workflow.FIXED)
         markup = org_chart.queue_html(OTHER, {"owner": OTHER.id, "items": []}, context, Path(self.root / "avatars"))
         self.assertIn('<p class="org-empty">The queue is empty.</p>', markup)
         self.assertIn("<small>0 items</small>", markup)

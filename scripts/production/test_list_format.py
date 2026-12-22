@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.production import list_records as records
 from scripts.production import list_settings as settings
 from scripts.production import change_routing, delivery_state, list_exchange, queue_order, record_store, repeat_rule
-from scripts.production import staff, test_the_list, the_list
+from scripts.production import staff, test_the_list, the_list, workflow
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.test_the_list import BOB, MORTY, START
 from scripts.review_links import answer_sources, decision_items, list_page, review_events, review_items, review_page, staff_names
@@ -573,7 +573,7 @@ done_when_length: "0"
         self.assertIs(records.shown_step(replace(current, state=records.ItemState.NEW)), records.NoStep.ABSENT)
 
     def test_menus(self) -> None:
-        self.assertEqual([chip.value for chip in list_page.type_chips(Counter(), untyped=False)],
+        self.assertEqual([chip.value for chip in list_page.type_chips(Counter(), untyped=False, definition=workflow.FIXED)],
                          ["all", "bug", "enhancement", "feature", "investigation", "proposal", "question", "task"])
         waiting = "Waiting on question"
         for word in ("Plan", "Scheduled"):
@@ -583,8 +583,8 @@ done_when_length: "0"
             fields.update(item_type=word, marks=json.dumps([waiting]))
             self.store.write(item.id, fields, body)
             loaded = records.load(KEEPER, item.id)
-            self.assertIn(word, list_page.type_icon(loaded.item_type))
-            self.assertIn(waiting, list_page.item_state_badges(loaded))
+            self.assertIn(word, list_page.type_icon(loaded.item_type, definition=workflow.FIXED))
+            self.assertIn(waiting, list_page.item_state_badges(loaded, definition=workflow.FIXED))
             _ = the_list.update(KEEPER, item.id, {"next_step": "Check it."}, source="morty")
             saved = self.store.read(item.id)
             self.assertEqual(saved.fields["item_type"], word)
