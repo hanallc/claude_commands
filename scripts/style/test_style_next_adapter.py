@@ -1163,6 +1163,7 @@ class InstalledBinaryTests(StylePlanFixture):
 
         def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput],
                        direct: Iterable[Path] = ()) -> None:
+            self.assertEqual(unit, str(row.staff_id))
             with self.assertRaises(sqlite3.OperationalError) as locked:
                 move_revision()
             self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)

@@ -4083,7 +4083,7 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
                       if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
                       for issue in ledger.ticket_proposals(ticket["id"]))
             try:
-                _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit),
+                _refill_decisions(style_config.proposals_folder(refill.doc), unit,
                                   reads=reads, direct=direct)
             except (OSError, Refusal, UnicodeError) as error:
                 raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
