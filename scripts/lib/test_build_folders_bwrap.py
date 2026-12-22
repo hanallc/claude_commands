@@ -515,11 +515,14 @@ class ToolFolderRemovalTests(ToolFolderRemovalFixture):
 
 HAND_OFF_STAGE = """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from unittest import mock
 
+if len(sys.argv) > 3:
+    os.environ.update(VERIFY_SCRIPT_PIN=sys.argv[1], VERIFY_SCRIPT_REPO=sys.argv[3])
 sys.path.insert(0, sys.argv[1])
 from scripts.lib import build_folders
 
@@ -536,10 +539,13 @@ def run(argv, **options):
 
 with (mock.patch.object(build_folders, "active_test_run_folder", return_value=None),
       mock.patch.object(subprocess, "run", side_effect=run)):
-    with build_folders.tool_folder("copies-source", detached_removal=True) as path:
+    with build_folders.tool_folder("copies-source", Path(sys.argv[2]), detached_removal=True) as path:
         (path / "output").write_text("x")
-(call,) = calls
-print(json.dumps(call[call.index("--") + 1:][3:]))
+if calls:
+    (call,) = calls
+    print(json.dumps(call[call.index("--") + 1:]))
+else:
+    print(json.dumps([]))
 """
 
 
@@ -559,14 +565,60 @@ print(result.stderr, end="")
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class RemoveStageTests(ToolFolderRemovalFixture):
+    def live_checkout_path(self, sandbox: RemovalSandbox) -> Path:
+        # The sandbox creates a sessions folder at the checkout path.
+        live = sandbox.host_path(sandbox.home / ".claude")
+        _ = live.rename(live.with_name("session-home"))
+        return live
+
+    def test_remove_stage_after_the_verify_copy_disappears(self) -> None:
+        sandbox = self.sandbox()
+        pin = sandbox.home / "verify-scripts.abcdefgh"
+        local_pin = sandbox.host_path(pin)
+        repository = sandbox.home / "repository"
+        local_repo = sandbox.host_path(repository)
+        local_repo.mkdir()
+        for name in ("scripts", "config"):
+            (local_repo / name).symlink_to(LINUX_CHECKOUT / name)
+        live = self.live_checkout_path(sandbox)
+        _ = shutil.copytree(sandbox.checkout / "scripts", local_pin / "scripts",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        with self.subTest(case="live checkout missing"):
+            result = sandbox.python("-c", HAND_OFF_STAGE, str(pin), str(sandbox.build), str(repository))
+            self.assert_child_ok(result)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [])
+            self.assertIn("did not start (", result.stderr)
+            self.assertIn("removing it here", result.stderr)
+            self.assertEqual(list(sandbox.host_path(sandbox.build).glob(".removing-*")), [])
+
+        with self.subTest(case="script copy and repository gone"):
+            live.symlink_to(LINUX_CHECKOUT)
+            handed = sandbox.python("-c", HAND_OFF_STAGE, str(pin), str(sandbox.build), str(repository))
+            self.assert_child_ok(handed)
+            command = cast(list[str], json.loads(handed.stdout.splitlines()[-1]))
+            stage = Path(command[4]).with_name(command[5])
+            self.assertEqual(stage.parent, sandbox.build)
+            local = sandbox.host_path(stage)
+            self.assertEqual((local / "output").read_text(), "x")
+            keep = local.parent / "keep"
+            self.canary(keep)
+            shutil.rmtree(local_pin)
+            shutil.rmtree(local_repo)
+            result = sandbox.run(*command)
+            self.assert_child_ok(result)
+            self.assertFalse(local.exists())
+            self.assert_canary(keep)
+
     def test_remove_stage_removes_only_the_matching_stage(self) -> None:
         sandbox = self.sandbox()
         outside = sandbox.outside.read_bytes()
         self.assert_child_ok(sandbox.python("-c", PROBE_OUTSIDE, str(sandbox.outside)))
         script = "scripts/lib/build_folders.py"
-        handed = sandbox.python("-c", HAND_OFF_STAGE, str(LINUX_CHECKOUT))
+        live = self.live_checkout_path(sandbox)
+        live.symlink_to(LINUX_CHECKOUT)
+        handed = sandbox.python("-c", HAND_OFF_STAGE, str(LINUX_CHECKOUT), str(sandbox.build))
         self.assert_child_ok(handed)
-        command, source, name, device, inode = cast(list[str], json.loads(handed.stdout.splitlines()[-1]))
+        command, source, name, device, inode = cast(list[str], json.loads(handed.stdout.splitlines()[-1]))[3:]
         self.assertEqual(command, "remove-stage")
         stage = Path(source).with_name(name)
         local = sandbox.host_path(stage)
@@ -574,14 +626,15 @@ class RemoveStageTests(ToolFolderRemovalFixture):
         self.assertEqual((local / "output").read_text(), "x")
         keep = local.parent / "keep"
         self.canary(keep)
-        kept = f"kept {stage}: the stage, its identity, its lock or its root did not pass the removal checks\n"
 
         with self.subTest(case="another inode"):
+            kept = f"kept {stage}: the folder is not the recorded folder (device or inode)\n"
             result = sandbox.script(script, "remove-stage", source, name, device, str(int(inode) + 1))
             self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", kept))
             self.assertEqual((local / "output").read_text(), "x")
 
         with self.subTest(case="held stage lock"):
+            kept = f"kept {stage}: a program holds the lock of the stage\n"
             lock = stage.with_name(stage.name + ".lock")
             self.assertTrue(sandbox.host_path(lock).is_file())
             result = sandbox.python("-c", HOLD_STAGE_LOCK, str(lock), str(LINUX_CHECKOUT / "scripts/lib/py"),
@@ -598,7 +651,7 @@ class RemoveStageTests(ToolFolderRemovalFixture):
             result = sandbox.script(script, "remove-stage", str(foreign.with_name("copies-source")), name,
                                     str(info.st_dev), str(info.st_ino))
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn(f"kept {foreign}:", result.stderr)
+            self.assertEqual(result.stderr, f"kept {foreign}: the stage has no lock file\n")
             self.assert_canary(sandbox.host_path(foreign / "output"))
 
         with self.subTest(case="matching stage"):
