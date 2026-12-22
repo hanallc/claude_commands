@@ -235,6 +235,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             add()
             ticket = copy.ticket_get("1")
             self.assertEqual(copy.proposal_tickets(), (ticket,))
+            self.assertEqual(copy.proposal_cells("1"), tuple(style_ledger.ProposalCell(rule, name) for name in self.sources[:2]))
             self.assertEqual(copy.ticket_proposals("1"), tuple(sorted((issue, other))))
             self.assertEqual(copy.ticket_origin("1"), style_ledger.ApprovedProposal(
                 issue, ticket["unit"], tuple(ticket["finding_ids"]), (), ticket["base"], (other,)))
@@ -1644,6 +1645,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
             with self.assertRaisesRegex(style_ledger.LedgerError, "outside ticket cells"):
                 self.record_removed(copy, rule, "elsewhere.rs", deleting)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "cells are for proposal tickets only"):
+                _ = copy.proposal_cells("1")
+            with self.assertRaisesRegex(style_ledger.LedgerError, "removed: --reads requires"):
+                copy.record(rule, removed, deleting, blob, "removed", ticket="1", reads=(kept,))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "removed: file input scope requires"):
+                _ = copy.record_removed(rule, removed, deleting, blob, "", "1", "judge",
+                                        input_scope=style_ledger.DeclaredInputScope.FILE)
             with self.assertRaisesRegex(style_ledger.LedgerError, "requires a merged ticket"):
                 _ = copy.correct_clean_to_held("1", rule, kept)
             self._check_writer_rollback(copy, "INSERT ON judgments", record)
@@ -2858,6 +2866,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertIsInstance(result[identity], style_ledger.CellWaived)
             self.assertEqual(copy.latest_held_judgments(), {})
             person = style_ledger.WaiveUndoneBy("sam")
+            original = (self.rule_dir / "waive.md").read_text()
+            try:
+                _ = (self.rule_dir / "waive.md").write_text(original + "\nA new rule body.\n")
+                with self.assertRaisesRegex(style_ledger.LedgerError, "rule changed since judged"):
+                    _ = copy.unwaive_held((identity,), person)
+            finally:
+                _ = (self.rule_dir / "waive.md").write_text(original)
             self.assertEqual(copy.unwaive_held((identity,), person), (identity,))
             with self.assertRaisesRegex(style_ledger.LedgerError, "cannot unwaive"):
                 _ = copy.unwaive_held((identity,), person)
