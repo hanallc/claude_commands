@@ -2260,24 +2260,26 @@ class SendTests(SendFixture):
                 self.assertNotIn(body, send.pending(send.staff_queue_key(send.PENDING_READER)))
 
     def test_due_results_keep_their_turn_and_original_deadline(self) -> None:
-        director = self.result_mailboxes()
+        _ = self.result_mailboxes()
         at = send.now()
-        for key, text in (("kept-handoff:kept-attempt:A", "Detached run: A"), ("ordinary", "Ordinary"),
-                          ("kept-handoff:kept-attempt:B", "Detached run: B")):
-            send.enqueue(send.Message("staff:director", "detached-runs", "Result", text, key), "busy", at,
-                         recipient=send.StableRecipient("staff:director"), kept_after_busy=True)
-        attempts: list[str] = []
-        retries: dict[staff.StaffId, float] = {}
-        with mock.patch.object(send, "now", return_value=at) as clock:
-            def offline(entry: send.QueuedMessage, receipt: str) -> send.Result:
-                attempts.append(entry["text"])
-                clock.return_value = at + timedelta(seconds=17)
-                return send.Result("retry", "offline")
+        for address in ("staff:director", "session:legacy", "codex:legacy"):
+            identity = staff.StaffId(address.removeprefix("staff:"))
+            for key, text in (("kept-handoff:kept-attempt:A", "Detached run: A"), ("ordinary", "Ordinary"),
+                              ("kept-handoff:kept-attempt:B", "Detached run: B")):
+                send.enqueue(send.Message(address, "detached-runs", "Result", text, key), "busy", at,
+                             recipient=send.StableRecipient(address), kept_after_busy=True)
+            attempts: list[str] = []
+            retries: dict[staff.StaffId, float] = {}
+            with mock.patch.object(send, "now", return_value=at) as clock:
+                def offline(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                    attempts.append(entry["text"])
+                    clock.return_value = at + timedelta(seconds=17)
+                    return send.Result("retry", "offline")
 
-            with mock.patch.object(send, "send_kept", offline):
-                send.release_kept(director, retries, ready=True)
-        with self.subTest(case="turn"):
-            self.assertIn("Detached run: B", attempts)
+                with mock.patch.object(send, "send_kept", offline):
+                    send.release_kept(identity, retries, ready=True)
+            with self.subTest(case="turn", address=address):
+                self.assertIn("Detached run: B", attempts)
 
 
     def test_slow_transport_keeps_the_original_result_deadline(self) -> None:

@@ -394,12 +394,24 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertFalse(calls.exists())
         home = self.root / "home"
         home.mkdir(exist_ok=True)
-        result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
-            **os.environ, "HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"),
-            "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
-        }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("send.py check-reply-timers", calls.read_text())
+        queue = home / ".local/state/message/queue"
+        queue.mkdir(parents=True, exist_ok=True)
+        for row in ({"reason": "busy"}, {"reason": "Detached run result."},
+                    {"key": "kept-handoff:kept-attempt:one"}, {"key": "kept-handoff:kept:two", "text": "Detached run: two"},
+                    {"result_context": {"role": "source", "after_stop": False}}):
+            _ = (queue / "worker.jsonl").write_text(json.dumps(row) + "\n")
+            calls.unlink(missing_ok=True)
+            result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
+                **os.environ, "HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"),
+                "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
+            }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with self.subTest(row=row):
+                if row.get("reason") == "busy":
+                    self.assertNotIn("send.py", calls.read_text())
+                    continue
+                self.assertIn("send.py check-reply-timers", calls.read_text())
+                self.assertIn("send.py check-reply-timers --results-only", calls.read_text())
 
     def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
         launched = self.root / "job-retry.argv"
