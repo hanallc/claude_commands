@@ -475,8 +475,10 @@ The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
 An ended invocation without a receipt preserves the record.
-The stop reports the missing receipt and gives the unit name.
-For gate runs, the stop also gives the controller log path.
+If the launch region of a gate run reports no machine and the booking is still open, the stop gives its end time in the user's zone.
+It says “No machine was found. The booking stays until HH:MM.”
+Otherwise, the stop reports the missing receipt and gives the unit name.
+For gate runs with this warning, the stop also gives the controller log path.
 The controller and its cleanup command append output to this log.
 Cleanup closes a booking as absent when its launch record has no send arguments and identifies no instance.
 When the launch record is missing, cleanup can use the booked client token to look up the instance.
