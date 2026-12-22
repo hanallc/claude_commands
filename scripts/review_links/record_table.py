@@ -1044,7 +1044,7 @@ function syncOpenItem(){
   returnItemDetail();
   if(restoreFocus){
    const row=options.mount ? mounted.get(previous) : itemWithKey(previous);
-   const target=row && !row.hidden ? row.querySelector('.list-toggle') : showChip || words();
+   const target=row && !row.hidden ? options.rowControl?.(row) ?? row.querySelector('.list-toggle') : showChip || words();
    target.focus({preventScroll:true});
   }
   return;
@@ -1461,8 +1461,9 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   return (transition?.sortValues ?? sortValues(item.dataset))[column];
  };
  const compareOrder=(a,b)=>compare(Number(a.dataset.order),Number(b.dataset.order));
- const items=[...rows,...departingRows].sort((a,b)=>column<0 ? compareOrder(a,b) :
-  (compare(sortValue(a),sortValue(b)) || compareOrder(a,b))*(direction==='desc' ? -1 : 1));
+ const priority=options.rowPriority?.(active,rows);
+ const items=[...rows,...departingRows].sort((a,b)=>priority?.(a,b) || (column<0 ? compareOrder(a,b) :
+  (compare(sortValue(a),sortValue(b)) || compareOrder(a,b))*(direction==='desc' ? -1 : 1)));
  const table=content.querySelector('table');let count=0,closedHiddenItem=false;
  if(options.mount){
   const visibleKeys=new Set(rows.filter(item=>matches(item,active,counts)).map(item=>item.dataset.key));

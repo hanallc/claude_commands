@@ -6233,8 +6233,12 @@ class StrictTargetLineTests(unittest.TestCase):
             admission_records.NoPressureHold(), admission_records.ReadyToStart(), NOW_EPOCH, slots=slots,
             stopped_clients=stopped)
         policy = admission_policy_fixture()
+        limits = policy.repository_runs
+        # A free run limit, so the GPU slot is the only wait of a gpu-project row.
         policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0),
-            gpu_tests=admission_records.GpuTestSlots(1, frozenset({"gpu-project"})))
+            gpu_tests=admission_records.GpuTestSlots(1, frozenset({"gpu-project"})),
+            repository_runs=replace(limits, by_machine_and_repository={
+                **limits.by_machine_and_repository, "natedev.gpu-project": 99}))
         return gate.admission_pass(inputs, inputs.now, policy).rows
 
     def assert_behind(self, row: gate.PassRow, pid: int) -> None:
@@ -6634,6 +6638,38 @@ class QueueExplanationTests(MemoryQueueFixture):
             self.assertEqual(counts.memory, 0, owner)
         return passed
 
+    def test_a_run_limit_head_that_also_waits_for_a_gpu_slot_holds_only_its_repository(self) -> None:
+        _ = self.running(100, 2, age=30, fields={"repo": "hana"})
+        _ = self.waiting(300, 2 * GIB, 20, repository_name="hana")
+        _ = self.waiting(400, 2 * GIB, 10, repository_name="hana", step="build")
+        self.processes[500] = "other"
+        _ = self.waiting(500, 2 * GIB, 5, repository_name="cargo-liner", step="clippy")
+        snapshot = self.snapshot_inputs()
+        owners = [admission_records.waiter_owner(row) for _, row in snapshot.ordered]
+        holder = admission_records.run_owner(100, self.processes[100])
+        inputs = replace(snapshot, host=admission_records.HostMemory(60 * GIB, 60 * GIB),
+            verify_run_owners={"hana": frozenset({holder})}, verify_slot_requests={owner: owner for owner in owners})
+        policy = replace(admission_policy_fixture(),
+            gpu_tests=admission_records.GpuTestSlots(1, frozenset({"hana"})),
+            repository_runs=admission_records.RepositoryRunLimits({"natedev.hana": 1, "natedev.cargo-liner": 1}))
+        result = gate.admission_pass(inputs, inputs.now, policy)
+        head, follower, other = result.rows
+        self.assertEqual(head.decision.gpu, admission_records.GpuSlotWait(1, 1))
+        self.assertEqual(head.decision.run_limit, admission_records.RunLimitWait(1, 1, "hana", "natedev"))
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold", "admit"])
+        # The order in the repository stays: the second step waits behind the first.
+        self.assertEqual(follower.reason, admission_records.BehindHead("worker-300", NOW_EPOCH - 1200, "session-300"))
+        self.assertEqual(self.passed_by_started_owner(inputs, result),
+                         {other.owner: gate.PassedRows(2, 0, 0, 0, 0, 0)})
+
+        # A step with a free run place that waits only for the GPU slot holds back all later steps.
+        room_for_run = replace(policy, repository_runs=admission_records.RepositoryRunLimits(
+            {"natedev.hana": 2, "natedev.cargo-liner": 1}))
+        rows = gate.admission_pass(inputs, inputs.now, room_for_run).rows
+        self.assertEqual(rows[0].decision.run_limit, admission_records.RunLimitFree())
+        self.assertEqual([row.decision.state for row in rows], ["hold", "hold", "hold"])
+        self.assertIsInstance(rows[2].reason, admission_records.BehindHead)
+
     def test_a_start_past_a_run_limit_head_counts_run_limit_rows(self) -> None:
         repo = "claude_commands"
         _ = self.running(100, 2, age=30, fields={"repo": repo, "step": "gate"})
@@ -6818,6 +6854,20 @@ class QueueExplanationTests(MemoryQueueFixture):
                 row, = gate.admission_pass(inputs, inputs.now, policy).rows
                 self.assertEqual(row.decision.state, state)
                 self.assertIsInstance(row.decision.room.basis, basis)
+
+    def test_threshold_includes_the_memory_kept_for_returning_swap(self) -> None:
+        # A shown threshold without this part was below the free memory for a step that did not fit (List 2074).
+        policy = replace(admission_policy_fixture(), agent_swap_share_percent=10)
+        host = admission_records.HostMemory(20 * GIB, 60 * GIB, 32 * GIB, 0, swap_in_window_bytes=20 * GIB)
+        room = 15 * GIB
+        for need, state in ((room, "admit"), (room + 1, "hold")):
+            with self.subTest(state=state):
+                _ = self.waiting(300, need, 20, step="nextest")
+                inputs = replace(self.snapshot_inputs(), host=host)
+                row, = gate.admission_pass(inputs, inputs.now, policy).rows
+                self.assertEqual((row.decision.state, row.decision.room.room), (state, room))
+                self.assertEqual(row.decision.threshold, need + 3 * GIB + 2 * GIB)
+                self.assertEqual(row.decision.threshold <= host.available, state == "admit")
 
     def limit_full_inputs(self, repository: str) -> tuple[admission_records.QueueInputs, admission_records.AdmissionPolicy]:
         """Fill the natedev limit of one repository with a started run (pid 90)."""

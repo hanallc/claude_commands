@@ -4066,6 +4066,19 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
             yield UnknownFolderLease(path, str(error))
 
 
+def _copy_parent_still_absent(folder: Path, error: OSError) -> bool:
+    """Only a missing repository or unit rules out leases beside numbered copies."""
+    if not isinstance(error, FileNotFoundError):
+        return False
+    try:
+        _ = folder.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def copy_unit_folders(root: Path, *,
                       exclude_root_child: Callable[[str], bool] | UseConfiguredValue = UseConfiguredValue.CURRENT
                       ) -> Iterator[Path | UnknownFolderLease]:
@@ -4087,7 +4100,8 @@ def copy_unit_folders(root: Path, *,
                 continue
             units = list(repo.iterdir())
         except OSError as error:
-            yield UnknownFolderLease(repo, str(error))
+            if not _copy_parent_still_absent(repo, error):
+                yield UnknownFolderLease(repo, str(error))
             continue
         for unit in units:
             if _HIDDEN_REMOVAL.fullmatch(unit.name) or unit.name in ("ci", "main") or is_temporary_build_folder(unit):
@@ -4095,7 +4109,8 @@ def copy_unit_folders(root: Path, *,
             try:
                 mode = unit.lstat().st_mode
             except OSError as error:
-                yield UnknownFolderLease(unit, str(error))
+                if not _copy_parent_still_absent(unit, error):
+                    yield UnknownFolderLease(unit, str(error))
                 continue
             if stat.S_ISDIR(mode):
                 yield unit
@@ -4323,7 +4338,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
         try:
             numbers = copy_numbers(unit, require_layout=True)
         except OSError as error:
-            yield UnreadableNumberedCopySource(unit, str(error))
+            if not _copy_parent_still_absent(unit, error):
+                yield UnreadableNumberedCopySource(unit, str(error))
             continue
         for number in sorted(numbers):
             path = unit / str(number)
