@@ -216,7 +216,12 @@ It returns `TimerConfigurationUnreadable`, `TimerTargetUnresolved`, `TimerScratc
 ### Unit work queue
 
 `/unit:queue add <text>`, `done`, `clear`, and `show` call `scripts/production/unit_queue.py`.
-The list uses `UNIT_QUEUE_STATE_DIR/<staff id>.json`, default `~/.local/state/unit-queue/`.
+The queue uses `UNIT_QUEUE_STATE_DIR`, which defaults to `~/.local/state/unit-queue/`.
+When `<staff id>.list.json` exists, `unit_queue_list.py` runs the commands on List items.
+The map keeps the rows in order. Each command completes pending rows before it acts.
+A unit rename skips the map and the old queue of that owner.
+
+Without a map, the commands use `<staff id>.json`.
 `add` appends one normalized text item. `add --after <work>` stores `{"text", "after"}`; an item without a wait stays a string.
 `read_items` returns `QueuedItem(text, after)`; `read` returns the texts.
 `waits_on.state` finds the state of the work, and does not fetch:

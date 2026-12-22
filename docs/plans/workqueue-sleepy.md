@@ -87,7 +87,7 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 
 **Ruled out:** A refusal of a bad line (`PlanError`, `check_order`): simone ruled that a bad line is listed and not refused.
 
-### Phase 3 — The unit queue commands act on the List (step 26A)  · status: todo
+### Phase 3 — The unit queue commands act on the List (step 26A)  · status: done
 
 **Depends on:** Phase 1
 
