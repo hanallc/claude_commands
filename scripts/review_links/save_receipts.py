@@ -18,9 +18,10 @@ from scripts.for_you.action import ActionNotFound, ActionStore
 from scripts.lib import autocompact, conf, live_settings, models_registry, user_zone
 from scripts.production import change_review, list_exchange, list_records, pause_tree, producer_map, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
-    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
-    list_page, list_question_delivery, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
-    pause_actions, review_submissions, send_hold, serve, settings_page, settings_zone, studio_page, unapplied_saves,
+    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger,
+    image_store, images, list_page, list_question_delivery, new_item, org_chart, pause_actions, question_record, review_actions,
+    review_items, review_link, review_page, review_submissions, send_hold, serve, settings_page, settings_zone,
+    studio_page, unapplied_saves,
 )
 from scripts.whoami import agent_accounts
 from scripts.whoami.note_file import InvalidAccountLabel
@@ -33,8 +34,19 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     root = review_link.review_root().resolve()
     note = unapplied_saves.find(root, request_id)
     if isinstance(note, unapplied_saves.Note):
+        expected = note.feedback()
+        if not note.keeper:
+            status = change_page.DeliveryStatus(root)
+            page = review_actions.action_feedback_page(status, note.row, "feedback", expected.words.strip(), note.hold, "")
+            stored = status.metadata_page(page)
+            if (isinstance(stored, change_page.ReviewMessagePage) and "action_feedback" in stored.saved
+                    and stored.saved["owner"] == note.producer and stored.delivery_confirmed()):
+                return Done(note.reply(), kept=True)
+            return Partly("not-applied")
         feedback = the_list.feedback_requests(list_records.load(note.keeper, note.identity)).get(note.request)
-        if feedback is not None and feedback.state == "sent":
+        if (feedback is not None and feedback.state == "sent" and feedback.action == "not-applied"
+                and feedback.words == expected.words and feedback.form_words == expected.form_words
+                and feedback.recipient_id(note.keeper) == note.producer):
             return Done(note.reply(), kept=True)
         return Partly("not-applied")
     if route.path in serve.NEW_ITEM_PATHS or route.path == serve.QUEUE_MOVE_PATH:
@@ -101,7 +113,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
             if notice is not None and notice.action == "park" and notice.state != "sent":
                 return Partly("owner-message")
         outcome = _review(root, attempt)
-        if fields.get("row", "").startswith("question/") and fields.get("outcome") in ("question", "answer"):
+        if fields.get("row", "").startswith(("question/", "submission/question/")) and fields.get("outcome") in ("question", "answer"):
             notice = _conversation(root, fields["row"], attempt)
             if isinstance(notice, Partly) or isinstance(outcome, NotDone):
                 return page_reply(notice)
@@ -213,20 +225,15 @@ def _review(root: Path, attempt: str) -> Receipt:
         outcome = target.native_outcome(status, receipt.delivery_id)
         if not isinstance(outcome, change_page.DeliveryConfirmed):
             if isinstance(saved, serve.ReservedResponseSave) and outcome is serve.ReviewSaveAttemptState.PENDING:
-                if not _response_saved(saved.response_delivery):
+                try:
+                    record = update_registration.read_review_question(saved.response_delivery.source)
+                except FileNotFoundError:
+                    return NotDone()
+                if not saved.feedback_saved(record):
                     return NotDone()
             return Partly("owner-message")
         receipt = receipt.with_delivery_result(outcome, receipt.delivery_outcome.failure_attempt)
     return Done({"outcome": "saved", **receipt.reply_fields()})
-
-
-def _response_saved(target: serve.ResponseFeedbackDeliveryTarget) -> bool:
-    try:
-        record = update_registration.read_review_question(target.source)
-    except FileNotFoundError:
-        return False
-    events = review_events.decode(record.item.get("review_log", ""))
-    return record.status == "closed" and bool(events) and events[-1].words == "feedback sent: " + target.words
 
 
 def _sequence_saved(keeper: staff.StaffId, item: list_records.ListItem, request: str, action: str, words: str) -> bool:

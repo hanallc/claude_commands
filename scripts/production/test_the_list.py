@@ -930,8 +930,10 @@ class TheListTests(unittest.TestCase):
                     (follower.id, 24, 48, "The wait changed. Open the item again."),
                     (follower.id, 0, -1, "Use the wait shown on this page."))
         for identity, shown, hours, message in refusals:
-            with self.subTest(message=message), self.assertRaisesRegex(list_records.ListError, re.escape(message)):
+            with self.subTest(message=message), self.assertRaisesRegex(list_records.ListError, re.escape(message)) as refusal:
                 _ = wait(identity, shown, hours)
+            if hours >= 0:
+                self.assertIsInstance(refusal.exception, the_list.ActionChanged)
         blocked = wait(follower.id, 0, 48)
         self.assertEqual((blocked.state, blocked.marks, blocked.start_delay_hours, blocked.schedule),
                          (follower.state, {list_records.ItemMark.BLOCKED}, 48, list_records.NoSchedule.UNSET))
@@ -3240,6 +3242,19 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 assert isinstance(event, list_records.FieldChange)
                 self.assertEqual(event.fields.get("schedule"), item.schedule)
 
+    def test_schedule_actions_after_the_run_started(self) -> None:
+        run = list_records.ScheduledRun(START + timedelta(hours=1), "Check the page.")
+        item = self.add(changes={"state": list_records.ItemState.SCHEDULED, "schedule": run})
+        expected = the_list.ScheduleExpectation(list_records.schedule_revision(run), repeat_rule.NoNextRun.REMAINING)
+        started = the_list.update(MORTY.id, item.id, {"state": list_records.ItemState.WORKING}, source="nate")
+        for operation in (the_list.ScheduleOperation.REMOVE, the_list.ScheduleOperation.START_NOW):
+            with self.subTest(operation=operation), self.assertRaises(the_list.ActionChanged):
+                _ = the_list.save_page_schedule(
+                    MORTY.id, item.id, operation, {}, scope=the_list.ScheduleScope.UNSPECIFIED,
+                    expected=expected, repeat_zone=ZoneInfo("UTC"),
+                    receipt=list_records.PageRequest(uuid4().hex, "park", operation.value))
+        self.assertEqual(list_records.load(MORTY.id, item.id), started)
+
     def test_repeated_item_refuses_an_invalid_scope_without_writing(self) -> None:
         start = datetime(2026, 11, 30, 17, tzinfo=UTC)
         second = start + timedelta(days=1)
@@ -3667,6 +3682,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         request = uuid4().hex
         with self.assertRaisesRegex(list_records.ListError, "201 characters.*limit is 200.*work to do"):
             _ = the_list.save_title(MORTY.id, item.id, request, item.title, title + "x")
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        settings = self.list_config.read_text()
+        with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
+            _ = self.list_config.write_text(settings.replace("max_chars.title=200", "max_chars.title=invalid"))
+            with self.assertRaises(conf.Unusable):
+                _ = the_list.save_title(MORTY.id, item.id, request, item.title, title)
+            _ = self.list_config.write_text(settings)
         self.assertEqual(list_records.load(MORTY.id, item.id), item)
         saved = the_list.save_title(MORTY.id, item.id, request, item.title, title)
         self.assertEqual(saved.title, title)
@@ -4987,6 +5009,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertNotIn("| 70 |", self.command("list")[1])
         self.assertIn("| 70 |", self.command("list", "--all")[1])
         before = path.read_bytes(), path.stat().st_mtime_ns
+        notice = the_list.PageItemNotice("late", "Different words", "remove")
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.close(MORTY.id, item.id, notice.words, source=list_records.PAGE_SOURCE, notice=notice)
         _ = the_list.close(MORTY.id, item.id, "Stop tracking this item", source="nate")
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertEqual(self.add().number, 71)
@@ -6027,6 +6052,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
         closed = the_list.close(MORTY.id, item.id, "The merge is complete.", source="morty")
         self.assertEqual(the_list.open_asks(closed), (ask,))
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, uuid4().hex, source=list_records.PAGE_SOURCE)
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.close_go_no(MORTY.id, item.id, ask.ask_id, source=list_records.PAGE_SOURCE)
+        self.assertEqual(list_records.load(MORTY.id, item.id), closed)
         with patch.object(staff, "runtime_id", return_value=MORTY.current_session):
             self.assertEqual(self.command("withdraw-ask", item.id, "--ask", ask.ask_id, "--reason", "The merge is complete."),
                              (0, f"withdrew {item.id} {ask.ask_id}\n", ""))
@@ -6619,6 +6649,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 item = self.add(changes=changes)
                 status = change_page.DeliveryStatus(self.root / "reviews")
                 request = list_records.PageRequest("ask", "question", "Which check passed?")
+                shown = the_list.ListQuestionReceiver(BOB.id, BOB.name).signature
+                with self.assertRaises(the_list.ActionChanged):
+                    _ = list_question_delivery.ask_question(MORTY.id, item.id, request, status, shown=shown)
                 sent = list_question_delivery.ask_question(MORTY.id, item.id, request, status)
                 self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
                                  (0, f"answered {item.id}\n", ""))
@@ -6653,8 +6686,11 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                  (1, "", "the_list: This item has no open question.\n"))
                 self.assertIsInstance(list_question_delivery.ask_question(MORTY.id, item.id, pending, status),
                                       change_page.NoMessageDelivery)
-                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
+                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed") as refusal:
                     _ = list_question_delivery.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
+                self.assertIsInstance(refusal.exception, the_list.ActionChanged)
+                with self.assertRaises(the_list.ActionChanged):
+                    _ = list_question_delivery.ask_work(MORTY.id, item.id, "card", RUNNER.id, "Which file?", status)
                 assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
                 with patch.object(change_page, "send_question") as send:
                     list_page.deliver(list_page.ListQuestionDelivery(sent, status))
@@ -8405,6 +8441,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             delivered = list_records.load(MORTY.id, item.id)
             self.assertIs(delivered.state, list_records.ItemState.DELIVERED)
             self.assertIs(delivered.parked_until, list_records.NoTimestamp.UNSET)
+            notice = the_list.PageItemNotice("late", "Wait for delivery.", "park")
+            with self.assertRaises(the_list.ActionChanged):
+                _ = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED,
+                                  source=list_records.PAGE_SOURCE, notice=notice)
             self.assertEqual(delivered.unread_since, START + timedelta(days=30))
             self.assertEqual(delivered.log[-1].what, list_records.UnparkedForDelivery(list_records.ItemDelivered.RECORDED))
             self.assertIn(item.title, self.command("list")[1])
@@ -9240,6 +9280,9 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
         with self.assertRaisesRegex(list_records.ListError, f"Both items must be Queued for {RUNNER.id}. {fresh.id} is New"):
             the_list.move_before(MORTY.id, queued.id, fresh.id)
+        move = list_records.PageRequest(uuid4().hex, "queue-move", fresh.id)
+        with self.assertRaises(the_list.ActionChanged):
+            the_list.move_before(MORTY.id, queued.id, fresh.id, request=move)
         code, _, errors = self.command("update", "--id", fresh.id, "--state", "Queued", "--source", "morty")
         self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.QUEUE_COMMAND))
         with self.assertRaisesRegex(list_records.ListError, "A Working item needs an owner and an ETA"):

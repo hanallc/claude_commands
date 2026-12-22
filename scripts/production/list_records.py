@@ -35,6 +35,10 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
+class ActionChanged(ListError, question_record.AnswerRefused):
+    """The item no longer permits the action on the signed form."""
+
+
 class ItemState(StrEnum):
     NEW = "New"
     # List 1103: the item has an owner and a place in that owner's queue.

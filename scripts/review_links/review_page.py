@@ -5003,7 +5003,7 @@ function bindCard(row,zone,settings){
    receiver:sendActionReceiver(form,data,button),button,
    sending:hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
-   saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
+   saved:result=>finishSave(result.applied!==false && result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:report,
    unconfirmed:report,
    deliveryFailed:report,
@@ -5673,6 +5673,14 @@ function bindForm(row){
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
    saved:async result=>{
+    if(result.applied===false){
+     hold.restore();
+     bodies.delete(key);
+     pending.departing=false;
+     pendingSaves.delete(key);
+     view.preserveRecordRowTop(()=>showResult({kind:'success',message:''}));
+     return;
+    }
     const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}

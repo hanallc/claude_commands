@@ -46,6 +46,7 @@ from scripts.production import list_design, list_questions, list_settings, list_
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production.list_records import (
+    ActionChanged as ActionChanged,
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
     AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
     Eta, EtaDescription, EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient,
@@ -110,10 +111,6 @@ if TYPE_CHECKING:
 
 class ParkingDeadlinePassed(ListError):
     """The request has a parking deadline that has passed."""
-
-
-class ActionChanged(ListError, question_record.AnswerRefused):
-    """The item no longer permits the action on the signed form."""
 
 
 class ScheduleSelectionChanged(ActionChanged):
@@ -973,12 +970,14 @@ def open_asks(item: ListItem) -> tuple[Ask, ...]:
     return tuple(ask for ask in item.asks if ask.is_open)
 
 
-def title_limit_failure(title: str) -> str:
+def title_limit_failure(title: str, *, page: bool = True) -> str:
     """Return the refusal for a title over the limit, or an empty string."""
     settings = conf.read_or_repository("the_list", missing_keys_from_repository=True)
     try:
         limit = settings.value("max_chars.title", conf.positive_whole, recover_invalid=False)
     except conf.Unusable as error:
+        if page:
+            raise
         raise ListError(f"A title needs a valid max_chars.title in {settings.source}.") from error
     if len(title) <= limit:
         return ""
@@ -987,9 +986,9 @@ def title_limit_failure(title: str) -> str:
             + "An Enhancement title states the new ability. Put results and details in the status.")
 
 
-def require_title_limit(title: str) -> None:
+def require_title_limit(title: str, *, page: bool = False) -> None:
     """Check a title supplied for a new or changed item."""
-    if failure := title_limit_failure(title):
+    if failure := title_limit_failure(title, page=page):
         raise ListError(failure)
 
 
@@ -6704,7 +6703,7 @@ def save_page_schedule(keeper: staff.StaffId, identity: str, operation: Schedule
             raise ActionChanged("Reopen the item before changing its schedule.")
         existing = item.schedule
         if operation is not ScheduleOperation.EDIT and item.state is not ItemState.SCHEDULED:
-            raise ListError("This item has no active schedule.")
+            raise ActionChanged("This item has no active schedule.")
         if operation is ScheduleOperation.REMOVE:
             remaining = _remove_schedule(existing, scope, expected)
             state = ItemState.SCHEDULED if isinstance(remaining, ScheduledSeries) else ItemState.WORKING
@@ -7517,7 +7516,7 @@ def save_start_delay(keeper: staff.StaffId, identity: str, request: PageRequest)
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
         if not after_numbers(item):
-            raise ListError("Link an item with Order After first.")
+            raise ActionChanged("Link an item with Order After first.")
         if item.start_delay_hours != shown:
             raise ActionChanged("The wait changed. Open the item again.")
         changed = replace(item, start_delay_hours=wait)
@@ -7937,7 +7936,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                 isinstance(entry.what, PageRequest) and entry.what.action == "edit-description" for entry in item.log):
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
         if "title" in changes and changes["title"] != item.title:
-            require_title_limit(changes["title"])
+            require_title_limit(changes["title"], page=isinstance(page_edit, PageRequest))
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -8994,9 +8993,9 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
             if kind.request.removeprefix("turn-into/") in _page_requests(item):
                 raise ListError("This request already has a different action.")
             if item.state is ItemState.SCHEDULED:
-                raise ListError("Start the Scheduled item before you change its type.")
+                raise ActionChanged("Start the Scheduled item before you change its type.")
             if item_type not in turn_targets(item):
-                raise ListError(f"You cannot turn {identity} into a {item_type.value}.")
+                raise ActionChanged(f"You cannot turn {identity} into a {item_type.value}.")
             if item_type is not ItemType.TASK:
                 state = ItemState.NEW
         else:
@@ -9021,7 +9020,7 @@ def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kin
             members = staff.snapshot()
             choices = task_choices(members)
             if not any(row["id"] == assignment.assignee for row in (*choices["recipients"], *choices["assignees"])):
-                raise ListError("The assignee is unavailable. Choose another assignee.")
+                raise ActionChanged("The assignee is unavailable. Choose another assignee.")
             unit = _review_unit_name(ReviewListUnit(assignment.assignee), members)
             converted = replace(converted, owner=assignment.assignee, unit=unit)
         refusal_prompt = _refusal_prompt(item) if source == PAGE_SOURCE else None
@@ -9117,7 +9116,7 @@ def park(keeper: staff.StaffId, identity: str, until: Parking, *, source: str,
             if is_refusal_question(item):
                 raise ListError("Choose a time for this question.")
             if item.state is ItemState.DELIVERED:
-                raise ListError("This item is already delivered.")
+                raise ActionChanged("This item is already delivered.")
         schedule = _remove_schedule(item.schedule, schedule_scope, expected_schedule)
         if isinstance(schedule, ScheduledSeries):
             return replace(item, schedule=schedule)
@@ -9207,7 +9206,8 @@ def _closed_item(item: ListItem, moment: datetime, words: str, source: str, sche
     if item.state is ItemState.CLOSED:
         if item.closing_words == words:
             return item
-        raise ListError("the item is already Closed with different closing words")
+        refusal = ActionChanged if source in PAGE_SOURCES else ListError
+        raise refusal("the item is already Closed with different closing words")
     item = _archive_unanswered_questions(item, moment, source)
     return replace(item, state=ItemState.CLOSED, closed=moment, closing_words=words, closed_by=source,
                    parked_until=NoTimestamp.UNSET, schedule=schedule)
@@ -9697,7 +9697,7 @@ _QUEUE_FROM = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
 
 def _queue_owner(item: ListItem) -> staff.StaffId:
     if isinstance(item.owner, UnassignedOwner):
-        raise ListError(f"{item.id} has no owner. Set the owner first.")
+        raise ActionChanged(f"{item.id} has no owner. Set the owner first.")
     return item.owner
 
 
@@ -9891,12 +9891,16 @@ def _save_answer(keeper: staff.StaffId, identity: str, question_id: str,
     initial = list_records.load(keeper, identity)
     original = list_questions.question(initial, question_id)
     claim = _found_claim(keeper, initial.id, original.question_id)
-    if isinstance(original.status, list_records.AgentQuestionAnswer) and isinstance(original.status.number, int):
-        if original.status.answer != answer or (isinstance(reserved, _FoundAnswer)
-                                                and reserved.number != original.status.number):
-            raise ListError(f"{question_id} already has an answer. See L{original.status.number}.")
-        claim.unlink(missing_ok=True)
-        return initial
+    status = original.status
+    if isinstance(status, list_records.AgentQuestionAnswer):
+        if isinstance(status.number, int):
+            if (status.answer != answer or (words and words != status.words)
+                    or (isinstance(reserved, _FoundAnswer) and reserved.number != status.number)):
+                raise ActionChanged(f"{question_id} already has an answer. See L{status.number}.")
+            claim.unlink(missing_ok=True)
+            return initial
+        if isinstance(answer, list_records.FoundWorkAnswer) and status.answer == answer and not words:
+            return initial
     owner = initial.owner
     message = ""
 
@@ -9989,7 +9993,7 @@ def allows_work_buttons(keeper: staff.StaffId, item: ListItem) -> bool:
 
 def _require_work_buttons(keeper: staff.StaffId, item: ListItem) -> None:
     if not allows_work_buttons(keeper, item):
-        raise ListError(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+        raise ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
 
 
 def start_words(keeper: staff.StaffId, item: ListItem) -> str:
@@ -10037,9 +10041,9 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
         if adds:
             _require_work_buttons(keeper, item)
             if item.state is not ItemState.NEW:
-                raise ListError(f"Only a New item can go to the queue here. {identity} is {item.state}.")
+                raise ActionChanged(f"Only a New item can go to the queue here. {identity} is {item.state}.")
         if item.state not in _QUEUE_FROM:
-            raise ListError(f"Only a New, Queued or Working item can go to a queue. {item.id} is {item.state}.")
+            raise ActionChanged(f"Only a New, Queued or Working item can go to a queue. {item.id} is {item.state}.")
         if _queue_owner(item) != owner:
             raise ActionChanged(f"The owner of {item.id} changed. Try again.")
         # The List checks the request before this edit. Save the order before the receipt.
@@ -10109,7 +10113,7 @@ def move_before(keeper: staff.StaffId, identity: str, target: str, *,
     def move(current: ListItem) -> ListItem:
         for row in (current, list_records.load(keeper, target)):
             if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
-                raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
+                raise ActionChanged(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
         queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
         return current
 
@@ -10141,9 +10145,9 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         if isinstance(page, PageRequest):
             _require_work_buttons(keeper, item)
             if item.state not in (ItemState.NEW, ItemState.QUEUED):
-                raise ListError(f"Only a New or Queued item can start here. {identity} is {item.state}.")
+                raise ActionChanged(f"Only a New or Queued item can start here. {identity} is {item.state}.")
             if isinstance(item.owner, UnassignedOwner):
-                raise ListError(f"{identity} has no owner. Set the owner first.")
+                raise ActionChanged(f"{identity} has no owner. Set the owner first.")
             item = with_marks(item, item.marks - {ItemMark.PAUSED})
         task = item_type(item) is ItemType.TASK and _new_model(keeper)
         reset = source == PAGE_SOURCE or (task and "eta" not in changes)
@@ -10639,6 +10643,8 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *, expected: GoState,
                transition: Callable[[Ask, datetime], AskStatus]) -> Ask:
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        if expected is GoState.OPEN:
+            _open(item)
         ask = _item_ask(item, ask_id)
         if ask.kind is AskKind.CHOICE:
             raise ListError(f"{ask_id} is a choice")
@@ -11476,7 +11482,7 @@ class ListQuestionRouting:
 
     def question_back_receiver(self, keeper: staff.StaffId, item: ListItem) -> ListQuestionReceiver:
         if isinstance(item.owner, UnassignedOwner):
-            raise ListError(f"{keeper}/{item.id} needs an owner for Ask question back.")
+            raise ActionChanged(f"{keeper}/{item.id} needs an owner for Ask question back.")
         return replace(self.name_recipient(item.owner), followup=isinstance(item.question_kind, QuestionItemKind))
 
     def ask_receiver(self, keeper: staff.StaffId, item: ListItem, unread_answers: frozenset[UnreadAnswerId], *,
@@ -12045,7 +12051,8 @@ def producer_id(members: staff.StaffSnapshot, reference: str) -> staff.StaffId:
 def _cli_text_limit_failures(changes: ItemChanges, add_evidence: str, *, saved_title: str | None) -> dict[str, str]:
     """Return the length refusal of each field over its limit. A title is checked only when it changes."""
     failures: dict[str, str] = {}
-    if (title := changes.get("title")) is not None and title != saved_title and (failure := title_limit_failure(title)):
+    if ((title := changes.get("title")) is not None and title != saved_title
+            and (failure := title_limit_failure(title, page=False))):
         failures["title"] = failure
     lengths: list[tuple[str, str, str, int]] = []
     for field, value in (("latest_status", changes.get("latest_status")), ("next_step", changes.get("next_step"))):
@@ -12510,6 +12517,8 @@ def deliver_assignment(keeper: staff.StaffId, identity: str, notice: PageFeedbac
             current = target == item.producer or (owner is not None and producer_map.showrunner_of(owner, members).id == target)
         else:
             current = target == (item.producer if saved.action == "producer-assignment" else item.owner)
+        if saved.action == "start-assignment" and item.state is not ItemState.WORKING:
+            current = False
         if not current:
             return replace(saved, state="sent")
         recipient = members.by_id(target)

@@ -3609,8 +3609,10 @@ const until=async(test,message)=>{
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "set_producer_top_item", side_effect=name_top_item) as write):
             _ = the_list.close(morty.id, closed.id, "Done", source="nate")
+            _ = self.post_kept(studio_page.PAGE_PATH, urlencode(fields(closed)), "Make top priority", "")
+            self.assertEqual(list_records.load(morty.id, closed.id).state, list_records.ItemState.CLOSED)
             refusals = ((list_page.PAGE_PATH, {**fields(item), "token": "bad"}, "", 400),
-                        (studio_page.PAGE_PATH, fields(closed), "", 400),
+
                         (studio_page.PAGE_PATH, {**fields(item), "token": "bad"}, "", 400),
                         (studio_page.PAGE_PATH, fields(item), "https://elsewhere.invalid", 403))
             for path, body, origin, status in refusals:
@@ -3759,9 +3761,9 @@ const until=async(test,message)=>{
             fields = self.studio_clear_form(morty.id, item)
             _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
             newer = staff.set_producer_top_item(dwight.id, staff.TopItem(item.number))
-            status, response = self.post(studio_page.PAGE_PATH, urlencode(fields))
-            self.assertEqual(status, 400, response)
-            self.assertIn(b"The producer changed", response)
+            kept = self.post_kept(studio_page.PAGE_PATH, urlencode(fields), "Clear top priority", fields["words"])
+            self.assertIn("The producer changed", kept.reason)
+            self.assertEqual(kept.producer, dwight.id)
         self.assertEqual(staff.by_id(dwight.id), newer)
 
     def test_studio_clear_priority_checks_the_signed_item_and_saves_without_delivery(self) -> None:
@@ -4411,6 +4413,9 @@ const until=async(test,message)=>{
             sent.assert_called_once()
             self.assertEqual(sent.call_args.args[0], list_records.load(keeper, identity).producer)
             self.assertIn(words, cast(str, sent.call_args.args[2]))
+            saved = list_records.load(keeper, identity)
+            feedback, = (row for row in the_list.feedback_requests(saved).values() if row.action == "not-applied")
+            self.assertEqual((feedback.form_words, feedback.recipient), (words, saved.producer))
 
     def test_studio_and_full_review_card_load_attachments_from_the_same_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
