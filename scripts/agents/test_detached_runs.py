@@ -4338,7 +4338,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
-        for case in ("launch", "restored-launch", "retry-launch", "changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
+        for case in ("unowned", "launch", "restored-launch", "retry-launch", "changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
                      "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
                      "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
                      "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
@@ -4351,7 +4351,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker(case, family="codex")
         record = self.record(row, case)
         record["pid"] = DEAD_PID
-        if case not in ("launch", "retry-launch", "unlinked", "early-outage", "partial-staff", "notice-write",
+        if case not in ("unowned", "launch", "retry-launch", "unlinked", "early-outage", "partial-staff", "notice-write",
                      "worker-back", "director-back", "duty-failed", "duty-saved"):
             dispatch, _ = self.begin_pane_pass(row)
             record["pane_dispatch_id"] = dispatch
@@ -4364,6 +4364,24 @@ class PaneRunDeliveryTests(unittest.TestCase):
             write_text_atomic(done, "The custom check passed.")
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
+        if case == "unowned":
+            inbox = self.fixture.root / case
+            inbox.mkdir()
+            with ((inbox / "owner").open("a") as owner,
+                  patch.object(review_hold, "release_inbox", return_value=inbox),
+                  patch.object(review_hold, "request_kept_delivery", self.real_request),
+                  patch.object(review_hold, "start_kept_delivery", self.real_start),
+                  patch.object(review_hold, "write_text_atomic", side_effect=OSError("request failed")),
+                  patch.object(send, "restore_release_request", side_effect=OSError("restore failed")),
+                  patch.object(review_hold, "arm_kept_timer", return_value=False),
+                  patch.object(send, "send_worker_result", return_value=send.Result("retry", "offline")),
+                  patch.object(send, "queue_run_result", wraps=send.queue_run_result) as admit,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                self.assertEqual(finish(path, 23), 0)
+                admit.assert_called_once()
+                self.assertIn(f"{path.stem}: result queued but wake failed", errors.getvalue())
+            return
         if case in ("launch", "restored-launch", "retry-launch"):
             inbox = self.fixture.root / case
             inbox.mkdir()
