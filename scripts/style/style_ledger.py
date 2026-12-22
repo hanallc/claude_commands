@@ -14260,23 +14260,76 @@ def backup_ledger(source: Path, destination: Path) -> None:
     raise LedgerError(f"{source}: the ledger changed during backup; retry")
 
 
+_PREVIEW = "style-ledger-preview"
+
+
+def _report_bad_lease(folder: Path) -> None:
+    """A busy lock or an invalid lease can stop removal before the owner check."""
+    from scripts.lib import build_folders
+
+    try:
+        with build_folders.authorized_removal_parent(folder) as parent:
+            pid = build_folders.folder_lease_fields(folder, parent=parent).get("pid")
+    except FileNotFoundError:
+        reason = "missing lease"
+    except (OSError, ValueError, RuntimeError):
+        reason = "unreadable lease"
+    else:
+        if type(pid) is int and 0 < pid <= 2**31 - 1:
+            return
+        reason = "lease has no valid owner"
+    if folder.is_dir():
+        print(f"Kept {folder}: {reason}", file=sys.stderr)
+
+
+def remove_stopped_folders(parent: Path, matches: Callable[[str], bool]) -> None:
+    """Keep each folder unless the locked lease proves that its owner exited."""
+    from scripts.lib import build_folders
+
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if not matches(entry.name):
+                    continue
+                folder = Path(entry.path)
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    removed = build_folders.remove_build_folder(
+                        folder, wait=False,
+                        prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED)
+                except (OSError, ValueError, RuntimeError):
+                    removed = False
+                if not removed:
+                    _report_bad_lease(folder)
+    except (OSError, ValueError, RuntimeError):
+        return
+
+
+def preview_capture(repository: str) -> Path:
+    from scripts.lib import build_folders
+
+    return build_folders.unit_folder(repository, f"{repository}-style") / "ledger-capture"
+
+
+def remove_stopped_previews(capture: Path) -> None:
+    """Check the first preview name and all numbered names before allocation."""
+    remove_stopped_folders(capture, lambda name: name == _PREVIEW or (
+        name.startswith(_PREVIEW + "-") and name.removeprefix(_PREVIEW + "-").isdecimal()))
+
+
 @contextmanager
-def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO_GIT_READ_CACHE) -> Generator[Ledger]:
+def preview_ledger(repo: Path, *, git_cache: GitReadCache | NoGitReadCache = _NO_GIT_READ_CACHE,
+                   cleanup: bool = True) -> Generator[Ledger]:
     """Read and migrate a temporary copy without changing the stored ledger."""
     from scripts.lib import build_folders
 
     location = ledger_location(repo)
     repository = location.database.parent.name
-    capture = build_folders.unit_folder(repository, f"{repository}-style") / "ledger-capture"
-    tool = "style-ledger-preview"
-    with build_folders.tool_folder(tool, capture) as directory:
-        # The maker stops at the first free name. Later numbers can still hold stopped previews.
-        for candidate in capture.glob(f"{tool}-*"):
-            if candidate != directory and candidate.name.removeprefix(f"{tool}-").isdecimal():
-                _ = build_folders.remove_build_folder(
-                    candidate, wait=False,
-                    prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED,
-                )
+    capture = preview_capture(repository)
+    if cleanup:
+        remove_stopped_previews(capture)
+    with build_folders.tool_folder(_PREVIEW, capture) as directory:
         database = directory / "ledger.sqlite"
         if location.database.exists():
             backup_ledger(location.database, database)
