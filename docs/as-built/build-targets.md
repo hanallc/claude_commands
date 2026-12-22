@@ -100,7 +100,7 @@ Later steps of the same run keep the permission until the run ends.
 A step outside a run (for example `mac_queue_run.py --kind install`) binds the permission to its one runner process (pid and start time). A busy-Mac retry of that process keeps the pin. A new process of the same session finds no permission, and the permission ends when the runner ends.
 A permitted request that asks for nothing keeps only the candidates on the permitted machine, pinned to that machine.
 An unused permission ends at its `--until` time.
-A natedev permission whose words name a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block` (user, 2026-10-18).
+A natedev permission whose words name a reservation (reserve, hold, blocked, claim, busy, showrunner, ruling) is refused. To keep tests off the Mac, use `/build:mac block <why> hours N` (user, 2026-10-18).
 A machine reservation of the pinned run that fails after the `--until` time ends the permission. The run's next request gets the one-line refusal, so the run stops, and the producer gets one notice.
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
@@ -235,7 +235,7 @@ Without a matching row, `target_platform` returns no answer and status 1.
 The shared target reader resolves configured local and SSH targets, including `natedev`, `mac`, and `mac-linux`.
 An unknown or unsupported name returns exit 2 and lists the valid names.
 The commands have no `--target` option or trailing `target <name>` form.
-The Mac maintenance block remains available through `/build:mac block` and `/build:mac unblock`.
+The Mac maintenance block remains available through `/build:mac block <why> hours N` and `/build:mac unblock`.
 
 SSH holds use the same holder files and release cycles in `~/.local/state/build-hold-targets/<target>/`.
 The queue reads each hold before placement and checks it again under the release lock before it grants launch permission.
@@ -254,7 +254,12 @@ Drain keeps the run of each started step by `BUILDLOG_RUN`, as on natedev, so ea
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
 Both require a reason with `--for`. The command does not verify the words.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
-The release time must be in the future.
+The end must be in the future and at most 2 hours from the command.
+The limit comes from `block_max_hours` in `config/mac_test.conf` and includes time for started runs to finish.
+The same holder can renew without a gap by repeating the command before the hold ends.
+The new limit starts at renewal.
+The Mac block requires `--hours N` within the same limit.
+The Mac accepts queue work after release or expiry even if the watcher must retry the CI switch.
 Both keep the target held until the release time or an earlier release.
 A holder file uses its holder's fixed staff ID.
 Its `release_eta` stores the release instant; old `"unknown"` values remain readable.
@@ -662,7 +667,7 @@ the log does not record that connection. Journal retention also limits the evide
 - Hold checks store no build call records. A Mac attempt needs no local registration.
 - A hold nobody releases still escalates after 2 h: the waiter prints the holder and asks the agent to ask them.
 - Defaults are "go": no load threshold and no check for others' processes on any target. The claim watcher's activity check counts processes only to release an idle claim, never to turn a test away.
-- Run `mac_test.py block` only at Nate's explicit request. Quote his words in `--for`. The command does not verify them.
+- Run `mac_test.py block --hours N` only at Nate's explicit request. Quote his words in `--for`. The command does not verify them.
 - `build_targets.py` uses exit codes 0, 10, 12, and 2.
 - `mac_test.py claim` requires `--pid` and `--what`. `watch-claim` starts the claim watcher.
 - Guard lines precede every read of `HOME` or a listed variable in `verify.sh` and `memory_gate.sh`.

@@ -252,20 +252,24 @@ Problem = NoProblem | ProblemLine
 NO_PROBLEM = NoProblem()
 
 
-class NoExpiredBlockLiftFailure:
-    """No expired block remains in place because its lift failed."""
+class NoCiRestoreDue:
+    """No block needs to restore the CI switch."""
 
 
 @dataclass(frozen=True)
-class ExpiredBlockLiftFailed:
-    """An expired block remains because its CI switch could not be restored."""
-
+class CiRestoreDue:
+    holder: str
+    delivery: MessageDelivery
+    showrunner: Showrunner
+    since: datetime
+    attempted_at: datetime
     gh_error_line: str
 
 
-ExpiredBlockLiftFailure = NoExpiredBlockLiftFailure | ExpiredBlockLiftFailed
-NO_EXPIRED_BLOCK_LIFT_FAILURE = NoExpiredBlockLiftFailure()
+CiRestore = NoCiRestoreDue | CiRestoreDue
+NO_CI_RESTORE = NoCiRestoreDue()
 BLOCK_LIFT_FAILURE_FILE = "block-lift-failure.json"
+CI_RESTORE_MINUTES = 60
 
 
 @dataclass(frozen=True)
@@ -278,7 +282,6 @@ class MacTestConfig:
     ci_job: str
     gh_timeout_s: float
     ci_jobless_queued_minutes: float
-    block_hours: float
     block_max_hours: float
     block_warn_minutes: float
     host: str = "mac"
@@ -318,20 +321,20 @@ class SettleOutcome:
 
     claims: tuple[HeldClaim, ...]
     block: MacBlockState
-    expired_block_lift_failure: ExpiredBlockLiftFailure
+    restore: CiRestore
     ci_problem: Problem
     waiting_problem: Problem
 
 
 @dataclass(frozen=True)
 class ValidBlockDuration:
-    """A finite block duration accepted by the configured limit."""
+    """A positive finite number of hours. command_block checks the limit."""
 
     hours: float
 
 
 class InvalidBlockDuration:
-    """A block duration outside the configured limit."""
+    """The caller gave no positive finite duration."""
 
 
 BlockDuration = ValidBlockDuration | InvalidBlockDuration
@@ -424,7 +427,6 @@ def read_config(target: str = "") -> MacTestConfig:
         ci_job=ci_fields["ci_job"],
         gh_timeout_s=config.number("gh_timeout_s"),
         ci_jobless_queued_minutes=config.number("ci_jobless_queued_minutes") if ci_repo else 0.0,
-        block_hours=config.number("block_hours"),
         block_max_hours=config.number("block_max_hours"),
         block_warn_minutes=config.number("block_warn_minutes"),
         host=config.text("host"),
@@ -644,10 +646,11 @@ def lift_expired_claim_block(
         current = blocking_claim_block(paths, session, claim_state.local_lineage(os.getpid()))
         if isinstance(current, NoMacBlock) or utc_now() < current.expires:
             return current
-        if isinstance(read_block_lift_failure(paths, current), ExpiredBlockLiftFailed):
-            return current
         target = paths.target if paths.registry_selected else ""
-        return expire_block(paths, read_config(target), (), current).block
+        outcome = expire_block(paths, read_config(target), (), current)
+        if isinstance(outcome.restore, CiRestoreDue):
+            start_watcher(paths)
+        return outcome.block
 
 
 def blocked_claim(block: PendingMacBlock | ActiveMacBlock) -> ClaimDenied:
@@ -1195,7 +1198,7 @@ def switch_ci_back(config: MacTestConfig) -> GhResult:
 
 
 def ci_needs_restore(ci: CiSwitch) -> bool:
-    # An unanswered write may have worked. Restoring can also undo a later manual switch-off.
+    # A write without a reply can still turn the switch off.
     return ci in ("off_by_this_block", "off_unconfirmed")
 
 
@@ -1373,7 +1376,7 @@ def expiry_text(block: PendingMacBlock | ActiveMacBlock, skipped: str, target: s
 
 
 def send_to_block_recipients(
-    block: PendingMacBlock | ActiveMacBlock,
+    block: PendingMacBlock | ActiveMacBlock | CiRestoreDue,
     summary: str,
     key: str,
     repeat_minutes: float,
@@ -1388,12 +1391,55 @@ def send_to_block_recipients(
         )
 
 
-def read_block_lift_failure(paths: StatePaths, block: PendingMacBlock | ActiveMacBlock) -> ExpiredBlockLiftFailure:
+def read_ci_restore(paths: StatePaths) -> CiRestore:
     path = paths.directory / BLOCK_LIFT_FAILURE_FILE
     saved = read_json_object(path)
-    if saved is None or saved.get("holder") != block.holder or saved.get("since") != timestamp(block.since):
-        return NO_EXPIRED_BLOCK_LIFT_FAILURE
-    return ExpiredBlockLiftFailed(required_string(saved, "gh_error_line", path))
+    if saved is None:
+        return NO_CI_RESTORE
+    holder = required_string(saved, "holder", path)
+    since = aware_timestamp(saved.get("since"), path, "since")
+    return CiRestoreDue(holder, decoded_delivery(saved.get("session"), holder, path),
+                        decoded_showrunner(saved.get("showrunner"), path), since,
+                        aware_timestamp(saved.get("attempted_at", saved.get("since")), path, "attempted_at"),
+                        required_string(saved, "gh_error_line", path))
+
+
+def save_ci_restore(paths: StatePaths, owner: PendingMacBlock | ActiveMacBlock | CiRestoreDue,
+                    error: GhFailure) -> CiRestoreDue:
+    due = CiRestoreDue(owner.holder, owner.delivery, owner.showrunner, owner.since, utc_now(), error.line)
+    write_json(paths.directory / BLOCK_LIFT_FAILURE_FILE, {
+        "holder": due.holder, "since": timestamp(due.since), "gh_error_line": due.gh_error_line,
+        "attempted_at": timestamp(due.attempted_at),
+        "session": due.delivery.name if isinstance(due.delivery, RecordedSession) else None,
+        "showrunner": due.showrunner.name if isinstance(due.showrunner, NamedShowrunner) else None,
+    })
+    return due
+
+
+def restore_notice(due: CiRestoreDue) -> str:
+    return ("The hold ended. The Mac takes queue work. Hana CI on the Mac stays off "
+            f"({due.gh_error_line}). Run github-warmup.")
+
+
+def notify_restore_due(paths: StatePaths, due: CiRestoreDue) -> None:
+    send_to_block_recipients(due, "Hana CI on the Mac stays off",
+        f"{paths.target}-block-stuck-{timestamp(due.since)}-{timestamp(due.attempted_at)}", CI_RESTORE_MINUTES,
+        "Message from mac-test: " + restore_notice(due))
+
+
+def retry_ci_restore(paths: StatePaths, config: MacTestConfig, due: CiRestore) -> CiRestore:
+    if (isinstance(due, NoCiRestoreDue) or not config.ci_repo
+            or utc_now() < due.attempted_at + timedelta(minutes=CI_RESTORE_MINUTES)):
+        return due
+    restored = switch_ci_back(config)
+    if isinstance(restored, GhFailure):
+        due = save_ci_restore(paths, due, restored)
+        notify_restore_due(paths, due)
+        return due
+    send_to_block_recipients(due, "Mac block lifted", f"{paths.target}-block-expired-{timestamp(due.since)}",
+                             1440, "Message from mac-test: CI may use the Mac again.\n" + skipped_ci_runs(config, due.since))
+    (paths.directory / BLOCK_LIFT_FAILURE_FILE).unlink()
+    return NO_CI_RESTORE
 
 
 def remove_block(paths: StatePaths, block: PendingMacBlock | ActiveMacBlock) -> None:
@@ -1405,7 +1451,19 @@ def remove_block(paths: StatePaths, block: PendingMacBlock | ActiveMacBlock) -> 
             pass
         else:
             record_hold_event("ended", block, at, paths.target)
-    (paths.directory / BLOCK_LIFT_FAILURE_FILE).unlink(missing_ok=True)
+
+
+def end_block(paths: StatePaths, config: MacTestConfig, block: PendingMacBlock | ActiveMacBlock) -> CiRestore:
+    if config.ci_repo and ci_needs_restore(block.ci):
+        restored = switch_ci_back(config)
+        if isinstance(restored, GhFailure):
+            due = save_ci_restore(paths, block, restored)
+            notify_restore_due(paths, due)
+            remove_block(paths, block)
+            return due
+        (paths.directory / BLOCK_LIFT_FAILURE_FILE).unlink(missing_ok=True)
+    remove_block(paths, block)
+    return NO_CI_RESTORE
 
 
 def expire_block(
@@ -1413,42 +1471,13 @@ def expire_block(
     config: MacTestConfig,
     claims: tuple[HeldClaim, ...],
     block: PendingMacBlock | ActiveMacBlock,
-    *,
-    retry_failed_restore: bool = True,
 ) -> SettleOutcome:
-    if not retry_failed_restore:
-        failure = read_block_lift_failure(paths, block)
-        if isinstance(failure, ExpiredBlockLiftFailed):
-            return SettleOutcome(claims, block, failure, NO_PROBLEM, NO_PROBLEM)
     label = "Mac" if paths.target == "mac" else paths.target
     if not config.ci_repo:
         block = replace_ci(block, "not_configured")
-    elif ci_needs_restore(block.ci):
-        restored = switch_ci_back(config)
-        if isinstance(restored, GhFailure):
-            write_json(paths.directory / BLOCK_LIFT_FAILURE_FILE, {
-                "holder": block.holder, "since": timestamp(block.since), "gh_error_line": restored.line,
-            })
-            text = (
-                f"Message from mac-test: {label} block by {holder_name(block.holder)} is past "
-                + f"its time limit but still in place: CI's {label} switch could not be "
-                + f"turned back on ({restored.line}). Run github-warmup, then unblock."
-            )
-            send_to_block_recipients(
-                block,
-                f"{label} block could not lift",
-                f"{paths.target}-block-stuck-{timestamp(block.since)}",
-                60,
-                text,
-            )
-            return SettleOutcome(
-                claims,
-                block,
-                ExpiredBlockLiftFailed(restored.line),
-                NO_PROBLEM,
-                NO_PROBLEM,
-            )
-    remove_block(paths, block)
+    restore = end_block(paths, config, block)
+    if isinstance(restore, CiRestoreDue):
+        return SettleOutcome(claims, NO_MAC_BLOCK, restore, NO_PROBLEM, NO_PROBLEM)
     skipped = (
         skipped_ci_runs(config, block.since)
         if block.ci != "not_configured"
@@ -1464,7 +1493,7 @@ def expire_block(
     return SettleOutcome(
         claims,
         NO_MAC_BLOCK,
-        NO_EXPIRED_BLOCK_LIFT_FAILURE,
+        NO_CI_RESTORE,
         NO_PROBLEM,
         NO_PROBLEM,
     )
@@ -2099,21 +2128,22 @@ def full_settle(
     with locked(paths.lock):
         claims = live_claims(paths)
         block = read_block(paths.block)
+    pending = read_ci_restore(paths)
+    if (not isinstance(block, NoMacBlock) and isinstance(pending, CiRestoreDue)
+            and pending.since == block.since and pending.holder == block.holder):
+        # Repeat the same message key if the previous process stopped during delivery.
+        notify_restore_due(paths, pending)
+        remove_block(paths, block)
+        block = NO_MAC_BLOCK
     if isinstance(block, NoMacBlock):
-        return SettleOutcome(
-            claims,
-            block,
-            NO_EXPIRED_BLOCK_LIFT_FAILURE,
-            NO_PROBLEM,
-            NO_PROBLEM,
-        )
+        restore = retry_ci_restore(paths, config, pending)
+        if isinstance(restore, CiRestoreDue) and not watcher_holds_lock:
+            start_watcher(paths)
+        return SettleOutcome(claims, NO_MAC_BLOCK, restore, NO_PROBLEM, NO_PROBLEM)
     now = utc_now()
     if now >= block.expires:
-        outcome = expire_block(paths, config, claims, block, retry_failed_restore=not watcher_holds_lock)
-        if (
-            not watcher_holds_lock
-            and not isinstance(outcome.block, NoMacBlock)
-        ):
+        outcome = expire_block(paths, config, claims, block)
+        if not watcher_holds_lock and isinstance(outcome.restore, CiRestoreDue):
             start_watcher(paths)
         return outcome
 
@@ -2198,25 +2228,18 @@ def full_settle(
     return SettleOutcome(
         claims,
         block,
-        NO_EXPIRED_BLOCK_LIFT_FAILURE,
+        NO_CI_RESTORE,
         ci_problem,
         waiting_problem,
     )
 
 
-def block_duration(raw: str, config: MacTestConfig) -> BlockDuration:
-    if raw == "":
-        value = config.block_hours
-    else:
-        try:
-            value = float(raw)
-        except ValueError:
-            return INVALID_BLOCK_DURATION
-    if (
-        not math.isfinite(value)
-        or value <= 0
-        or value > config.block_max_hours
-    ):
+def block_duration(raw: str) -> BlockDuration:
+    try:
+        value = float(raw)
+    except ValueError:
+        return INVALID_BLOCK_DURATION
+    if not math.isfinite(value) or value <= 0:
         return INVALID_BLOCK_DURATION
     return ValidBlockDuration(value)
 
@@ -3280,13 +3303,15 @@ def command_block(
     paths: StatePaths,
     config: MacTestConfig,
 ) -> int:
-    duration = block_duration(args.hours, config)
+    duration = block_duration(args.hours)
     if isinstance(duration, InvalidBlockDuration):
-        print(
-            "a block lasts more than 0 and at most "
-            + f"{config.block_max_hours:g} hours"
-        )
+        print(f"mac_test: a Mac block needs an end time. Give --hours N, more than 0 and at most {config.block_max_hours:g}.")
         return 2
+    if duration.hours > config.block_max_hours:
+        print(f"mac_test: a hold lasts at most {config.block_max_hours:g} hours. "
+              + "To hold the Mac longer, run the same command again before the hold ends.")
+        return 2
+    expires = utc_now() + timedelta(hours=duration.hours)
     with locked(paths.control_lock):
         with locked(paths.lock):
             claims = live_claims(paths)
@@ -3298,7 +3323,7 @@ def command_block(
                 print(f"already blocked by {holder_name(existing.holder)}")
                 return 1
             now = utc_now()
-            expires = now + timedelta(hours=duration.hours)
+            inherited = isinstance(read_ci_restore(paths), CiRestoreDue) and bool(config.ci_repo)
             if isinstance(existing, NoMacBlock):
                 pending = PendingMacBlock(
                     args.holder,
@@ -3307,7 +3332,7 @@ def command_block(
                     expires,
                     requested_delivery(args.holder),
                     requested_showrunner(args.showrunner),
-                    "still_on",
+                    "off_unconfirmed" if inherited else "still_on",
                     WAITING_ON_UNKNOWN_CI,
                 )
                 block: PendingMacBlock | ActiveMacBlock = replace(pending, keep=started_runs(paths, pending, claims))
@@ -3323,32 +3348,31 @@ def command_block(
                 if keep != block.keep:
                     block = replace(block, keep=keep)
                     write_block(paths.block, block)
+                if inherited:
+                    (paths.directory / BLOCK_LIFT_FAILURE_FILE).unlink()
                 record_hold_event("began", block, now, paths.target)
             else:
                 block = replace(
                     existing, reason=args.reason, expires=expires, delivery=requested_delivery(args.holder),
+                    ci="off_unconfirmed" if inherited else existing.ci,
                     showrunner=requested_showrunner(args.showrunner), words=hold_words.WordsNotRecorded(),
                 )
                 write_block(paths.block, block)
+                if inherited:
+                    (paths.directory / BLOCK_LIFT_FAILURE_FILE).unlink()
         outcome = full_settle(
             paths,
             config,
             activation_message_needed=not isinstance(existing, NoMacBlock),
         )
         if isinstance(outcome.block, NoMacBlock):
+            if isinstance(outcome.restore, CiRestoreDue):
+                print(restore_notice(outcome.restore))
+                return 2
             return 0
         print(block_state_line(outcome.block, outcome.waiting_problem, paths.target))
         if ci_may_still_be_on(outcome.block.ci):
-            lift_failure = outcome.expired_block_lift_failure
-            line = (
-                lift_failure.gh_error_line
-                if isinstance(lift_failure, ExpiredBlockLiftFailed)
-                else (
-                    outcome.ci_problem.line
-                    if isinstance(outcome.ci_problem, ProblemLine)
-                    else "unknown error"
-                )
-            )
+            line = outcome.ci_problem.line if isinstance(outcome.ci_problem, ProblemLine) else "unknown error"
             print(
                 f"CI can still use the Mac: {line}. Run github-warmup, then block again."
             )
@@ -3375,15 +3399,11 @@ def command_unblock(
             return 1
         if not config.ci_repo:
             block = replace_ci(block, "not_configured")
-        elif ci_needs_restore(block.ci):
-            restored = switch_ci_back(config)
-            if isinstance(restored, GhFailure):
-                print(
-                    "Mac still blocked: CI's Mac switch could not be turned back "
-                    + f"on ({restored.line}). Run github-warmup, then unblock again."
-                )
-                return 2
-        remove_block(paths, block)
+        restore = end_block(paths, config, block)
+        if isinstance(restore, CiRestoreDue):
+            start_watcher(paths)
+            print(restore_notice(restore))
+            return 2
         if ci_needs_restore(block.ci):
             print("Mac unblocked; CI may use the Mac again.")
         elif block.ci == "off_before":
@@ -3454,12 +3474,7 @@ def idle_target_status(paths: StatePaths, now: float) -> str:
 def command_status(paths: StatePaths, config: MacTestConfig) -> int:
     with locked(paths.control_lock):
         outcome = full_settle(paths, config)
-        lift_failure = outcome.expired_block_lift_failure
-        switch_problem = (
-            ProblemLine(lift_failure.gh_error_line)
-            if isinstance(lift_failure, ExpiredBlockLiftFailed)
-            else outcome.ci_problem
-        )
+        switch_problem = outcome.ci_problem
         if paths.platform == "macos" and target_config.live_machine_switched_off(paths.target):
             print("off")
         elif not outcome.claims:
@@ -3480,7 +3495,10 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
         block = outcome.block
         if isinstance(block, NoMacBlock):
             print("no block")
-            print_switch_without_block(config)
+            if isinstance(outcome.restore, CiRestoreDue):
+                print(restore_notice(outcome.restore))
+            else:
+                print_switch_without_block(config)
         elif isinstance(block, PendingMacBlock):
             runs = kept_run_wait(block)
             waiting = pending_wait_text(block.waiting_on) if outcome.claims or not runs else runs
@@ -3507,12 +3525,6 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
                     + f'has not reached {holder_name(block.holder)} yet.'
                 )
             print_switch_with_block(block, switch_problem)
-        if isinstance(lift_failure, ExpiredBlockLiftFailed):
-            print(
-                "The block is past its time limit but could not lift: CI's Mac "
-                + "switch could not be turned back on "
-                + f"({lift_failure.gh_error_line}). Run github-warmup, then unblock."
-            )
     return 0
 
 
@@ -3523,6 +3535,7 @@ def command_target_status(paths: StatePaths) -> int:
         return 0
     try:
         block = read_claim_block(paths)
+        restore = read_ci_restore(paths) if isinstance(block, NoMacBlock) else NO_CI_RESTORE
         claims = tuple(claim for claim in read_claims(paths) if run_holds_work(claim.record))
     except (OSError, StateReadError) as error:
         print(f"state unreadable: {error}")
@@ -3537,6 +3550,8 @@ def command_target_status(paths: StatePaths) -> int:
         print(f"running: {claim.record['what']} ({claim.record['worktree']})")
     if isinstance(block, NoMacBlock) and not claims:
         print(idle_target_status(paths, time.time()))
+    if isinstance(restore, CiRestoreDue):
+        print(restore_notice(restore))
     return 0
 
 
@@ -3558,16 +3573,18 @@ def watch_interval() -> float:
 
 
 def command_watch(paths: StatePaths, config: MacTestConfig) -> int:
-    with lock_if_available(paths.watch_lock) as acquired:
-        if not acquired:
+    with ExitStack() as watcher:
+        if not watcher.enter_context(lock_if_available(paths.watch_lock)):
             return 0
         while True:
             with locked(paths.control_lock):
                 outcome = full_settle(
                     paths, config, watcher_holds_lock=True
                 )
-            if isinstance(outcome.block, NoMacBlock):
-                return 0
+                if isinstance(outcome.block, NoMacBlock) and isinstance(outcome.restore, NoCiRestoreDue):
+                    # A new block must see that it needs its own watcher.
+                    watcher.close()
+                    return 0
             time.sleep(watch_interval() if paths.target == "mac" else config.claim_poll_seconds)
 
 

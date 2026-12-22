@@ -24,7 +24,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, time as ClockTime, timezone
+from datetime import datetime, time as ClockTime, timedelta, timezone
 from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TextIO, TypedDict, cast, get_args
@@ -956,6 +956,14 @@ def release_request(release_time: str | None, zone_name: str | None) -> ReleaseR
     return ClockReleaseEta(ClockTime(hour, minute), zone)
 
 
+def release_instant(request: ClockReleaseEta | DatedReleaseEta, now: datetime) -> datetime:
+    release = (request.when if isinstance(request, DatedReleaseEta)
+               else datetime.combine(now.astimezone(request.zone).date(), request.clock, request.zone))
+    if release.astimezone(timezone.utc) <= now.astimezone(timezone.utc):
+        raise ValueError("release ETA has already passed")
+    return release
+
+
 class KeptRunRecord(TypedDict):
     pid: int
     start_time: str
@@ -966,7 +974,7 @@ HoldFileRecord = TypedDict("HoldFileRecord", {
 })
 
 
-def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest, now: datetime,
+def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest | ReleaseEta, now: datetime,
                keep: Sequence[ProcessIdentity] = (), *,
                before_publish: Callable[[], None] | None = None) -> str:
     """Keep a hold under its resolved key and display name."""
@@ -975,14 +983,12 @@ def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
     require_hold_write(directory, temporary)
     if not purpose.strip() or "\n" in purpose:
         raise ValueError("hold purpose must be one line of text")
-    if isinstance(request, NoReleaseEta):
+    if isinstance(request, (NoReleaseEta, UnknownReleaseEta)):
         release_eta = "unknown"
+    elif isinstance(request, KnownReleaseEta):
+        release_eta = request.at.isoformat()
     else:
-        release = (request.when if isinstance(request, DatedReleaseEta)
-                   else datetime.combine(now.astimezone(request.zone).date(), request.clock, request.zone))
-        if release.astimezone(timezone.utc) <= now.astimezone(timezone.utc):
-            raise ValueError("release ETA has already passed")
-        release_eta = release.isoformat()
+        release_eta = release_instant(request, now).isoformat()
     directory.mkdir(parents=True, exist_ok=True)
     previous = read_holder(path).keep if path.is_file() else ()
     record: HoldFileRecord = {
@@ -1611,10 +1617,12 @@ def open_cycle(now: datetime) -> HoldCycle:
 
 def start_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest, now: datetime,
                keep: Sequence[ProcessIdentity] = (), *,
-               before_publish: Callable[[], None] | None = None) -> str:
+               before_publish: Callable[[], None] | None = None, renew_only: bool = False) -> str:
     with release_lock(directory) as held:
         at = datetime.now(timezone.utc)
         new_hold = not holder_path(directory, identity.key).is_file()
+        if renew_only and new_hold:
+            return ""
         if isinstance(read_holders(directory), NoHolders):
             cycle = open_cycle(now)
         else:
@@ -2258,10 +2266,21 @@ def main(arguments: list[str]) -> int:
             if isinstance(target, SshTarget):
                 scope.enter_context(ssh_hold_target(target.name))
         if action in {"clear", "drain"}:
+            from scripts.lib import conf
+
+            now = datetime.now(timezone.utc)
+            limit = conf.read("mac_test").number("block_max_hours")
             if cast(str | None, options.release_eta) is None:
-                print(f"build_hold: give --release-eta HH:MM --zone <IANA zone> for a {target_name} hold")
+                print(f"build_hold: give --release-eta HH:MM --zone <IANA zone> for a {target_name} hold, "
+                      + f"at most {limit:g} hours from now")
                 return 2
-            request = release_request(cast(str | None, options.release_eta), cast(str | None, options.zone))
+            requested = release_request(cast(str, options.release_eta), cast(str | None, options.zone))
+            assert not isinstance(requested, NoReleaseEta)
+            request = DatedReleaseEta(release_instant(requested, now))
+            if request.when.astimezone(timezone.utc) - now.astimezone(timezone.utc) > timedelta(hours=limit):
+                print(f"build_hold: a {target_name} hold lasts at most {limit:g} hours. "
+                      + "To hold longer, run the same command again before the hold ends.")
+                return 2
             identity = holder_of(cast(str | None, options.holder))
             proc_root = cast(Path, options.proc_root)
             keep: list[ProcessIdentity] = []
@@ -2272,29 +2291,34 @@ def main(arguments: list[str]) -> int:
                 keep.append(ProcessIdentity(pid, start))
             purpose = cast(str, options.purpose)
             if action == "drain":
-                keep.extend(hold_enforcer().drain_identities(proc_root, identity))
-                now = datetime.now(timezone.utc)
                 publication_bound = 0
 
                 def record_publication_bound() -> None:
                     nonlocal publication_bound
                     publication_bound = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
 
-                _ = start_hold(holder_directory(), identity, purpose, request, now, keep,
-                               before_publish=record_publication_bound)
+                directory = holder_directory()
+                path = holder_path(directory, identity.key)
+                # Renew before the scan can cross the old end. Check the file again under the lock.
+                if not (path.is_file() and start_hold(directory, identity, purpose, request, now, keep,
+                                                     before_publish=record_publication_bound, renew_only=True)):
+                    keep.extend(hold_enforcer().drain_identities(proc_root, identity))
+                    _ = start_hold(directory, identity, purpose, request, now, keep,
+                                   before_publish=record_publication_bound)
                 keep = [run for run in hold_enforcer().drain_identities(proc_root, identity)
                         if int(run.start_time) < publication_bound]
                 with release_lock():
-                    if not holder_path(holder_directory(), identity.key).is_file():
+                    if not path.is_file():
                         print("the hold was released; drain ends", flush=True)
                         return 0
-                    _ = write_hold(holder_directory(), identity, purpose, request, now, keep)
-                print(f"{target_name} is draining for {purpose}. Existing runs finish; new {target_name} work waits until release.",
+                    current = read_holder(path)
+                    _ = write_hold(directory, HolderIdentity(current.key, current.name), current.purpose,
+                                   current.release, current.since, keep)
+                print(f"{target_name} is draining for {current.purpose}. Existing runs finish; new {target_name} work waits until release.",
                       flush=True)
                 hold_enforcer().start()
                 return hold_enforcer().wait_for_kept_runs(
-                    read_holder(holder_path(holder_directory(), identity.key)), proc_root)
-            now = datetime.now(timezone.utc)
+                    read_holder(path), proc_root)
 
             def record_clear_cutoff() -> None:
                 hold_enforcer().record_clear_cutoff(identity, now)

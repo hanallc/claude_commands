@@ -885,6 +885,60 @@ class HoldEnforcerTests(unittest.TestCase):
                 "--keep", "45", "--proc-root", str(self.proc)]), 0)
         clock.assert_called_once_with(time.CLOCK_BOOTTIME)
 
+    def test_second_drain_scan_adds_a_run_to_a_concurrent_renewal(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        member = fixture_member("producer", name="holder")
+        (self.holders / "holder").unlink()
+        path = self.holders / member.id
+        renewed = datetime.now(timezone.utc) + timedelta(seconds=1)
+        end = renewed + timedelta(minutes=90)
+        discover = hold_enforcer.drain_identities
+
+        def renew_during_scan(proc_root: Path, identity: build_hold.HolderIdentity) -> tuple[build_hold.ProcessIdentity, ...]:
+            if path.is_file():
+                _ = build_hold.start_hold(self.holders, identity, "renewed work", build_hold.DatedReleaseEta(end), renewed)
+                _ = self.process(50, "Runner.Worker", start=11_999)
+            return discover(proc_root, identity)
+
+        with (mock.patch.object(hold_enforcer, "drain_identities", side_effect=renew_during_scan),
+              mock.patch.object(time, "clock_gettime_ns", return_value=120_000_000_000),
+              mock.patch.object(os, "sysconf", return_value=100),
+              mock.patch.object(hold_enforcer, "start"),
+              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO())):
+            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
+                                             *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+        holder = build_hold.read_holder(path)
+        self.assertEqual(holder.keep, (build_hold.ProcessIdentity(50, "11999"),))
+        self.assertEqual(holder.since, renewed)
+        self.assertEqual(holder.release, build_hold.KnownReleaseEta(end))
+        self.assertEqual(holder.purpose, "renewed work")
+
+    def test_drain_renewal_survives_the_old_end_during_the_first_scan(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        member = fixture_member("producer", name="holder")
+        (self.holders / "holder").unlink()
+        now = datetime.now(timezone.utc)
+        old_end = now + timedelta(minutes=5)
+        kept = build_hold.ProcessIdentity(45, "11000")
+        _ = self.process(45, "custom-build")
+        _ = build_hold.start_hold(self.holders, build_hold.holder_of("holder"), "old work",
+                                  build_hold.DatedReleaseEta(old_end), now, (kept,))
+        discover = hold_enforcer.drain_identities
+
+        def expire_during_scan(proc_root: Path, identity: build_hold.HolderIdentity) -> tuple[build_hold.ProcessIdentity, ...]:
+            self.assertEqual(build_hold.release_cycle(self.holders, member.id, ended_by=old_end), build_hold.HOLD_CONTINUES)
+            self.assertIn(kept, build_hold.read_holder(self.holders / member.id).keep)
+            return discover(proc_root, identity)
+
+        with (mock.patch.object(hold_enforcer, "drain_identities", side_effect=expire_during_scan),
+              mock.patch.object(hold_enforcer, "start"),
+              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO())):
+            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "renewed work",
+                                             *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+        holder = build_hold.read_holder(self.holders / member.id)
+        self.assertEqual(holder.purpose, "renewed work")
+        self.assertIn(kept, holder.keep)
+
     def test_release_during_second_drain_scan_does_not_restore_the_hold(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         member = fixture_member("producer", name="holder")

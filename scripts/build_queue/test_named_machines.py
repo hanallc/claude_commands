@@ -1026,7 +1026,7 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(self.allow(minutes=0), [wire.Refused("a machine permission needs an end time in the future")])
         self.assertEqual(self.allow(machine="natedev", words="Mac reserved for the shots"), [wire.Refused(
             'a natedev permission needs a test that cannot pass on macOS ("Mac reserved for the shots"). '
-            + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+            + "To keep tests off the Mac, use /build:mac block <why> hours N. Tests skip a held Mac. "
             + "/build:status shows the hold. The hold ends at its expiry")])
         refusal, = self.allow(machine="mars")
         self.assertIsInstance(refusal, wire.Refused)

@@ -2,7 +2,7 @@
 
 ## What it is
 
-`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and the claims of runs that already started. It blocks new claims of other work. It disables hana's Mac CI and reports skipped runs when the hold ends. A failed CI restore keeps the hold active. The Mac releases an inactive claim after 15 minutes and tells its holder. After an offloaded run, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
+`verify.sh test` tries the Mac first. A Mac pass or failure ends the call. The call waits when every eligible target is held or full. The Mac permits one claim per repository. A Mac hold admits its holder's claims and the claims of runs that already started. It blocks new claims of other work. It disables hana's Mac CI and reports skipped runs when the hold ends. The queue can use the Mac even if CI stays off after release. The Mac releases an inactive claim after 15 minutes and tells its holder. After an offloaded run, the Mac trims the mirror target to its budget. `/build:page` prints the shared build page link. The `buildlog` CLI retains coordination state, hold intervals, and Mac step records.
 
 Converted verify steps execute only at the destination assigned by the queue.
 The queue preserves configured target order.
@@ -112,7 +112,7 @@ A run that waits for another session's block prints one line with the holder and
 A run whose block record cannot be read waits, and prints one line with the record path.
 The run returns any placement before it waits for the block to clear.
 The wait can lift an expired block through the Mac block expiry procedure.
-A failed CI restore keeps the block in place.
+The watcher retries a failed CI restore without blocking queue work.
 `--no-wait` reports the block or the unreadable record and exits with status 78.
 `mac_run.sh` exits with status 9 for a foreign block or unreadable coordination state.
 It also exits with status 9 when the queue reports that the Mac is busy or blocked.
@@ -273,8 +273,25 @@ The watcher clears it after it confirms the exact run ended on the saved Mac.
   A failed target probe blocks every repository.
   A version decline blocks only its repository.
   `verify.sh` passes its repository root with `--repo-root`.
-- `block --holder KEY --for TEXT [--hours N] [--showrunner NAME]` stores the holder key and the native session from `owning_session.owning_session()`. The build-hold command supplies the fixed staff ID. A block admits claims from its recorded session and from runs that already started on the Mac or its Linux guest. Other work waits. The block uses `block_hours`, with a limit of `block_max_hours`. It warns the holder `block_warn_minutes` before expiry. A repeat block keeps `since` and the list of runs. `unblock --holder KEY` matches only the stored key. Status lines show the current staff name when the key resolves.
-- **CI switch.** `block` turns the repository variable `ci_variable` (hana's `MACOS_CI`) off through `gh` and records a `ci` word: `off_by_this_block`, `off_before`, `not_configured`, `still_on`, `off_unconfirmed`. Unblock and expiry turn it back on only for `off_by_this_block` and `off_unconfirmed`, and list per branch the CI runs that skipped macOS meanwhile, with the `gh workflow run` line to rerun them. The report uses one paged REST list and one GraphQL request for the newest 200 runs; missing or partial job data produces a report error. A lift that cannot turn the switch back on keeps the block, messages the holder hourly and keeps trying. Expiry records that failure as `ExpiredBlockLiftFailed(gh_error_line)` on `SettleOutcome.expired_block_lift_failure` (otherwise `NO_EXPIRED_BLOCK_LIFT_FAILURE`), apart from `ci_problem`; while it lasts `status` prints `The block is past its time limit but could not lift: CI's Mac switch could not be turned back on (<gh line>). Run github-warmup, then unblock.`, and `block` names the same `gh` line. A new `ci` word goes into `CiSwitch`, `decoded_ci`, `ci_needs_restore` and `ci_may_still_be_on`.
+- `block --holder KEY --for TEXT --hours N [--showrunner NAME]` stores the holder key and the native session from `owning_session.owning_session()`.
+  The build hold command supplies the fixed staff ID.
+  A block admits its session and runs that already started on the Mac or its Linux guest.
+  Give a positive duration of at most 2 hours, including the time for started runs to finish.
+  Repeat the command before expiry to renew without a gap.
+  A renewal keeps `since` and the kept runs and sets a new end from the renewal time.
+  The watcher warns the holder `block_warn_minutes` before expiry.
+  `unblock --holder KEY` matches the stored key. Status shows the current staff name when available.
+- **CI switch.** The block disables `ci_variable` with `gh`.
+  The record stores `off_by_this_block`, `off_before`, `not_configured`, `still_on` or `off_unconfirmed`.
+  Unblock and expiry restore only `off_by_this_block` and `off_unconfirmed`.
+  The report groups skipped runs by branch and gives the `gh workflow run` command for each.
+  It uses a paged REST list and one GraphQL request for the newest 200 runs.
+  Missing or partial job data causes a report error.
+  A failed restore writes `block-lift-failure.json` before the block ends.
+  The Mac accepts queue work while Hana CI stays off. Status shows the error and suggests `github-warmup`.
+  The watcher retries every 60 minutes and notifies the holder and the named showrunner after each failure.
+  On success it removes the record and sends one recovery message.
+  A new block takes responsibility for the switch until that block ends.
 - **Pending until idle.** The block waits for each kept run, including the time between steps.
   It also waits for live claims from other sessions and for CI.
   A queued or active run of `ci_workflow` can use the Mac until `ci_job` has status `completed`.
@@ -284,7 +301,7 @@ The watcher clears it after it confirms the exact run ended on the saved Mac.
   Neither command stops a direct claim without a queue assignment.
 - **The message.** The block sends one free message with key `mac-free-<since>`. A staff holder receives it through the fixed staff ID. A holder outside staff uses the recorded session socket or given key. The message states which work ended and that the block remains active. A send.py exit status of 0 or 1 counts as delivery.
 - Every `gh` call is bounded by `gh_timeout_s`; the send and the session lookup by 30 s (`MAC_TEST_MESSAGE_TIMEOUT_S`). An empty `ci_repo` turns every `gh` call off.
-- `/build:mac` accepts `block <why>`, `unblock`, `status`, and `audit`.
+- `/build:mac` accepts `block <why> hours N`, `unblock`, `status`, and `audit`.
   `/build:status [--probe]` reads coordination state and checks reach only when requested.
   `mac_test.py status` calls `full_settle`, which can lift expiry, restore CI, and send pending messages.
 
@@ -775,7 +792,7 @@ An interrupted run stops and reaps both log readers after recording its result. 
   The queue checks the reason when the producer gives the permission (`admission_client.py allow-machine`).
   A natedev permission whose words name a reservation is refused there.
   The words are reserve, reserved, reservation, hold, holds, held, blocked, claim, claims, busy, showrunner, and ruling.
-  The refusal points to `/build:mac block <why>` for a reservation.
+  The refusal points to `/build:mac block <why> hours N` for a reservation.
   The reason does not enter the tree key or Cargo arguments.
   `compose_nextest_args` constructs nextest arguments for `try_mac_test`.
   `VERIFY_MAC_RUNNER` supplies a runner stand-in in tests.
@@ -873,7 +890,7 @@ Both values use the existing configuration reader.
 
 Each repository needs a `linux_only.<repo>` key to use the Mac. An empty value sends all supported packages to the Mac. `linux_only.hana=hana_video,hana_clerestory` names two Linux-only packages. `mac_skip.hana=test(world_panel_words_match_drawn_pixels)` skips one test on the Mac.
 
-The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow=ci.yml`, and `ci_job=macOS: Compile and Test`. The hold settings include `gh_timeout_s`, `block_hours`, `block_max_hours`, and `block_warn_minutes`. The claim watcher uses `claim_idle_minutes=15` and `claim_poll_seconds=60`. The leftover check uses 10 seconds when `leftover_timeout_s` is absent. `MAC_TEST_CONFIG` selects another file.
+The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow=ci.yml`, and `ci_job=macOS: Compile and Test`. The hold settings include `gh_timeout_s`, `block_max_hours=2`, and `block_warn_minutes`. The claim watcher uses `claim_idle_minutes=15` and `claim_poll_seconds=60`. The leftover check uses 10 seconds when `leftover_timeout_s` is absent. `MAC_TEST_CONFIG` selects another file.
 
 ## Invariants
 

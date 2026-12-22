@@ -11374,7 +11374,7 @@ done
             return wire.Refused(f"no machine is named {machine}; the machines are {', '.join(machines)}")
         if machine == named_machines.local_machine() and named_machines.RESERVATION_WORDS.search(words.lower()):
             return wire.Refused(f"a {machine} permission needs a test that cannot pass on macOS (\"{words}\"). "
-                                + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+                                + "To keep tests off the Mac, use /build:mac block <why> hours N. Tests skip a held Mac. "
                                 + "/build:status shows the hold. The hold ends at its expiry")
         try:
             row = self.member_row(request.member)
