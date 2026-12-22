@@ -83,7 +83,7 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 9. Record failed and unproved attempts. Verify ownership, permissions, receipt counts and native history reads for the four continuing roles. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
 10. Compare matched work in two consecutive 24-hour windows after functional acceptance. Phase 6 test parents schedule fresh work for each window. Phase 7 reads their receipts.
 
-**Pilot run 3 (List 2451).** nate limited this run on December 12: "This only needs to be done on natedev and a few times to make sure the work can be picked up correctly." It makes six switches with four test members. It does not replace steps 1–10. The operator is morticia. File and line references are to `a47c29e2d1`.
+**Pilot run 3 (List 2451).** nate limited this run on December 14 (11:26 HKT): "This only needs to be done on natedev and a few times to make sure the work can be picked up correctly." It makes six switches with four test members. It does not replace steps 1–10. The operator is morticia. File and line references are to `a47c29e2d1`.
 
 1. Before the start, get these answers of nate: the two test accounts, the model rows below, and the start.
 2. Run `accounts.py test-accounts preview CLAUDE CODEX`. Then run the same command with `submit`. Stop if it refuses. It refuses an account that a live group uses (`scripts/accounts/role_map.py:271`).
