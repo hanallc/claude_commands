@@ -4248,6 +4248,50 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertEqual([notice.words for notice in notices].count(message), 1)
         self.assertEqual(len(notices), 2)
 
+    def test_later_words_keep_their_action_in_the_message(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        with capture_sender("send_to_staff") as send:
+            status, reply = self.post(review_page.PAGE_PATH, self.studio_answer(case, key, row, "Use the wide layout."))
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        leads = {"question": change_page.REVIEW_ASK_LEAD, "feedback": "From the user (via Review), feedback sent: "}
+        for action, lead in leads.items():
+            with self.subTest(action=action), capture_sender("send_to_staff") as send:
+                status, reply = self.post(review_page.PAGE_PATH, case.body(key, action, f"Later {action}.") + "&revision=old")
+                self.assertEqual(status, 200, reply)
+                send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                recipient, _, message = cast(tuple[str, str, str], send.call_args.args)
+                self.assertEqual(recipient, row.item.owner)
+                self.assertTrue(message.startswith(lead), message)
+                self.assertIn(f"Later {action}.", message)
+                self.assertIn("These words came after the saved answer: Use the wide layout.", message)
+
+    def test_a_list_fault_keeps_later_words_unsaved_for_the_next_try(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        body = case.card_body(cache.get(), key, "answer", "Use the wide layout.")
+        later = case.card_body(cache.get(), key, "answer", "Use the compact layout.")
+        with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+              patch.object(review_save_bug, "save_failed"), capture_sender("send_to_staff") as send):
+            with patch.object(answer_sources, "file_saved_review", side_effect=OSError("The List is offline.")):
+                with self.assertLogs(level="WARNING"):
+                    self.assertEqual(cache.save(body, case.status).answer, "Use the wide layout.")
+                status, reply = self.post(review_page.PAGE_PATH, later)
+            # The page keeps the draft under Not saved for each reply that is not 200.
+            self.assertGreaterEqual(status, 400, reply)
+            self.assertNotIn(b"words_saved", reply)
+            self.assertNotIsInstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
+            status, reply = self.post(review_page.PAGE_PATH, later)
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        saved = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertTrue(any("Use the compact layout." in entry.what.words for entry in saved.log
+                            if isinstance(entry.what, list_records.PageFeedback)))
+
     def test_an_answer_goes_to_the_list_after_the_save_lock_ends(self) -> None:
         case = self.review_fixture()
         key = case.question()

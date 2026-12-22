@@ -611,9 +611,11 @@ def save_later_question_words(root: Path, key: str, action: str, words: str, req
     route = change_browser.shown_question_route(record, members)
     known = isinstance(route, change_browser.QuestionRoute)
     recipient = change_browser.question_receiver(route.owner, 'answer', route.relay) if known else record.asker
-    message = (change_browser.question_message('answer', route.production.name if known else '', item.title,
-                                               route.relay.unit if known else '', words.strip(), item.key)
-               + '\nThese words came after the saved answer: ' + answer.strip())
+    unit = route.relay.unit if known else ''
+    lead = (change_page.review_ask_text(item.title, unit, words) if action == 'question' else
+            change_browser.question_message('feedback' if action == 'feedback' else 'answer',
+                                            route.production.name if known else '', item.title, unit, words.strip(), item.key))
+    message = (lead + '\nThese words came after the saved answer: ' + answer.strip())
     digest = hashlib.sha256('\0'.join((key, action, request or words.strip())).encode()).hexdigest()
     notice = list_records.PageFeedback(f'later-words-{digest}', message, action='action-words', recipient=recipient,
                                        origin=list_records.PageNoticeOrigin.CLI, carries_action_words=True)

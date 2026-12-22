@@ -21,7 +21,7 @@ from pathlib import Path
 from threading import Event, current_thread
 from typing import override
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
@@ -1482,6 +1482,18 @@ class AnswerSourceTests(unittest.TestCase):
         # A row can hold this key in another encoding, so the scan reads each row.
         self.assertEqual(the_list.exchange_naming("question/owner/a name.md"), ())
         self.assertEqual(found("question/owner/a name.md"), [1, 2, 3, 4])
+
+    def test_the_source_scan_finds_a_key_in_an_encoded_link(self) -> None:
+        key = self.native("encoded-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        link = "https://console.example/console/review.html#jump=" + quote(key, safe="")
+        named = the_list.add(KEEPER.id, "Row with an encoded link", owner=OWNER.id, source="nate", changes={"evidence": link})
+        _ = the_list.add(KEEPER.id, "Other row", owner=OWNER.id, source="nate", changes={})
+        saved = list_records.item_store(KEEPER.id).path(f"L{named.number}").read_text()
+        self.assertNotIn(key, saved)
+        naming = the_list.exchange_naming(key)
+        self.assertEqual(naming, (key.rpartition("/")[2],))
+        self.assertEqual(sorted(row.item.number for row in list_records.scan_list_records(naming=naming)), [1, named.number])
 
     def test_corrected_list_batch_uses_the_sequence_recovered_by_another_call(self) -> None:
         key = self.native("interrupted-batch", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})

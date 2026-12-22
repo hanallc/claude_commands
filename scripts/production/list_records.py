@@ -3371,6 +3371,8 @@ class ListSummary:
 _PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
 
 
+# The text hash of each whole row. It has one small entry for each List row, and the List keeps its rows,
+# so it needs no size limit.
 _whole_rows: dict[Path, int] = {}
 
 
