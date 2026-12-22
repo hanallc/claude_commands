@@ -262,10 +262,11 @@ class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_words_for_the_producer_keep_the_item_in_its_place(self) -> None:
         self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
- show('all');
  const words=form.elements.words,pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
  const before=pill();
- for(const action of ['question','tell']){
+ for(const [filter,action] of ['all','working'].flatMap(name=>[[name,'question'],[name,'tell']])){
+  show(filter);
+  check(row.getClientRects().length,filter+' shows the item before the press.');
   words.value='Which check passed?';
   words.dispatchEvent(new Event('input',{bubbles:true}));
   submit(action);
@@ -1062,7 +1063,7 @@ class ListPageTests(ListPageFixture):
                 self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_list_held_question_hides_the_item_and_failure_restores_it(self) -> None:
+    def test_list_held_question_keeps_the_item_and_failure_restores_it(self) -> None:
         item = self.add("Ask about the first item", number=1)
         _ = self.add("Keep the second item visible", number=2)
         steps = r'''
@@ -1093,13 +1094,12 @@ class ListPageTests(ListPageFixture):
  await changed(toast,'The Undo toast did not show.');
  const message=toast().querySelector('span').textContent;
  check(message==='Saved.','The toast shows the usual saved message.');
- check(shown().length===1 && !row.getClientRects().length && all.dataset.filterCount==='1',
-  'The held question removes its item from the List and the chip count.');
+ check(order()===before && row.dataset.replyChip==='answering' && all.dataset.filterCount==='2',
+  'The held question keeps its item in place and shows Answering.');
  toast().getAnimations()[0].finish();
  await changed(()=>notice.textContent==='Not saved: The question failed. Your words were not sent.',
   'The row did not report the failure.');
- await changed(()=>row.getClientRects().length,'The failed question did not return.');
- check(order()===before && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
+ check(order()===before && row.dataset.replyChip!=='answering' && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
   'Failure restores the open item, its draft, and the chip count.');
 '''
         for producer in (MORTY, DWIGHT):

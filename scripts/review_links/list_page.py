@@ -7446,8 +7446,18 @@ function listRowChip(data){
 }
 // Keep the row in place, but count it under its current state.
 function listFilterMatch(data,chips,show){
- if(chips.length && data.unparkShow===show) return data.unparkMatch;
+ if(chips.length && data.keptShow===show) return data.keptMatch;
  return chips.includes(show) ? show : chips[0];
+}
+function keepInShow(item){
+ const show=closedRowsSelection?.active.show;
+ if(!show || show==='all') return;
+ item.dataset.keptShow=show;
+ item.dataset.keptMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
+}
+function releaseFromShow(item){
+ delete item.dataset.keptShow;
+ delete item.dataset.keptMatch;
 }
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
@@ -9696,8 +9706,7 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.item_state==='string') confirmed.state=result.item_state;
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
    if(confirmed.state==='Closed' || result.parked==='true'){
-    delete item.dataset.unparkShow;
-    delete item.dataset.unparkMatch;
+    releaseFromShow(item);
    }
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
@@ -10139,11 +10148,7 @@ function bindFeedbackForm(form,view=tableView){
    let restoreLink;
    const previewUnpark=()=>{
     // Keep the row in the selected Show filter until fresh rows arrive.
-    const show=closedRowsSelection?.active.show;
-    if(view===tableView && show && show!=='all'){
-     item.dataset.unparkShow=show;
-     item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
-    }
+    if(view===tableView) keepInShow(item);
     unpark.hidden=true;
     if(parkedDetail) parkedDetail.hidden=true;
     if(parkedNote) parkedNote.hidden=true;
@@ -10153,8 +10158,7 @@ function bindFeedbackForm(form,view=tableView){
     showListState(item,item.dataset.state);
    };
    const restoreParking=(metadataOnly=false)=>{
-    delete item.dataset.unparkShow;
-    delete item.dataset.unparkMatch;
+    releaseFromShow(item);
     if(parkedNote) parkedNote.hidden=false;
     if(parkedDetail) parkedDetail.hidden=!parkedDetail.textContent;
     syncConfirmed(metadataOnly);
@@ -10195,6 +10199,8 @@ function bindFeedbackForm(form,view=tableView){
    const staysInPlace=(action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset));
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
    const showAnswering=()=>{
+    // Keep the row in the selected Show filter until the save result arrives.
+    if(view===tableView) keepInShow(item);
     const data=item.dataset,question=data.questionItem!==undefined || data.itemType===questionType;
     if(data.state==='Closed' ? asksQuestion && question : asksQuestion || !isParked(data)){
      if(isParked(data)) data.askedAfterPark='true';
@@ -10205,6 +10211,7 @@ function bindFeedbackForm(form,view=tableView){
     view.applyAction();
    };
    const restoreAnswering=()=>{
+    releaseFromShow(item);
     syncConfirmed(stale);
     showListState(item,confirmed.state,confirmed.marks);
     view.applyAction();
@@ -10456,6 +10463,7 @@ function bindFeedbackForm(form,view=tableView){
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
     priority?.confirm(result);
+    if(staysInPlace) releaseFromShow(item);
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -10515,8 +10523,8 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     const show=item.dataset.unparkShow;
-     keptByFilter=unparking && show!==undefined && show===item.dataset.unparkMatch &&
+     const show=item.dataset.keptShow;
+     keptByFilter=unparking && show!==undefined && show===item.dataset.keptMatch &&
       show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
      if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
       const focus=document.activeElement;

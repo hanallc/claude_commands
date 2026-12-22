@@ -3286,7 +3286,7 @@ The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
 - Tell, Ask and a follow-up hide the submitted words and show Answering at once.
-  The item stays in its place unless the selected filter excludes Answering. The priority button stays available.
+  The item stays in its place under each filter until the save result arrives. The priority button stays available.
   Undo or a refused send restores the previous state and the words (List 5921).
 - Words for an item in Needs me hide the item.
 - Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
