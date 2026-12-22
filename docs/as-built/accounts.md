@@ -340,6 +340,8 @@ No reader invents a replacement account.
 
 `account_for_group_launch()` resolves unit and showrunner launches.
 A new worker, unit, or child showrunner uses its parent's kind to select the live or test route.
+`accounts.py test-accounts submit` saves the test route. It refuses a Claude account that a live group uses, and an account of a live member pin.
+The Codex test account can be the account of the live workers.
 A saved unit launch checks the unit's kind, or its parent's kind before admission.
 Explicit account or directory arguments must agree with that selection.
 A checked unit recovery can use its source account when the selected destination cannot launch.
@@ -455,13 +457,41 @@ Without either signal, the move fails and the pending move alert includes the me
 A live process alone cannot clear this failure.
 The row records the opening message status separately from the move count.
 Member step times include the wait for the signal and claim locks.
-They also time source exit, prompt retirement, shell proof, command submission and native start.
+The batch records shared staff and label reads in `launch_names`.
+Each member records seconds in `step_times` for the steps that run, even if the start fails.
+Repeated preparation steps add their times.
+
+| Step | Interval |
+|---|---|
+| `admission_to_stop` | Batch admission until the stop thread starts work for this member |
+| `delivery_lock_wait` | Acquisition of the director message lock before the stop |
+| `exit_to_submit` | Confirmed exit until the client calls Herdr with `pane run` |
+| `director_release` | Release of pending director messages |
+| `progress_lock_wait`, `progress_file_lock_wait` | Acquisition of the batch lock and the file lock for the stop report |
+| `progress_publish` | Publication of the stop report, excluding both lock waits |
+| `resume_claim_lock_wait`, `resume_reserve` | Acquisition of the group claim lock and the work inside it |
+| `reboot_lock_wait`, `resume_row_lock_wait` | Acquisition of the Herdr reboot lock and the staff row lock |
+| `pane_read` | Check for a copied conversation and read the saved pane |
+| `pane_lock_wait` | Acquisition of the explicit pane lock for a resume in the same pane |
+| `pane_write` | Write the pane record before launch |
+| `registry_read` | Check live sessions and unit ownership before launch |
+| `conversation_place` | Find and place the conversation |
+| `launch_selection` | Read staff, models and account settings for the launch |
+| `retitle` | Change the pane and tab titles, including the Herdr layout lock |
+| `worker_recovery`, `opening_build` | Recover worker state and build the opening message |
+| `code_mode` | Select Code Mode and apply its settings |
+| `transcript_offsets` | Find the end of existing transcript turns |
+| `pane_restore` | Complete publication of the saved pane after launch |
+
+Pane reads, writes and restores include the locks that the shared publication functions take internally.
+The `exit_to_submit` interval includes shell proof and excludes command execution and work after launch.
+The member also records source exit, prompt retirement, shell proof, command submission and native start.
 The `native_proof` time measures the interval from command submission until the registry confirms the live process.
 The count time starts when the batch begins its member work.
 It ends when the member thread records the successful move.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
-The member keeps the first result for each step when the batch checks the row again.
+The member keeps the first row, claim and source times when the batch checks the row again.
 The first signal time measures the stop attempt through successful SIGTERM.
 The confirmed exit time measures from SIGTERM until the stop confirms exit.
 A local scheduled group move also records the elapsed time from its trigger to each SIGTERM and confirmed exit.
@@ -1607,8 +1637,11 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
-The Moves card on the Accounts page shows all running moves and hides earlier results.
-When no move runs, the card shows only the most recent move until the card expires.
+The Moves card on the Accounts page shows running moves first, then finished moves.
+Each group shows the newest move first.
+Below each progress bar, the card lists session names in alphabetical order under **waiting**, **stopping** and **starting**.
+The card omits empty lists and requests.
+A name leaves the list when the session runs on the destination account.
 The Moves dialog keeps the earlier results.
 
 The card and the dialog show one entry per selection ID.
@@ -1660,7 +1693,10 @@ For a role swap, the wait record closes when the quota wait ends.
 **Close** hides the card in the open page. **Show** opens the card for that move again.
 The page keeps the card closed across refreshes.
 When the move ends, the dialog replaces progress with the result and enables **Clear**.
-The card expires after `accounts_moves_shown_after_end_minutes`, which defaults to 10 minutes.
+Each finished move stays for `accounts_moves_shown_after_end_minutes` after its own end.
+The default is 1 minute. A value of 0 shows only running moves.
+The browser updates **goes away in** each second without a server request.
+At zero, the browser removes the entry and removes the card if no entries remain.
 
 ### Profile pilot
 
@@ -1813,9 +1849,10 @@ The notes job uses its one stored-usage status read for the Roles samples and fo
 Only natedev runs the fault watch.
 `account_faults.fault_key()` keeps the words and account names of a note and replaces each other number with `#`, so claude3 and claude5 have different keys.
 `~/.local/state/accounts/account_faults.json` holds the time of the last pass (`checked`).
-It also holds each fault key with its first read, last read, read count, last alert time, and clean read count.
+It also holds each fault key with its first read, last read, read count, last alert time, clean read count, and first failed usage attempt.
 Alert 75, **Accounts fault**, appears under **Accounts and keys** on the Alerts page.
 A fault must stay for `fault_bug.after_minutes` (10 minutes) before the watch alerts the `account-faults` duty holder.
+If the usage service is busy, refuses the read, or the read fails, the first alert also needs a later failed attempt.
 The alert gives the fault, machine, and start time in the configured time zone.
 It tells the holder to check for an open List item titled `Accounts page: <words> on <machine>`.
 The holder adds the read to an open item or makes and assigns one item if none exists.

@@ -425,22 +425,20 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 ### Phase 5b — Live cutover and removal of the old design roles (specs 13–15)  · status: in progress
 
+**Owner:** gomez takes this phase from pugsley (familyplan, 2026-12-22).
+
 **Depends on:** Phase 5a. nate's go: List 2450, natedev alone.
 
-Fresh document jobs are the only form on main. Three real proofs passed on natedev on 2026-12-17 (main `66c31ca760`): a design job, a review job and a split behavior review of a unit land. Specs 10–12 (cutover ID, drain receipts, generation check) are dropped (brain, 2026-12-16): no row has an active pass, and the Mac has no row.
+**State (2026-12-22):** all code of this phase is on main. Fresh document jobs are the only form.
+- Specs 10–12 (cutover ID, drain receipts, generation check) are dropped (brain, 2026-12-16).
+- Step c is complete: no staff row has an old design role.
+- Step d (spec 13 and its repairs) is on main: `cb90b56d23`, repairs to `af97d31b82`, key removal to `50c19f84d6`.
+- The units board maps `designer` to `writes the design` (spec 14).
+- The SDLC live guide describes fresh document jobs (spec 15).
+- The brief of a Codex designer names its `plan_write` tools (`a864f3ffeb`).
+- brain accepted one real job of each caller kind on 2026-12-22: producer `7a6bd903de92`, showrunner `a0780ca43e80` and unit `2dbb38a55d12`. The folders are in `~/.local/state/staff/document-jobs`.
+- `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` refuse the roles `astra-designer` and `astra-reviewer`. The `/astra_review` route keeps `astra-reviewer`, and old staff rows still read.
 
-**Step c — retire.** familyplan sends one notice to the caller of each open held role. Then end each open held role with `design_roles.py end <design>/<role>`, and end each old designer and reviewer row with `worker.py end <name>`. Briefs and replies stay readable.
-
-**Step d — one change.**
-1. Remove the held-role runtime (spec 13): `scripts/astra/design_roles.py`, `scripts/astra/astra_roles.py`, their tests and test support, the placement configuration, the old role guide and the Lasting roles instructions. Remove `DesignWorkerClaim`, `DurableDesignRole`, `--target durable-design-role`, `--design-role`, `design_claim` and `held_review`, with claim recovery, adoption, release actions, the census and the role queues. Keep ordinary worker roles, phase holds and review locks. Both jobs use the `worker` status line.
-2. Remove `--resume` from `assign.sh`, `/astra_review`, the docs, the command files and the tests. Keep `ASTRA_REVIEW_HELP` as it is.
-3. Map `designer` to `writes the design` on the units board (spec 14, `docs/plans/units-board-readable.md`).
-4. Add one small test that fails unless `astra_review.run_review` holds `staff_open_lock` while `fresh_review` runs.
-5. An account move restarts an open document job on the new account (`pane_moves.py`); it does not end the job.
-6. Bound the transcript reads in `behavior_review.prepare_review_evidence`.
-7. Give pending-pointer recovery an end when the caller row is gone (`document_job.py`).
-8. Keep `document_job_idle_limit_minutes`. Add no config key. No tracked file, installed command or skill uses a removed entry.
-
-**Spec 15.** The SDLC live guide is outside Git and has its own owner. After the merge, send the owner the replacement text for its held-role lines.
-
-**Mac.** The Mac has no old row. It gets the change at its next update.
+**Open:**
+1. The branch `pugsley-5b` (`994a111ffe`) waits for bob. Main holds the same change as `90088968f3`. Do not delete the branch with git.
+2. The old records in `~/.local/state/astra` go by the hand route (`docs/as-built/removal-by-hand.md`). They need the written yes of familyplan for the exact paths. No code reads them.

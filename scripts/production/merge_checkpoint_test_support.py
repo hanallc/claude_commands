@@ -38,7 +38,7 @@ from typing import IO, ClassVar, NamedTuple, cast, override
 from scripts.lib import process_group
 from scripts.lib.git_test_support import fixture_git_environment
 
-from scripts.production import merge_checkpoint
+from scripts.production import merge_checkpoint, showrunners
 from scripts.production import change_review
 from scripts.direct import progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
@@ -96,7 +96,7 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
             cwd: Path | str | None = None, stdin: int | None = None, stdout: int | None = None,
             stderr: int | None = None, input: str | None = None, errors: str | None = None,
             pass_fds: Sequence[int] = ()) -> subprocess.CompletedProcess[str]:
-        # Most calls are Git. Copy the environment and resolve paths only for a fake or the recorder.
+        # Most calls are Git. Copy the environment and resolve paths only for in-process calls.
         executable = Path(shutil.which(command[0], path=(os.environ if env is None else env).get("PATH"))
                           or command[0])
         script, args = executable, command[1:]
@@ -114,6 +114,9 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
             return invoke_cli(fake, main, args, child_environment(env), child_directory(cwd))
         if script == Path(progress_history.__file__):
             return invoke_recorder(args, child_environment(env), child_directory(cwd))
+        if script == Path(showrunners.__file__):
+            return invoke_cli(showrunners, lambda: showrunners.main(args), args, child_environment(env),
+                              child_directory(cwd), production_state=True)
         if errors is not None:
             return real_run(command, capture_output=capture_output, text=text, check=check,
                             timeout=timeout, env=env, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr,
@@ -196,12 +199,19 @@ def verify_status(args):
         return 1
     key = "_".join(args).replace("/", "_")
     if args[:1] == ["test"]:
-        package_key = "test-" + args[1] if len(args) > 1 else "test"
-        package_marker = state / ("fail-once-" + package_key)
-        if package_marker.exists():
-            package_marker.unlink()
-            return 1
-        if (state / ("fail-always-" + package_key)).exists():
+        packages = args[1].split(",") if len(args) > 1 else []
+        failed = False
+        for index, package in enumerate(packages, 1):
+            package_marker = state / ("fail-once-test-" + package)
+            if package_marker.exists():
+                package_marker.unlink()
+            elif not (state / ("fail-always-test-" + package)).exists():
+                continue
+            if len(packages) == 1:
+                return 1
+            failed = True
+            print(f"  FAIL [ 1.000s] ({index}/{len(packages)}) {package} fixture_test")
+        if failed:
             return 1
         key = "test"
     marker = state / ("fail-once-" + key)

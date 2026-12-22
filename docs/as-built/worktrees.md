@@ -25,6 +25,7 @@ It verifies that the checkout belongs to the recorded repository.
 It refuses an unrecorded checkout or a detached HEAD.
 
 Landed cleanup reports the checkout and its assigned output for manual review.
+A merge runs this scan after main moves, because the scan can take minutes. A failed promotion runs no scan.
 It keeps the record until the checkout, its Git registration and its assigned build output are gone.
 If the output remains, `end_landed` keeps both branches and prints the command to retry `finish` with the checkout path.
 A present tree with no work of its own stays, because a unit can use it before its first commit.

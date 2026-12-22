@@ -986,6 +986,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             ("scripts/herdr/pane_reader.py", True),
             ("scripts/mac_test/command_capture.py", True),
             ("scripts/mac_test/offload.py", True),
+            ("scripts/mac_test/offload_folder_record.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
             ("scripts/production/hold_words.py", True),
@@ -1365,7 +1366,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         accepted = re.search(r'^case "\$CMD" in\n    ([\w|-]+)\) ;;', script.read_text(), re.MULTILINE)
         assert accepted is not None
         verbs = set(accepted[1].split("|"))
-        jobs = (("gate.py",), ("gate.py", "--tests-only"), ("gate.py", "--nightly"),
+        jobs = (("gate.py",), ("gate.py", "--tests-only"), ("gate.py", "--types-only"),
                 ("gate.py", "--promote-only"), ("gate.py", "--affected"), ("gate.py", "--affected", "--module", "test_sample"))
         recorded_jobs: list[str] = []
         for command in jobs:
@@ -2673,7 +2674,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             cases = (("--affected",), ("--affected", "--full"), ("--affected", "--module", "test_sample")) if mode == SuiteMode.TARGETED.value else (
                 ("--unit", "devtools", "--merge-branch", "sdlc"),
                 ("--tests-only", "--full"), ("--tests-only", "--module", "test_sample"),
-                ("--nightly", "--merge-branch", "sdlc"), ("--promote-only",))
+                ("--types-only", "--merge-branch", "sdlc"), ("--promote-only",))
             for arguments in (*cases, memory_feed.CommandUnreadable("missing cmdline"), admission_records.PidNotRecorded()):
                 with self.subTest(mode=mode, arguments=arguments):
                     argv = ("python3", "gate.py", *arguments) if isinstance(arguments, tuple) else ()

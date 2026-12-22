@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
-from contextlib import ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -43,7 +43,7 @@ from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.build_steps import (
     GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_for_command,
 )
-from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import short_socket_address_examples
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -991,7 +991,7 @@ class GateBytecodeTests(unittest.TestCase):
 
 class DirectGatePlacementTests(unittest.TestCase):
     def test_direct_checkpoint_and_nightly_exclude_aws(self) -> None:
-        for arguments in (("--nightly",), ("--checkpoint", "fixture")):
+        for arguments in (("--types-only",), ("--checkpoint", "fixture")):
             command = ("gate.py", *arguments)
             args = gate.GateArguments(command=command)
             with (self.subTest(arguments=arguments), mock.patch.object(first_step, "gate_targets",
@@ -1312,21 +1312,18 @@ class DirectGatePlacementTests(unittest.TestCase):
             actual = [cast(gate.GateArguments, call.args[0]).imports for call in run.call_args_list]
             self.assertEqual(actual, [(path,), (path,)])
 
-    def test_resumed_nightly_uses_the_types_only_request_and_keeps_its_tests(self) -> None:
+    def test_resumed_nightly_uses_the_types_only_request(self) -> None:
         from scripts.aws_target import cloud_gate_run
 
         with tempfile.TemporaryDirectory() as folder:
             source = self.checkout(folder)
             (source / "scripts").mkdir()
-            commit = gate.checked_git(source, "rev-parse", "HEAD")
-            command = ("gate.py", "--nightly", "--merge-branch", "main", "--nightly-copy-commit", commit)
-            args = gate.GateArguments(command=command, gate_job=gate_job_for_command(command), nightly=True,
-                                      merge_branch="main", nightly_copy_commit=commit)
             followup = ("gate.py", "--types-only", "--merge-branch", "main")
+            args = gate.GateArguments(command=followup, gate_job=gate_job_for_command(followup),
+                                      types_only=True, merge_branch="main", prepared_copy=True)
             admitted = self.admission(source, followup, target="claude-aws")
             first = placed("aws").assignment
             second = admission_wire.read_assignment(admitted.assignment_file).assignment
-            test = gate.GateJobResult("fixture", "test_fixture.py", 0, 1, "")
             check = gate.GateJobResult("types", "basedpyright", 0, 1, "", kind=gate.GateJobKind.TYPE_CHECK)
             tree = gate.checked_git(source, "rev-parse", "HEAD^{tree}")
             candidates = gate_names(("claude-aws",))
@@ -1335,122 +1332,25 @@ class DirectGatePlacementTests(unittest.TestCase):
                   mock.patch.object(gate, "checked_gate_target", return_value=gate.AwsGateAssignment(first)) as first_target,
                   mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                   mock.patch.object(gate, "gate_state_dir", return_value=source / ".git"),
-                  mock.patch.object(gate, "_sweep_nightly_build_folders"),
-                  mock.patch.object(gate, "record_main_red") as record,
                   mock.patch("scripts.build_targets.gate_targets.is_claude_gate_source", return_value=True),
                   mock.patch.object(first_step, "gate_targets", return_value=candidates),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit,
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
                   mock.patch.object(admission_client, "cancel_placement") as cancel,
                   mock.patch.object(cloud_gate_run, "working_tree", return_value=(tree, set())),
-                  mock.patch.object(cloud_gate_run, "route", side_effect=(gate.GateRun((test,), 1, 0),
-                      SystemExit("fixture wait"), gate.GateRun((check,), 1, 0))) as route):
+                  mock.patch.object(cloud_gate_run, "route", side_effect=(SystemExit("fixture wait"), gate.GateRun((check,), 1, 0))) as route):
                 with self.assertRaisesRegex(SystemExit, "fixture wait"):
-                    _ = gate.nightly(args, source)
+                    _ = gate.type_check(args, source, lambda: gate.NO_GATE_ASSIGNMENT)
                 os.environ[waits.WAIT_RESUME_ENV] = str(source / "controller.json")
-                self.assertEqual(gate.nightly(args, source), 0)
+                self.assertEqual(gate.type_check(args, source, lambda: gate.AwsGateAssignment(second)), 0)
 
-            admit.assert_called_once_with(followup, source, targets=candidates, inherit_placement=False)
-            first_target.assert_called_once()
+            admit.assert_called_once_with(followup, source, targets=candidates, no_handoff=False)
+            first_target.assert_not_called()
             cancel.assert_called_once()
-            self.assertEqual(route.call_count, 3)
-            self.assertEqual([call.kwargs["assignment"] for call in route.call_args_list], [first, second, second])
+            self.assertEqual(route.call_count, 2)
+            self.assertEqual([call.kwargs["assignment"] for call in route.call_args_list], [second, second])
             self.assertEqual([call.kwargs["selected"] for call in route.call_args_list],
-                             [gate.ALL_MODULES, gate.TreeSelection((), tree), gate.TreeSelection((), tree)])
-            record.assert_called_once()
-            run = cast(gate.GateRun, record.call_args.args[1])
-            self.assertEqual([(job.suite, job.module) for job in run.jobs],
-                             [(test.suite, test.module), (check.suite, check.module)])
-
-    def test_wrapped_nightly_places_the_fetched_checkout(self) -> None:
-        from scripts.production import nightly_run
-
-        with (tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as fetched,
-              tempfile.TemporaryDirectory() as git_config):
-            environment = fixture_git_environment(Path(git_config))
-            with mock.patch.dict(os.environ, environment, clear=True):
-                source = self.checkout(folder)
-                checkout = self.checkout(fetched)
-            _ = (checkout / "change").write_text("New nightly content\n")
-            commit = commit_repository(checkout, "Fetched", "change", env=environment)
-            _ = subprocess.run(["git", "-C", folder, "fetch", str(checkout), f"{commit}:refs/remotes/origin/main"],
-                               env=environment, check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
-            script = checkout / "scripts/production/gate.py"
-            script.parent.mkdir(parents=True)
-            script.touch()
-            shim = checkout / "scripts/lib/py"
-            shim.parent.mkdir()
-            shim.touch()
-            arguments = ("--nightly", "--merge-branch", "main", "--unit", "fixture", "--repo", str(source))
-            launcher = ("scripts/production/gate.py", *arguments)
-            with mock.patch.dict(os.environ, environment, clear=True):
-                old = self.admission(source, launcher)
-                new = self.admission(checkout, ("gate.py", *arguments))
-            previous = admission_wire.read_assignment(old.assignment_file).assignment
-            owned = new.grant
-            assert isinstance(owned, first_step.OwnedGatePlacement)
-            targets = gate_names(("mac-linux",))
-
-            def standing(_unit: str, repo: Path, policy: copies.SourcePolicy, **_options: object) -> nullcontext[Path]:
-                self.assertEqual(repo, source)
-                if policy == copies.CommittedSource(copies.commit_at(source, "HEAD")):
-                    return nullcontext(source)
-                self.assertEqual(policy, copies.CommittedSource(commit))
-                return nullcontext(checkout)
-
-            def launch(command: Sequence[str], *, env: dict[str, str], **_options: object) -> subprocess.CompletedProcess[str]:
-                with mock.patch.dict(os.environ, env, clear=True):
-                    return subprocess.CompletedProcess(command, gate.main(command[1:]))
-
-            def launch_prepared(command: Sequence[str], *, environment: dict[str, str],
-                                **_options: object) -> subprocess.CompletedProcess[str]:
-                return launch(command, env=environment)
-
-            def child(command: Sequence[str], repo: Path, startup: gate.NightlyChild, *,
-                      prepared: bool) -> subprocess.CompletedProcess[str]:
-                self.assertTrue(prepared)
-                self.assertEqual(repo, checkout)
-                self.assertEqual(command[-4:], ["--repo", str(checkout), "--nightly-copy-commit", commit])
-                self.assertEqual(os.environ["BUILDLOG_PLACEMENT_FILE"], str(new.assignment_file))
-                startup.state = gate.NightlyChildState.OWNED
-                return subprocess.CompletedProcess(command, 0)
-
-            with (mock.patch.dict(os.environ, {**environment,
-                                                "BUILDLOG_PLACEMENT_FILE": str(old.assignment_file),
-                                                "BUILDLOG_PLACEMENT_EPISODE": previous.episode}, clear=True),
-                  mock.patch.object(gate, "nightly_git"), mock.patch.object(scratch, "copy_lock", return_value=nullcontext()),
-                  mock.patch.object(copies, "standing", side_effect=standing),
-                  mock.patch.object(copies, "requested_source", return_value=nullcontext(source)),
-                  mock.patch.object(copies, "caller_owner", return_value="fixture"),
-                  mock.patch.object(copies, "launch_command", side_effect=launch),
-                  mock.patch.object(copies, "run_prepared_gate", side_effect=launch_prepared),
-                  mock.patch.object(first_step, "gate_targets", return_value=targets),
-                  mock.patch.object(first_step, "_gate_request", return_value=owned.request) as request,
-                  mock.patch.object(first_step, "_placement_grant", return_value=owned.grant),
-                  mock.patch.object(build_folders, "tool_folder", return_value=nullcontext(new.assignment_file.parent)),
-                  mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(old)),
-                  mock.patch.object(admission_client, "cancel_placement"),
-                  mock.patch.object(gate, "run_nightly_child", side_effect=child) as run, ExitStack() as reports):
-                _ = reports.enter_context(mock.patch.object(gate, "_sweep_nightly_build_folders"))
-                not_run = reports.enter_context(mock.patch.object(nightly_run, "tell_not_run"))
-                for entry, replaces in (("run", ()), ("gate-step", ()), ("run", ("142:315", "182:425"))):
-                    with self.subTest(entry=entry, replaces=replaces):
-                        request.reset_mock()
-                        run.reset_mock()
-                        not_run.reset_mock()
-                        args = copies.CopyArguments(repo=folder, replaces=list(replaces))
-                        if entry == "gate-step":
-                            status = copies.run_gate_step(args, launcher)
-                        else:
-                            status = copies.run_copy(args, launcher, copies.CommittedSource("HEAD"), copies.NO_MERGE)
-                        self.assertEqual(status, 0)
-                        request.assert_called_once()
-                        self.assertEqual(request.call_args.args[:3], (("gate.py", *arguments), checkout, targets))
-                        expected = (admission_wire.RunIdentity(142, "315"),
-                                    admission_wire.RunIdentity(182, "425")) if replaces else ()
-                        self.assertEqual(request.call_args.args[-1], expected)
-                        run.assert_called_once()
-                        not_run.assert_not_called()
+                             [gate.TreeSelection((), tree), gate.TreeSelection((), tree)])
 
     def test_gate_recovery_keeps_placement_status_when_finish_fails(self) -> None:
         checkpoint = ["--merge-branch", "main", "--unit-branch", "fixture", "--checkpoint", "tip",
