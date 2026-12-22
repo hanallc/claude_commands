@@ -71,13 +71,15 @@ class OrgChartTests(ListPageFixture):
             "state": state, "next_step": "Read the page.", "latest_status": "Not started.",
             "done_when": "The checks pass.", "eta": eta})
 
-    def post(self, item: list_records.ListItem, action: str, words: str = "") -> object:
-        """Save one queue action with the signed request that the row carries."""
+    def queue_body(self, item: list_records.ListItem, action: str, words: str = "") -> str:
         reviews = self.root / "reviews"
         current = list_records.load(MORTY.id, item.id)
         request, token = list_page.signed_item_request(list_page.ListRecord(MORTY.id, current), list_page.form_secret(reviews))
-        return org_chart.save(reviews, urlencode(dict(keeper=MORTY.id, id=item.id, request=request, token=token,
-                                                      action=action, words=words, until="")))
+        return urlencode(dict(keeper=MORTY.id, id=item.id, request=request, token=token,
+                              action=action, words=words, until=""))
+
+    def post(self, item: list_records.ListItem, action: str, words: str = "") -> object:
+        return org_chart.save(self.root / "reviews", self.queue_body(item, action, words))
 
     def rows(self, owner: staff.StaffRow) -> list[tuple[str, str, int | None]]:
         read = org_chart.queues((entry.item for entry in list_page.records()), [owner.id], staff.snapshot())[owner.id]
@@ -197,6 +199,46 @@ class OrgChartTests(ListPageFixture):
             _ = self.post(first, "queue-move", "not an item")
         with self.assertRaisesRegex(list_records.ListError, "Use a button of the queue view"):
             _ = self.post(first, "queue-done")
+
+    def test_a_repeated_move_keeps_the_later_queue_order(self) -> None:
+        reviews = self.root / "reviews"
+        target = self.item("Target", ALPHA)
+        _ = self.post(target, "queue-bottom")
+        for action, words, first in (("queue-top", "", True), ("queue-bottom", "", False),
+                                     ("queue-move", target.id, True), ("queue-move", "", False)):
+            with self.subTest(action=action, words=words):
+                item = self.item("Move me", ALPHA)
+                if action == "queue-move":
+                    _ = self.post(item, "queue-bottom" if first else "queue-top")
+                body = self.queue_body(item, action, words)
+                _ = org_chart.save(reviews, body)
+                moved = list_records.load(MORTY.id, item.id)
+                self.assertEqual([entry.what.action for entry in moved.log
+                                  if isinstance(entry.what, list_records.PageRequest) and entry.what.action == action],
+                                 [action])
+                _ = the_list.queue_item(MORTY.id, item.id, top=not first, source="nate")
+                later = self.rows(ALPHA)
+                _ = org_chart.save(reviews, body)
+                self.assertEqual(self.rows(ALPHA), later)
+                self.assertEqual(list_records.load(MORTY.id, item.id).log, moved.log)
+
+    def test_a_repeated_start_completes_only_the_missing_feedback(self) -> None:
+        reviews = self.root / "reviews"
+        item = self.item("Resume the message", ALPHA, dated=False)
+        body = self.queue_body(item, "queue-start")
+        with patch.object(the_list, "save_feedback", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            _ = org_chart.save(reviews, body)
+        started = list_records.load(MORTY.id, item.id)
+        self.assertIs(started.state, list_records.ItemState.WORKING)
+        self.assertFalse(the_list.feedback_requests(started))
+        with patch.object(the_list, "start_item", side_effect=AssertionError("The item already started.")):
+            delivery = org_chart.save(reviews, body)
+            self.assertEqual(org_chart.save(reviews, body), delivery)
+        assert isinstance(delivery, review_actions.ListFeedbackDelivery)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(saved.log[:-1], started.log)
+        [feedback] = the_list.feedback_requests(saved).values()
+        self.assertEqual((feedback.request, feedback.recipient), (delivery.request, ALPHA.id))
 
     def test_start_now_with_no_date_asks_the_owner_for_a_time(self) -> None:
         undated = self.item("Start me", ALPHA, dated=False)

@@ -7,6 +7,7 @@ import html
 import json
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -870,7 +871,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver():
+        if content.assignment_notice or not content.can_deliver():
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -2343,7 +2344,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
+    elif isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice:
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
@@ -4672,12 +4673,16 @@ def start(address: ListActionRequest, *, work_on_now: bool
         started = the_list.work_on_now(keeper, identity, address.request)
         feedback = the_list.action_words_notice(started, address.request)
     else:
-        started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
-        if isinstance(started.owner, list_records.UnassignedOwner):
-            return change_page.NoMessageDelivery()
-        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-            address.request, the_list.start_words(keeper, started), recipient=started.owner,
-            origin=list_records.PageNoticeOrigin.STUDIO))
+        started = list_records.load(keeper, identity)
+        feedback = the_list.feedback_requests(started).get(address.request)
+        if feedback is None:
+            if started.state is not list_records.ItemState.WORKING:
+                started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
+            if isinstance(started.owner, list_records.UnassignedOwner):
+                return change_page.NoMessageDelivery()
+            feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+                address.request, the_list.start_words(keeper, started), recipient=started.owner,
+                origin=list_records.PageNoticeOrigin.STUDIO))
     if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
         return change_page.NoMessageDelivery()
     return ListFeedbackDelivery(keeper, identity, feedback.request)
@@ -4823,10 +4828,9 @@ PICTURE_DELETE_HOLD = "picture-delete"
 PICTURE_DELETE_SOURCE = "picture_source"
 
 
-def validate_held_action(root: Path, body: str) -> None:
-    """Check the token before the server accepts the hold."""
+def validate_held_action(body: str) -> None:
+    """Check the stored form after admission checked its signature."""
     fields = list_action_fields(body)
-    _ = _signed_list_request(root, fields)
     if fields["action"] == ["delete-picture"]:
         raise question_record.AnswerRefused("Use the picture delete button in the Links box.")
 
@@ -5380,7 +5384,7 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
     return True
 
 
-def save_go(root: Path, ledger: Path, body: str, client: str, *,
+def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "",
             review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
             ) -> tuple[str, SavedActionState | None]:
     """Close the ask. Reuse the delivery ID when nate repeats an answer."""
@@ -5398,7 +5402,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
         elif answer:
             raise question_record.AnswerRefused("Only a choice takes an answer.")
         previous = saved.go_id if saved else ""
-        if previous and (words or answer):
+        if previous and (previous == go_id or words or answer):
             entry = go_ledger.read(ledger, previous)
             if words and entry.get("feedback") != words:
                 raise question_record.AnswerRefused("Retry with the words saved for this ask.")
@@ -5419,7 +5423,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
             entry = go_ledger.record(ledger, ask=ask, item=f"{keeper}/{identity}", recipients=recipients, client=client,
                                      page=page, moment=the_list.now(), feedback=words,
                                      target_name=target.name if words else "",
-                                     copy_fallback=copy_fallback)
+                                     copy_fallback=copy_fallback, go_id=go_id)
             try:
                 item = the_list.give_go(keeper, identity, ask_id, entry["go_id"], source="nate", answer=answer).item
             except the_list.SavedReadFailed as error:
@@ -5445,12 +5449,16 @@ class GoNo(NamedTuple):
     ask: list_records.Ask
 
 
-def save_go_no(root: Path, body: str) -> GoNo:
+def save_go_no(root: Path, body: str, *, replay: bool = False) -> GoNo:
     """Close an open Go request when nate presses No in the Studio Go box."""
     keeper, identity, ask_id, _, _, answer = _signed_go(root, body)
     if answer:
         raise question_record.AnswerRefused("Only a choice takes an answer.")
     item = list_records.load(keeper, identity)
+    if replay:
+        for ask in item.asks:
+            if ask.ask_id == ask_id and isinstance(ask.status, list_records.GoClosedNo):
+                return GoNo(keeper, item, ask)
     if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
         raise question_record.AnswerRefused("This request is no longer open.")
     return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
@@ -5680,6 +5688,9 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
+                if feedback.assignment_notice:
+                    the_list.deliver_assignment(entry.keeper, entry.item.id, feedback, staff.snapshot())
+                    continue
                 if feedback.action == "follower-start":
                     the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                     continue
@@ -5696,7 +5707,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                         delivery = _notice_delivery(entry.keeper, entry.item, feedback.request, status)
                         if isinstance(delivery, ListFeedbackDelivery):
                             _ = send_notice(delivery)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 
@@ -6001,7 +6012,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                     pictures[link.text] = None
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
+        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver() and not notice.assignment_notice)[-1]
         if notice.state == "alerted" and not notice.studio_save_notice:
             feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)

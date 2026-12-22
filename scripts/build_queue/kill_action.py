@@ -1341,12 +1341,23 @@ class KillActions:
                  outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = None) -> None:
         self._outside_targets: Callable[[LiveReads], dict[str, OutsideKillTarget]] | None = outside_targets
         self._folder: Path = root / ".review-link-build-kill"
-        self._key: bytes = secrets.token_bytes(32)
+        self._key: bytes = self._signing_key()
         self._lock: threading.Lock = threading.Lock()
         self._actions: dict[str, SavedKillAction] = {}
         self._offers: dict[str, CachedKillOffer] = {}
         self._retry: set[str] = set()
         self._worker: threading.Thread | None = None
+
+    def _signing_key(self) -> bytes:
+        path = self._folder / "signing-key"
+        try:
+            return bytes.fromhex(path.read_text())
+        except FileNotFoundError:
+            self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_file.sync_folder(self._folder.parent)
+            # Concurrent starts read the same key even if another process publishes it first.
+            _ = atomic_file.create_text_atomic(path, secrets.token_hex(32))
+            return bytes.fromhex(path.read_text())
 
     def handle(self, target: AnyKillTarget, kill_number: int = 0) -> str:
         data = repr((target.candidate.reference, target.route, target.recipient, kill_number,
@@ -1366,6 +1377,18 @@ class KillActions:
             raise ValueError("the Builds stop record has an invalid notice ID")
         _ = action.result.setdefault("kill_number", 0)
         return action
+
+    def receipt(self, reference: str, offered_number: int) -> KillResult | NoStopRoute:
+        """The saved stop has the next number after the offer. resume handles an unfinished stop."""
+        if not re.fullmatch(r"[0-9a-f]{64}", reference):
+            return NoStopRoute()
+        try:
+            saved = self._read(reference)
+        except FileNotFoundError:
+            return NoStopRoute()
+        if saved.result.get("kill_number", 0) != offered_number + 1:
+            return NoStopRoute()
+        return saved.result
 
     def _save(self, action: SavedKillAction) -> None:
         reference = action.result["reference"]
@@ -1430,6 +1453,19 @@ class KillActions:
         return (isinstance(target, (OutsideKillTarget, GateKillTarget, TreeKillTarget))
                 or action.result.get("reason") == detached_runs.BUILDS_SLICE_STOP_REFUSAL)
 
+    def _current_targets(self) -> dict[str, AnyKillTarget]:
+        targets: dict[str, AnyKillTarget] = {}
+        # The sources share one read of each input; one failed source leaves the other rows their Kill.
+        reads = LiveReads()
+        sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
+            live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
+        for source in sources:
+            try:
+                targets.update(source(reads))
+            except (OSError, ValueError, admission_wire.AdmissionUnavailable):
+                continue
+        return targets
+
     def options(self, refresh_seconds: float,
                 listed: frozenset[str] | None = None) -> tuple[dict[str, KillOffer], list[KillResult]]:
         now = time.time()
@@ -1445,16 +1481,7 @@ class KillActions:
                 actions[reference] = self._read(reference)
             except FileNotFoundError:
                 _ = actions.pop(reference, None)
-        targets: dict[str, AnyKillTarget] = {}
-        # The sources share one read of each input; one failed source leaves the other rows their Kill.
-        reads = LiveReads()
-        sources: tuple[Callable[[LiveReads], Mapping[str, AnyKillTarget]], ...] = (
-            live_targets, live_gate_targets, *(() if self._outside_targets is None else (self._outside_targets,)))
-        for source in sources:
-            try:
-                targets.update(source(reads))
-            except (OSError, ValueError, admission_wire.AdmissionUnavailable):
-                continue
+        targets = self._current_targets()
         now_in_zone = datetime.now(user_zone())
         offers: dict[str, KillOffer] = {}
         for reference, target in targets.items():
@@ -1709,15 +1736,21 @@ class KillActions:
                 continue
         self.retry_pending()
 
-    def stop(self, reference: str, handle: str, words: str, kill_number: int = 0) -> KillResult | NoStopRoute:
+    def stop(self, reference: str, handle: str, words: str, kill_number: int = 0, *,
+             stored: bool = False) -> KillResult | NoStopRoute:
         if re.fullmatch(r"[0-9a-f]{64}", reference) is None:
             return NoStopRoute()
         with self._lock:
             offered = self._offers.get(reference)
-        if offered is None or offered.expires_at <= time.time():
-            return NoStopRoute()
-        target = offered.target
-        if not hmac.compare_digest(self.handle(target, kill_number), handle):
+        if (offered is not None and offered.expires_at > time.time()
+                and hmac.compare_digest(self.handle(offered.target, kill_number), handle)):
+            target = offered.target
+        elif stored:
+            current_target = self._current_targets().get(reference)
+            if current_target is None or not hmac.compare_digest(self.handle(current_target, kill_number), handle):
+                return NoStopRoute()
+            target = current_target
+        else:
             return NoStopRoute()
         run = target.candidate
         with self._record_lock(reference):

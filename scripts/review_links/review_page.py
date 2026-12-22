@@ -4609,7 +4609,6 @@ function confirmedReviewWords(data,result){
  return result.words_saved===true ? data.get('feedback') : '';
 }
 const reviewSaveAttemptHeader=''' + json.dumps(SAVE_ATTEMPT_HEADER) + r''';
-const reviewSaveUnconfirmed=''' + json.dumps(send_hold.MAY_HAVE_LEFT) + r''';
 const reviewHeldUndone=''' + json.dumps(send_hold.HoldState.UNDONE.value) + r''';
 const reviewHeldMissing=''' + json.dumps(send_hold.HoldState.MISSING.value) + r''';
 function reviewRequestSeconds(){
@@ -4720,8 +4719,7 @@ async function saveReviewAction(data,{
   else if(confirmed) displayFailed(wasHeld);
   else{
    const lostReply=!response || !result || (response.status===404 && result.hold_state===reviewHeldMissing) ||
-    (response.status===503 &&
-    (error.message===reviewSaveUnconfirmed || error.message.startsWith('The held send failed: ')));
+    response.status===503;
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(lostReply && !refusedAttempt){
     if(carriesOptionalWords && !draft?.deliveryRetry) offerFeedbackRetry();

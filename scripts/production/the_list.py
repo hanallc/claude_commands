@@ -2919,6 +2919,9 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
             raise ListError(WORKING_FIELDS)
 
 
+type AssignmentNotices = Callable[[ListItem], tuple[PageFeedback, ...]]
+
+
 def _mockup_choice(words: str) -> list_design.MockupChoice | list_records.NoDesign:
     paragraph = words.rstrip().split("\n\n")[-1]
     if paragraph == new_item_dialog.MOCKUP_FIRST:
@@ -3022,6 +3025,7 @@ def _settle_task(keeper: staff.StaffId, before: ListItem, changed: ListItem, mom
 
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
+        assignment_notices: AssignmentNotices = lambda item: (),
         changes: ItemChanges,
         mockup: list_design.MockupChoice | list_records.NoDesign = list_records.NoDesign.ABSENT,
         has_plan_document: bool = False,
@@ -3088,6 +3092,9 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             notice = PageFeedback(assignee_copy.draft.value, message,
                                   action="scheduled-assignee", recipient=assignee_copy.recipient)
             item = replace(item, log=(*item.log, ItemChange(item.opened, notice, PAGE_SOURCE)))
+        if notices := assignment_notices(item):
+            assert isinstance(item.opened, datetime)
+            item = replace(item, log=(*item.log, *(ItemChange(item.opened, notice, PAGE_SOURCE) for notice in notices)))
         _check_series_limit(item.schedule)
         _check_links(item.number, changes, require_related=require_related,
                      read_dependency=lambda number: read_reference(number, scope=assigned_to))
@@ -7780,6 +7787,7 @@ def _with_item_changes(item: ListItem, changes: ItemChanges) -> ListItem:
 
 def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
             schedule_edits: ScheduleChanges, add_evidence: str = "",
+            assignment_notices: AssignmentNotices = lambda item: (),
             assigned_to: staff.StaffRow | AllItems | ListOwnerUpdateCaller = AllItems.INCLUDED,
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
             say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
@@ -7967,10 +7975,16 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
                               carries_action_words=bool(unpause_words))
         return (ItemChange(moment, notice, source),)
 
+    def notices(before: ListItem, after: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
+        entries = unpause_notice(before, after, moment)
+        if before.producer == after.producer:
+            return entries
+        return (*entries, *(ItemChange(moment, notice, PAGE_SOURCE) for notice in assignment_notices(after)))
+
     with (_lock_question_for_conversion(keeper, identity) if sets_work_type
           else nullcontext(ConversionSourceLock.NOT_REQUIRED)) as question_source:
         return _record_decision(_change(keeper, identity, edit, event, source, assigned_to=scope, page_action=page_edit,
-                                        follow=unpause_notice, action_words=unpause_words))
+                                        follow=notices, action_words=unpause_words))
 
 
 def unpause_item(keeper: staff.StaffId, identity: str, request: str, words: str = "") -> ListItem:
@@ -9902,7 +9916,9 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
     """Place the item once for each page request. A command can change its place."""
     current = list_records.load(keeper, identity)
     _finish_item_answers(keeper, current)
-    if isinstance(page, PageRequest):
+    adds = isinstance(page, PageRequest) and page.action == "add-to-queue"
+    moves = isinstance(page, PageRequest) and not adds
+    if isinstance(page, PageRequest) and adds:
         # The receipt keeps the first owner so a retry cannot change another queue.
         saved = _page_requests(current).get(page.request)
         if isinstance(saved, PageRequest) and saved.action == "add-to-queue":
@@ -9916,7 +9932,7 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
 
     def edit(item: ListItem, _: datetime) -> ListItem:
         _open(item)
-        if isinstance(page, PageRequest):
+        if adds:
             _require_work_buttons(keeper, item)
             if item.state is not ItemState.NEW:
                 raise ListError(f"Only a New item can go to the queue here. {identity} is {item.state}.")
@@ -9924,27 +9940,40 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
             raise ListError(f"Only a New, Queued or Working item can go to a queue. {item.id} is {item.state}.")
         if _queue_owner(item) != owner:
             raise ListError(f"The owner of {item.id} changed. Try again.")
+        # The List checks the request before this edit. Save the order before the receipt.
+        if moves:
+            _place_in_queue(owner, identity, top=top, repeat=False)
         return replace(item, state=ItemState.QUEUED, work_group="")
 
     with queue_order.locked(owner):
         result = _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"state": item.state}), source,
                          unread=False, page_action=page)
         queued = result.item
-        retry = isinstance(page, PageRequest) and isinstance(result, UnchangedEdit)
-        if not retry or queued.state is ItemState.QUEUED and queued.owner == owner:
+        retry = adds and isinstance(result, UnchangedEdit)
+        if not moves and (not retry or queued.state is ItemState.QUEUED and queued.owner == owner):
             _place_in_queue(owner, identity, top=top, repeat=retry)
     return queued
 
 
-def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
+def move_before(keeper: staff.StaffId, identity: str, target: str, *,
+                request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> None:
     """Move a Queued item to just before another Queued item of the same owner."""
-    item, other = list_records.load(keeper, identity), list_records.load(keeper, target)
+    item = list_records.load(keeper, identity)
     owner = _queue_owner(item)
-    for row in (item, other):
-        if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
-            raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
-    with queue_order.locked(owner):
+
+    def move(current: ListItem) -> ListItem:
+        for row in (current, list_records.load(keeper, target)):
+            if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
+                raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
         queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
+        return current
+
+    with queue_order.locked(owner):
+        if isinstance(request, PageRequest):
+            _ = _change(keeper, identity, lambda current, _: move(current), request, PAGE_SOURCE,
+                        unread=False, page_action=request)
+        else:
+            _ = move(item)
 
 
 def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
@@ -11487,8 +11516,8 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             # The delivery result keeps the latest words after cleanup.
             if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
                 return
-            if latest.action == "follower-start":
-                # Remove the pending notice so the start remains the last event.
+            if latest.action == "follower-start" or latest.assignment_notice:
+                # Remove the pending notice so the original edit remains the last event.
                 _save(store, replace(current, log=tuple(entry for entry in current.log if entry.what != latest)))
                 return
             result = replace(result, words=latest.words, form_words=latest.form_words)
@@ -11508,7 +11537,7 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     for entry in reversed(item.log):
         if not is_page_source(entry.source):
             break
-        if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver():
+        if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver() and not entry.what.assignment_notice:
             return entry.time
     return NoTimestamp.UNSET
 
@@ -12183,15 +12212,24 @@ def _cli_item_id(text: str) -> str:
     return f"L{text}" if text.isascii() and text.isdecimal() else text
 
 
+_assignment_request: ContextVar[str] = ContextVar("assignment_request", default="")
+
+
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
                             accept_deferred: bool = False, once_key: str = "") -> None:
     """An urgent notice passes the recipient's review hold at once."""
+    once_key = once_key or _assignment_request.get()
     if once_key.startswith("list-follower:"):
         send = cast(Callable[[staff.StaffId, str, str], None],
                     import_module("scripts.review_links.list_page").send_start_notice)
         send(recipient.id, text, once_key)
         return
-    delivery = ("--key", once_key, "--once-per-key") if once_key else ()
+    if urgent and once_key:
+        review_send_options = cast(Callable[[str, str], tuple[str, ...]],
+                                   import_module("scripts.review_links.change_page").review_send_options)
+        delivery = review_send_options(once_key, recipient.id)
+    else:
+        delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
                                      "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -12267,17 +12305,8 @@ def _notify_question_asker(item: ListItem, reservation: Path,
             raise ListError(f"{item.id} was closed. Could not save the notice receipt for {asker_name}. {error}") from error
 
 
-def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
-                               caller: staff.StaffId | list_exchange.Nate) -> int:
-    """Send the notices for a saved producer assignment."""
-    if item.producer in (keeper, previous_producer):
-        return 0
-    notify_producer = item.producer != caller
-    try:
-        members = staff.snapshot()
-    except (ValueError, staff.StaffRefused, OSError) as error:
-        unsent = "The producer and showrunner notices were" if notify_producer else "The showrunner notice was"
-        raise ListError(f"{item.id} was saved. {unsent} not sent. {error}") from error
+def _assignment_targets(item: ListItem, caller: staff.StaffId | list_exchange.Nate, members: staff.StaffSnapshot
+                        ) -> Iterator[tuple[str, ItemOwner, staff.StaffRow | None, str]]:
     producer = next((row for row in staff.active(members, "producer") if row.id == item.producer), None)
     owner = next((row for kind in ("showrunner", "unit") for row in staff.active(members, kind) if row.id == item.owner),
                  None)
@@ -12296,12 +12325,73 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
          if producer is None else f"{producer.name} is the producer of {item_text}. "
          + f"Send design questions on this item to {producer.name}."),
     )
-    status = 0
     for role, reference, recipient, message in notices:
-        if role == "producer" and not notify_producer:
+        if role == "producer" and item.producer == caller:
             continue
         if role == "showrunner" and producer_owner:
             continue
+        yield role, reference, recipient, message
+
+
+def _producer_notices(item: ListItem, keeper: staff.StaffId, caller: staff.StaffId | list_exchange.Nate,
+                      members: staff.StaffSnapshot) -> tuple[PageFeedback, ...]:
+    if item.producer == keeper:
+        return ()
+    return tuple(PageFeedback(secrets.token_hex(16), message, recipient=recipient.id,
+                              action="producer-assignment" if role == "producer" else "owner-assignment")
+                 for role, _, recipient, message in _assignment_targets(item, caller, members) if recipient is not None)
+
+
+def deliver_assignment(keeper: staff.StaffId, identity: str, notice: PageFeedback, members: staff.StaffSnapshot) -> None:
+    """Send the saved words with the same key after a restart."""
+    def send(item: ListItem, saved: PageFeedback) -> PageFeedback:
+        target = saved.recipient_id(keeper)
+        if saved.action == "scheduled-assignment":
+            from scripts.production import producer_map
+
+            owner = members.by_id(item.owner) if not isinstance(item.owner, UnassignedOwner) else None
+            current = target == item.producer or (owner is not None and producer_map.showrunner_of(owner, members).id == target)
+        else:
+            current = target == (item.producer if saved.action == "producer-assignment" else item.owner)
+        if not current:
+            return replace(saved, state="sent")
+        recipient = members.by_id(target)
+        if recipient is None:
+            raise ListError("the recipient has no current staff row")
+        words = saved.words
+        if saved.action == "producer-assignment" and recipient not in staff.active(members, "producer"):
+            raise ListError(_NO_CURRENT_PRODUCER_ROW)
+        if saved.action == "owner-assignment":
+            if not any(recipient in staff.active(members, kind) for kind in ("showrunner", "unit")):
+                raise ListError("the owner has no current showrunner or unit staff row")
+            if not any(row.id == item.producer for row in staff.active(members, "producer")):
+                words = f"The saved assignment for item {item.number}: {item.title} needs a new producer."
+        token = _assignment_request.set(saved.request)
+        try:
+            if saved.action == "scheduled-assignment":
+                _send_assignment_notice(recipient, words, urgent=True)
+            else:
+                _send_assignment_notice(recipient, words)
+        finally:
+            _assignment_request.reset(token)
+        return replace(saved, state="sent")
+
+    deliver_feedback(keeper, identity, notice.request, send)
+
+
+def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId, keeper: staff.StaffId, *,
+                               caller: staff.StaffId | list_exchange.Nate) -> int:
+    """Send the notices for a saved producer assignment."""
+    if item.producer in (keeper, previous_producer):
+        return 0
+    notify_producer = item.producer != caller
+    try:
+        members = staff.snapshot()
+    except (ValueError, staff.StaffRefused, OSError) as error:
+        unsent = "The producer and showrunner notices were" if notify_producer else "The showrunner notice was"
+        raise ListError(f"{item.id} was saved. {unsent} not sent. {error}") from error
+    status = 0
+    for role, reference, recipient, message in _assignment_targets(item, caller, members):
         try:
             if recipient is None:
                 if role == "producer":
@@ -12309,7 +12399,13 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                 if isinstance(reference, UnassignedOwner):
                     raise ListError("the item has no assigned showrunner")
                 raise ListError("the owner has no current showrunner or unit staff row")
-            _send_assignment_notice(recipient, message)
+            action = "producer-assignment" if role == "producer" else "owner-assignment"
+            saved = next((entry.what for entry in reversed(item.log) if isinstance(entry.what, PageFeedback)
+                          and entry.what.action == action and entry.what.recipient == reference), None)
+            if saved is None:
+                _send_assignment_notice(recipient, message)
+            else:
+                deliver_assignment(keeper, item.id, saved, members)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
             print(f"the_list: {item.id} was saved. The {role} notice to {reference} failed. {details}", file=sys.stderr)
@@ -12818,6 +12914,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     default_requester = (RequestedBy.NATE if caller_id is list_exchange.Nate.USER
                          else filing_requester(caller_id, record))
     item = add(keeper, title, owner=owner, source=source,
+               assignment_notices=lambda item: _producer_notices(item, keeper, caller_id, record),
                number=number if number is not None else NextNumber.AVAILABLE, changes=changes,
                assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
                requested_by=changes.pop("requested_by", default_requester))
@@ -13042,6 +13139,7 @@ def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argpars
             review_keys = _review_cli_fields(draft, changes, add_evidence or "", saved_title=saved_title)
             scope = AllItems.INCLUDED if assigned_to is AllItems.INCLUDED else caller
             changed = _update(keeper, identity, changes, source=source or "",
+                              assignment_notices=lambda item: _producer_notices(item, keeper, caller.id, record),
                               add_evidence=add_evidence or "", assigned_to=scope, schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
                               state_rules=StateRules.MODEL, mark_edit=mark_edit, members=record)
