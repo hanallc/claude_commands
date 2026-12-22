@@ -1498,8 +1498,8 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-body {
  display: grid; align-content: start; gap: 16px;
 }
-:is(#review-new-item,[data-new-item-draft]) fieldset:not(.schedule-dialog *) { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
-:is(#review-new-item,[data-new-item-draft]) :is(legend,h3):not(.schedule-dialog *) {
+:is(#review-new-item,[data-new-item-draft]) fieldset:where(:not(.schedule-dialog *)) { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+:is(#review-new-item,[data-new-item-draft]) :is(legend,h3):where(:not(.schedule-dialog *)) {
  margin: 0 0 8px; padding: 0; font-size: 11px; line-height: 1.3; font-weight: 500;
  text-transform: uppercase; color: var(--ink-3, #9a988f);
 }
@@ -2352,6 +2352,10 @@ function bindDraft(dialog, fresh = false) {
   sendNotice.textContent = data.send_disabled || '';
   sendNotice.hidden = !data.send_disabled;
   includePage.closest('label').hidden = !pageContext || !sendNotice.hidden;
+  if (data.zone) {
+   limits.schedule.zone = data.zone;
+   if (!isRecovering()) schedule?.setZone(data.zone);
+  }
   recipients = data.recipients;
   assignees = ownerPage && Array.isArray(data.assignees) ? assignmentChoices(data) : null;
   const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
@@ -3589,6 +3593,11 @@ function bindDraft(dialog, fresh = false) {
       if (selectedRecipient === null) setError('');
       startCapture(true);
      }
+    } else if (isScheduled() && failure?.definiteRefusal) {
+     // A changed user zone refuses the Send. Show the start in the present zone.
+     const signal = opening.signal;
+     const fresh = await loadOptions(signal).catch(() => null);
+     if (!signal.aborted && fresh) setOptions(fresh);
     }
    }
   } finally {

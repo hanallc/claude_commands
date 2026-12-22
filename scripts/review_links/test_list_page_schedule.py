@@ -2737,7 +2737,9 @@ window.fetch=async(_path,options={})=>{
   check(times.matches(':popover-open'),'The time list opens.');
   time.click();
   words.value='';
+  check(time.getAttribute('aria-label')==='Start time','The compact time has the name Start time.');
   words.dispatchEvent(new Event('input',{bubbles:true}));
+  check(!time.hasAttribute('aria-label') && time.labels[0].textContent==='Time','Parking names the field Time.');
   check(!times.style.left && !times.style.top && !times.style.maxHeight,'Parking clears the compact position.');
   picker.querySelector('[value=park]').click();
   const dialog=document.querySelector('.schedule-dialog[open]');
@@ -2783,6 +2785,11 @@ window.fetch=async(_path,options={})=>{
  select.value='custom';select.dispatchEvent(new Event('change'));
  const dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog?.getAttribute('aria-label')==='Custom recurrence','Custom opens the editor.');
+ check(parseFloat(getComputedStyle(dialog).width)===26*parseFloat(getComputedStyle(document.documentElement).fontSize) &&
+  dialog.querySelector('input[value=date]').closest('label').textContent.trim()==='On a date',
+  'The List window keeps its width and its end date label.');
+ check(form.querySelector('[data-repeat-field]').checkVisibility() && select.labels[0].textContent==='Repeat',
+  'The List shows the Repeat label.');
  dialog.querySelector('[data-repeat-interval]').value='2';
  dialog.querySelector('[data-weekday="TH"]').click();
 })();
@@ -3151,8 +3158,12 @@ window.scheduleChecks=(async function*(){
   if(options.date || options.instruction || options.repeat || (action==='park' && options.advanceRun)){
    form.querySelector('[data-later-toggle]').click();
    const select=form.querySelector('[data-repeat]');
-   if(options.savedLabel)
+   if(options.savedLabel){
     check(select.selectedOptions[0].textContent===options.savedLabel,'Repeat shows the saved rule.');
+    const custom=form.querySelector('[data-edit-custom]');
+    check(custom.checkVisibility()===options.savedLabel.startsWith('Custom') &&
+     custom.textContent==='Edit custom repeat','A custom rule shows its edit button.');
+   }
    if(options.wall){form.elements.until.value=options.wall;edit(form.elements.until);}
    else if(options.date) pickDate(form,'2026-12-01');
    if(options.label)

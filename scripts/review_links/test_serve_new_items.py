@@ -6674,6 +6674,11 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         instruction = "Start Monday and read the Repeat report."
         selected = {**request, "words": instruction, "zone": "Asia/Bangkok", "start": "2099-11-30T09:00", "repeat": ""}
+        self.enterContext(patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
+        old_zone = json.dumps({**selected, "zone": "UTC", "request_id": "s1-" + uuid4().hex}).encode()
+        reply = self.new_item_http(old_zone, finished=True)
+        self.assertEqual((reply.status, json.loads(reply.body)),
+                         (400, {"error": "The time zone is now Asia/Bangkok. Check the start time. Then select Send."}))
         for change in ({"zone": "Unknown/Here"}, {"repeat": "FREQ=BAD"}, {"start": "2000-01-01T09:00"},
                        {"start": "2099-02-30T09:00"}, {"repeat": "FREQ=DAILY;COUNT=731"},
                        {"repeat": "FREQ=MONTHLY;BYMONTHDAY=1"}):

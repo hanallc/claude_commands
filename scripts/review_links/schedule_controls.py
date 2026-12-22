@@ -10,13 +10,18 @@ REPEAT_CHOICES = (
 )
 
 
-REPEAT_FIELDS = ('<select aria-label="Repeat" data-repeat hidden>'
-                 + ''.join(f'<option value="{value}">{label}</option>' for value, label in REPEAT_CHOICES)
-                 + '</select><p role="status" data-schedule-status></p>')
+def repeat_fields(identity: str = "") -> str:
+    """Render the Repeat menu. The List gives an identity for its visible label and custom button."""
+    label = f'<label data-repeat-field for="{identity}" hidden>Repeat</label>' if identity else ''
+    name = f'id="{identity}"' if identity else 'aria-label="Repeat"'
+    custom = '<button type="button" data-edit-custom hidden>Edit custom repeat</button>' if identity else ''
+    return (label + f'<select {name} data-repeat hidden>'
+            + ''.join(f'<option value="{value}">{text}</option>' for value, text in REPEAT_CHOICES)
+            + '</select>' + custom + '<p role="status" data-schedule-status></p>')
 
 
-FIELDS = ('<fieldset class="schedule-fields" aria-label="Schedule" data-schedule hidden><div data-schedule-picker><input type="hidden" data-start>'
-          + record_table.DATE_TIME_FIELDS + '</div>' + REPEAT_FIELDS + '</fieldset>')
+FIELDS = ('<fieldset class="schedule-fields" aria-label="Schedule" data-schedule data-end-date-label="On" hidden><div data-schedule-picker><input type="hidden" data-start>'
+          + record_table.DATE_TIME_FIELDS + '</div>' + repeat_fields() + '</fieldset>')
 
 
 CUSTOM = """
@@ -43,7 +48,7 @@ CUSTOM = """
 <fieldset><legend>Ends</legend>
 <label><input type="radio" name="repeat-end" value="never" checked> Never</label>
 <div class="schedule-line">
-<label><input type="radio" name="repeat-end" value="date"> On</label>
+<label><input type="radio" name="repeat-end" value="date"> <span data-end-date-name>On a date</span></label>
 <input type="date" aria-label="End date" data-repeat-end-date>
 </div>
 <div class="schedule-line">
@@ -65,9 +70,10 @@ STYLE = '''
  font:inherit;padding:5px 7px;min-width:0;max-width:100%;border:1px solid var(--line);
  border-radius:8px;background:var(--bg);color:var(--ink)
 }
-.schedule-dialog{width:min(330px,calc(100vw - 32px));max-height:calc(100dvh - 32px);
+.schedule-dialog{width:min(26rem,calc(100vw - 32px));max-height:calc(100dvh - 32px);
  box-sizing:border-box;overflow:auto;padding:16px;border:1px solid var(--line);
  border-radius:12px;color:var(--ink);background:var(--card);box-shadow:0 10px 32px #0006}
+[data-schedule] .schedule-dialog{width:min(330px,calc(100vw - 32px))}
 .schedule-dialog::backdrop{background:#0005}
 @media(min-width:1100px){
  .schedule-dialog[data-beside-picker]{margin:0;inset:auto;left:var(--schedule-left);top:var(--schedule-top)}
@@ -186,6 +192,7 @@ function customRepeat(parent,start,rule,zone){
  const dialog=scheduleDialog('schedule-custom-repeat',parent);
  const field=name=>dialog.querySelector('[data-repeat-'+name+']');
  const parts=repeatParts(rule),frequency=field('frequency'),interval=field('interval');
+ if(parent.dataset.endDateLabel) dialog.querySelector('[data-end-date-name]').textContent=parent.dataset.endDateLabel;
  const days=[...field('week').querySelectorAll('button')],monthDay=field('month-day');
  const endDate=field('end-date'),count=field('count');
  const endRadio=value=>dialog.querySelector('[name=repeat-end][value="'+value+'"]');
@@ -288,6 +295,7 @@ function bindRepeat(panel,until,zone,edit,openCalendar,startChanged=()=>true){
  const {start='',rule='',repeatStart,repeatText,repeatZone,repeatOffset}=panel.dataset;
  const select=panel.querySelector('[data-repeat]'),status=panel.querySelector('[data-schedule-status]');
  const words=panel.querySelector('[data-schedule-words]');
+ const label=panel.querySelector('[data-repeat-field]'),custom=panel.querySelector('[data-edit-custom]');
  const initialDay=scheduleDate(start)?.date.getTime();
  const savedChoices=repeatStart ? repeatChoices(scheduleDate(repeatStart)) : {};
  const savedPreset=Object.keys(savedChoices).find(key=>savedChoices[key][1]===rule);
@@ -338,6 +346,8 @@ function bindRepeat(panel,until,zone,edit,openCalendar,startChanged=()=>true){
  function update(){
   const at=scheduleDate(until.value);
   select.hidden=Boolean(words && !words.value.trim()) || !at;
+  if(label) label.hidden=select.hidden;
+  if(custom) custom.hidden=select.hidden || choice!=='custom';
   const repeat=repeatChange(at);
   status.textContent=select.hidden ? '' : repeatStartError(repeat,startChanged());
   if(!at) return;
@@ -361,6 +371,7 @@ function bindRepeat(panel,until,zone,edit,openCalendar,startChanged=()=>true){
   if(saved?.changeDate) openCalendar();
   else select.focus({preventScroll:true});
  };
+ custom?.addEventListener('click',openCustom);
  select.addEventListener('input',event=>event.stopPropagation());
  select.addEventListener('change',()=>{
   status.textContent='';
@@ -384,6 +395,10 @@ function bindNew(panel,settings,edit){
   picker.reset(draft?.unfinished);
   repeat.restore(draft?.repeatState ?? (draft?.repeat ? {choice:'custom',rule:draft.repeat} : undefined));
  }
+ function setZone(name){
+  if(zone===name) return;
+  zone=name;picker.refresh();repeat.update();
+ }
  start.addEventListener('input',event=>{if(event.detail?.edited) edit();});
  function valid(){
   repeat.update();
@@ -391,7 +406,9 @@ function bindNew(panel,settings,edit){
   return !status.textContent;
  }
  const payload=()=>({start:start.value,zone,repeat:repeat.change() ?? ''});
- return {restore,valid,payload,draft:()=>({...payload(),unfinished:picker.unfinished(),repeatState:repeat.draft()})};
+ // An editable draft has no zone: it follows the present user zone.
+ return {restore,setZone,valid,payload,draft:()=>({...payload(),zone:undefined,
+  unfinished:picker.unfinished(),repeatState:repeat.draft()})};
 }
 return {dialog:scheduleDialog,bindRepeat,bindNew};
 })();

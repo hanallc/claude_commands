@@ -804,9 +804,14 @@ OWNER_OPTIONS_PROBE = r"""
    repeat.dispatchEvent(new Event('change'));
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted, release, started;
+   let posted, release, started, presentZone;
    const originalWords = words.value;
-   window.fetch = (path, options) => {
+   window.fetch = async (path, options) => {
+    if (presentZone && String(path).startsWith('/console/review/new-item') && !options?.body) {
+     const response = await sendResponse(path, options);
+     const data = await response.json();
+     return Response.json({...data, zone:presentZone}, {status:response.status});
+    }
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
@@ -827,6 +832,26 @@ OWNER_OPTIONS_PROBE = r"""
    }
    const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
    await press('Send');
+   const start = posted.start, offset = scheduled.querySelector('[data-schedule-zone]');
+   const oldOffset = offset.textContent;
+   presentZone = 'Asia/Kathmandu';
+   release(Response.json({error:'The time zone is now Asia/Kathmandu.'}, {status:400}));
+   await new Promise((resolve, reject) => {
+    const observer = new MutationObserver(done);
+    const deadline = setTimeout(() => { observer.disconnect(); reject(new Error('The new zone did not appear.')); }, 8000);
+    function done() {
+     if (offset.textContent === oldOffset || send.disabled || send.textContent !== 'Send') return;
+     clearTimeout(deadline); observer.disconnect(); resolve();
+    }
+    observer.observe(dialog, {attributes:true, childList:true, subtree:true, characterData:true});
+    done();
+   });
+   check(dialog.open && offset.textContent === 'GMT+05:45' && !words.readOnly && words.value === originalWords &&
+         scheduled.querySelector('[data-start]').value === start &&
+         dialog.querySelector('.new-item-error').textContent === 'The time zone is now Asia/Kathmandu.',
+         'A zone refusal keeps the draft and shows the new offset.');
+   await press('Send');
+   check(posted.zone === presentZone && posted.start === start, 'The next Send uses the new zone.');
    for (let failed = 0; failed < 2; failed++) {
     const again = new Promise(resolve => { started = resolve; });
     release(Response.json({error:'The Send failed.'}, {status:503}));
@@ -2742,6 +2767,9 @@ const chooseChip = id => {
    check(routeEnd() === builds.labels[0].textContent,
          'The route must show the page default.');
    if (scenario === 'other-menu') {
+    const style = getComputedStyle(menu);
+    check(style.borderTopWidth === '1px' && style.borderTopStyle === 'solid' && style.paddingTop === '4px',
+          'The assignee menu must have a border and padding.');
     const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
     check(labels.map(row => row.textContent).join(',') === 'None,builds,Other studio personnel',
           'The menu must show None, builds, and Other studio personnel in that order.');

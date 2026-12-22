@@ -1388,7 +1388,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
             + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words {pasted_image.ATTRIBUTE}>'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
-            + schedule_controls.REPEAT_FIELDS + '</div>')
+            + schedule_controls.repeat_fields(f"repeat-{key}") + '</div>')
 
 
 def top_button(mark: TopPriorityMark) -> str:

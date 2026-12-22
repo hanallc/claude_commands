@@ -1014,6 +1014,8 @@ def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
             try:
                 zone = ZoneInfo(selection.zone)
                 start = datetime.fromisoformat(selection.start).replace(tzinfo=zone)
+                if selection.zone != user_zone().key:
+                    raise ValueError(f"The time zone is now {user_zone().key}. Check the start time. Then select Send.")
                 if repeat_rule.start_instant(start) <= the_list.now().astimezone(UTC):
                     raise ValueError("Select a time in the future.")
                 run = list_records.ScheduledRun(start, words)

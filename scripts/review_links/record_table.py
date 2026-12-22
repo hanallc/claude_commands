@@ -182,7 +182,7 @@ DATE_TIME_FIELDS = (
     '<div role="grid" aria-label="Choose a day" data-later-grid></div></div>'
     # Keep Enter in the time field from submitting the first form action.
     '<div class="later-time"><label><span>Time</span><input type="text" inputmode="numeric" autocomplete="off" form="" '
-    'aria-label="Start time" role="combobox" aria-expanded="false" data-later-time></label>'
+    'role="combobox" aria-expanded="false" data-later-time></label>'
     '<button type="button" tabindex="-1" aria-label="Show suggested times" data-later-time-choices>▾</button>'
     '<div role="listbox" aria-label="Suggested times" data-later-times hidden></div></div>'
     '<span data-schedule-zone hidden></span></div>'
@@ -2156,6 +2156,9 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   closeCalendar();showTimes(false);
   dateBox.hidden=zoneLabel.hidden=!enabled;
   timeChoices.hidden=enabled;
+  // The compact layout hides the Time label.
+  if(enabled) time.setAttribute('aria-label','Start time');
+  else time.removeAttribute('aria-label');
   for(const popup of [calendar,times]){
    if(enabled) popup.setAttribute('popover','auto');
    else{
@@ -2168,7 +2171,7 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   if(time.value && field.value) reset();
  }
  const unfinished=()=>field.value ? undefined : {day:selected ? dayText(selected) : '',time:time.value};
- return {reset,unfinished,setCompact,openCalendar,focus:()=>compact() ? dateBox.focus() : focusCalendar(),
+ return {reset,unfinished,setCompact,openCalendar,refresh:()=>draw(),focus:()=>compact() ? dateBox.focus() : focusCalendar(),
   close:()=>{closeCalendar();showTimes(false);},normalize:()=>update(true)};
 }
 '''
