@@ -90,6 +90,8 @@ The home alone does not prove a successful start.
 
 `StaffRow.role` is `KnownWorkerRole(value)` or `WorkerRoleUnknown()`.
 `WorkerRole` accepts `impl`, `test`, `fix`, `review`, `astra-designer`, and `astra-reviewer`.
+`ORDINARY_WORKER_ROLES` holds the first four. `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` accept only these.
+`astra-reviewer` is the role of the `/astra_review` worker. An old row can hold either Astra role.
 Live worker readers use this staff field without a role-history fallback.
 Stored references keep the staff id and resolve current staff facts when used.
 
@@ -487,6 +489,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
+| `scripts/production/owner_report.py` | read | snapshot, by_id, page_name, qualified_name and the row types find what the Unit value of each open item means |
 | `scripts/production/producer_names.py` | read | snapshot gives the current and former names of each producer for the end check (List 3016), and of each showrunner and unit for `--sessions` (List 3019); UNIT_TYPES marks a kind word |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check each producer_map row that /tune saves; the row holds staff IDs and no name |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
@@ -596,6 +599,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |
 | `scripts/review_links/org_chart.py` | read | active gives the producers, showrunners and units of the Studio org chart; StaffRow retirement drops a retired producer. |
 | `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. `record_store.configured_list_producer` marks the List producer in the Go box. StaffRow top_item marks the top priority item. |
+| `scripts/review_links/needs_me_items.py` | read | StaffId names the keeper of an item and the sender of an agent question. |
 | `scripts/review_links/list_question_delivery.py` | read | snapshot gives ListQuestionRouting the staff that route a List question; StaffId names the keeper and the recipient. |
 | `scripts/review_links/move_question_history.py` | read | `local_snapshot` reads the staff file for the question history migration. |
 | `scripts/review_links/prove_list_conversation.py` | read | `local_snapshot` resolves staff on the copied Question records. |
@@ -625,9 +629,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/stop_resume.py` | write | initial_snapshot, row_operation, slot_operation, ensure, native_id, set_home, resume, set_hold, child_environment, update_current_session |
 | `scripts/agents/unit_staff_test_support.py` | read | staff.json path |
 | `scripts/statusline/adhoc_items.py` | read | local_by_current_session; keys the open review count file by the staff ID |
-| `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
+| `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot, rows_by_current_session, rows_by_id, parent_of |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
-| `scripts/statusline/statusline.sh` | read | staff.json (shell) |
+| `scripts/statusline/statusline.sh` | read | Passes the path of staff.json to assignment.py (shell) |
 | `scripts/statusline/statusline_test_support.py` | fixture | Creates StaffRow records and writes a private staff.json file. |
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
 | `scripts/style/coverage_report.py` | read | snapshot |

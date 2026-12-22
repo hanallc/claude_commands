@@ -583,6 +583,19 @@ done
             self.assertIn(hold_words.words_line(renewed_words), renewed_line)
             self.assertNotIn(hold_words.words_line(words), renewed_line)
 
+            self.block(terminal=True)
+            mac_idle.watch_once(self.paths, 1300)
+            self.assertIn("(P15 F11 L0 run)", mac_idle.view_alert_line(1300, zone) or "")
+            self.process(125, 1, "458", ("bash", "/repo/scripts/direct/verify.sh", "test", "other"))
+            step_record.write(step_record.StepRecord(
+                "disk-call", 125, "458", Path(self.call.repo), "test", step_record.NamedPackage("other"),
+                step_record.AnyTarget(("mac", "natedev"), ("mac",)), step_record.StepState.WAITING_HOLD,
+                "1970-01-01T00:16:40Z", mac_disk_exclusions=("mac",)))
+            self.block(terminal=True, detail="second render")
+            self.assertIsNone(mac_idle.view_alert_line(1310, zone))
+            mac_idle.watch_once(self.paths, 1360)
+            self.assertIn("(second render; Mac disk exclusion)", mac_idle.view_alert_line(1360, zone) or "")
+
     def test_every_idle_pass_blocks_real_phone_and_showrunner_transports(self) -> None:
         for stage in ("notify_outage", "push_outage"):
             with self.subTest(stage=stage):

@@ -87,7 +87,7 @@ herdr 0.9.0:
 - A standalone `agent wait` tracks the agent's lifecycle, not a turn: a worker that has not yet started its prompt reads as idle and returns at once. That is why the trial's `work` and `wait` waited for `working`.
 - A typed `/quit` does not exit Codex; close the pane. `/exit` stops Claude.
 - A Claude pane on claude1 turns on Remote Control by itself.
-- Interactive Codex on `~/.codex1` uses the account's managed `codex app-server --managed-daemon`, which outlives its pane.
+- A daemon client on `~/.codex1` uses the account's `codex app-server --managed-daemon`. The daemon can continue after the pane closes.
 
 ## Why the trial was built this way
 

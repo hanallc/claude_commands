@@ -7374,6 +7374,17 @@ class ReplyPublicationTests(unittest.TestCase):
             saved = cast(dict[str, dict[str, object]], json.loads((fixture.state_dir / "state.json").read_text()))
             self.assertEqual(saved["ledger"], json.loads(encode(dict(server.ledger))))
 
+    def test_the_state_without_replies_keeps_every_other_field(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            _ = fixture.connect(fixture.request()).replies()
+            server.ledger["fixture-reply"] = admission_state.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.persist()
+            saved = admission_state.read_state(fixture.state_dir)
+            self.assertTrue(saved.places)
+            self.assertTrue(saved.ledger)
+            self.assertEqual(admission_state.read_state_without_replies(fixture.state_dir), replace(saved, ledger={}))
+
 
 class RunnerAuthorizationTests(unittest.TestCase):
     def test_imported_mutations_validate_shared_state_and_each_reservation_path(self) -> None:
@@ -7387,6 +7398,10 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 with self.subTest(operation=operation, access=access), AdmissionFixture() as fixture:
                     request = fixture.request(step="build")
                     grant = only_admitted(fixture.server.handle_request(request))
+                    # The grant clears the source alert on another thread, and the state keeps that entry until it ends.
+                    for job in fixture.server.source_alert_jobs:
+                        assert job.future is not None
+                        self.assertTrue(job.future.result(test_hang_guard.TEST_HANG_GUARD_SECS))
                     home = fixture.root / "guard-home"
                     state = home / ".local/state"
                     state.mkdir(parents=True)

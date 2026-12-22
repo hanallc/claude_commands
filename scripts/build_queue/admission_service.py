@@ -9560,7 +9560,7 @@ done
                                     else self._aws_gate_spending(command_daily_limit(request.constraints.command)))
                         if spending is None:
                             # The check for the current AWS grants runs; its answer wakes the loop.
-                            candidate_waits[destination] = PlacementPassWait("waiting for the AWS spending check")
+                            candidate_waits[destination] = PlacementPassWait(placement.AWS_SPENDING_CHECK_WAIT)
                             continue
                         if isinstance(spending, placement.TemporaryExclusion):
                             self.placement_eligibility[request.episode] = tuple(

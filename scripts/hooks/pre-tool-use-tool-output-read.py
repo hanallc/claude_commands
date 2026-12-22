@@ -24,7 +24,7 @@ from typing import TypedDict, cast
 TOOL_OUTPUT = re.compile(r"\.claude\d*/projects/\S*tool-results/")
 # The sed scripts that run with no prompt: print one line, or a range of lines, by number.
 LINE_PRINT = re.compile(r"\d+(,\d+)?p")
-SEPARATORS = frozenset(("|", "||", "&&", ";", "&", "|&", "(", ")", "\n"))
+SEPARATORS = frozenset("|&;()\n")
 AWK = frozenset(("awk", "gawk", "mawk", "nawk"))
 WRITERS = frozenset(("rm", "cp", "mv", "tee"))
 
@@ -63,7 +63,7 @@ def segments(command: str) -> list[list[str]] | None:
         return None
     found: list[list[str]] = [[]]
     for token in tokens:
-        if token in SEPARATORS:
+        if token and SEPARATORS.issuperset(token):  # shlex joins adjacent separators, as in `);`.
             found.append([])
         else:
             found[-1].append(token)

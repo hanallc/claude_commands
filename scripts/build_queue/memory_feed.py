@@ -143,11 +143,12 @@ def feed_code_paths() -> tuple[str, ...]:
 
 
 FEED_CODE_PATHS = feed_code_paths()
+FEED_SOURCES = code_version.InstalledSources(FEED_CODE_PATHS)
 
 
 def installed_feed_code_version(code_root: Path) -> str:
     """Hash the fixed feed sources and startup files in the installed copy."""
-    return code_version.source_version(code_root, FEED_CODE_PATHS)
+    return FEED_SOURCES.version(code_root)
 
 
 def loaded_feed_code_version(code_root: Path) -> str:
@@ -796,7 +797,7 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
                        ) -> admission_state.ServiceState | AdmissionStateUnavailable:
     """Read the saved assignments for this version of the queue state."""
     try:
-        return admission_state.read_state(admission)
+        return admission_state.read_state_without_replies(admission)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return AdmissionStateUnavailable()
 
@@ -1355,7 +1356,8 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
-            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
+            if suffix := hold_words.saved_words(state.words, prefix=" | "):
+                parts.extend(staff_names.text_parts(suffix))
             notes["because_parts"] = parts
     return notes
 
@@ -2702,9 +2704,12 @@ def report_body(report: ReportSections | charts.IndexUnavailable, costs: aws_cos
     """Keep the encoded charts and costs until the next cost refresh."""
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
-    if costs is not None:
-        payload["aws_costs"] = costs
-    return json.dumps(payload, separators=(",", ":"))
+    encoded = json.dumps(payload, separators=(",", ":"))
+    return encoded if costs is None else with_aws_costs(encoded, costs)
+
+
+def with_aws_costs(encoded: str, costs: aws_costs.AwsCosts) -> str:
+    return encoded[:-1] + ',"aws_costs":' + json.dumps(costs, separators=(",", ":")) + "}"
 
 
 def schedule_field(schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable) -> str:
@@ -3445,7 +3450,7 @@ def local_memory_wait_text(need: float, free: float) -> str:
 
 
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
-    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+    return admission_records.held_text(wait) + hold_words.saved_words(wait.words, prefix=" | ")
 
 
 AWS_SLOT_WAIT = "Waits for an AWS slot."
@@ -3693,13 +3698,51 @@ def tokens_by_run(holders: TokenHolders, run_pids: set[int]) -> dict[int, int]:
     return counts
 
 
-def report_reading(days: int) -> ReportSections | charts.IndexUnavailable:
+class ReportRefresh:
+    """Reuse the report between scheduled reads until SQLite reports a commit."""
+
+    def __init__(self, days: int) -> None:
+        self.days: int = days
+        self.page: charts.PageIndex | None = None
+        self.identity: tuple[int, int] = (0, 0)
+        self.version: int = -1
+        self.encoded: str = ""
+
+    def close(self) -> None:
+        if self.page is not None:
+            self.page.close()
+            self.page = None
+
+    def current(self, *, scheduled: bool) -> tuple[str, bool]:
+        """Return the report and whether this call read it again."""
+        try:
+            status = index.index_path().stat()
+            identity = status.st_dev, status.st_ino
+            if self.page is None or identity != self.identity:
+                self.close()
+                self.page = charts.PageIndex(index.read_only())
+                self.identity = identity
+                self.version = -1
+            version = cast(tuple[int], self.page.connection.execute("PRAGMA data_version").fetchone())[0]
+            if not scheduled and self.version == version:
+                return self.encoded, False
+            report = report_reading(self.days, self.page)
+            self.encoded = report_body(report, None)
+            self.version = version if isinstance(report, ReportSections) else -1
+            return self.encoded, True
+        except (OSError, sqlite3.Error):
+            # Use the ordinary provider error when the index cannot stay open.
+            self.close()
+            return report_body(report_reading(self.days), None), True
+
+
+def report_reading(days: int, page: charts.PageIndex | None = None) -> ReportSections | charts.IndexUnavailable:
     """Read the top costs from one provider result."""
     try:
         recent_days = conf.read("buildlog").whole("top_cost_recent_days")
         if days < recent_days:
             raise conf.Unusable(f"history_days={days} must be at least top_cost_recent_days={recent_days}")
-        report = charts.page_data(days, n=3)
+        report = charts.page_data(days, n=3) if page is None else charts.page_data(days, n=3, page=page)
         if isinstance(report, charts.IndexUnavailable):
             return report
         top = report.top
@@ -6379,6 +6422,11 @@ def main(argv: Sequence[str]) -> int:
         write_text_atomic(folder / REPORT_REFRESH_REQUEST, os.urandom(16).hex() + "\n", new_file_mode=0o600)
         return 0
     configuration = read_configuration()
+    with closing(ReportRefresh(configuration.history_days)) as reports:
+        return run_feed(args, configuration, reports)
+
+
+def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: ReportRefresh) -> int:
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
@@ -6425,7 +6473,7 @@ def main(argv: Sequence[str]) -> int:
             requested = ""
         refresh_report = now >= next_report_at or requested != last_refresh_request
         if refresh_report:
-            report_sections = report_reading(configuration.history_days)
+            encoded, read_again = reports.current(scheduled=now >= next_report_at)
             instant = int(time.time())
             try:
                 report_costs = aws_costs.read_saved_costs(instant)
@@ -6433,10 +6481,10 @@ def main(argv: Sequence[str]) -> int:
                 print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
                 if report_costs is None:
                     report_costs = aws_costs.empty_costs(instant)
-            body = report_body(report_sections, report_costs)
-            del report_sections
+            body = with_aws_costs(encoded, report_costs)
             last_refresh_request = requested
-            next_report_at = now + configuration.report_refresh_seconds
+            if read_again:
+                next_report_at = now + configuration.report_refresh_seconds
         # Keep the refresh due while the previous read is pending.
         timeline_due |= refresh_report
         completed = None

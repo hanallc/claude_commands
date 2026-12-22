@@ -888,7 +888,7 @@ def holder_text(holder: Holder, now: datetime | CurrentTime = CURRENT_TIME) -> s
     instant = datetime.now(timezone.utc) if isinstance(now, CurrentTime) else now
     overdue = ", overdue" if release_overdue(holder.release, instant) else ""
     return (f"{holder.name} (for {holder.purpose}, release eta {release_eta_text(holder.release)}{overdue})"
-            + f" | {hold_words.words_line(holder.words)}")
+            + hold_words.saved_words(holder.words, prefix=" | "))
 
 
 def live_kept_runs(holder: Holder, proc_root: Path = PROC_ROOT) -> tuple[ProcessIdentity, ...]:
@@ -959,13 +959,11 @@ class KeptRunRecord(TypedDict):
 
 HoldFileRecord = TypedDict("HoldFileRecord", {
     "holder": str, "since": str, "for": str, "release_eta": str, "keep": list[KeptRunRecord],
-    "words": hold_words.HoldWordsRecord,
 })
 
 
 def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest, now: datetime,
                keep: Sequence[ProcessIdentity] = (), *,
-               words: hold_words.HoldWords,
                before_publish: Callable[[], None] | None = None) -> str:
     """Keep a hold under its resolved key and display name."""
     path = holder_path(directory, identity.key)
@@ -986,7 +984,6 @@ def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
     record: HoldFileRecord = {
         "holder": identity.name, "since": now.isoformat(), "for": purpose.strip(), "release_eta": release_eta,
         "keep": [{"pid": item.pid, "start_time": item.start_time} for item in dict.fromkeys((*previous, *keep))],
-        "words": hold_words.words_record(words),
     }
     _ = temporary.write_text(json.dumps(record, ensure_ascii=False) + "\n")
     if before_publish is not None:
@@ -1610,7 +1607,6 @@ def open_cycle(now: datetime) -> HoldCycle:
 
 def start_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest, now: datetime,
                keep: Sequence[ProcessIdentity] = (), *,
-               words: hold_words.HoldWords,
                before_publish: Callable[[], None] | None = None) -> str:
     with release_lock(directory) as held:
         at = datetime.now(timezone.utc)
@@ -1620,7 +1616,7 @@ def start_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
         else:
             cycle = read_cycle_for_change(held)
         notice = write_hold(directory, identity, purpose, request, now, keep,
-                            words=words, before_publish=before_publish)
+                            before_publish=before_publish)
         if new_hold:
             record_hold_event("began", read_holder(holder_path(directory, identity.key)), at)
         if not isinstance(cycle, (NoCycle, DamagedRecordSetAside)):
@@ -2230,9 +2226,6 @@ def main(arguments: list[str]) -> int:
     _ = drain.add_argument("target", nargs="?")
     _ = drain.add_argument("--proc-root", type=Path, default=PROC_ROOT)
     _ = drain.add_argument("--keep", type=int, action="append", default=[])
-    for command in (clear, drain):
-        _ = command.add_argument("--quote", required=True)
-        _ = command.add_argument("--source", type=Path, required=True)
     quiet = commands.add_parser("quiet")
     _ = quiet.add_argument("--max-wait", type=float, default=600)
     release = commands.add_parser("release")
@@ -2264,8 +2257,6 @@ def main(arguments: list[str]) -> int:
             if cast(str | None, options.release_eta) is None:
                 print(f"build_hold: give --release-eta HH:MM --zone <IANA zone> for a {target_name} hold")
                 return 2
-            source = cast(Path, options.source).expanduser().absolute()
-            words = hold_words.typed_hold_words(source, cast(str, options.quote), datetime.now(timezone.utc))
             request = release_request(cast(str | None, options.release_eta), cast(str | None, options.zone))
             identity = holder_of(cast(str | None, options.holder))
             proc_root = cast(Path, options.proc_root)
@@ -2286,14 +2277,14 @@ def main(arguments: list[str]) -> int:
                     publication_bound = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
 
                 _ = start_hold(holder_directory(), identity, purpose, request, now, keep,
-                               words=words, before_publish=record_publication_bound)
+                               before_publish=record_publication_bound)
                 keep = [run for run in hold_enforcer().drain_identities(proc_root, identity)
                         if int(run.start_time) < publication_bound]
                 with release_lock():
                     if not holder_path(holder_directory(), identity.key).is_file():
                         print("the hold was released; drain ends", flush=True)
                         return 0
-                    _ = write_hold(holder_directory(), identity, purpose, request, now, keep, words=words)
+                    _ = write_hold(holder_directory(), identity, purpose, request, now, keep)
                 print(f"{target_name} is draining for {purpose}. Existing runs finish; new {target_name} work waits until release.",
                       flush=True)
                 hold_enforcer().start()
@@ -2305,7 +2296,7 @@ def main(arguments: list[str]) -> int:
                 hold_enforcer().record_clear_cutoff(identity, now)
 
             print(start_hold(holder_directory(), identity, purpose, request, now, keep,
-                             words=words, before_publish=record_clear_cutoff))
+                             before_publish=record_clear_cutoff))
             hold_enforcer().start()
             print_hold_audit(holder_directory(), proc_root, beginning=True)
             hold_enforcer().clear_queued_runs(proc_root)
@@ -2371,7 +2362,8 @@ def main(arguments: list[str]) -> int:
                 for holder in state.holders:
                     overdue = ", overdue" if release_overdue(holder.release, now) else ""
                     print(f"{holder.name} since {holder.since.astimezone(user_zone()):%H:%M %Z}, for {holder.purpose} - release eta: {release_eta_text(holder.release)}{overdue} - {holder_state(holder, cast(Path, options.proc_root))}")
-                    print(hold_words.words_line(holder.words))
+                    if line := hold_words.saved_words(holder.words):
+                        print(line)
                     for run in live_kept_runs(holder, cast(Path, options.proc_root)):
                         print(f"  kept by {holder.name}: pid {run.pid}, start {run.start_time}")
                 for line in ci_placement_lines(cast(Path, options.proc_root)):
@@ -2387,7 +2379,7 @@ def main(arguments: list[str]) -> int:
                 print_hold_audit(holder_directory(), cast(Path, options.proc_root))
             for line in pending_release_status_lines():
                 print(line)
-    except (override_guard.SharedStateWriteRefused, hold_words.HoldWordsRefused) as error:
+    except override_guard.SharedStateWriteRefused as error:
         print(f"build_hold: {error}", file=sys.stderr)
         return 2
     except (ValueError, OSError) as error:

@@ -46,7 +46,7 @@ from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.rebuild import need
 from scripts.review_links import (
-    list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
+    go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
     record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
@@ -63,6 +63,27 @@ from scripts.review_links.review_links_test_support import (
 
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
+    def test_choice_during_list_stop_sends_once_after_release(self) -> None:
+        keeper, unit, item, _, _ = self.go_fixture()
+        choice = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id,
+            what="Which view?", why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page."))
+        token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id,
+                                       go_ledger.token_prefix(choice.ask_id))
+        body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
+                              page=list_page.PAGE_PATH, answer="Undo")).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "X-Review-Delivery-Result": "go"}
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            with self.list_stop():
+                status, marker, fields = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
+                self.assertEqual((status, marker, fields["reason"]), (202, "held", serve.LIST_STOP_WAIT))
+                sent.assert_not_called()
+            _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
+            status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
+            self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
+            sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], unit.id)
+
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -452,6 +473,32 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertIs(reply.get("words_saved"), True)
         self.assertEqual(self.hold_states(), [])
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
+
+    def test_studio_load_gets_an_old_page_at_once_but_never_without_a_save(self) -> None:
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        keeper, item = self.list_keeper_item("First title")
+        first = self.request(studio_page.PAGE_PATH, headers=navigation)
+        _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
+        item_link = studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{item.id}"})
+        with patch.object(self.server.studio_cache, "build", side_effect=OSError("A load must not render.")):
+            for path in (studio_page.PAGE_PATH, item_link):
+                old = self.request(path, headers=navigation)
+                self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
+                self.assertIn(b"data-page-facts data-studio-old data-studio-etag=", old.body)
+        refreshed = self.request(studio_page.PAGE_PATH, headers={"If-None-Match": first.headers["etag"]})
+        self.assertIn(b"Second title", refreshed.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", refreshed.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", self.request(studio_page.PAGE_PATH, headers=navigation).body)
+
+        def save(_handler: serve.ReviewLinksHandler, _route: object) -> None:
+            _ = the_list.update(keeper.id, item.id, {"title": "Title from the page"}, source="nate")
+            _handler.redirect(studio_page.PAGE_PATH)
+
+        with patch.object(serve.ReviewLinksHandler, "_post_route", save):
+            self.assertEqual(self.post(studio_page.PAGE_PATH, "")[0], 303)
+        saved = self.request(studio_page.PAGE_PATH, headers=navigation)
+        self.assertIn(b"Title from the page", saved.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", saved.body)
 
     def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
@@ -2556,10 +2603,15 @@ const until=async(test,message)=>{
   check(names.length===roles.length && roles.every(([,name,color],i)=>
    names[i].textContent===name && getComputedStyle(names[i]).color===color),
    'The row has incorrect staff names or colors: '+key);
-  check(row.querySelector('.stop-owner').textContent===roles[0][1] &&
-   row.querySelector('.stop-producer').textContent===roles.at(-1)[1],'The row has an incorrect owner or producer: '+key);
+  const owner=row.querySelector('.stop-owner .staff-name');
+  check(owner.textContent===roles[0][1] && getComputedStyle(owner).color===roles[0][2] &&
+   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height<=1,
+   'The row has an incorrect owner or producer: '+key);
+  const main=row.querySelector('.stop-main'),facts=row.querySelector('.stop-facts');
+  check(main.getBoundingClientRect().right<=facts.getBoundingClientRect().left && row.scrollWidth<=row.clientWidth,
+   'The facts must fit beside the controls: '+key);
   const link=row.querySelector('.stop-number a');
-  check(linked ? link?.textContent==='2403' && link.ariaHasPopup==='dialog' : !link,
+  check(linked ? link?.textContent==='#2403' && link.ariaHasPopup==='dialog' : !link,
    'The row has an incorrect item link: '+key);
  }
  const dialog=document.querySelector('[data-list-review-dialog]'),overlay=dialog.querySelector('[data-list-linked-overlay]');
@@ -2925,12 +2977,12 @@ const until=async(test,message)=>{
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-        self.assertEqual(json.loads(body), {**payload, "go_count": 0, "needs_me_count": 0})
+        self.assertEqual(json.loads(body), payload)
         self.assertEqual(read.call_count, 1)
         with patch.object(console, "for_you_payload", side_effect=OSError("Fixture read failed.")):
             reply = self.request("/console/for-you.json")
         self.assertEqual(reply.status, 503)
-        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0, "needs_me_count": 0})
+        self.assertEqual(json.loads(reply.body), {"available": False})
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,
@@ -2945,7 +2997,7 @@ const until=async(test,message)=>{
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
         read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
-                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     include_running_revision=False, include_status_reasons=True,
                                      read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
@@ -3167,7 +3219,7 @@ const until=async(test,message)=>{
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0,
                                                "rebuild_machines": ["mac"], "rebuild_reasons": {"mac": expected}})
-            fields = assignment.read_actions(remote=True).value
+            fields = assignment.read_actions(remote=True)
         jq = Path(rebuild_row.__file__).with_name("statusline.jq")
         result = subprocess.run(["jq", "-r", "--arg", "pwd", str(self.root), "--arg", "for_you", fields.other_count,
                                  "--arg", "rebuild", fields.waiting_rebuilds, "-f", str(jq)],
@@ -3331,7 +3383,7 @@ const until=async(test,message)=>{
         page = self.server.studio_cache.read("")
         count = record_table.MAX_WINDOW_ROWS + 1
         screen = studio_cache.StudioScreen(0, 0, (), ((0, 1),) * count, b"")
-        with patch.object(self.server.studio_cache, "read", return_value=replace(page, screen=screen)):
+        with patch.object(self.server.studio_cache, "kept_version", return_value=replace(page, screen=screen)):
             for positions in ("", ",".join(map(str, range(count)))):
                 with self.subTest(positions=positions):
                     reply = self.request(studio_page.PAGE_PATH, headers={"X-Studio-Rows": positions, "If-Match": page.etag})

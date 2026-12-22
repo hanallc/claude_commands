@@ -52,7 +52,7 @@ def _item_targets(rows: tuple[ForYouRow, ...],
     """Read only the List items that the open actions name."""
     numbers = {row.item.number for row in rows if isinstance(row.item, ActionListItem) and row.question_target is None}
     numbers.update(number for row in rows if row.key.startswith("question/")
-                   for number in item_links.reference_numbers(_refusal_body(row.reason)))
+                   for number in item_links.reference_numbers(_refusal_body(row.reason).reason))
     identities = frozenset(f"L{number}" for number in numbers)
     if not identities:
         return item_links.NO_ITEM_TARGETS
@@ -85,41 +85,52 @@ def question_link(row: ForYouRow, *, label: str = '', control: str = '') -> str:
     return item_links.studio_dialog_link(href, label, style=style, review_overlay=True)
 
 
-def _refusal_body(text: str) -> str:
+class LegacyRefusal(NamedTuple):
+    reason: str
+    detail: str
+
+
+def _refusal_body(text: str) -> LegacyRefusal:
     """Render the stored command with the shared question renderer and code block."""
     def prose(part: str) -> str:
         return change_browser.paragraph_text_html(REFUSAL_HEADING.sub(r"### \1", part))
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     content: list[str] = []
-    # A card saved before the refusal card fields keeps its command in the same closed detail.
+    detail = ""
     if (refused := update_registration.refused_command_text(text, refusal=True)) is not None:
         if refused.before.strip():
             content.append(page_frame.render_code_blocks(refused.before, prose))
-        content.append(page_frame.refused_command_detail(refused.command, tool=refused.tool))
+        detail = page_frame.refused_command_detail(refused.command, tool=refused.tool)
         text = refused.after
     if text.strip():
         content.append(page_frame.render_code_blocks(text, prose))
-    return '<div class="for-you-question">' + "".join(content) + '</div>'
+    return LegacyRefusal('<div class="for-you-question">' + "".join(content) + '</div>', detail)
+
+
+class RefusalChoice(NamedTuple):
+    label: str
+    control: str
+    effect: str
 
 
 class RefusalParts(NamedTuple):
-    """Hold the three parts of a refusal card, so a Needs me row can place them in its own cells."""
+    """Review and Studio place each effect in a different part of the card."""
 
-    introduction: str
-    answers: str
-    footer: str
+    context: str
+    choices: tuple[RefusalChoice, ...]
+    detail: str
 
 
-def refusal_parts(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
+def refusal_parts(refusal: update_registration.RefusalCard, *,
                   receiver: page_frame.SendReceiver | None = None, answerable: bool = False,
                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                   link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> RefusalParts:
-    """Render the title and context, the answer buttons, and the command detail of one refusal."""
+    """Render the context, the answer buttons, and the command detail of one refusal."""
     def link_prose(markup: str) -> str:
         return item_links.link_html(markup, targets.get, link_location) if targets else markup
 
-    choices: list[str] = []
+    choices: list[RefusalChoice] = []
     for index, answer in enumerate(refusal.answers):
         style = ' class="primary"' if index == 0 else ''
         choice = f' data-refusal-answer="{html.escape(answer.label, quote=True)}"'
@@ -129,17 +140,14 @@ def refusal_parts(title: str, refusal: update_registration.RefusalCard, *, tools
             disabled = '' if answerable else ' disabled'
             control = f'<button type="button"{style}{choice}{disabled}>{html.escape(answer.label)}</button>'
         effect = link_prose(change_page.inline_html(answer.effect))
-        choices.append(f'<div>{control}<p>{effect}</p></div>')
+        choices.append(RefusalChoice(html.escape(answer.label), control, effect))
     note = update_registration.refusal_command_cut_note(refusal.omitted)
     cut = f'<p class="refusal-cut">{html.escape(note)}</p>' if note else ''
-    introduction = link_prose('<h2>' + html.escape(title) + '</h2>'
-                              + '<div class="refusal-context"><p>' + change_page.inline_html(refusal.context)
-                              + '</p></div>')
+    context = link_prose(change_page.inline_html(refusal.context))
     # The permission check reason is raw check text, so it stays in the closed detail with the command.
     detail = page_frame.refused_command_detail(refusal.command, tool=refusal.tool,
                                                reason=change_page.inline_html(refusal.reason))
-    return RefusalParts(introduction, '<div class="refusal-answers">' + ''.join(choices) + '</div>',
-                        '<div class="refusal-footer">' + detail + cut + tools + '</div>')
+    return RefusalParts(context, tuple(choices), detail + cut)
 
 
 def refusal_content(title: str, refusal: update_registration.RefusalCard, *, tools: str = '',
@@ -147,18 +155,31 @@ def refusal_content(title: str, refusal: update_registration.RefusalCard, *, too
                     targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
                     link_location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.REVIEW_DIALOG) -> str:
     """Render the shared refusal card in Review."""
-    parts = refusal_parts(title, refusal, tools=tools, receiver=receiver, answerable=answerable, targets=targets,
-                          link_location=link_location)
-    return '<div class="refusal-card">' + ''.join(parts) + '</div>'
+    parts = refusal_parts(refusal, receiver=receiver, answerable=answerable, targets=targets, link_location=link_location)
+    heading = html.escape(title)
+    if targets:
+        heading = item_links.link_html(heading, targets.get, link_location)
+    answers = ''.join(f'<div>{choice.control}<p>{choice.effect}</p></div>' for choice in parts.choices)
+    return (f'<div class="refusal-card"><h2>{heading}</h2><div class="refusal-context"><p>{parts.context}</p></div>'
+            + f'<div class="refusal-answers">{answers}</div>'
+            + f'<div class="refusal-footer">{parts.detail}{tools}</div></div>')
 
 
 def waits_text(opened: datetime, today: datetime) -> str:
     """Say how long a request waits: minutes, then hours, then days."""
     minutes = max(0, int((today - opened).total_seconds() // 60))
     if minutes < 60:
-        return f"waits {minutes} min"
+        return f"{minutes} min"
     hours = minutes // 60
-    return f"waits {hours} h" if hours < 48 else f"waits {hours // 24} days"
+    return f"{hours} h" if hours < 48 else f"{hours // 24} days"
+
+
+def wait_value(moment: datetime | None, today: datetime) -> str:
+    """Show the request age or state that the record has no time."""
+    if moment is None:
+        return "Not recorded"
+    old = ' old-request' if today - moment >= for_you.OLD_REQUEST_AGE else ''
+    return f'<span class="stop-waits{old}">{waits_text(moment, today)}</span>'
 
 
 class StopKind(NamedTuple):
@@ -172,7 +193,7 @@ GO_KIND = StopKind("Waiting for your Go", "go")
 REFUSED_KIND = StopKind("Refused action", "refused")
 COMMAND_KIND = StopKind("Command for you", "command")
 REBUILD_KIND = StopKind("Rebuild", "rebuild")
-NO_ITEM = '<span class="stop-no-item" aria-label="No List item">—</span>'
+NO_ITEM = "No List item"
 
 
 def stop_kind(row: ForYouRow) -> StopKind:
@@ -183,49 +204,43 @@ def stop_kind(row: ForYouRow) -> StopKind:
     return REBUILD_KIND if row.kind == "rebuild" else COMMAND_KIND
 
 
-class StopSenders(NamedTuple):
-    """Show the sender of a row: its owner, its producer and the whole chain (List 2403)."""
-
-    owner: str
-    producer: str
-    chain: str
+class StopRequester(NamedTuple):
+    name: str
+    fact: str
 
 
-def stop_senders(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames, *,
-                 no_item: bool = False) -> StopSenders:
+def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames, *,
+                   no_item: bool) -> StopRequester:
+    """Show the owner and keep the full chain available to screen readers."""
     parts = [html.escape(member) if isinstance(member, str)
              else f'{html.escape(member.kind.capitalize())} {names.html(member.id, member.name)}' for member in chain]
     if no_item:
         parts.append('no List item')
     owner = next(iter(chain), "")
-    producer = next((member for member in chain if not isinstance(member, str) and member.kind == "producer"), None)
-    return StopSenders(html.escape(owner) if isinstance(owner, str) else names.html(owner.id, owner.name),
-                       names.html(producer.id, producer.name) if producer is not None else '',
-                       '<p class="stop-chain">' + ' · '.join(parts) + '</p>')
+    name = owner if isinstance(owner, str) else owner.name
+    shown = html.escape(owner) if isinstance(owner, str) else names.html(owner.id, owner.name)
+    description = '<p class="stop-chain">' + ' · '.join(parts) + '</p>'
+    return StopRequester(name, f'<span class="stop-owner">{shown or "Not recorded"}</span>' + description)
 
 
-def stop_state(kind: StopKind, stops: str, moment: datetime | None, today: datetime) -> str:
-    """Show the kind, what stops until nate acts, and how long the row waits."""
-    old = ' old-request' if moment is not None and today - moment >= for_you.OLD_REQUEST_AGE else ''
-    waits = f'<span class="stop-waits{old}">{waits_text(moment, today)}</span>' if moment is not None else ''
-    stops_line = f'<span class="stop-stops">Stops: {html.escape(stops)}</span>' if stops and stops != "Not recorded" else ''
-    return f'<span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span>' + stops_line + waits
-
-
-def stop_row(attributes: str, *, number: str, senders: StopSenders, item: str, state: str, next_step: str,
-             moment: datetime | None) -> str:
-    """Lay out one row that stops work in the six Studio columns."""
-    order = f' data-stop-at="{moment.timestamp()}"' if moment is not None else ''
-    return (f'<article class="stop-row"{attributes}{order}>'
-            + f'<div class="stop-number">{number}</div><div class="stop-owner">{senders.owner}</div>'
-            + f'<div class="stop-producer">{senders.producer}</div><div class="stop-item">{item}</div>'
-            + f'<div class="stop-state">{state}</div><div class="stop-next">{next_step}</div></article>')
+def stop_row(*, title: str, kind: StopKind, reason: str, controls: str, number: str, requester: str,
+             waits: str, stops: str, outcome_label: str, outcome: str, title_button: bool = False) -> str:
+    """Place the question and controls beside the facts. The reason, controls, number, requester and waits contain HTML."""
+    heading = html.escape(title)
+    if title_button:
+        heading = f'<button type="button" data-wait-title>{heading}</button>'
+    blocked = f'<dt>Stops</dt><dd>{html.escape(stops)}</dd>' if stops and stops != "Not recorded" else ''
+    return ('<div class="stop-main"><div class="stop-heading">'
+            + f'<h2>{heading}</h2><span class="stop-pill stop-{kind.tone}">{html.escape(kind.label)}</span></div>'
+            + reason + controls + '</div><dl class="stop-facts">'
+            + f'<dt>Item</dt><dd class="stop-number">{number}</dd><dt>Asked by</dt><dd>{requester}</dd>'
+            + f'<dt>Waits</dt><dd>{waits}</dd>{blocked}<dt>{html.escape(outcome_label)}</dt><dd>{html.escape(outcome)}</dd></dl>')
 
 
 def _number(row: ForYouRow, targets: Mapping[int, item_links.ItemLinkTarget]) -> str:
     if not isinstance(row.item, ActionListItem):
         return NO_ITEM
-    label = str(row.item.number)
+    label = f"#{row.item.number}"
     target = row.question_target or targets.get(row.item.number)
     if target is None:
         return label
@@ -242,7 +257,7 @@ class GoRow(NamedTuple):
 
 def go_controls(row: ForYouRow, fields: str) -> str:
     """Show the Go and No buttons of one Go request, and the link to ask about it in its item."""
-    return (f'<div class="stop-go-controls"><form method="post" action="{go_ledger.GO_PATH}" data-go-box-form="go">{fields}'
+    return (f'<div class="stop-controls"><form method="post" action="{go_ledger.GO_PATH}" data-go-box-form="go">{fields}'
             + '<button type="submit" class="primary">Go</button></form>'
             + f'<form method="post" action="{go_ledger.GO_NO_PATH}" data-go-box-form="no">{fields}'
             + '<button type="submit" class="stop-refuse">No</button></form>'
@@ -280,25 +295,33 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
-    senders = stop_senders(row.requester_chain, names, no_item=not isinstance(row.item, ActionListItem))
-    title = f'<h2>{html.escape(row.title)}</h2>' + senders.chain
+    requester = stop_requester(row.requester_chain, names, no_item=not isinstance(row.item, ActionListItem))
+    kind = stop_kind(row)
+    outcome_label = "Then"
+    outcome = f"{requester.name} continues its work" if requester.name else "Work continues"
+    if kind == GO_KIND:
+        outcome_label = "If Go"
+        outcome = f"{row.requested_by} makes the change"
     if row.refusal is not None:
         if row.question_href:
-            tools = ('<div class="refusal-tools">' + question_link(row, label='Ask question', control='ask')
-                     + question_link(row, label='Later', control='later') + close + '</div>')
+            tools = (question_link(row, label='Ask a question', control='ask')
+                     + question_link(row, label='Later', control='later') + close)
             status = '<p data-refusal-status role="status" hidden></p>'
         else:
-            tools, status = ('<div class="refusal-tools">' + close + '</div>' if close else ''), delivery_status or question_link(row)
-        parts = refusal_parts(row.title, row.refusal, tools=tools, answerable=bool(row.question_href), targets=targets)
-        context = parts.introduction.split('</h2>', 1)[1]
-        item = title + context
-        next_step = '<div class="refusal-card">' + parts.answers + parts.footer + status + '</div>'
+            tools, status = close, delivery_status or question_link(row)
+        parts = refusal_parts(row.refusal, answerable=bool(row.question_href), targets=targets)
+        effects = ''.join(f'<p>{choice.label}: {choice.effect}</p>' for choice in parts.choices)
+        reason = f'<p>{parts.context}</p>{effects}'
+        answers = ''.join(choice.control for choice in parts.choices)
+        group = f'<div class="stop-answers">{answers}</div>' if answers else ''
+        controls = f'<div class="stop-controls">{group}{tools}</div>{parts.detail}{status}'
     elif go_fields:
-        item = title + (f'<p>{html.escape(row.reason)}</p>' if row.reason else '')
-        next_step = go_controls(row, go_fields)
+        reason = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
+        controls = go_controls(row, go_fields)
     elif row.is_question_card:
-        item = title + item_links.link_html(_refusal_body(row.reason), targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
-        next_step = (delivery_status or question_link(row)) + close
+        legacy = _refusal_body(row.reason)
+        reason = item_links.link_html(legacy.reason, targets.get, item_links.ItemLinkLocation.REVIEW_DIALOG)
+        controls = '<div class="stop-controls">' + (delivery_status or question_link(row)) + close + '</div>' + legacy.detail
     else:
         if (decision := row.decision) is not None:
             sentences = (("You approve:", decision.approves), ("After you say go:", decision.after_go),
@@ -309,27 +332,28 @@ def card(row: ForYouRow, *,
             reasons = dict.fromkeys(request.reason for request in row.requests if request.reason)
             reason = "\n".join(reasons) or row.reason
             details = f'<p>{html.escape(reason)}</p>' if reason else ''
-        item = title + details
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
-        close_line = html.escape(row.card_kind.close_line(row.machine))
-        next_step = (f'<div class="for-you-close"><span>{close_line}</span>'
-                     + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div>'
-                     + f'<p class="for-you-instruction">{html.escape(where)}</p>' + page_frame.copy_code_block(row.command))
+        reason = details + f'<p class="for-you-instruction">{html.escape(where)}</p>'
+        outcome = ("The row closes by itself" if kind == REBUILD_KIND and row.completion == "automatic"
+                   else row.card_kind.close_line(row.machine))
+        controls = (page_frame.copy_code_block(row.command) + '<div class="stop-controls">'
+                    + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'
-    state = stop_state(stop_kind(row), row.waits, moment, today)
     focus_attr = (f' data-list-item-focus="{html.escape(row.key, quote=True)}" tabindex="-1"'
                   if row.refusal is not None or row.is_question_card or isinstance(row.item, ActionListItem) else "")
     style = ' data-stop-refusal' if row.refusal is not None else ''
     # The question has its own List row, so the Studio counts the two rows once.
     if (question := row.question_target) is not None:
         style += f' data-list-key="{html.escape(f"{question.keeper}/L{question.number}", quote=True)}"'
-    content = item + state + next_step
+    content = stop_row(title=row.title, kind=kind, reason=reason, controls=controls, number=_number(row, targets),
+                       requester=requester.fact, waits=wait_value(moment, today), stops=row.waits,
+                       outcome_label=outcome_label, outcome=outcome)
     revision = hashlib.sha256((card_id + "\0" + content).encode()).hexdigest()
     attributes = (f' data-action="{html.escape(row.key, quote=True)}"' + style + clear_attr + focus_attr + delivery_attr
                   + f' data-card-revision="{revision}"')
-    return stop_row(attributes, number=_number(row, targets), senders=senders, item=item, state=state,
-                    next_step=next_step, moment=moment)
+    order = f' data-stop-at="{moment.timestamp()}"' if moment is not None else ''
+    return f'<article class="stop-row"{attributes}{order}>{content}</article>'
 
 
 def render(*, clear_token: str = "", delivery_status: change_page.DeliveryStatus | None = None,
@@ -446,59 +470,68 @@ REFUSAL_STYLE = '''
 STOPS_STYLE = REFUSAL_STYLE + '''
 .stops-now{margin:0 0 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden}
 .stops-now[hidden],.stops-now [hidden]{display:none}
-.stops-group{margin:0;padding:8px 12px;font-size:13px;font-weight:700;letter-spacing:.02em;text-transform:uppercase;color:var(--ink-3)}
+.stops-group{margin:0;padding:11px 20px;font-size:13px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
 .stops-now .stops-group{color:var(--error)}
 .stops-now>p,.stops-now>[data-for-you-unavailable]{margin:0;padding:8px 12px;color:var(--ink-2)}
 .stops-now .for-you-notice{color:var(--warning,var(--ink))}
-.stop-row{display:grid;grid-template-columns:70px var(--list-owner-width,4.5rem) 80px 103px minmax(0,1fr)
- var(--list-state-width,14%) var(--list-next-width,21%);border-top:1px solid var(--line);
- background:color-mix(in srgb,var(--error) 5%,var(--card));box-shadow:inset 4px 0 0 var(--error);font-size:14px}
-.stop-row>div{min-width:0;padding:12px 8px;overflow-wrap:anywhere}
-.stop-row>.stop-number{padding-left:14px;white-space:nowrap;color:var(--ink-2)}
-.stop-row>.stop-owner,.stop-row>.stop-producer{color:var(--ink-2)}
-.stop-row>.stop-item{grid-column:5}
-.stop-item h2{margin:0 0 4px;font-size:15px;line-height:1.35}
-.stop-item p{margin:0;color:var(--ink-2)}
-.stop-item p+p,.stop-item .refusal-context{margin-top:6px}
-.stop-item .stop-chain{font-size:12.5px;color:var(--ink-3)}
-.stop-no-item{color:var(--ink-3)}
-.stop-state{display:flex;flex-direction:column;align-items:flex-start;gap:3px;font-size:12.5px}
-.stop-pill{border-radius:6px;padding:1px 8px;font-size:12px;font-weight:700}
-.stop-pill.stop-go{color:var(--accent);background:color-mix(in srgb,var(--accent) 16%,transparent)}
-.stop-pill.stop-refused{color:var(--error);background:color-mix(in srgb,var(--error) 16%,transparent)}
-.stop-pill.stop-command{color:var(--warning);background:color-mix(in srgb,var(--warning) 16%,transparent)}
-.stop-pill.stop-rebuild{color:var(--done,var(--ink));background:color-mix(in srgb,var(--done,var(--ink)) 16%,transparent)}
-.stop-stops{color:var(--error);font-weight:600}
-.stop-waits{color:var(--ink-3)}
-.stop-waits.old-request{color:var(--warning)}
-.stop-next{display:grid;gap:6px;align-content:start;font-size:13px}
-.stop-next p{margin:0;color:var(--ink-2)}
-.stop-next .refusal-card{font-size:13px}
-.stop-next .refusal-answers{gap:8px;margin:0 0 6px}
-.stop-next .refusal-footer{padding-top:6px;border:0}
-.stop-next .refusal-tools{position:static;flex-wrap:wrap;margin-top:6px}
-.stop-next .refusal-card :is(.refusal-answers button,.refusal-tools>button,.refusal-tools [data-later-toggle],.refusal-link){min-height:32px;padding:3px 10px}
-.stop-go-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.stop-go-controls form{margin:0}
-.stop-next button{min-height:32px;margin:0;padding:3px 12px;border:1px solid color-mix(in srgb,var(--ink) 45%,var(--card));
- border-radius:7px;background:transparent;color:var(--ink);font:inherit;font-weight:600;cursor:pointer}
-.stop-next button.primary{border-color:var(--accent);background:var(--filled-accent,var(--accent));color:var(--filled-accent-ink,#fff)}
-.stop-next button.stop-refuse{color:var(--error);border-color:color-mix(in srgb,var(--error) 60%,var(--card))}
-.stop-next a{color:var(--accent)}
-.for-you-close{display:flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--ink-2)}
-.for-you-instruction{color:var(--ink-2)}
-.stop-next .code-block{margin:0}
-.stop-next pre{margin:0;background:var(--bg);border-color:var(--line);padding:5px 42px 5px 10px}
-.stop-next [data-copy-code]{top:50%;transform:translateY(-50%)}
+.stop-row{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:32px;padding:18px 20px 18px 18px;
+ border-top:1px solid var(--line);border-left:4px solid var(--error);overflow-wrap:anywhere;
+ background:color-mix(in srgb,var(--error) 5%,var(--card));font-size:15px;line-height:22px}
+.stop-main,.stop-main>*{min-width:0}
+.stop-heading,.stop-controls{display:flex;align-items:center;flex-wrap:wrap}
+.stop-heading{gap:6px 12px;justify-content:space-between;align-items:flex-start}
+.stop-heading h2{flex:1 1 9em;margin:0;font-size:17px;line-height:24px}
+.stop-heading button{display:block;max-width:100%;height:auto;min-height:0;margin:0;padding:0;border:0;background:none;
+ color:inherit;font:inherit;text-align:left;overflow-wrap:anywhere;white-space:normal;cursor:pointer}
+.stop-row :is(button,a):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.stop-main p,.stop-main .for-you-question{margin:7px 0 0;color:var(--ink-2)}
+.stop-main .for-you-notice{color:var(--error)}
+.stop-pill{border-radius:6px;padding:2px 9px;font-size:12px;line-height:19px;font-weight:700;
+ background:color-mix(in srgb,currentColor 16%,transparent)}
+.stop-go,.stop-row a{color:var(--accent)}
+.stop-refused{color:var(--error)}
+.stop-command,.stop-waits.old-request{color:var(--warning)}
+.stop-rebuild{color:var(--done,var(--ink))}
+.stop-facts{display:grid;grid-template-columns:72px minmax(0,1fr);align-content:start;gap:5px 12px;
+ margin:2px 0 0;font-size:14px;line-height:20px;color:var(--ink-2)}
+.stop-facts dt{color:var(--ink-3)}
+.stop-facts dd{margin:0}
+.stop-facts .staff-name{white-space:normal}
+.stop-row .stop-number a{font-size:inherit;font-weight:600}
+.stop-row .stop-controls a{font:inherit}
+.stop-chain{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+.stop-controls{gap:8px 16px;margin-top:14px}
+.stop-controls form{margin:0}
+.stop-answers{display:flex;max-width:100%;min-width:0;gap:12px}
+.stop-answers button{min-width:0;overflow-wrap:anywhere}
+.stop-answers:has(:nth-child(3)){flex-wrap:wrap}
+.stop-answers:has(:nth-child(3)) button{flex:1 1 120px}
+.stop-controls button{min-height:44px;max-width:100%;margin:0;padding:7px 16px;white-space:normal;
+ border:1px solid color-mix(in srgb,var(--ink) 45%,var(--card));border-radius:8px;
+ background:transparent;color:var(--ink);font:inherit;cursor:pointer}
+.stop-controls button.primary{border-color:var(--filled-accent);background:var(--filled-accent);color:var(--filled-accent-ink)}
+.stop-controls button.stop-refuse{color:var(--error);border-color:color-mix(in srgb,var(--error) 60%,var(--card))}
+.stop-controls button:disabled{opacity:.65;cursor:default}
+.stop-controls a,.stop-controls button[data-for-you-close]{display:inline-flex;align-items:center;min-height:44px;
+ color:var(--accent);padding:0;border:0;text-decoration:underline;text-underline-offset:3px}
+.stop-main>.code-block{margin:12px 0 0}
+.stop-main>.code-block pre{margin:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;
+ white-space:pre-wrap;overflow-wrap:anywhere;padding:9px 46px 9px 14px;font:15px/22px ui-monospace,monospace}
+.stop-main pre code{font:inherit;white-space:inherit;overflow-wrap:anywhere}
+.stop-main [data-copy-code]{top:50%;transform:translateY(-50%)}
+.stop-main .refusal-command{margin:6px 0 0}
+.stop-main .refusal-command summary{max-width:100%;color:var(--ink-2)}
 .for-you-question{display:grid;gap:6px;min-width:0}
 .for-you-question h3{font-size:inherit;margin:4px 0 0}
 .for-you-question ul{margin:0;padding-inline-start:24px;color:var(--ink-2)}
 .for-you-facts{display:grid;gap:4px}
 .for-you-facts strong,.for-you-question strong{color:var(--ink)}
-@media(max-width:960px){
- .stop-row{grid-template-columns:72px minmax(0,1fr)}
- .stop-row>:is(.stop-producer,.stop-item,.stop-state,.stop-next){grid-column:1/-1;padding-block:4px}
- .stop-row>.stop-owner{text-align:right}
+@media(max-width:680px){
+ .stop-row{grid-template-columns:minmax(0,1fr);gap:12px;padding:14px}
+ .stop-controls{gap:4px 12px}
+ .stop-answers{width:100%}
+ .stop-answers button{flex:1 1 0}
+ .stop-facts{row-gap:3px}
 }
 '''
 
@@ -523,8 +556,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
 # The Studio runs this script inside its own script, so the rows use the Studio item dialog.
 STOPS_SCRIPT = GO_SCRIPT + r'''
 // List 3193: the things that stop work now show above the Needs me rows, oldest first.
-function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enabled=true}){
- if(!enabled) return {section,count:()=>0,listKeys:()=>new Set(),show(){}};
+function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedGo,enabled=true}){
+ if(!enabled) return {section,count:()=>0,show:()=>0};
  const cards=section.querySelector('[data-for-you-cards]');
  const notice=section.querySelector('[data-for-you-notice]');
  const sent=section.querySelector('[data-for-you-answer-sent]');
@@ -535,7 +568,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
  const countLabel=section.querySelector('[data-stops-count]');
  const path=section.dataset.stopsPath,reviewPath=section.dataset.reviewPath;
  const pending=new Set(),cleared=new Set(),loadingFailures=new WeakSet();
- let shown=false,count=0,heldCount=0,keys='',reading=null,applied=0;
+ let count=0,reading=null,applied=0;
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
  }
@@ -546,20 +579,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
    (id!==undefined && (pending.has(id) || cleared.has(id)));
  }
  function drawCards(){
-  let visible=0,hidden=0;
-  for(const card of cards.querySelectorAll('[data-action]')){
-   card.hidden=held(card);
-   if(card.hidden) hidden++;
-   else visible++;
-  }
-  countLabel.textContent=String(visible);
-  section.hidden=!shown || (!visible && unavailable.hidden && notice.hidden && sent.hidden);
-  // The console count leaves out the held rows, so a row and its count leave at the press.
-  const shownKeys=[...cards.querySelectorAll('[data-list-key]:not([hidden])')].map(card=>card.dataset.listKey).join('\n');
-  if(visible!==count || hidden!==heldCount || shownKeys!==keys){
-   count=visible;heldCount=hidden;keys=shownKeys;
-   changed({held:hidden});
-  }
+  const rows=[...cards.querySelectorAll('[data-action]')];
+  count=rows.filter(card=>!held(card)).length;
+  const questions=rows.filter(card=>card.dataset.listKey && !card.dataset.action.startsWith('list-go/'));
+  changed({held:rows.length-count,questions:questions.map(card=>card.dataset.listKey)});
  }
  async function readFailure(status){
   if(loadingFailures.has(status)) return;
@@ -589,7 +612,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
    old.delete(node.dataset.action);
    if(previous && (pending.has(previous.dataset.action) || previous.dataset.cardRevision===node.dataset.cardRevision)) return previous;
    const failure=previous?.querySelector('[data-go-failure]');
-   if(failure) node.querySelector('h2').parentElement.append(failure);
+   if(failure) node.querySelector('.stop-main').append(failure);
    previous?.replaceWith(node);
    return node;
   });
@@ -749,11 +772,14 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
    failure.dataset.goFailure='';
    failure.className='for-you-notice';
    failure.setAttribute('role','alert');
-   card.querySelector('h2').parentElement.append(failure);
+   card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
   },message=>report(notice,message));
   pending.delete(key);
-  if(result) cleared.add(key);
+  if(result){
+   cleared.add(key);
+   if(card.dataset.listKey) savedGo(card.dataset.listKey,result);
+  }
   drawCards();
   if(result) void refresh();
  }
@@ -806,12 +832,15 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,enable
   section,
   /** The rows that stop work now and that nate has not answered yet. */
   count:()=>count,
-  /** The keys of the List rows that a shown row that stops work now repeats. */
-  listKeys:()=>new Set(keys ? keys.split('\n') : []),
-  show(value){
-   if(shown===value) return;
-   shown=value;
-   drawCards();
+  show(shown,matches){
+   let visible=0;
+   for(const card of cards.querySelectorAll('[data-action]')){
+    card.hidden=held(card) || !matches(card.dataset.listKey);
+    if(!card.hidden) visible++;
+   }
+   countLabel.textContent=String(visible);
+   section.hidden=!shown || (!visible && unavailable.hidden && notice.hidden && sent.hidden);
+   return visible;
   },
  };
 }
