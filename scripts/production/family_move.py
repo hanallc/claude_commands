@@ -832,6 +832,19 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
     originals: dict[str, list_records.ListItem] = {}
     holders = change_move.link_holders(known.rows.values()) if family is Family.CHANGES else {}
     changes: dict[str, set[str]] = {}
+    released = False
+    if family is Family.CHANGES and list_settings.is_moved(family):
+        active_stop = admission.read()
+        released = not (active_stop and active_stop.name == f"move of the {family}"
+                        and active_stop.state is not admission.StopState.RELEASED)
+        if released:
+            released_changes: dict[str, change_move.ReleasedChange] = {}
+            for record in plan.records:
+                source = known.sources.get(record["key"])
+                released_changes[record["key"]] = change_move.ReleasedChange(
+                    Path(record["path"]), record["item"], bool(source), bool(source and source.stored))
+            change_move.verify_released(plan.keeper, released_changes, plan.writes, known.rows, known.targets,
+                                        before, report_path(family), members, destination_faults, history_faults, route_faults)
     for planned in plan.records:
         path = Path(planned["path"])
         if not path.is_file() or planned["key"] not in current:
@@ -840,6 +853,8 @@ def check(family: Family, *, before_route: bool = False) -> list[CheckLine]:
             source_faults.append(f"{planned['key']}: the table or review state changed")
         elif FAMILY_MOVES[family].digest(planned["key"], path) != planned["digest"]:
             source_faults.append(f"{planned['key']}: the old file changed")
+        if released:
+            continue
         target = known.targets.get(planned["key"])
         opened = target.item.id if target else STORED
         if (holder := holders.get(planned["key"])) and holder != opened:

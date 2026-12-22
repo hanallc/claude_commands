@@ -430,6 +430,17 @@ def fails(family: Family, name: str, path: Path, change: Callable[[], None]) -> 
     return name in failed
 
 
+def _wrong_destination(plan: family_move.Plan, proof: Proof) -> None:
+    def change_destination() -> None:
+        moved = plan.moved()[0]
+        wrong = moved.copy()
+        wrong["item"] = "L2" if moved["item"] == "L1" else "L1"
+        family_move.write_plan(replace(plan, records=(wrong, *(row for row in plan.records if row != moved))))
+
+    proof.timed("the check finds an old link to a wrong item",
+                lambda: fails(plan.family, "route check", family_move.plan_path(plan.family), change_destination))
+
+
 def faults(family: Family, proof: Proof) -> None:
     """Test each line of the move check with a fault in the copy."""
     plan = family_move.read_plan(family)
@@ -439,7 +450,6 @@ def faults(family: Family, proof: Proof) -> None:
     store = list_records.item_store(plan.keeper)
     path = store.path(item.id)
     routes = list_records.folder(plan.keeper) / list_settings.ROUTES_FILE
-    saved_plan = family_move.plan_path(family)
     steps = family_move.FAMILY_MOVES[family]
     members = staff.snapshot()
     for row in (() if family is Family.CHANGES else plan.moved()):
@@ -452,29 +462,16 @@ def faults(family: Family, proof: Proof) -> None:
     else:
         print(f"SKIP missing number link: no registered record in {family}")
 
-    def change_destination() -> None:
-        wrong = moved.copy()
-        wrong["item"] = "L2" if moved["item"] == "L1" else "L1"
-        family_move.write_plan(replace(plan, records=(wrong, *(row for row in plan.records if row != moved))))
-
     for label, name, file, change in (
             ("a missing old file", "source count", source, source.unlink),
             ("a changed old file", "source count", source, lambda: steps.change_source(moved)),
             ("a missing item", "destination count", path, path.unlink),
             ("a changed history", "history check", path, lambda: steps.change_history(plan.keeper, item.id)),
             ("a wrong route setting", "route check", routes,
-             lambda: list_settings.write_routes(routes.parent, {family: Route.SOURCE})),
-            ("an old link to a wrong item", "route check", saved_plan, change_destination)):
+             lambda: list_settings.write_routes(routes.parent, {family: Route.SOURCE}))):
         proof.timed(f"the check finds {label}", lambda n=name, f=file, c=change: fails(family, n, f, c))
-
-    if family is Family.CHANGES:
-        def wrong_detail() -> None:
-            headers, body = store.read(item.id)
-            details = cast(dict[str, dict[str, object]], json.loads(headers["record_details"]))
-            details[moved["key"]]["check"] = "Wrong check for the proof."
-            store.write(item.id, {**headers, "record_details": json.dumps(details)}, body)
-
-        proof.timed("the check finds a wrong detail", lambda: fails(family, "history check", path, wrong_detail))
+    if family is not Family.CHANGES:
+        _wrong_destination(plan, proof)
 
 
 def question_place(keeper: staff.StaffId) -> tuple[str, str, tuple[str, ...]]:
@@ -924,6 +921,37 @@ def _change_forms(plan: family_move.Plan, proof: Proof) -> None:
                 bool(request) and request not in old and all(words not in entry.words for entry in old.values()), 0)
 
 
+def _released_history(plan: family_move.Plan, proof: Proof) -> None:
+    lines = family_move.check(Family.CHANGES)
+    for line in lines:
+        for fault in line.faults:
+            print(f"  {fault}")
+    proof.check("the change history survives later work", all(line.passed for line in lines), 0)
+    if not proof.passed:
+        return
+    store = list_records.item_store(plan.keeper)
+    for row in plan.moved():
+        key = row["key"]
+        events = change_move.source_events(key, Path(row["path"]))
+        if not events:
+            continue
+        path = store.path(row["item"])
+        data = path.read_bytes()
+        line_bytes = the_list.moved_log_lines((change_move.event(key, events[0]),)).encode() + b"\n"
+        if line_bytes not in data.splitlines(keepends=True):
+            continue
+        try:
+            _ = path.write_bytes(data.replace(line_bytes, b"", 1))
+            faults = [fault for line in family_move.check(Family.CHANGES) if line.name == "history check"
+                      for fault in line.faults]
+            proof.check(f"the check finds the missing event for {key}",
+                        any(fault.startswith(f"{key}:") and "event" in fault for fault in faults), 0)
+        finally:
+            _ = path.write_bytes(data)
+        return
+    proof.check("a moved change has an old event to remove", False, 0)
+
+
 def _stored_change(plan: family_move.Plan, proof: Proof, status: change_page.DeliveryStatus) -> None:
     key = next(row["key"] for row in plan.records if row["item"] == family_move.STORED)
     before = {item.id for item in the_list.records(plan.keeper, include_closed=True)}
@@ -1364,6 +1392,18 @@ def main() -> int:
         identity = plan.writes[0]
         store = list_records.item_store(plan.keeper)
 
+        moved = plan.moved()[0]
+
+        def wrong_detail() -> None:
+            headers, body = store.read(moved["item"])
+            details = cast(dict[str, dict[str, object]], json.loads(headers["record_details"]))
+            details[moved["key"]]["check"] = "Wrong check for the proof."
+            store.write(moved["item"], {**headers, "record_details": json.dumps(details)}, body)
+
+        proof.timed("the check finds a wrong detail",
+                    lambda: fails(family, "history check", store.path(moved["item"]), wrong_detail))
+        _wrong_destination(plan, proof)
+
         def add_event() -> None:
             headers, body = store.read(identity)
             extra = the_list.moved_log_lines((list_records.ItemChange(the_list.now(), "Extra event", "proof"),))
@@ -1385,7 +1425,16 @@ def main() -> int:
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
     if family is Family.CHANGES:
         proof.timed("each old change opens its original destination after recovery", lambda: _restored_changes(plan))
+        before_retry = snapshot(cache)
         _withdrawn_retry(plan, proof, restored=True)
+        after_retry = snapshot(cache)
+        added = after_retry.keys() - before_retry.keys()
+        retry_locks = {path for path in added if path.name.endswith(".lock") and after_retry[path]["kind"] == "file"}
+        for path in sorted(added - retry_locks):
+            print(f"Unexpected addition from the source retry: {path}")
+        proof.check("the source retry adds only lock files", added == retry_locks, 0)
+        full = replace(full, locks=full.locks | retry_locks)
+        released = replace(released, locks=released.locks | retry_locks)
         proof.check("the source retry returns the copy to its restored state", content(family) == before, 0)
         if not proof.passed:
             return 1
@@ -1444,7 +1493,6 @@ def main() -> int:
         http_forms(plan, proof, claim)
     if not proof.passed:
         return 1
-    # The check of the changes compares each item field, so it runs before the recovery edits an item.
     if family is not Family.CHANGES:
         recover_answer(plan.keeper, moved_parent, claim, proof)
     faults(family, proof)
@@ -1469,6 +1517,7 @@ def main() -> int:
         _interrupted_publication(plan, proof)
         _close_efficiencies(plan, proof)
         _change_forms(plan, proof)
+        _released_history(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():
             proof.check(f"{identity} keeps its state", list_records.load(plan.keeper, identity).state is state, 0)

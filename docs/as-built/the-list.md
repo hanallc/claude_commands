@@ -940,10 +940,11 @@ The check during the stop compares the slots and the pictures again.
 The tool compares the map again under the stop before the first item write.
 
 The tool saves the plan, inventory and report under `family-moves` in the showrunner state folder.
-The check compares each original body byte for byte and verifies the added log lines.
+During the stop, the check compares each original body byte for byte and verifies the added log lines.
 Only a Task on the delivery list can change its next step, state and ETA.
 Its last log entry must record the delivery.
 Each other item outside the writes keeps its entire body.
+After release, the check follows transfers and checks the saved history on each current item.
 
 The release checks the items again, sets the route to `moved` and checks the route.
 It adds the new delivery keys to the Studio seen file before it releases the stop.

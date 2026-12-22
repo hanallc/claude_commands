@@ -83,6 +83,10 @@ def digest(key: str, path: Path) -> str:
     return _row(key, path).checksum
 
 
+def source_events(key: str, path: Path) -> tuple[review_events.ReviewLog, ...]:
+    return review_events.decode(_row(key, path).cells.get("Review log", ""))
+
+
 def source_verdicts() -> dict[str, str]:
     """Read the original verdict cells for the proof before the move."""
     return {key: _row(key, path).cells.get("Verdict", "") for key, path, _ in records()}
@@ -742,6 +746,221 @@ def verify(key: str, path: Path, item: ListItem, original: ListItem, members: st
                 or "words" in extra and saved.what != " ".join(source.words.splitlines())):
             raise ListError(f"{key}: wrong review event.")
     _check_messages(key, item, original, slots, events, members, path, row)
+
+
+@dataclass(frozen=True)
+class ReleasedChange:
+    path: Path
+    original_item: str
+    source_present: bool
+    stored: bool
+
+
+def verify_released(keeper: staff.StaffId, changes: dict[str, ReleasedChange], writes: tuple[str, ...],
+                    rows: dict[str, lr.ScannedListRow], destinations: dict[str, lr.ScannedListRow],
+                    before: dict[str, dict[str, str]], report_path: Path, members: staff.StaffSnapshot,
+                    destination_faults: list[str], history_faults: list[str], route_faults: list[str]) -> None:
+    """Check the history at release on the items that hold it now."""
+    try:
+        report = cast(dict[str, dict[str, dict[str, object]]], json.loads(report_path.read_bytes()))
+    except (OSError, ValueError) as error:
+        history_faults.append(f"Cannot read the move report: {error}")
+        return
+    store = lr.item_store(keeper)
+    holders: dict[str, list[str]] = {}
+    events: dict[str, list[lr.ItemChange]] = {}
+    pairs: dict[tuple[str, str, str], ex.FiledExchange] = {}
+    messages: dict[tuple[str, str], ex.Message] = {}
+    targets = {key: row.item.id for key, row in destinations.items()}
+
+    def log_key(log: tuple[lr.ItemChange, ...], index: int) -> str:
+        entry = log[index]
+        if (isinstance(entry.what, lr.PageRequest) and entry.what.request.startswith("change-verdict:")
+                and index + 1 < len(log) and log[index + 1].time == entry.time):
+            following = log[index + 1].what
+            if isinstance(following, lr.ChangeVerdict):
+                return following.evidence_key
+        if isinstance(entry.what, lr.ChangeVerdict):
+            return entry.what.evidence_key
+        if isinstance(entry.what, lr.ReturnedAnswer):
+            return entry.what.identity.source_key
+        return str(dict(entry.extra_keys).get("change", ""))
+
+    def matches(old: lr.ItemChange, saved: lr.ItemChange) -> bool:
+        if old == saved:
+            return True
+        extra = dict(saved.extra_keys)
+        request = str(extra.get("request", ""))
+        if request.startswith(tables.LIST_VERDICT_MARK + "standalone-") and not dict(old.extra_keys).get("request"):
+            extra["request"] = ""
+            return old == replace(saved, extra_keys=tuple(extra.items()))
+        return False
+
+    origins = {key: change.original_item for key, change in changes.items()}
+    originals = set(origins.values()) - {""}
+    old_logs: dict[str, list[lr.ItemChange]] = {}
+    for identity, row in rows.items():
+        item = row.item
+        for publication in lr.item_reports(item):
+            if publication.kind is lr.ReportKind.CHANGE:
+                holders.setdefault(publication.evidence_key, []).append(identity)
+        for index, entry in enumerate(item.log):
+            key = log_key(item.log, index)
+            if key in origins and targets.get(key) == identity:
+                events.setdefault(key, []).append(entry)
+            if identity in originals and origins.get(key, identity) == identity:
+                old_logs.setdefault(identity, []).append(entry)
+        for pair in item.filed_exchanges:
+            pairs[identity, pair.source_key, pair.exchange_id] = pair
+        if item.conversation:
+            for message in item.conversation.messages:
+                messages[identity, message.id] = message
+
+    def check_pair(identity: str, old: ex.FiledExchange) -> None:
+        key = old.source_key
+        held = pairs.get((identity, key, old.exchange_id))
+        if held is None:
+            history_faults.append(f"{key}: missing question {old.exchange_id} on {identity}.")
+            return
+        # A later save can answer the question, record a read, or add a fact that was not known.
+        answer, author, asked = old.answer, old.answerer, old.asked_at
+        if isinstance(answer, ex.ExchangeAnswer) and isinstance(held.answer, ex.ExchangeAnswer):
+            time = answer.time if isinstance(answer.time, datetime) else held.answer.time
+            answer = replace(answer, time=time, read=held.answer.read)
+        elif isinstance(answer, ex.QuestionWithoutAnswer):
+            answer, author = held.answer, held.answerer
+        if author == ex.UNRECORDED_ANSWERER:
+            author = held.answerer
+        if not isinstance(asked, datetime):
+            asked = held.asked_at
+        if replace(old, answer=answer, answerer=author, asked_at=asked, binding=held.binding) != held:
+            history_faults.append(f"{key}: changed question or reply {old.exchange_id} on {identity}.")
+
+    def keeps(old: ex.Message, held: ex.Message | None) -> bool:
+        """Compare the words and each known author and time. A delivery can change the other fields."""
+        return (held is not None and (held.words, held.reply_to) == (old.words, old.reply_to)
+                and (not isinstance(old.time, datetime) or held.time == old.time)
+                and old.sender in (held.sender, ex.UNRECORDED_ANSWERER))
+
+    def check_details(key: str, old: new_records.ChangeDetails, saved: new_records.ChangeDetails) -> None:
+        for field in ("listing", "merge", "merged", "live", "live_at", "producer", "request", "from_record", "entry"):
+            if old.get(field) != saved.get(field):
+                history_faults.append(f"{key}: changed {field}.")
+        verdicts = old.get("earlier_verdicts", []).copy()
+        if verdict := old.get("verdict"):
+            verdicts.append(verdict)
+        for verdict in verdicts:
+            if verdict != saved.get("verdict") and verdict not in saved.get("earlier_verdicts", []):
+                history_faults.append(f"{key}: missing verdict.")
+        attempts = old.get("earlier_validations", []).copy()
+        if validation := old.get("validation"):
+            attempts.append(validation)
+        for validation in attempts:
+            attempt = validation.get("attempt")
+            if not attempt:
+                continue
+            current = item_changes.validation_attempt(saved, attempt)
+            if (current is None or current.get("feedback", "") != validation.get("feedback", "")
+                    or validation.get("result") and current.get("result") != validation.get("result")
+                    or validation.get("completed_validation") == attempt and current.get("completed_validation") != attempt):
+                history_faults.append(f"{key}: missing or changed validation {attempt}.")
+        for tag in old.get("feedback_ids", []):
+            if tag not in saved.get("feedback_ids", []):
+                history_faults.append(f"{key}: missing feedback ID {tag}.")
+
+    for key, change in changes.items():
+        target = destinations.get(key)
+        if not target and not change.original_item and not holders.get(key):
+            if not change.stored:
+                route_faults.append(f"{key}: no stored source.")
+            continue
+        if not target or holders.get(key) != [target.item.id] or target.keeper != keeper:
+            route_faults.append(f"{key}: the old link does not open its only change report.")
+            if not target or not holders.get(key):
+                destination_faults.append(f"{key}: missing destination.")
+            continue
+        item = target.item
+        if key not in item.record_details:
+            history_faults.append(f"{key}: missing Details on {item.id}.")
+            continue
+        path = change.path
+        if not change.source_present:
+            continue
+        try:
+            saved_events = iter(events.get(key, ()))
+            for index, source_event in enumerate(source_events(key, path)):
+                expected = event(key, source_event)
+                if not any(matches(expected, entry) for entry in saved_events):
+                    history_faults.append(f"{key}: missing or changed event {index} on {item.id}.")
+                    break
+            if not change.original_item:
+                publication, = read(key, path, item, members).changes
+                check_details(key, publication.details, cast(new_records.ChangeDetails, item.record_details.get(key, {})))
+                for pair in publication.exchanges:
+                    check_pair(item.id, pair)
+                    prompt_id = ex.exchange_message_id(pair)
+                    prompt = messages.get((item.id, prompt_id))
+                    if not prompt or (prompt.words, prompt.time, prompt.sender) != (pair.question, pair.asked_at, pair.asker):
+                        history_faults.append(f"{key}: missing or changed question message {prompt_id}.")
+                    if isinstance(pair.answer, ex.ExchangeAnswer):
+                        reply = messages.get((item.id, prompt_id + "/reply"))
+                        if (not reply or reply.reply_to != prompt_id or reply.sender != pair.answerer
+                                or reply.words != pair.answer.text or reply.time != pair.answer.time):
+                            history_faults.append(f"{key}: missing or changed reply to {prompt_id}.")
+        except (OSError, ValueError) as error:
+            history_faults.append(f"{key}: {error}")
+
+    written = set(writes)
+    for identity in sorted(originals):
+        raw = before.get(identity, {})
+        if identity not in rows or "$body" not in raw or identity in written and identity not in report:
+            history_faults.append(f"{identity}: missing original item or move history.")
+            continue
+        fields = {name: value for name, value in raw.items() if not name.startswith("$")}
+        original = lr.read_item(store, identity, fields, raw["$body"])
+        log = iter(old_logs.get(identity, ()))
+        transferred: dict[str, list[lr.ItemChange]] = {}
+        for index, entry in enumerate(original.log):
+            key = log_key(original.log, index)
+            if key in origins and targets.get(key) != identity:
+                transferred.setdefault(key, []).append(entry)
+            elif not any(matches(entry, saved) for saved in log):
+                history_faults.append(f"{key or identity}: missing original log entry on {identity}.")
+                break
+        for key, prior in transferred.items():
+            moved = iter(events.get(key, ()))
+            if not all(any(matches(old, saved) for saved in moved) for old in prior):
+                history_faults.append(f"{key}: missing transferred log entry.")
+        # The report keeps the checked history when a later delivery replaces its slot file.
+        baseline = original.record_details
+        exchanges_before = original.filed_exchanges
+        thread = original.conversation
+        if identity in written:
+            after = report[identity]["after"]
+            baseline = new_records.decode(str(after["record_details"] or ""))
+            exchanges_before = ex.decode(json.dumps(after["filed_exchanges"] or []))
+            thread = ex.decode_conversation(json.dumps(after["conversation"])) if after["conversation"] else None
+        for key, prior_details in baseline.items():
+            holder = targets.get(key, identity) if key in origins else identity
+            details_now = rows[holder].item.record_details
+            if key not in details_now:
+                if key not in origins:
+                    history_faults.append(f"{key}: missing original Details on {holder}.")
+            elif key in origins:
+                check_details(key, cast(new_records.ChangeDetails, prior_details),
+                              cast(new_records.ChangeDetails, details_now[key]))
+        for pair in exchanges_before:
+            key = pair.source_key
+            check_pair(targets.get(key, identity) if key in origins else identity, pair)
+        if thread:
+            owners: dict[str, str] = {}
+            for message in thread.messages:
+                key = owners.get(message.reply_to, message.id.rsplit("/", 1)[0])
+                owners[message.id] = key
+                holder = targets.get(key, identity) if key in origins else identity
+                if not keeps(message, messages.get((holder, message.id))):
+                    kind = "reply" if message.reply_to else "question"
+                    history_faults.append(f"{key}: missing or changed {kind} message {message.id} on {holder}.")
 
 
 def body_matches(old: dict[str, str], new: dict[str, str], delivered: bool, count: int, digest: str) -> bool:
