@@ -60,10 +60,14 @@ class ReviewPageTests(ReviewPageFixture):
   form.requestSubmit(form.querySelector('[value="read"]'));
   const toast=()=>top.document.querySelector('[data-send-undo]');
   await until(()=>toast()?.getAnimations().length,'Undo did not start.');
+  const duration=toast().getAnimations()[0].effect.getTiming().duration;
   toast().getAnimations()[0].finish();
   const link=()=>top.document.querySelector('[data-report-receipt] a');
   await until(link,'The receipt has no item link.');
-  if(link().textContent!=='List item 52' || new URL(link().href).searchParams.get('at.studio')!==studio_url)
+  const receipt=link().closest('[data-report-receipt]');
+  if(receipt.getAnimations()[0].effect.getTiming().duration!==duration) failures.push('Wrong receipt duration.');
+  if(link().textContent!=='52' || link().parentElement.textContent!=='Saved on List item 52.'
+     || new URL(link().href).searchParams.get('at.studio')!==studio_url)
    failures.push(link().outerHTML);
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -480,6 +484,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         source = browser_markup(self.root)
         for kind, outcome, state in (
             ('question', 'answer', 'Done'),
+            ('question', 'answer', 'saved'),
             ('change', 'works', 'Done'),
             ('change', 'not works', 'Done'),
             ('change', 'feedback', 'Validating'),
@@ -502,8 +507,12 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const staysOpen=['feedback','question'].includes(action.outcome);
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0,applied:action.state!=='saved'})});
  motion?.finish();
+ if(action.state==='saved'){
+  await frameUntil(()=>!form.dataset.sending);
+  check(rows().some(item=>item.dataset.key===row.dataset.key),'A changed question still needs an answer.');
+ }
  await frameUntil(()=>action.state!=='Done' || !rows().some(item=>item.dataset.key===row.dataset.key));
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');

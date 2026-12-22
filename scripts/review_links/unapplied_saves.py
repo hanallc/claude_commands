@@ -6,16 +6,17 @@ import hashlib
 import html
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from glob import escape
 from pathlib import Path
 from typing import cast
 
 from scripts.lib import atomic_file
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_destination, list_records, staff, the_list
-from scripts.review_links import review_actions, review_link
+from scripts.review_links import change_page, go_ledger, review_actions, review_items, review_link
 
 FOLDER = ".review-link-unapplied"
 
@@ -38,11 +39,16 @@ class Note:
     producer: staff.StaffId
     ask: str
     row: str
+    replacement: str
 
     def reply(self) -> dict[str, object]:
-        return {"state": "saved", "kept": True, "applied": False, "action": self.action,
+        reply: dict[str, object] = {"state": "saved", "kept": True, "applied": False, "action": self.action,
                 "reason": self.reason, "words_saved": bool(self.words.strip()), "answer": "",
                 "delivery_pending": False, "detail_unavailable": True}
+
+        if self.action == "Not fixed":
+            reply["not_fixed_receipt"] = {"request": self.request, "state": "delivered"}
+        return reply
 
     def feedback(self) -> list_records.PageFeedback:
         message = f"nate pressed {self.action} on {self.identity}. The action was not applied."
@@ -52,48 +58,80 @@ class Note:
                                          form_words=self.words, recipient=self.producer)
 
 
-def _path(root: Path, keeper: str, identity: str) -> Path:
-    key = hashlib.sha256(f"{keeper}/{identity}".encode()).hexdigest()
-    return root / FOLDER / f"{key}.json"
+def button_name(path: str, fields: Mapping[str, list[str]]) -> str:
+    if path == go_ledger.GO_NO_PATH:
+        return "No"
+    if path == go_ledger.GO_PATH:
+        if "answer" in fields:
+            return fields["answer"][0]
+        item = list_records.load(staff.StaffId(fields["keeper"][0]), fields["id"][0])
+        if any(ask.ask_id == fields["ask"][0] and ask.kind is list_records.AskKind.APPROVAL for ask in item.asks):
+            return "Approved"
+        return "Go"
+    action = fields.get("action", fields.get("outcome", [""]))[0]
+    if action == "answer-question":
+        answer = fields["answer"][0]
+        return "Answer" if answer == "words" else list_records.FoundWorkAnswer(answer).label
+    if action == "choose-mockup":
+        return "Mockup first" if fields["words"][0] == "first" else "No mockup"
+    if action == "question" and "question_id" in fields:
+        return "Ask question back"
+    labels = {"remove": "Close item", "not works": "Not fixed" if "action" in fields else "Does not work",
+              "top": "Make top priority", "clear-top": "Clear top priority", "read": "Mark read",
+              "question": "Ask question", "feedback": "Send feedback"}
+    return labels.get(action, action.replace("-", " ").capitalize())
+
+
+def _key(keeper: str, identity: str) -> str:
+    return hashlib.sha256(f"{keeper}/{identity}".encode()).hexdigest()
 
 
 def _read(path: Path) -> Note | NoNote:
     try:
-        fields = cast(dict[str, str], json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
+        raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+        if not isinstance(raw, dict) or not all(isinstance(value, str) for value in cast(dict[str, object], raw).values()):
+            return NoNote.ABSENT
+        fields = cast(dict[str, str], raw)
+        note = Note(staff.StaffId(fields["keeper"]), fields["identity"], fields["hold"], fields["request"],
+                    fields["action"], fields["time"], fields["reason"], fields["changed"], fields["words"],
+                    staff.StaffId(fields["producer"]), fields["ask"], fields["row"], fields["replacement"])
+        for stamp in (note.time, note.changed):
+            if datetime.fromisoformat(stamp).tzinfo is None:
+                return NoNote.ABSENT
+        return note
+    except (FileNotFoundError, ValueError, KeyError):
         return NoNote.ABSENT
-    return Note(staff.StaffId(fields["keeper"]), fields["identity"], fields["hold"], fields["request"], fields["action"],
-                fields["time"], fields["reason"], fields["changed"], fields["words"],
-                staff.StaffId(fields["producer"]), fields["ask"], fields["row"])
 
 
-def find(root: Path, request: str) -> Note | NoNote:
-    """Look for an interrupted write only during recovery."""
-    for path in (root / FOLDER).glob("*.json"):
+def find(root: Path, hold: str) -> Note | NoNote:
+    for path in (root / FOLDER).glob(f"*.{escape(hold)}.json"):
         note = _read(path)
-        if isinstance(note, Note) and note.hold == request:
+        if isinstance(note, Note) and note.hold == hold:
             return note
     return NoNote.ABSENT
 
 
 def note_html(keeper: str, identity: str) -> str:
-    note = _read(_path(review_link.review_root(), keeper, identity))
+    paths = (review_link.review_root() / FOLDER).glob(f"{_key(keeper, identity)}.*.json")
+    notes = (note for path in paths if isinstance(note := _read(path), Note))
+    note = max(notes, key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
     if not isinstance(note, Note):
         return ""
     zone = user_zone()
     time = datetime.fromisoformat(note.time).astimezone(zone).strftime("%H:%M %Z")
     changed = datetime.fromisoformat(note.changed).astimezone(zone).strftime("%H:%M %Z")
     reason = html.escape(note.reason)
-    if note.ask:
+    if note.replacement:
         reason = f"The request changed at {changed}" + (f": {reason}" if reason else ".")
+    elif note.ask:
+        reason = f"{reason} ({changed})"
     words = f'\nYou wrote: “{html.escape(note.words)}”' if note.words else ""
     return ('<div class="unapplied-save" style="border-left:3px solid var(--warning);padding:4px 10px;'
             'margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere">'
             f'<strong style="color:var(--warning)">Your {html.escape(note.action)} at {time} was not applied.</strong> {reason}{words}</div>')
 
 
-def clear(root: Path, keeper: staff.StaffId, identity: str) -> None:
-    path = _path(root, keeper, identity)
+def _remove(path: Path) -> None:
     try:
         path.unlink()
     except FileNotFoundError:
@@ -101,72 +139,122 @@ def clear(root: Path, keeper: staff.StaffId, identity: str) -> None:
     atomic_file.sync_folder(path.parent)
 
 
+def clear(root: Path, keeper: staff.StaffId, identity: str, answer: str) -> None:
+    asks = list_records.load(keeper, identity).asks
+    answered = next((ask for ask in asks if ask.ask_id == answer), None)
+    for path in (root / FOLDER).glob(f"{_key(keeper, identity)}.*.json"):
+        note = _read(path)
+        if not isinstance(note, Note) or not note.ask:
+            continue
+        old = next((ask for ask in asks if ask.ask_id == note.ask), None)
+        if answer in (note.ask, note.replacement) or (
+                not note.replacement and old and answered and old.kind == answered.kind
+                and asks.index(answered) > asks.index(old) and answered.opened >= datetime.fromisoformat(note.time)):
+            _remove(path)
+
+
 def clear_review(root: Path, row: str) -> None:
-    """Remove only the note for the question that nate answered."""
     for path in (root / FOLDER).glob("*.json"):
         note = _read(path)
         if isinstance(note, Note) and note.row == row:
-            clear(root, note.keeper, note.identity)
+            _remove(path)
+
+
+def _destination(root: Path, fields: Mapping[str, list[str]]) -> tuple[staff.StaffId, str] | review_items.ReviewItem:
+    if "studio_item" in fields:
+        keeper, identity = fields["studio_item"][0].split("/")
+        return staff.StaffId(keeper), identity
+    if "row" not in fields:
+        return staff.StaffId(fields["keeper"][0]), fields["id"][0]
+    key = fields["row"][0]
+    destination = the_list.review_fallback_destination(key)
+    if not isinstance(destination, list_destination.ListDestination):
+        members = staff.snapshot()
+        row = review_items.read_reply_target(root, key, members)
+        destination = review_actions.review_destination(row)
+        if not isinstance(destination, list_destination.ListDestination):
+            if not isinstance(row.source, review_items.QuestionSource):
+                return row
+            from scripts.review_links import answer_sources
+            source = answer_sources.conversation_source(row.source.record, members, create=True)
+            if source is None:
+                return row
+            destination = source.destination
+    return destination.keeper, f"L{destination.number}"
+
+
+def _change(item: list_records.ListItem, ask: str, reason: str, time: datetime) -> tuple[str, datetime, str]:
+    if isinstance(item.closed, datetime):
+        return reason, item.closed, ""
+    changed = item.updated if isinstance(item.updated, datetime) else time
+    if not ask:
+        return reason, changed, ""
+    for index, entry in enumerate(item.log):
+        if not isinstance(entry.what, list_records.AskWithdrawn) or entry.what.ask.ask_id != ask:
+            continue
+        old = entry.what.ask
+        for event in item.log[index + 1:]:
+            if isinstance(event.what, list_records.AskOpened):
+                new = event.what.ask
+                if (new.kind, new.target, new.team) == (old.kind, old.target, old.team):
+                    return entry.what.reason, new.opened, new.ask_id
+        return reason, entry.time, ""
+    return reason, changed, ""
 
 
 def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str, reason: str,
          time: datetime) -> Note:
-    if "row" in fields:
-        from scripts.review_links import answer_sources, review_items
-
-        key = fields["row"][0]
-        destination = the_list.review_fallback_destination(key)
-        if not isinstance(destination, list_destination.ListDestination):
-            members = staff.snapshot()
-            row = review_items.read_reply_target(root, key, members)
-            destination = review_actions.review_destination(row)
-            if isinstance(row.source, review_items.QuestionSource) and not isinstance(destination, list_destination.ListDestination):
-                source = answer_sources.conversation_source(row.source.record, members, create=True)
-                if source is not None:
-                    destination = source.destination
-        if not isinstance(destination, list_destination.ListDestination):
-            raise OSError("The Review item has no List destination.")
-        keeper, identity = destination.keeper, f"L{destination.number}"
-    else:
-        keeper, identity = staff.StaffId(fields["keeper"][0]), fields["id"][0]
-    path = _path(root, keeper, identity)
     hold = request
-    request = fields.get("request", [hold])[0]
-    previous = _read(path)
-    if isinstance(previous, Note) and previous.request == request:
+    previous = find(root, hold)
+    if isinstance(previous, Note):
         return previous
-    item = list_records.load(keeper, identity)
-    words = fields.get("feedback", fields.get("words", [""]))[0]
+    request = fields.get("request", [hold])[0]
+    row = fields.get("row", [""])[0]
+    words = fields.get("feedback", [""])[0] or fields.get("schedule_words", [""])[0] or fields.get("words", [""])[0]
     if fields.get("action", [""])[0] in ("edit-title", "edit-description"):
         words = cast(list[str], json.loads(words))[1]
-    ask = fields.get("ask", [""])[0]
-    changed = item.updated if isinstance(item.updated, datetime) else time
-    if ask:
-        reason = ""
-        old = next((row for row in item.asks if row.ask_id == ask), None)
-        if old and old.kind is list_records.AskKind.APPROVAL and action == "Go":
-            action = "Approved"
-        if old and isinstance(old.closed, datetime):
-            changed = old.closed
-        for entry in reversed(item.log):
-            if isinstance(entry.what, list_records.AskWithdrawn) and entry.what.ask.ask_id == ask:
-                reason = entry.what.reason
-                break
-        if old:
-            replacement = next((row for row in item.asks if row.is_open and row.kind == old.kind
-                                and row.opened >= changed and row.ask_id != ask), None)
-            if replacement:
-                changed = replacement.opened
+    ask = fields.get("ask", fields.get("question_id", [""]))[0]
+    target = _destination(root, fields)
+    if isinstance(target, review_items.ReviewItem):
+        keeper, identity = staff.StaffId(""), row
+        producer, changed, replacement = target.owner, target.times.updated, ""
+    else:
+        keeper, identity = target
+        item = list_records.load(keeper, identity)
+        producer = item.producer
+        reason, changed, replacement = _change(item, ask, reason, time)
     note = Note(keeper, identity, hold, request, action, time.isoformat(), reason, changed.isoformat(),
-                words, item.producer, ask, fields.get("row", [""])[0])
+                words, producer, ask, row, replacement)
+    path = root / FOLDER / f"{_key(keeper, identity)}.{hold}.json"
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_file.sync_folder(root)
     atomic_file.write_text_atomic(path, json.dumps(asdict(note)), new_file_mode=0o600)
     return note
 
 
+def _review_comment(note: Note) -> None:
+    root = review_link.review_root()
+    status = change_page.DeliveryStatus(root)
+    item = review_items.read_reply_target(root, note.row, staff.snapshot())
+    words = note.feedback().words
+
+    def comment(delivery: review_actions.ReviewActionWordsDelivery | review_actions.NoReviewActionWordsDelivery) -> str:
+        del delivery
+        review_actions.record_action(item, words, root=root)
+        return ""
+
+    delivery, _ = review_actions.save_action_feedback(replace(item, owner=note.producer), "feedback", note.action,
+                                                       words, comment, status, revision=note.hold)
+    if isinstance(delivery, change_page.MessageDelivery):
+        if not isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed):
+            raise OSError("The producer message is pending.")
+
+
 def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> dict[str, object]:
     """Reuse the saved feedback key if a stop interrupted delivery."""
+    if not note.keeper:
+        _review_comment(note)
+        return note.reply()
     feedback = the_list.save_feedback(note.keeper, note.identity, note.feedback())
     if feedback.state != "sent":
         deliver(review_actions.ListFeedbackDelivery(note.keeper, note.identity, note.request))

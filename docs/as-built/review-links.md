@@ -5421,8 +5421,10 @@ The sweep removes unconfirmed results, confirmation marks and Undo marks after `
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
-The server keeps one note per item in `<root>/.review-link-unapplied/`.
-The next answer removes the note. The words stay in the item.
+The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
+The next answer to the changed ask removes its note. The words stay in the item.
+A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
+The List shows no log entry for it. The server start sends it again with its own words.
 
 The log states are `stored`, `applied`, `refused`, `kept by rule 3` and `undone`.
 A 4xx response records `refused`. The log excludes the words and the page token.

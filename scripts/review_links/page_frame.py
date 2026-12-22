@@ -1827,6 +1827,7 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 const SEND_MESSAGE_MS=3000;
+let undoSeconds=0;
 function showMovedItem(result){
  if(!result?.studio_url) return;
  const address=new URL(result.studio_url,location.href);
@@ -1834,10 +1835,10 @@ function showMovedItem(result){
  const {host,toast,text}=createSendToast();
  const link=host.createElement('a');
  link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
- link.textContent='List item '+key.split('/').pop().slice(1);
- text.append(link);
+ link.textContent=key.split('/').pop().slice(1);
+ text.append('Saved on List item ',link,'.');
  toast.dataset.reportReceipt='';
- fadeSendToast(toast,SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+ fadeSendToast(toast,undoSeconds*1000 || SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
 }
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
@@ -1991,11 +1992,13 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  });
  const holdStatus=first.headers.get('X-Send-Hold');
  if(holdStatus!=='held'){
+  undoSeconds=0;
   if(first.status<500 || holdStatus==='refused') request.finish();
   if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
   return first;
  }
  const {hold,seconds}=await first.json();
+ undoSeconds=seconds;
  const resumable=Boolean(holdId);
  if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;

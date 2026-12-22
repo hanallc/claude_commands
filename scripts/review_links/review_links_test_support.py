@@ -67,7 +67,7 @@ from scripts.review_links.setting_controls_test_support import (
 from scripts.production.issues import Issue
 from scripts.review_links import (
     test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table, reply_proofs,
-    reply_tokens, review_link, review_submissions, studio_cache, accounts_page, alerts_page, answer_sources,
+    reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
     review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, staff_names,
@@ -1940,7 +1940,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         attempts_folder = self.server.review_attempts.folder
         reopened = serve.ReviewSaveAttempts(attempts_folder)
         replay = Mock()
-        holds = serve.StudioSendHolds(folder, replay, record_replay=reopened.record_hold_replay)
+        holds = serve.StudioSendHolds(folder, replay, attempts=reopened)
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()
@@ -2029,6 +2029,35 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return response.status, {name.lower(): value for name, value in response.getheaders()}, response.read()
         finally:
             connection.close()
+
+    def post_kept(self, path: str, form: str, label: str, words: str, *, attempt: str = "") -> unapplied_saves.Note:
+        """Check the reply, the saved words and the one message to the producer."""
+        hold = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: hold}
+        if attempt:
+            headers[review_page.SAVE_ATTEMPT_HEADER] = attempt
+        server = self.server
+        root = server.review_cache.root if path in serve.CARD_SAVE_PATHS else server.store_folder
+        with (patch.object(server, "store_folder", root), patch.object(review_link, "review_root", return_value=root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            status, body = self.post(path, form, headers=headers)
+            self.assertEqual(status, 200, body[:400])
+            result = cast(dict[str, object], json.loads(body))
+            self.assertIs(result.get("applied"), False, result)
+            self.assertEqual(result["action"], label)
+            note = unapplied_saves.find(root, hold)
+            assert isinstance(note, unapplied_saves.Note)
+            self.assertEqual(note.words, words)
+            sent.assert_called_once()
+            recipient, _, message = cast(tuple[str, str, str], sent.call_args.args)
+            self.assertEqual(recipient, note.producer)
+            self.assertIn(label, message)
+            self.assertIn(words, message)
+            if note.keeper:
+                item = list_records.load(note.keeper, note.identity)
+                feedback = the_list.feedback_requests(item)[note.request]
+                self.assertEqual((feedback.action, feedback.form_words, feedback.state), ("not-applied", words, "sent"))
+            return note
 
     def post(self, path: str, body: str, *, origin: str = "", headers: Mapping[str, str] | None = None,
              wait_for_delivery: bool = True) -> tuple[int, bytes]:

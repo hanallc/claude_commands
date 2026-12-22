@@ -193,7 +193,7 @@ def join(first: Proposals, second: Proposals) -> Proposals:
 
 
 def save(keeper: staff.StaffId, identity: str, proposals: Proposals) -> None:
-    the_list.save_proposal(keeper, identity, lambda item: _merge(item, proposals))
+    the_list.save_proposal(keeper, identity, lambda item: _merge(item, proposals), in_move=True)
 
 
 def describe(proposals: Proposals) -> str:

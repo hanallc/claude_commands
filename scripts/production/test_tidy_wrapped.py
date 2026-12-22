@@ -381,6 +381,39 @@ class TidyWrappedTests(unittest.TestCase):
             else:
                 self.assertEqual(kept.answer, "Destination reply")
 
+    def test_wrap_allocates_a_private_question_once(self) -> None:
+        from scripts.production import the_list
+        from scripts.production.staff_test_support import fixture_list_producer
+
+        _, child, parent = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id))
+        self.assertEqual(saved.path.parent.name, "unallocated-list")
+        tidy_wrapped.transfer_list_questions(child.id, parent.id)
+        record = update_registration.read_review_question(saved.path)
+        self.assertEqual(record.owner, parent.id)
+        _ = fixture_list_producer()
+        members = staff.snapshot()
+        the_list.allocate_saved_question(record, members)
+        public, = update_registration.list_question_paths(parent.id)
+        self.assertEqual(update_registration.read_review_question(public).owner, parent.id)
+        self.assertTrue(public.stem.startswith("L"))
+        the_list.allocate_saved_question(record, members)
+        self.assertEqual(list(update_registration.list_question_paths(parent.id)), [public])
+
+    def test_reply_before_wrap_retry_removes_the_staged_link(self) -> None:
+        from scripts.production import list_records
+
+        _, child, parent = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id))
+        with (mock.patch.object(list_records.UnallocatedQuestions, "write", side_effect=InterruptedError),
+              self.assertRaises(InterruptedError)):
+            tidy_wrapped.transfer_list_questions(child.id, parent.id)
+        self.assertIn(saved.path, update_registration.list_question_paths(parent.id))
+        self.assertTrue(review_submissions.answer(saved.key, "Reply before retry", saved.reply_token))
+        tidy_wrapped.transfer_list_questions(child.id, parent.id)
+        self.assertNotIn(saved.path, update_registration.list_question_paths(parent.id))
+        self.assertIn(saved.path, update_registration.list_question_paths(child.id))
+
     def test_wrap_preserves_a_pending_scoped_question_reply(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)
