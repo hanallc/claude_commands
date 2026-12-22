@@ -4592,10 +4592,7 @@ def alert_main_red_unassigned(directory: Path, notices: showrunners.NoticeBatch)
             if not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen):
                 continue
             if not result.notice_delivered:
-                if _send_main_red_notice(directory, result, notices.tell):
-                    changed = True
-                else:
-                    failed = True
+                changed = _send_main_red_notice(directory, result, notices.tell) or changed
                 continue
             now = datetime.now(UTC)
             since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)

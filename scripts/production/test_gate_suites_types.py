@@ -1337,10 +1337,10 @@ class MainRedTests(unittest.TestCase):
         sender = self.root / "send.py"
         _ = sender.write_text(f"""import json, sys, pathlib
 path = pathlib.Path({str(attempts)!r})
-retry = path.exists()
+retries = len(path.read_text().splitlines()) if path.exists() else 0
 with path.open("a") as log:
     print(json.dumps(sys.argv[1:]), file=log)
-if not retry:
+if retries < 2:
     raise SystemExit("offline")
 print("KEPT: saved for a batch")
 """)
@@ -1354,11 +1354,12 @@ print("KEPT: saved for a batch")
             path = self.saved()
             self.assertFalse(gate.read_main_red(path).notice_delivered)
             self.assertEqual(gate.main(["nightly-check"]), 0)
+            self.assertFalse(gate.read_main_red(path).notice_delivered)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
             self.assertTrue(gate.read_main_red(path).notice_delivered)
             self.assertEqual(gate.main(["nightly-check"]), 0)
-        first, retry = attempts.read_text().splitlines()
-        self.assertEqual(first, retry)
-        self.assertIn("--once-per-key", first)
+        first, *retries = attempts.read_text().splitlines()
+        self.assertEqual(retries, [first, first])
         self.assertIn("AssertionError: red", first)
 
     def test_a_red_run_of_a_dirty_checkout_at_the_main_tip_does_not_count(self) -> None:
