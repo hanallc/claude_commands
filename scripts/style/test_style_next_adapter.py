@@ -1289,6 +1289,12 @@ class InstalledBinaryTests(StylePlanFixture):
         self.assertNotEqual(committed.selection_revision(), revision.value)
         self.assertFalse(pending.exists())
 
+    def test_selected_phase_keeps_the_unclassified_count(self) -> None:
+        _ = self.rule("legacy", "")
+        _ = self.rule("read")
+        self.sync()
+        self.assertEqual(self.run_next(), (0, "phase written: 1\n", "unclassified: 1 rules — pull nate_style\n"))
+
     def test_the_installed_selector_assigns_a_ticket_and_writes_its_phase(self) -> None:
         if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
             self.skipTest("the installed cargo-style has no next command")

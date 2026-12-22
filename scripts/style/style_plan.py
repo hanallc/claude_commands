@@ -4314,7 +4314,7 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
             identity = text(ticket["id"])
             write_rust_phase(refill.ledger, refill.ledger.ticket_get(identity), refill.plan, refill.text,
                              style_reader.json_object(ticket["phase"]), write=write)
-            return PhaseWritten(identity)
+            return PhaseWritten(identity, number(reply.get("count", 0)))
         case "resume":
             return Resumed(text(reply["ticket"]))
         case "merge_wait":
