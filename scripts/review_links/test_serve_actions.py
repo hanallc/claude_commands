@@ -2473,9 +2473,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertIn(source, reply.body)
             for name in ("first.json", "second.json"):
                 _ = (need.needs_folder() / name).write_text("{", encoding="utf-8")
-            notice = self.request(for_you_page.PAGE_PATH).body
+            with redirect_stderr(StringIO()) as log:
+                notice = self.request(for_you_page.PAGE_PATH).body
+            # The page names the source once. The server log names each damaged request.
+            self.assertEqual(notice.count(b"\nrebuild needs: At least one record could not be read."), 1)
             for name in ("first.json", "second.json"):
-                self.assertEqual(notice.count(f"\nrebuild needs: Rebuild request {name}:".encode()), 1)
+                self.assertEqual(log.getvalue().count(f"\nFor you rebuild needs: Rebuild request {name}:"), 1)
                 (need.needs_folder() / name).unlink()
             _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
