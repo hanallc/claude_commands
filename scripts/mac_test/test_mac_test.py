@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture, config_environment
 
 from scripts.production import hold_words, staff
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
+from scripts.build_hold.build_hold_test_support import TERMINAL_CHILD, fixture_hold_words
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
@@ -356,6 +356,9 @@ class MacTestCommandTests(NotificationGuardedTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state_directory = self.root / "state"
         self.stub_directory = self.root / "stubs"
@@ -523,8 +526,11 @@ class MacTestCommandTests(NotificationGuardedTestCase):
     def start_command(
         self, *arguments: str, environment: dict[str, str] | None = None
     ) -> subprocess.Popen[str]:
+        command = [sys.executable]
+        if arguments[0] == "unblock":
+            command.extend(["-c", TERMINAL_CHILD + "from scripts.mac_test import mac_test\nsys.exit(mac_test.main())"])
         process = subprocess.Popen(
-            [sys.executable, str(SCRIPT), *arguments],
+            [*command, str(SCRIPT), *arguments],
             cwd=self.root,
             env=self.environment if environment is None else environment,
             stdin=subprocess.DEVNULL,
@@ -1719,11 +1725,8 @@ finally:
 
     def test_blocks_within_one_second_have_distinct_since_keys_and_ordered_events(self) -> None:
         self.write_config(ci_repo="")
-        source = """
-import sys
+        source = TERMINAL_CHILD + """
 from datetime import datetime, timedelta, timezone
-from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import mac_test
 
 class Clock(datetime):
@@ -1743,7 +1746,7 @@ for arguments in (
     sys.argv = ["mac_test.py", *arguments]
     assert mac_test.main() == 0
 """
-        result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT.parent)],
+        result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT)],
                                 env=self.environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
                                 pass_fds=(self.writer_write_fd,))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -113,6 +113,55 @@ class CallerRoleTests(unittest.TestCase):
         (folder / "sessions").mkdir()
         return ProcessChain(folder / "proc", folder / "sessions")
 
+    def test_only_a_complete_unmarked_terminal_chain_proves_a_user(self) -> None:
+        chain = self.chain()
+        tool = chain.proc / str(TOOL_PID)
+        shell = chain.proc / str(SHELL_PID)
+        parent = chain.proc / str(SUPERVISOR_PID)
+        write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="python3")
+        _ = (tool / "environ").write_bytes(b"")
+
+        def write_shell(terminal: bool, marker: str = "") -> None:
+            write_process(chain.proc, SHELL_PID, parent=SUPERVISOR_PID, name="zsh")
+            if terminal:
+                stat = shell / "stat"
+                _ = stat.write_text(stat.read_text().replace(" 0 0 0 ", " 0 0 9 ", 1))
+            _ = (shell / "environ").write_text(marker)
+
+        with (mock.patch.object(os, "getpid", return_value=TOOL_PID),
+              mock.patch.object(named_machines, "sessions_directory", return_value=chain.sessions)):
+            members = staff.StaffSnapshot(tuple(ROWS.values()))
+            for name, marker, group, terminal, allowed in (
+                ("systemd", "", "run-p1-i2.scope", True, True),
+                ("login", "", "session-1.scope", True, True),
+                ("sshd-session", "", "session-1.scope", True, True),
+                ("ssh", "", "", True, True), ("systemd-run", "", "", True, True),
+                ("bash", "CODEX_THREAD_ID=worker", "", True, False),
+                ("bash", "CLAUDE_CODE_SESSION_ID=agent", "", True, False),
+                ("nohup", "UNIT_RUN_DIR=worker", "", True, False),
+                ("setsid", "UNIT_SESSION_DIR=agent", "", True, False),
+                ("bash", "PLAN_DELEGATE_BOARD_DIR=board", "", True, False),
+                ("bash", "PLAN_DELEGATE_SESSION_DIR=session", "", True, False),
+                ("bash", "UNIT_DETACHED_RECORD=missing", "", True, False),
+                ("claude", "", "", True, False), ("codex-code-mode", "", "", True, False),
+                ("bash", "", "", False, False), ("sshd-session", "", "", False, False),
+                ("systemd", "", "run-x.service", False, False),
+            ):
+                with self.subTest(parent=name, marker=marker, group=group, terminal=terminal):
+                    write_process(chain.proc, SUPERVISOR_PID, name=name)
+                    write_shell(terminal, marker)
+                    for folder in (tool, shell, parent):
+                        _ = (folder / "cgroup").write_text(f"0::/user.slice/app.slice/{group}")
+                    caller = named_machines.hold_caller(members, proc=chain.proc)
+                    self.assertEqual(isinstance(caller, named_machines.UserTerminal), allowed)
+            write_shell(True)
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.UserTerminal)
+            (tool / "environ").unlink()
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
+            _ = (tool / "environ").write_bytes(b"")
+            (parent / "stat").unlink()
+            self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
+
     def test_a_producer_session_on_the_chain_is_proved(self) -> None:
         chain = self.chain()
         chain.claude(PRODUCER_SESSION)
@@ -142,6 +191,18 @@ class CallerRoleTests(unittest.TestCase):
         write_process(chain.proc, CODEX_PID, parent=CLAUDE_PID, name="codex-code-mode")
         write_process(chain.proc, TOOL_PID, parent=CODEX_PID, name="python3")
         self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
+
+        worker = replace(staff_row("worker", "child", UNKNOWN_SESSION), parent=staff.ReportsTo(ROWS[UNIT_SESSION].id))
+        members = staff.StaffSnapshot((*ROWS.values(), worker))
+        with (mock.patch.object(os, "getpid", return_value=TOOL_PID),
+              mock.patch.object(named_machines, "sessions_directory", return_value=chain.sessions)):
+            _ = (chain.proc / str(CODEX_PID) / "environ").write_text(f"CODEX_THREAD_ID={PRODUCER_SESSION}")
+            for thread, expected in (("", ROWS[PRODUCER_SESSION]), (UNKNOWN_SESSION, worker),
+                                     ("absent", named_machines.NotProducer("a Codex worker"))):
+                with self.subTest(thread=thread):
+                    _ = (chain.proc / str(TOOL_PID) / "environ").write_text(f"CODEX_THREAD_ID={thread}")
+                    self.assertEqual(named_machines.hold_caller(members, proc=chain.proc), expected)
+                    self.assertEqual(chain.role(TOOL_PID), named_machines.NotProducer("a Codex worker"))
 
     def test_a_detached_run_is_proved_by_its_run_record(self) -> None:
         bob = str(ROWS[PRODUCER_SESSION].id)
