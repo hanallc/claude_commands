@@ -4364,6 +4364,30 @@ class PaneRunDeliveryTests(unittest.TestCase):
             write_text_atomic(done, "The custom check passed.")
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
+        if case == "lock":
+            with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
+                self.assertEqual(finish(path, 23), detached_runs.FINISH_RETRY)
+            peers = [self.fixture.worker(name, family="codex") for name in ("east", "west")]
+            for peer in peers:
+                send.queue_run_result(peer.id, peer.name, "Detached run: " + peer.name)
+            retries: dict[staff.StaffId, float] = {}
+            at = send.now()
+            with patch.object(send, "now", return_value=at) as clock:
+                with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)):
+                    clock.return_value = at + timedelta(seconds=3)
+                    send.release_kept(row.id, retries, ready=True)
+                    for peer in peers:
+                        send.release_kept(peer.id, retries, ready=True)
+                    self.assertCountEqual([target for target, body in self.inputs], [peer.id for peer in peers])
+                    pending, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+                    self.assertFalse(pending.get("resume_failure"))
+                    self.assertFalse(pending.get("result_director_accepted"))
+                    self.assertFalse(self.notices)
+                clock.return_value = datetime.fromtimestamp(retries[row.id], timezone.utc)
+                send.release_kept(row.id, retries)
+                self.assertEqual([target for target, body in self.inputs].count(row.id), 1)
+                self.assertFalse(self.notices)
+            return
         if case == "unowned":
             inbox = self.fixture.root / case
             inbox.mkdir()
@@ -4380,6 +4404,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 fcntl.flock(owner, fcntl.LOCK_EX)
                 self.assertEqual(finish(path, 23), 0, errors.getvalue())
                 admit.assert_called_once()
+                for trigger in ("repeat", "restore"):
+                    with self.subTest(trigger=trigger), contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+                        if trigger == "repeat":
+                            send.request_queued_run_result(row.id, record["run_id"])
+                        else:
+                            send.resume_run_results(row.id)
+                        self.assertIn("wake failed; result remains queued", diagnostic.getvalue())
                 self.assertIn(f"{path.stem}: result queued but wake failed", errors.getvalue())
             return
         if case in ("launch", "restored-launch", "retry-launch"):
@@ -4587,12 +4618,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertTrue(review_hold.kept_marker(row.id).is_file())
                 self.fixture.world.add(self.fixture.parent, "w1:p0")
             else:
-                with worker_panes.worker_lock(self.fixture.parent.id, staff.WorkerName.parse(row.name)):
+                with patch.object(detached_runs, "resume_result_worker", return_value="pane launch failed"):
                     if case in ("refusal", "copy-limit"):
                         with patch.object(send, "_send", return_value=send.Result("retry", "director unavailable")):
                             _ = send.deliver_kept(row.id)
                         refused, = send.read_queue(queue)
-                        self.assertIn("lock", refused.get("resume_failure", ""))
+                        self.assertIn("pane launch failed", refused.get("resume_failure", ""))
                         self.assertFalse(refused.get("result_director_accepted"))
                     if case != "copy-limit":
                         paths, entries, receipt = send.claim_kept(row)
@@ -4618,7 +4649,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                         self.assertIn(detail, self.notices[0][1])
                 saved, = send.read_queue(queue)
                 self.assertTrue(saved.get("result_director_accepted"))
-                self.assertIn("lock", self.notices[0][1])
+                self.assertIn("pane launch failed", self.notices[0][1])
                 deadline = datetime.fromtimestamp(saved.get("kept_notice_at", 0), timezone.utc)
                 with patch.object(send, "now", return_value=deadline):
                     _ = send.deliver_kept(row.id)

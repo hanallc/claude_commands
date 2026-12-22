@@ -386,6 +386,21 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertTrue(any(value.endswith("/repeat_guard.py") for value in arguments))
         self.assertFalse(self.send_args.exists(), "the tick ran the drain synchronously")
 
+    def test_only_the_default_tick_checks_result_mailboxes(self) -> None:
+        calls = self.root / "launches"
+        launcher = self.launcher_dir / "systemd-run"
+        _ = launcher.write_text(f'#!/bin/sh\nprintf "%s " "$@" >> {shlex.quote(str(calls))}\n')
+        _ = self.successful("tick")
+        self.assertFalse(calls.exists())
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        result = subprocess.run(["zsh", str(SCRIPT), "tick"], env=self.owned.environment({
+            **os.environ, "HOME": str(home), "XDG_STATE_HOME": str(home / ".local/state"),
+            "NOTIFIER_STATE_DIR": "", "PATH": f"{self.launcher_dir}{os.pathsep}{os.environ['PATH']}",
+        }), capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("send.py check-reply-timers", calls.read_text())
+
     def test_legacy_tick_adds_no_job_process_and_a_pending_job_enables_the_retry(self) -> None:
         launched = self.root / "job-retry.argv"
         result = self.root / "job-retry.log"
