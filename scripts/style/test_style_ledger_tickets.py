@@ -2379,6 +2379,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                            (True, style_ledger.DeclarationRenamed)):
                     reading = copy.declaration_reading([identity], lambda _: approved)
                     self.assertIsInstance(reading.outcomes[0], expected)
+            # Only the Python writer caches names during the locked reads.
+            names = cast(dict[tuple[str, str, tuple[str, ...]], tuple[str, ...]], getattr(copy, "_named_files"))
+            names.clear()
             outcome, = self.follow_approved(copy, [identity])
             self.assertIsInstance(outcome, style_ledger.DeclarationRenamed)
             first = self.built_time(copy, identity)
@@ -3226,7 +3229,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                 plan, = db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1'").fetchone()
                                 _ = db.execute("UPDATE ticket_reservations SET plan=json_remove(plan, '$.moves') WHERE ticket='1'")
                             before = self.ledger_contents(copy)
-                            with self.assertRaisesRegex(KeyError, "moves"):
+                            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+                            with self.assertRaisesRegex(sqlite3.OperationalError if rust else KeyError, "moves"):
                                 copy.ticket_checkpoint("1", end)
                             self.assertEqual(self.ledger_contents(copy), before)
                             with closing(sqlite3.connect(copy.database)) as db, db:
@@ -4083,12 +4087,17 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
               mock.patch.object(style_config, "reader_protocol", return_value=1),
               closing(style_ledger.Ledger(self.repo, seed.database)) as copy):
             before = self.ledger_contents(copy)
-            with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "absent-reader"),
-                  copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as failure):
-                copy.check_ticket_pipeline("1002")
-            self.assertEqual(failure.exception.command[-1], "ticket-work")
-            self.assertEqual(failure.exception.status, -1)
-            self.assertEqual(self.ledger_contents(copy), before)
+            read = cast(Callable[..., object], getattr(copy, "_ticket_read"))
+            for command, check in (
+                    ("ticket-work", lambda: copy.check_ticket_pipeline("1002")),
+                    ("ticket-work", lambda: read("quiet_follow")),
+                    ("checkpoint", lambda: read("files_naming"))):
+                with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "absent-reader"),
+                      copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as failure):
+                    _ = check()
+                self.assertEqual(failure.exception.command[-1], command)
+                self.assertEqual(failure.exception.status, -1)
+                self.assertEqual(self.ledger_contents(copy), before)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_missing_history(self) -> None:
