@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import process_group
 from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_directory
 from scripts.maintenance.settings import InvalidPartSchedule, Part, Schedule, settings
+from scripts.whoami import weekly_windows
 
 
 class Outcome(str, Enum):
@@ -87,18 +88,27 @@ def run_job() -> list[PartResult]:
             return [PartResult(part, Outcome.NOT_DUE, 0, 0, "another pass is running") for part in Part]
         deadline = time.monotonic() + config.job.timeout_seconds
         now = time.time()
+        windows = weekly_windows.saved_weekly_windows()
+
+        def reset_due(part: Part, after: float, until: float) -> bool:
+            return part in (Part.NOTES, Part.QUOTA) and any(
+                weekly_windows.weekly_reset_passed(window, after, until) for window in windows)
+
         due: dict[Part, Schedule] = {}
         results: dict[Part, PartResult] = {}
         for part, cadence in config.parts.items():
             if isinstance(cadence, InvalidPartSchedule):
                 results[part] = PartResult(part, Outcome.FAILED, 0, 1, cadence.reason)
-            elif history.is_due(part.value, cadence.interval_seconds, now):
+            elif history.is_due(part.value, cadence.interval_seconds, now) or reset_due(
+                    part, history.times[part.value], now):
                 due[part] = cadence
 
         def record(result: PartResult) -> None:
             results[result.part] = result
             if result.outcome is Outcome.SUCCESS:
-                history.record(result.part.value, time.time())
+                finished = time.time()
+                # Keep a reset during this pass due for the next check.
+                history.record(result.part.value, now if reset_due(result.part, now, finished) else finished)
 
         # The quota check reads the completed notes. The vault parts follow the writers.
         vault_parts = (Part.VAULT, Part.VAULT_SAVE)

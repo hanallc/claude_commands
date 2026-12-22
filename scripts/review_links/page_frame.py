@@ -125,7 +125,7 @@ def snapshot_generation() -> str:
 
 
 OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
-                         "placement_disk", "rebuilds", "review", "settings", "studio"))
+                         "placement_disk", "rebuilds", "review", "settings", "studio", "workflow"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -1009,7 +1009,8 @@ border:1px solid color-mix(in srgb,var(--warning) 45%,var(--line));background:co
 [data-send-pending],[data-send-held],[data-record-motion]:has([data-send-held]){display:none!important}
 .page-status>[hidden],.page-status [hidden]{display:none!important}
 .page-status>span:not(.page-status-announcement){white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
-.page-status>span:not(:first-child):not(.page-status-announcement)::before{content:'·';margin:0 10px;color:var(--ink-3)}
+.page-status>span:not(.page-status-announcement):has(~span:not([hidden],.page-status-announcement))::after{
+ content:'·';margin:0 12px 0 6px;color:var(--ink-3);font-weight:400}
 .page-status svg{display:block;width:16px;height:16px;flex:none}
 .page-status-state{font-weight:600;color:var(--room)}
 .page-status[data-state=Reading] .page-status-state{color:var(--accent)}

@@ -374,7 +374,10 @@ The job reads each interval and time limit from `config/agent_notes.conf` on eve
 The other parts continue when one part runs slowly or fails.
 The quota check reads the notes after the notes process exits.
 The vault commit runs after the writers exit.
-A rerun skips completed parts until their next interval and retries failed parts.
+The job retries failed parts and normally waits for each successful part's next interval.
+Each 30-second check reads the saved weekly windows in `usage.json`.
+A weekly reset makes the notes and quota parts due once each.
+If the job cannot read the file, it uses the normal intervals.
 A failed or timed-out part fails the job.
 Completion times and the job lock live in `~/.local/state/agent-notes/job/`.
 
@@ -393,6 +396,9 @@ The quota part uses the full age limit.
 The timer reads live usage on every pass if the notes limit is zero or less.
 The setting `usage.fast_read_percent` in `config/agent_notes.conf` sets the low quota threshold. The default is 10%.
 
+A weekly reset after the last reading requires fresh usage even for an inactive account above the low threshold.
+The reset ends the normal wait after a completed Claude read.
+The timer keeps the delay after HTTP 429 and protects reads in progress.
 The timer reads live usage when an active account has weekly or five-hour quota at or below the low threshold.
 For each queued move, it checks the selected account against the higher of the low threshold and the move percentage.
 Claude moves use the weekly quota for all models or Fable, as the entry specifies.
@@ -941,9 +947,11 @@ The quota pass and the refusal watcher on natedev check local Claude accounts.
 The Mac usage refresher starts the same renewal process.
 One lock permits one probe at a time on each machine.
 Each caller reads saved usage and attempts after it takes the lock.
-They start a quiet probe for a missing or expired login token at most once an hour per account.
+They normally wait an hour between quiet probes for a missing or expired login token on each account.
+A weekly reset after the last attempt permits one early probe.
+A stale login leaves the last weekly reset time in `usage.json`.
 The probe has a 120 s limit.
-A successful probe reads usage again.
+After a successful probe, the same pass reads and saves usage.
 On natedev, the quota pass reads the clock again after renewal and checks the saved usage before it sends Claude reminders.
 The refusal watcher reads the clock again after renewal and checks due moves in the same pass.
 Test roles and dry runs skip probes.
