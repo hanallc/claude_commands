@@ -216,7 +216,7 @@ class TheListTests(unittest.TestCase):
             result = the_list.main(list(args))
         return result, output.getvalue(), errors.getvalue()
 
-    def add(self, title: str = "Deliver the page", *, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
+    def add(self, title: str = "Deliver the page", *, number: int | the_list.NextNumber | the_list.ReservedNumber = the_list.NextNumber.AVAILABLE,
             changes: the_list.ItemChanges | None = None) -> list_records.ListItem:
         return the_list.add(MORTY.id, title, owner=RUNNER.id, source="nate", number=number,
                             changes=changes if changes is not None else {})
@@ -8512,6 +8512,124 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def queue_rows(self, owner: staff.StaffId) -> list[tuple[list_records.ItemState, int | None, str, str | None]]:
         rows = the_list.owner_queue(owner, the_list.records(MORTY.id), staff.snapshot())
         return [(row.part, row.place, row.item.id, row.mark) for row in rows]
+
+    def test_reserved_numbers_survive_a_stop_before_add(self) -> None:
+        self.assertEqual(the_list.reserve_numbers(MORTY.id, 0), ())
+        first, second, unused = the_list.reserve_numbers(MORTY.id, 3)
+        self.assertEqual((first.number, second.number, unused.number), (1, 2, 3))
+        self.assertEqual(the_list.records(MORTY.id), [])
+        with self.assertRaisesRegex(list_records.ListError, "not reserved"):
+            _ = self.add(number=the_list.ReservedNumber(4))
+        with patch.object(record_store.NumberedRecords, "write", side_effect=OSError("stop")), self.assertRaises(OSError):
+            _ = self.add(number=second)
+        self.assertEqual(self.add(number=the_list.ReservedNumber(2)).number, 2)
+        with self.assertRaisesRegex(list_records.ListError, "already exists"):
+            _ = self.add(number=second)
+        self.assertEqual(self.add(number=first).number, 1)
+        self.assertEqual(self.add().number, 4)
+        self.assertEqual([item.number for item in the_list.records(MORTY.id)], [1, 2, 4])
+
+    def test_wait_after_saves_all_links_once(self) -> None:
+        first, second = self.add(), self.add()
+        for state in (list_records.ItemState.QUEUED, list_records.ItemState.WORKING):
+            with self.subTest(state=state):
+                item = self.add(changes={"state": state, "next_step": "Check the plan."})
+                numbers = (first.number, second.number, first.number)
+                linked = the_list.wait_after(MORTY.id, item.id, numbers, "", source="runner")
+                self.assertEqual(the_list.after_numbers(linked), numbers[:2])
+                self.assertEqual(len(linked.log), len(item.log) + 1)
+                self.assertEqual(list_records.ItemMark.BLOCKED in linked.marks, state is list_records.ItemState.WORKING)
+                for target in (first, item):
+                    with self.assertRaisesRegex(list_records.ListError, "circle"):
+                        _ = the_list.wait_after(MORTY.id, target.id, (item.number,), "", source="runner")
+                words = "After unit/phase"
+                blocked = the_list.wait_after(MORTY.id, item.id, numbers, words, source="runner")
+                self.assertEqual(blocked.next_step, "Check the plan.\n" + words)
+                self.assertIn(list_records.ItemMark.BLOCKED, blocked.marks)
+                self.assertEqual(the_list.wait_after(MORTY.id, item.id, numbers, words, source="runner"), blocked)
+
+    def test_queue_row_end_by_state_owner_and_origin(self) -> None:
+        state = list_records.ItemState
+        for end in the_list.QueueRowEnd:
+            for initial in state:
+                for owner in (RUNNER.id, OWNER.id):
+                    for made in (True, False):
+                        with self.subTest(end=end, initial=initial, owner=owner, made=made):
+                            changes: the_list.ItemChanges = {"state": initial}
+                            if initial is state.SCHEDULED:
+                                changes["schedule"] = list_records.ScheduledRun(START, "Check the plan.")
+                            if initial is state.ANSWERED:
+                                changes["item_type"] = list_records.ItemType.QUESTION
+                            if initial is state.CLOSED:
+                                changes["state"] = state.NEW
+                            item = self.add(changes=changes)
+                            if initial is state.CLOSED:
+                                item = the_list.close(MORTY.id, item.id, "Finished.", source="runner")
+                            if initial is state.QUEUED:
+                                item = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+                            row = f"{owner}/{item.number}"
+
+                            def finish() -> list_records.ListItem:
+                                return the_list.end_queue_row(MORTY.id, item.id, row, end, owner=owner,
+                                                              made=made, source="runner")
+
+                            ended = finish()
+                            self.assertEqual(ended.log[-1].what, list_records.QueueDone(row))
+                            self.assertEqual(finish(), ended)
+                            if owner == RUNNER.id and end is the_list.QueueRowEnd.OPENED and initial is state.QUEUED:
+                                self.assertEqual((ended.state, ended.eta, ended.working_count),
+                                                 (state.WORKING, list_records.EtaStatus.NO_ETA_YET, 1))
+                            elif (owner == RUNNER.id and end is the_list.QueueRowEnd.REMOVED and made
+                                  and initial in (state.NEW, state.QUEUED)):
+                                self.assertEqual((ended.state, ended.closing_words, ended.closed_by),
+                                                 (state.CLOSED, "Removed with /unit:queue clear", "runner"))
+                            else:
+                                self.assertEqual(replace(ended, log=ended.log[:-1]), item)
+                            self.assertEqual(item.id in queue_order.read(RUNNER.id), ended.state is state.QUEUED)
+
+    def test_queue_row_start_keeps_the_eta_and_counts_each_start_once(self) -> None:
+        item = self.add()
+        started = the_list.start_item(MORTY.id, item.id, {"eta": START}, source="runner")
+        self.assertEqual(started.working_count, 1)
+        _ = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+        for _ in range(2):
+            opened = the_list.end_queue_row(MORTY.id, item.id, f"{RUNNER.id}/1", the_list.QueueRowEnd.OPENED,
+                                            owner=RUNNER.id, made=False, source="runner")
+            self.assertEqual((opened.eta, opened.working_count), (START, 2))
+
+    def test_queue_row_retry_repairs_the_order_once(self) -> None:
+        item = the_list.queue_item(MORTY.id, self.add().id, top=False, source="runner")
+        row = f"{RUNNER.id}/1"
+
+        def finish() -> list_records.ListItem:
+            return the_list.end_queue_row(MORTY.id, item.id, row, the_list.QueueRowEnd.OPENED,
+                                          owner=RUNNER.id, made=True, source="runner")
+
+        with patch.object(queue_order, "write", side_effect=OSError("stop")), self.assertRaises(OSError):
+            _ = finish()
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertTrue(the_list.queue_row_ended(saved, row))
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertEqual(finish(), saved)
+        self.assertEqual(queue_order.read(RUNNER.id), ())
+        queued = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+        self.assertEqual(finish(), queued)
+        self.assertEqual(queue_order.read(RUNNER.id), (item.id,))
+
+    def test_concurrent_queue_row_ends_write_one_entry(self) -> None:
+        for owner in (RUNNER.id, OWNER.id):
+            item = the_list.queue_item(MORTY.id, self.add().id, top=False, source="runner")
+            row = f"{owner}/1"
+
+            def finish() -> list_records.ListItem:
+                return the_list.end_queue_row(MORTY.id, item.id, row, the_list.QueueRowEnd.OPENED,
+                                              owner=owner, made=True, source="runner")
+
+            with ThreadPoolExecutor(max_workers=2) as writers:
+                first, second = writers.submit(finish), writers.submit(finish)
+                self.assertEqual(first.result(), second.result())
+            saved = list_records.load(MORTY.id, item.id)
+            self.assertEqual([entry.what for entry in saved.log].count(list_records.QueueDone(row)), 1)
 
     def test_queue_keeps_one_order_for_each_owner(self) -> None:
         first, second, third, fresh = (self.add(title) for title in ("First", "Second", "Third", "Fresh"))

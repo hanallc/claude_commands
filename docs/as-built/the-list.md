@@ -373,6 +373,16 @@ The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
 
+`reserve_numbers` reserves consecutive List numbers without creating items.
+`add` accepts a `ReservedNumber` once. Unused numbers stay empty.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+For work without an item, it adds the words to the next step and marks the item Blocked.
+
+`end_queue_row` saves the Queue done entry and the item change together.
+Opening a row starts the owner's Queued item.
+Removing a row closes only a New or Queued item that the row created and the owner still owns.
+A retry repairs the queue order without a second entry.
+
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
