@@ -14,6 +14,14 @@ Command documents define decisions that require judgment.
 Each command performs repeatable steps and reports a named result.
 The showrunner uses those results to decide the next action.
 
+### Steps on a List item
+
+With the new model, a phase records steps on its Working item unless another open phase in the run shares that item.
+Implementation, test writing and fixes start Writing. A review starts Reviewing.
+A director's test gate starts Testing. A checkpoint starts Merging.
+Proving starts when `list-ready` or `live` records that the change is live.
+Retries use the original event ID and start time. The phase can finish before delivery.
+
 ### Shared conventions
 
 - **Production-doc reader** (`scripts/production/production_doc.py`): `read_production(name, record=None)` finds the showrunner staff row.
@@ -238,9 +246,19 @@ It returns `TimerConfigurationUnreadable`, `TimerTargetUnresolved`, `TimerScratc
 
 `/unit:queue add <text>`, `done`, `clear`, and `show` call `scripts/production/unit_queue.py`.
 The queue uses `UNIT_QUEUE_STATE_DIR`, which defaults to `~/.local/state/unit-queue/`.
-When `<staff id>.list.json` exists, `unit_queue_list.py` runs the commands on List items.
+The map file `<staff id>.list.json` selects the List as the owner's work source.
+With this file, `unit_queue_list.py` runs the commands on List items.
 The map keeps the rows in order. Each command completes pending rows before it acts.
 A unit rename skips the map and the old queue of that owner.
+
+With a map, these programs read the List.
+
+1. `session-start-pane-record.py` calls `session_work.py` at start, resume and compaction. It shows the rows from `owner_work.read`.
+2. `stop-direct-continue.py` checks `owner_work.read` for an action other than `nothing`. It skips rows in Merging or Proving.
+3. `unit_phases.py` calls `owner_work.read_many` for the units table.
+
+The take sets the first step. `scripts/direct/item_steps.py` links each tool event to the Working item.
+It uses the event ID and start time for `the_list.record_step` on each retry.
 
 Without a map, the commands use `<staff id>.json`.
 `add` appends one normalized text item. `add --after <work>` stores `{"text", "after"}`; an item without a wait stays a string.
@@ -276,7 +294,9 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 ### Phase end on the unit side
 
-`docs/direct/phase_end.md` defines `<PhaseEnd/>`, the one order a loop or verbose phase ends in: (1) code commit (`<CheckpointCommit/>`, with the phase `status: done` and its Work Order still in place); (2) the code-ready notice, whose hash is mergeable now; (3) the plan review, where a defect in the committed phase becomes a follow-up phase run next; (4) the add-on check; (5) worker cleanup and `finish-phase`; (6) the next phase's launch; (7) the shrink beside the next phase's workers, its commit and the shrink notice. With no phase left, step 7 runs, then `<FinalGate/>`. A due `<PeriodicCI/>` point outside a production runs step 7 before step 6, so CI sees a clean tree. The other phase-end docs point to it in one line.
+See <PhaseEnd/> in `docs/direct/phase_end.md` for the checkpoint, review, next launch and shrink order.
+<NextPhase/> in `commands/unit/direct.md` uses the headings of the current plan.
+A moved owner finishes a phased plan through <RunSummary/> before it selects work from the List.
 
 - For an outside plan, the unit stages neither the plan nor its `-next.md` file and skips the shrink commit.
   For a plan inside the repository, `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan and an approved next-items file.

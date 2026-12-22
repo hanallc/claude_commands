@@ -17,9 +17,11 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 7 entry with the current record stamp needs no record read.
-For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
-Version 6 also requires a record header without `design` or `later_reports`.
+A version 9 entry with the current record stamp needs no record read.
+For versions 6 to 8 or a different stamp, the reader checks the record against the saved SHA-256 revision.
+The reader reuses an older entry only if the record rules out a design, a `not_before` time and a Question.
+Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
+Version 6 also requires a header without `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
 The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
@@ -476,11 +478,17 @@ The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
 
+When `/unit:queue` creates an item, the unit requests the work.
+The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+For `--after`, the queue ignores work on main and items in Delivered or Closed.
+If all referenced items have finished, the queue adds no link, mark or next step.
+If the queue finds no item for unfinished work, it records the reference as words.
+
 `reserve_numbers` reserves consecutive List numbers without creating items.
 `add` accepts a `ReservedNumber` once. Unused numbers stay empty.
 `wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
 It rejects circles. A repeat adds no log entry.
-A Queued item with only After links stays Queued when the last linked item finishes.
+A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task starts then.
 For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
 
 `end_queue_row` saves the Queue done entry and the item change together.
@@ -540,7 +548,9 @@ It keeps the report, proofs, text and log.
 A Task needs an owner. The List refuses New for a Task.
 A Task and a Scheduled item have no mockup or work buttons.
 
-- A Task starts in Working with No ETA yet if no open After item or start time delays it.
+- A unit queue adds a Task without dependencies at the end of the owner's queue.
+  The Task stays Queued until the owner reaches its row with `done`.
+- Outside a unit queue, a Task without open dependencies or a start time starts in Working with No ETA yet.
 - A Task with any open dependency enters the end of the owner's queue.
   The List refuses a start time with an open dependency.
 - When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
@@ -692,6 +702,11 @@ The operation skips items that already name the Plan and have no After link to i
 It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
 Closing the Plan leaves its items unchanged.
 
+The index stores the shown step, the parent Plan number, the delivery history flag and the Plan approval flag.
+The delivery flag is true only if the item names a Plan and reached Delivered at least once.
+The approval flag records whether the log contains a Plan approval.
+`plan_state.counted` can use these summaries without reading the item logs.
+
 ## Plan approval
 
 The caller holds List admission while `plan_approval.approve` applies one button to a revision.
@@ -763,15 +778,30 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
 The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
-It supplies no style item numbers yet. The org chart keeps the old read.
+It supplies no style item numbers yet.
+The work read uses saved List summaries. It reads a full record for a missing or pending index entry.
+It skips unreadable records. An unreadable root or List folder stops the read.
+Each summary includes the step, Plan membership, delivery within a Plan, Plan approval, design and earliest start time.
+It identifies Questions even when an older item has no recorded type.
+One read for several owners groups items by owner and calculates the links and counted Plan states once.
 
-`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+With the new model, the org chart uses the same rows for each count and the open queue.
+It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.
+A unit with only open Questions stays visible with a work count of zero.
+If an order file is unreadable, the chart counts the rows without that order.
+Only the open queue of that owner reports the error.
+With the old model, the org chart uses the original queue and its three parts.
+
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.
-Without `--json`, the last two columns show the action and reasons.
+The `step` field gives the current step or `null` when the item has no step.
+Without `--json`, the last three columns show the action, reasons and step.
+The last column stays empty when the item has no step.
 
-`the_list.py take <item>` reads the caller's work before it takes the List write lock.
+`the_list.py take <item>` reads the full item before it reads the saved rows.
+Under the List write lock, the start compares the saved item with the full item from the first read.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
-Only TAKE permits a start. The command checks the item again under the lock.
+Only TAKE permits a start.
 If the item changed or a Task dependency opened again, it releases the lock and reads the work again.
 One write saves Working, the ETA, the first step, the Working count, the caller and the time.
 The start removes the item from the queue order.

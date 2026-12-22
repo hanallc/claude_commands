@@ -2363,7 +2363,9 @@ def item_type(item: ListItem | ListSummary) -> ItemType | NoItemType:
     return kind
 
 
-def is_question_type(item: ListItem) -> bool:
+def is_question_type(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.is_question
     return (item_type(item) is ItemType.QUESTION
             or not work_type(item) and item.keyless_question_kind is not NoQuestionItem.ORDINARY)
 
@@ -2439,7 +2441,9 @@ def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
                  if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
 
 
-def shown_step(item: ListItem) -> WorkStep | NoStep:
+def shown_step(item: ListItem | ListSummary) -> WorkStep | NoStep:
+    if isinstance(item, ListSummary):
+        return item.step
     if item.state is not ItemState.WORKING:
         return NoStep.ABSENT
     seen: set[str] = set()
@@ -3441,6 +3445,14 @@ class ListSummary:
     news_time: Timestamp
     blocked_by: tuple[ItemDependency, ...]
     start_delay_hours: int
+    step: WorkStep | NoStep
+    part_of: int | NoPlan
+    # True only if the item names a Plan and reached Delivered at least once.
+    delivered_in_plan: bool
+    plan_approved: bool
+    design: Design | NoDesign
+    not_before: Timestamp
+    is_question: bool
 
     @property
     def id(self) -> str:

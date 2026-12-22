@@ -361,6 +361,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/claude_worker.py` | read | runtime_id |
 | `scripts/direct/end_old_phases.py` | read | initial_snapshot, StaffRow, OpenRun |
 | `scripts/direct/end_session.sh` | write | clear-run (shell); reads the current pointer through unit_runs.open_run |
+| `scripts/direct/item_steps.py` | read | list_keeper_id finds the List folder. StaffId names the keeper of a Working item. |
 | `scripts/direct/move_to_unit_folder.py` | read and write | initial_snapshot, StaffRow, OpenRun, set_run |
 | `scripts/direct/pass_record.py` | read | StaffRow, StaffSnapshot, StaffId, SessionHome, WorktreeUnfilled, ReportsTo, initial_snapshot, by_id |
 | `scripts/direct/phase_reservation.py` | read | snapshot, WorktreeUnfilled |
@@ -538,6 +539,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
 | `scripts/production/session_staff.py` | read | active, snapshot |
+| `scripts/production/session_work.py` | read | The pane hook supplies the StaffRow. The work text checks the role and pause state. |
 | `scripts/production/refused_actions.py` | write | `snapshot` finds the unit and its showrunner. The scan removes handoff markers after it saves outgoing sessions. |
 | `scripts/production/showrunner_parent.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/showrunner_tree.py` | read | active, snapshot |

@@ -8,15 +8,18 @@ Phase-end order: `~/.claude/docs/direct/phase_end.md` → <PhaseEnd/>.
 `<UXReview/>`.
 
 <RunPhaseReview>
-For phased plans, read `~/.claude/commands/plan/phase_review.md` in full and
+If `plan_tool.py format` prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip the next-items file in the review triggers and architect prompt. Route architect proposals through “Found work”.
+
+For phased and sequenced plans, read `~/.claude/commands/plan/phase_review.md` in full and
 apply it with this run's `SESSION_DIR` and `WORKING_DIR`; its arguments are `auto`
-in loop/verbose, plus `skip-architect` as below. Make `${NEXT_ITEMS_PATH}`
-available. Run the retrospective, state audit, architect review when triggered,
+in loop/verbose, plus `skip-architect` as below. Supply `${NEXT_ITEMS_PATH}`
+only before the owner moves. Run the retrospective, state audit, architect review when triggered,
 and forward edits.
-Its retrospective, review outcomes, and proposed next-item amendments are
-temporary session files, never plan sections. It may edit only remaining `todo`
-Work Orders; earlier `done` phases remain byte-identical. Later user choices
-become Pending decision blocks.
+Keep the retrospective and review outcomes in temporary session files outside the plan.
+Only before the move, also keep proposed next-item amendments there.
+Edit only remaining `todo` Work Orders. Keep earlier `done` phases byte-identical.
+Record later user choices in Pending decision blocks.
 
 Dispatch its architect review only when any trigger holds. Every trigger below
 asks one question: **does something still ahead of the run now read wrong?** It
@@ -62,7 +65,13 @@ Ad hoc work skips this section.
 <RunPhaseShrink>
 Style units apply <StyleStandingLifetime/> in `docs/direct/style_unit.md` instead of shrink.
 
-For a phased plan, read `~/.claude/commands/plan/shrink.md` in full and apply it
+For a sequenced plan, find pending shrinks in the plan and the run history.
+
+1. Find `### Item` sections that still contain a Work Order. Match their numbers to `phase_finished` events by `phase_id` with status `completed`.
+2. Check each item number on the List page. The queue omits Delivered and Closed items.
+3. Use each Delivered or Closed item number as `<current-id>`. Defer all others.
+
+For either plan format, read `~/.claude/commands/plan/shrink.md` in full and apply it
 with arguments `"${PLAN_DOC}" --phases <current-id> --closeout "${SESSION_DIR}"`
 at the shrink step. Shrink replaces only the completed phase's `Work Order`
 with `As-built`; prior `done` phases must remain byte-identical. Remaining

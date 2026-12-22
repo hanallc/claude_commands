@@ -50,6 +50,8 @@ class WorkflowTests(unittest.TestCase):
     def test_task(self) -> None:
         task = self.fixture.add(changes={"item_type": ItemType.TASK})
         self.assertEqual((task.state, task.eta), (ItemState.WORKING, r.EtaStatus.NO_ETA_YET))
+        outside = self.fixture.add(changes={"item_type": ItemType.TASK, "state": ItemState.QUEUED})
+        self.assertEqual((outside.state, outside.eta), (ItemState.WORKING, r.EtaStatus.NO_ETA_YET))
         timed = self.fixture.add(changes={"item_type": ItemType.TASK, "schedule": RUN})
         self.assertEqual((timed.item_type, timed.state), (ItemType.TASK, ItemState.SCHEDULED))
         with self.assertRaisesRegex(r.ListError, "owner"):
