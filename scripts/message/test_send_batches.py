@@ -1813,8 +1813,10 @@ class SendTests(SendFixture):
         owner = self.staff_rows["owner"]
         self.staff_rows["owner"] = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         producer = self.staff_rows.pop("recipient")
-        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused",
-                     "accepted", "incomplete", "shared receipt", "expired"):
+        absent = ("removed sender", "present first", "partial first", "two holders")
+        for case in ("sender", "legacy", "already late", "shutdown", *absent, "refused",
+                     "accepted", "incomplete", "shared receipt", "expired", "mixed",
+                     "group-delay:", "missing-recipient:", "stop"):
             with self.subTest(case=case):
                 self.relayed.clear()
                 shown = "shutdown" if case == "shutdown" else "fixture · unit director"
@@ -1826,7 +1828,7 @@ class SendTests(SendFixture):
                     "notice_at": at.timestamp() + 120,
                 }
                 if case != "shutdown":
-                    item["sender_staff_id"] = "removed" if case == "removed sender" else "fixture"
+                    item["sender_staff_id"] = "removed" if case in absent else "fixture"
                 messages = [item]
                 if case in ("shared receipt", "expired"):
                     del item["sender_staff_id"]
@@ -1834,6 +1836,10 @@ class SendTests(SendFixture):
                     if case == "shared receipt":
                         del item["message_id"]
                         messages.append(dict(item, key="producer-handoff:known", sender_staff_id="fixture"))
+                if case == "mixed":
+                    messages.append(dict(item, key="detached-run:done", message_id="done"))
+                if case.endswith(":"):
+                    item["key"] = case + "earlier"
                 saved = json.dumps({
                     "typed_at": None, "messages": messages, "releasing": None, "ready": False,
                     "timer": {"unit": timer.unit, "epoch": at.timestamp() + 60}, "paused": [],
@@ -1841,6 +1847,35 @@ class SendTests(SendFixture):
                 })
                 write_text_atomic(key.state_path, saved)
                 with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                    if case.endswith(":"):
+                        send.report_overdue_messages(key)
+                        self.assertEqual(self.relayed, [])
+                        self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                        continue
+                    if case in ("present first", "partial first", "two holders"):
+                        rows = tuple(self.staff_rows.values())
+                        first = staff.StaffSnapshot((*rows, producer))
+                        if case == "partial first":
+                            first = staff.StaffSnapshot(rows, completeness=staff.StaffCompleteness.INCOMPLETE)
+                        if case == "two holders":
+                            second = replace(owner, id=staff.StaffId("second"), name="second",
+                                             duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+                            first = staff.StaffSnapshot((*rows, second))
+                        with mock.patch.object(staff, "authority_snapshot", return_value=first):
+                            send.report_overdue_messages(key)
+                        self.assertEqual(self.relayed, [])
+                        self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                    if case == "stop":
+                        with mock.patch.object(send, "send", side_effect=SystemExit), self.assertRaises(SystemExit):
+                            send.report_overdue_messages(key)
+                        self.assertFalse(send.once_accepted("group-delay:stop"))
+                        self.assertNotIn("group-delay:stop", send.read_key_states())
+                    if case == "mixed":
+                        send.report_overdue_messages(key)
+                        ordinary, result = self.relayed
+                        self.assertIn("missed the release time", result.text)
+                        self.assertIn("has no staff record", ordinary.text)
+                        continue
                     if case == "shared receipt":
                         send.report_overdue_messages(key)
                         known, = self.relayed
@@ -1923,7 +1958,7 @@ class SendTests(SendFixture):
                     continue
                 self.assertEqual(len(self.relayed), 1)
                 notice, = self.relayed
-                reader = "owner" if case in ("shutdown", "removed sender") else "fixture"
+                reader = "owner" if case == "shutdown" or case in absent else "fixture"
                 self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
                 self.assertEqual(notice.key, f"group-delay:{case}")
                 if case in ("legacy", "already late", "incomplete"):
@@ -1931,6 +1966,9 @@ class SendTests(SendFixture):
                 else:
                     self.assertIn(shown, notice.text)
                     self.assertIn("recipient has no staff record", notice.text)
+                    self.assertEqual(notice.summary, "Recipient has no staff record")
+                    self.assertIn("A removed staff member", notice.text)
+                    self.assertTrue(send.once_accepted(f"group-delay:{case}"))
                     self.assertIn("not delivered", notice.text)
                     self.assertIn("stays saved", notice.text)
                     self.assertIn("returns", notice.text)
