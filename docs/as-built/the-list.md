@@ -95,6 +95,7 @@ The item shows when it entered its current state.
 
 Studio reuses each producer's availability check for `list.producer_availability_seconds`.
 A session change requires a new check.
+A page waits a maximum of 0.5 seconds for a new check, then it shows the last known answer.
 A question on a linked work card uses the same conversation as a question on the List item.
 The List saves the words and the recipient before delivery.
 The recipient uses `the_list.py answer` with the item, keeper and question ID.

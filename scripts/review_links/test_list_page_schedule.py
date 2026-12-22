@@ -1085,6 +1085,19 @@ document.body.append(result);
             _ = self.render_card_fixture(root)
         self.assertEqual([path for path in stamps if path.name == console.SEEN_NAME], [])
 
+    def test_a_decoded_list_row_opens_no_file_and_stays_a_studio_source(self) -> None:
+        item = self.add("Read this row once")
+        _ = the_list.refresh_list_projections()
+        first = the_list.list_folder_projections(MORTY.id)
+        entry = list_records.list_folder_identity(MORTY.id).with_name(".list-projection") / f"{item.id}.json.z"
+        with (studio_cache.recorded_reads() as stamps,
+              patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
+            second = the_list.list_folder_projections(MORTY.id)
+        self.assertEqual(second.rows, first.rows)
+        self.assertEqual([row.summary.number for row in second.rows], [item.number])
+        self.assertIn(entry, stamps)
+        self.assertNotIn(entry, [cast(Path, call.args[0]) for call in opened.call_args_list])
+
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
         root = self.root / "reviews"
@@ -5177,6 +5190,30 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
                 self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
             self.assertEqual(place.call_count, 3)
             place.assert_called_with(moved.current_session)
+
+    def test_a_slow_producer_check_does_not_hold_the_list_page(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check a producer's work")
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        release, checked = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_place(_session: staff.StaffId) -> HerdrPlace:
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            checked.set()
+            raise OSError("Producer offline")
+
+        with (patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", 0.01),
+              patch.object(session_pane, "session_place", side_effect=slow_place) as place):
+            for _ in range(2):
+                self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
+            self.assertFalse(checked.is_set(), "the page waited for the producer check")
+            place.assert_called_once_with(DWIGHT.current_session)
+            release.set()
+            self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
+            with patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS):
+                self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
+            place.assert_called_once_with(DWIGHT.current_session)
 
     def test_question_start_error_records_a_failure_and_logs_one_line(self) -> None:
         root = self.root / "reviews"
