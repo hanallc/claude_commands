@@ -933,6 +933,13 @@ It also carries the repository scope.
 Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
+The holder keeps the fixed build folder until the coordinator sends the clear order on its open input.
+A lost network does not close that input.
+So the coordinator sends one byte at each SSH keepalive interval, and its command names `unreachable_wait_seconds`.
+A holder that gets no byte for that time ends, as it does for a closed input.
+Its record and its dispatch fence stay, so the next step first proves that the remote work ended.
+The holder confirms with `build_folder_confirmed caller_wait` when it reads these bytes.
+A caller or a holder of an older version works without them.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 `scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
 The holder imports `offload.py` only to recover a busy checkout.

@@ -9,7 +9,7 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
@@ -29,11 +29,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
 from types import FrameType
-from typing import TYPE_CHECKING, BinaryIO, Callable, Literal, Protocol, TextIO, TypedDict, assert_never, cast, final, override
+from typing import IO, TYPE_CHECKING, BinaryIO, Callable, Literal, Protocol, TextIO, TypedDict, assert_never, cast, final, override
 from urllib.parse import quote
 
 
@@ -2358,6 +2359,26 @@ def reports_held_build_folder(line: bytes) -> bool:
     return isinstance(reason, str) and bool(reason.strip())
 
 
+@contextmanager
+def caller_signs_of_life(order_stream: IO[bytes]) -> Generator[None]:
+    """Tell the folder holder that this caller lives until the block ends."""
+    ended = threading.Event()
+
+    def send() -> None:
+        with suppress(OSError):
+            while not ended.wait(eligibility.SERVER_ALIVE_INTERVAL_SECONDS):
+                _ = order_stream.write(folder_record.CALLER_ALIVE)
+                order_stream.flush()
+
+    sender = threading.Thread(target=send, name="folder-holder-signs", daemon=True)
+    sender.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        sender.join()
+
+
 class MacFolderReceiptUnavailable(OSError):
     """The holder sent no complete folder receipt before transport loss or timeout."""
 
@@ -2373,7 +2394,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         raise ValueError("a fixed build folder needs an exact claim")
     target = request.target or "mac"
     state = fixed_folder_record(identity, target, controller.claim_scope_key)
-    command = ("~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
+    command = (f"{folder_record.CALLER_WAIT_ENVIRONMENT}={config.unreachable_wait_s} "
+               + "~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
                + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
         ExitStack() as inventory,
@@ -2435,13 +2457,18 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 _ = holder.stdin.write(b"+")
                 holder.stdin.flush()
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
-                if confirmation != b"build_folder_confirmed\n":
+                if confirmation not in (folder_record.FOLDER_CONFIRMED,
+                                        folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT):
                     raise ValueError("the remote host did not confirm the build folder lease")
+                # An old holder reads each byte as an order.
+                signs = (caller_signs_of_life(holder.stdin)
+                         if confirmation == folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT else nullcontext())
                 copies.record_remote_holder(folder)
                 _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
                 token = offload_fixed_folder.set(HeldOffloadFolder(path))
                 try:
-                    yield folder
+                    with signs:
+                        yield folder
                 finally:
                     offload_fixed_folder.reset(token)
                     if (controller.fixed_clearance in (FixedOffloadClearance.PERMITTED,
