@@ -7,9 +7,10 @@ from enum import Enum, auto
 
 from scripts.production.list_records import (
     FieldChange, ItemChange, ItemMark, ItemState, ItemType, ListItem, LogFields, NoSchedule,
-    NoStep, StepStarted, WorkStep, is_question_type, item_type, schedule_fields, shown_step,
+    NoQuestionItem, NoStep, QuestionItemKind, StepStarted, WorkStep, is_question_type, item_type, schedule_fields,
+    shown_step,
 )
-from scripts.production.step_events import first_step, record
+from scripts.production.step_events import first_step_for_item, record, working_count
 from scripts.production.the_list import AFTER_CONDITION, follow_scheduled
 
 _SOURCE = "the List cutover"
@@ -19,6 +20,7 @@ class ChangeReason(Enum):
     FIRST_STEP = auto()
     AFTER_RUN = auto()
     LINK_MARK = auto()
+    QUESTION_WORKING = auto()
 
 
 @dataclass(frozen=True)
@@ -45,8 +47,8 @@ class Fault:
 
 
 def _missing_step(item: ListItem) -> WorkStep | NoStep:
-    if item.state is ItemState.WORKING and not is_question_type(item) and shown_step(item) is NoStep.ABSENT:
-        return first_step(item_type(item))
+    if item.state is ItemState.WORKING and shown_step(item) is NoStep.ABSENT:
+        return first_step_for_item(item)
     return NoStep.ABSENT
 
 
@@ -93,6 +95,15 @@ def plan_changes(items: Iterable[ListItem], moment: datetime) -> tuple[PlannedCh
             after = replace(after, marks=after.marks - {ItemMark.BLOCKED})
             after = _updated(after, {"marks": after.marks}, moment)
             reasons.append(ChangeReason.LINK_MARK)
+
+        if before.state is ItemState.NEW and is_question_type(before):
+            kind = before.question_kind
+            if kind is NoQuestionItem.ORDINARY:
+                kind = before.keyless_question_kind
+            if kind is QuestionItemKind.TO_NATE:
+                after = replace(after, state=ItemState.WORKING)
+                after = replace(after, working_count=working_count(before, after))
+                reasons.append(ChangeReason.QUESTION_WORKING)
 
         if reasons:
             changes.append(PlannedChange(before, after, tuple(reasons)))

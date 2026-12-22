@@ -5,15 +5,16 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from scripts.production import repeat_rule
+from scripts.production import list_exchange, repeat_rule
 from scripts.production.cutover_plan import ChangeReason, Fault, FaultKind, PlannedChange, faults, plan_changes
 from scripts.production.list_records import (
     DesignReady, FieldChange, ItemChange, ItemDependency, ItemMark, ItemState, ItemType, NoSchedule,
-    ListReport, NoItemType, QuestionItemKind, ReportKind, ScheduledRun, ScheduledSeries, StepStarted, shown_step,
+    ListReport, NativeQuestionItem, NoItemType, NoQuestionItem, QuestionItemKind, ReportKind, ScheduledRun,
+    ScheduledSeries, StepStarted, shown_step,
 )
 from scripts.production.staff import StaffId
-from scripts.production.step_events import first_step
-from scripts.production.test_step_events import START, WORKING, WRITING
+from scripts.production.step_events import first_step, transition
+from scripts.production.test_step_events import OWNER, START, WORKING, WRITING
 from scripts.production.the_list import AFTER_CONDITION, FOLLOW_SOURCE
 
 MOMENT = datetime(2026, 12, 23, tzinfo=UTC)
@@ -27,6 +28,18 @@ MOVED = ItemChange(START, FieldChange("Updated", {"state": ItemState.SCHEDULED, 
 SCHEDULED = replace(WORKING, number=4, state=ItemState.SCHEDULED, blocked_by=(LINK,), schedule=RUN, log=(MOVED,))
 QUESTION = replace(WORKING, number=6, item_type=ItemType.QUESTION)
 TASK = replace(SCHEDULED, number=7, item_type=ItemType.TASK)
+ASK = list_exchange.Message("ask", OWNER, "Which page should I check?", START)
+EXCHANGE = list_exchange.FiledExchange(
+    list_exchange.Source.STAFF_QUESTION, "question/9", ASK.id, list_exchange.Direction.QUESTION_TO_NATE,
+    ASK.words, START, OWNER, list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN,
+)
+TO_NATE = replace(
+    QUESTION, number=9, state=ItemState.NEW, title=ASK.words, marks=frozenset({ItemMark.NEEDS_ME}),
+    native_question=NativeQuestionItem(QuestionItemKind.TO_NATE, EXCHANGE.source_key), filed_exchanges=(EXCHANGE,),
+    conversation=list_exchange.Conversation(list_exchange.ConversationOrigin.TO_NATE, ASK.id,
+                                            list_exchange.ConversationTurn.NATE, (ASK,)),
+    log=(ItemChange(START, FieldChange("Added", {"state": ItemState.NEW}), "worker"),),
+)
 
 
 class CutoverPlanTests(unittest.TestCase):
@@ -64,11 +77,13 @@ class CutoverPlanTests(unittest.TestCase):
                 self.assertEqual(shown_step(change.after), first_step(kind))
 
     def test_plan_and_second_run(self) -> None:
-        before = (BLOCKED, QUESTION, SCHEDULED, TASK, WORKING)
+        before = (BLOCKED, QUESTION, TO_NATE, SCHEDULED, TASK, WORKING)
         changes = plan_changes(iter(before), MOMENT)
         self.assertEqual(changes, plan_changes(before, MOMENT))
-        self.assertEqual([change.before for change in changes], [WORKING, SCHEDULED, BLOCKED])
-        step, run, mark = changes
+        self.assertEqual([change.before for change in changes], [WORKING, SCHEDULED, BLOCKED, TO_NATE])
+        step, run, mark, question = changes
+        self.assertEqual(question.reasons, (ChangeReason.QUESTION_WORKING,))
+        self.assertEqual(question.after, replace(TO_NATE, state=ItemState.WORKING, working_count=4))
         self.assertEqual(run.reasons, (ChangeReason.AFTER_RUN,))
         self.assertEqual(mark.reasons, (ChangeReason.LINK_MARK,))
         for change, expected, fields in (
@@ -81,9 +96,28 @@ class CutoverPlanTests(unittest.TestCase):
                 event = self.check_log(change).what
                 assert isinstance(event, FieldChange)
                 self.assertEqual(set(event.fields), fields)
-        after = (step.after, run.after, mark.after, QUESTION, TASK)
+        after = (step.after, run.after, mark.after, QUESTION, TASK, question.after)
         self.assertEqual(faults(iter(before), iter(changes), iter(after)), ())
         self.assertEqual(plan_changes(after, MOMENT + timedelta(days=1)), ())
+
+    def test_question_kinds(self) -> None:
+        keyless = replace(TO_NATE, item_type=NoItemType.ABSENT, native_question=NoQuestionItem.ORDINARY,
+                          report=ListReport(ReportKind.BUG, "key", "Bug"),
+                          keyless_question_kind=QuestionItemKind.TO_NATE)
+        from_nate = NativeQuestionItem(QuestionItemKind.FROM_NATE, "submission/question/9")
+        for case, item, reasons in (
+            ("native", TO_NATE, (ChangeReason.QUESTION_WORKING,)),
+            ("keyless", keyless, (ChangeReason.QUESTION_WORKING,)),
+            ("from nate", replace(TO_NATE, native_question=from_nate), ()),
+            ("work with an exchange", replace(TO_NATE, item_type=ItemType.BUG), ()),
+            ("closed", replace(TO_NATE, state=ItemState.CLOSED, closed=MOMENT), ()),
+        ):
+            with self.subTest(case=case):
+                changes = plan_changes([item], MOMENT)
+                self.assertEqual(tuple(reason for change in changes for reason in change.reasons), reasons)
+                if reasons:
+                    change, = changes
+                    self.assertEqual(transition(item, change.after, MOMENT, SOURCE), change.after)
 
     def test_after_run_with_link_mark(self) -> None:
         item = replace(SCHEDULED, marks=MARKS)
@@ -133,10 +167,10 @@ class CutoverPlanTests(unittest.TestCase):
     def test_faults(self) -> None:
         lost = replace(QUESTION, number=10)
         added = replace(QUESTION, number=11)
-        before = (WORKING, SCHEDULED, BLOCKED, QUESTION, lost)
+        before = (WORKING, SCHEDULED, BLOCKED, QUESTION, TO_NATE, lost)
         changes = plan_changes(before, MOMENT)
         other = StaffId("00000000-0000-4000-8000-000000000002")
-        after = (WORKING, SCHEDULED, replace(BLOCKED, marks=frozenset()), replace(QUESTION, owner=other), added)
+        after = (WORKING, SCHEDULED, replace(BLOCKED, marks=frozenset()), replace(QUESTION, owner=other), TO_NATE, added)
         self.assertCountEqual(faults(iter(before), iter(changes), iter(after)), (
             Fault(1, FaultKind.CHANGE_NOT_MADE),
             Fault(1, FaultKind.STEP_MISSING),
@@ -145,6 +179,7 @@ class CutoverPlanTests(unittest.TestCase):
             Fault(8, FaultKind.CHANGE_NOT_MADE),
             Fault(6, FaultKind.UNPLANNED_CHANGE),
             Fault(6, FaultKind.OWNER_CHANGED),
+            Fault(9, FaultKind.CHANGE_NOT_MADE),
             Fault(10, FaultKind.RECORD_LOST),
             Fault(11, FaultKind.RECORD_ADDED),
         ))
