@@ -51,7 +51,7 @@ export TZ="${zone:-America/New_York}"
 shared_folder="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}/counts/statusline"
 shared="$shared_folder/rows.json"
 # A reader with other sources never uses the shared rows of this one.
-shared_key="$HOME|$staff|${CONF_DIR:-}|${SHOWRUNNER_STATE_DIR:-}|${FOR_YOU_ACTIONS_DIR:-}|${REBUILD_NEEDS_DIR:-}|${NOTIFIER_STATE_DIR:-}"
+shared_key="$HOME|$staff|${CONF_DIR:-}|${SHOWRUNNER_STATE_DIR:-}"
 
 set -- -r --arg pwd "$PWD" --arg account "$account" --arg legacy_home "$legacy_home" --rawfile home_config "$home_config" \
   --slurpfile labels "$labels" --arg key "$shared_key" \
