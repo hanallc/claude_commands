@@ -1,10 +1,14 @@
 """Check the plan states in section 4 of plan version 7."""
 
+import os
+import tempfile
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
 
-from scripts.production import staff
+from scripts.production import list_records, staff, the_list
 from scripts.production.list_records import (
     EtaStatus, FieldChange, ItemChange, ItemState, ItemType, ListItem, NoSchedule, NoTimestamp,
     PlanApproved, RequestedBy, ScheduledRun,
@@ -26,6 +30,40 @@ CLOSED = replace(TASK, state=ItemState.CLOSED, closed=NOW, closing_words="The re
 
 
 class PlanStateTests(unittest.TestCase):
+    def test_saved_summaries_give_the_same_plan_count(self) -> None:
+        new = replace(PLAN, state=ItemState.NEW)
+        approval = ItemChange(NOW, PlanApproved("v7", "Add to queue"), "nate")
+        delivery = ItemChange(NOW, FieldChange("Updated", {"state": ItemState.DELIVERED}), "owner")
+        working = replace(TASK, state=ItemState.WORKING)
+        second = replace(CLOSED, number=43)
+        for case, plan, items in (
+            ("approved", replace(new, log=(approval,)), (working, second)),
+            ("open", PLAN, (TASK, second)),
+            ("delivered", PLAN, (DELIVERED, second)),
+            ("closed after delivery", PLAN, (replace(CLOSED, log=(delivery,)), second)),
+            ("needs me", PLAN, (CLOSED, second)),
+            ("unrelated", PLAN, (replace(working, part_of=40),)),
+            ("reopened", replace(PLAN, state=ItemState.DELIVERED), (replace(TASK, state=ItemState.NEW),)),
+            ("closed plan", replace(PLAN, state=ItemState.CLOSED, closed=NOW, closing_words="Done."), (working,)),
+            ("unapproved", new, (CLOSED,)),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
+                "HOME": root, "SHOWRUNNER_STATE_DIR": root, "USER_ZONE": "UTC", "CONF_DIR": root,
+            }):
+                _ = Path(root, "the_list.conf").write_text("# whole: 1..\nprojection_cache_rows=32\n")
+                store = list_records.item_store(OWNER)
+                store.folder().mkdir(parents=True, exist_ok=True)
+                paths: list[Path] = []
+                for item in (plan, *items):
+                    record = item if item.log else replace(item, log=(ItemChange(NOW, "Created", "nate"),))
+                    path = store.path(item.id)
+                    _ = path.write_text(the_list.change_backfill_item_text(record))
+                    paths.append(path)
+                the_list.publish_list_replacements(paths)
+                summaries = {row.number: row.summary for row in the_list.list_folder_projections(OWNER).rows}
+                self.assertEqual(counted(summaries[plan.number], (summaries[item.number] for item in items)),
+                                 counted(plan, items))
+
     def test_working_takes_priority_after_log_approval(self) -> None:
         approval = ItemChange(NOW, PlanApproved("v7", "Add to queue"), "nate")
         plan = replace(PLAN, state=ItemState.NEW, log=(approval,))

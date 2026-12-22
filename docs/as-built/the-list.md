@@ -17,8 +17,9 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 7 entry with the current record stamp needs no record read.
-For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+A version 8 entry with the current record stamp needs no record read.
+For version 6, version 7 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+The reader can reuse matching version 6 and 7 entries if the record contains no `part_of:`, `Step started` or `Plan approved`.
 Version 6 also requires a record header without `design` or `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
@@ -622,6 +623,11 @@ After a stop, repeat the same request with the same sequence.
 The operation skips items that already name the Plan and have no After link to it.
 It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
 Closing the Plan leaves its items unchanged.
+
+The index stores the shown step, the parent Plan number, the delivery history flag and the Plan approval flag.
+The delivery flag is true only if the item names a Plan and reached Delivered at least once.
+The approval flag records whether the log contains a Plan approval.
+`plan_state.counted` can use these summaries without reading the item logs.
 
 ## Plan approval
 

@@ -2,8 +2,11 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import TypedDict
 
-from scripts.production.list_records import FieldChange, ItemState, ListItem, PlanApproved
+from scripts.production.list_records import (
+    FieldChange, ItemState, ListItem, ListSummary, PlanApproved, WorkStep, shown_step,
+)
 
 
 @dataclass(frozen=True)
@@ -18,18 +21,42 @@ class PlanCount:
         return f"{self.closed} of {self.total} closed" if self.total else "0 of 0"
 
 
-def _was_delivered(item: ListItem) -> bool:
+def _was_delivered(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.delivered_in_plan
+    if not isinstance(item.part_of, int):
+        return False
     return item.state is ItemState.DELIVERED or any(
         isinstance(entry.what, FieldChange) and entry.what.fields.get("state") is ItemState.DELIVERED
         for entry in item.log
     )
 
 
-def counted(plan: ListItem, items: Iterable[ListItem]) -> PlanCount:
+def _plan_approved(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.plan_approved
+    return any(isinstance(entry.what, PlanApproved) for entry in item.log)
+
+
+class SavedWorkFacts(TypedDict):
+    step: str | None
+    part_of: int | None
+    delivered_in_plan: bool
+    plan_approved: bool
+
+
+def saved_work_facts(item: ListItem) -> SavedWorkFacts:
+    step = shown_step(item)
+    return SavedWorkFacts(step=step.value if isinstance(step, WorkStep) else None,
+                          part_of=item.part_of if isinstance(item.part_of, int) else None,
+                          delivered_in_plan=_was_delivered(item), plan_approved=_plan_approved(item))
+
+
+def counted(plan: ListItem | ListSummary, items: Iterable[ListItem | ListSummary]) -> PlanCount:
     members = [item for item in items if item.part_of == plan.number]
     total = len(members)
     closed = sum(item.state is ItemState.CLOSED for item in members)
-    approved = plan.state is not ItemState.NEW or any(isinstance(entry.what, PlanApproved) for entry in plan.log)
+    approved = plan.state is not ItemState.NEW or _plan_approved(plan)
     if not approved or plan.state is ItemState.CLOSED:
         return PlanCount(plan.state, False, closed, total)
     if any(item.state is ItemState.WORKING for item in members):

@@ -2434,7 +2434,9 @@ def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
                  if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
 
 
-def shown_step(item: ListItem) -> WorkStep | NoStep:
+def shown_step(item: ListItem | ListSummary) -> WorkStep | NoStep:
+    if isinstance(item, ListSummary):
+        return item.step
     if item.state is not ItemState.WORKING:
         return NoStep.ABSENT
     seen: set[str] = set()
@@ -3378,6 +3380,11 @@ class ListSummary:
     news_time: Timestamp
     blocked_by: tuple[ItemDependency, ...]
     start_delay_hours: int
+    step: WorkStep | NoStep
+    part_of: int | NoPlan
+    # True only if the item names a Plan and reached Delivered at least once.
+    delivered_in_plan: bool
+    plan_approved: bool
 
     @property
     def id(self) -> str:
