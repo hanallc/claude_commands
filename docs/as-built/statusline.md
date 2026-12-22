@@ -12,8 +12,13 @@ Nothing draws an idle tab again. Its line stays as the last draw made it, until 
 A change by the session itself comes before the draw at the end of its turn, so the line is then correct.
 A session with no row in `staff.json` shows `unassigned`.
 
-The SessionStart hook writes the staff row of a new session, and the first draw can come before that write.
-A Claude session in Herdr with no staff row and no tokens draws again each second, for `staff_wait_seconds` (10 seconds) at most.
+A new staff session has its row before it starts. After `/clear`, the session gets a new id.
+The SessionStart hook then moves the staff row to that id, and the first draw can come before the move.
+For this case, `statusline.sh` keeps the last session id of each Herdr pane in `panes/<Herdr session>-<pane>`, beside the shared rows.
+A Claude session waits only when it has no row and the last session of its pane still has one.
+It draws again each second, for `staff_wait_seconds` (5 seconds) at most. The shell writes the new id before the wait, so a session waits one time only.
+Each other session with no row draws at once: a session that nate starts by hand, a damaged `staff.json`, or a pane file that the shell cannot read or write.
+The read of the shared rows removes a pane file that is more than one day old. The next draw in a live pane writes the file again.
 
 The status line shows no For you row.
 
@@ -29,12 +34,17 @@ On the Mac, the local review server reads it. For this reason a Claude line star
 | Age of the rows | A Claude line | A Codex footer |
 | --- | --- | --- |
 | Up to 5 seconds | It starts no read. | It shows the label. |
-| 5 to 15 seconds | It starts a read in the background. | It shows the label and starts a read in the background. |
-| More than 15 seconds, or no usable file | It starts a read in the background. | It waits for the read. |
+| 5 to 15 seconds | It starts a read in the background when the comparison is due. | It shows the label and starts a read in the background. |
+| More than 15 seconds | It starts a read in the background when the comparison is due. | It waits for the read. |
+| No usable file | It starts a read in the background. | It waits for the read. |
+| New rows with no label for its Codex home | | It waits for the read. |
 | No new rows after that wait | | The draw fails, and the footer server keeps its last good footer. |
 
 `shared_rows_seconds` in `statusline.jq` is the one value of the period. The limit of 15 seconds is three periods.
+The rows hold `comparison_due`, the time of the next comparison refresh. It is 0 when a refresh runs or failed.
 A Codex footer never shows the label of the Claude config home.
+A Codex home with an unreadable `auth.json` keeps its last label.
+A home outside `~/.codex*` gets its label from the read of its own footer. Later reads keep that home while its folder exists.
 
 No service runs. `assignment.py` starts only when a session draws its line, and it ends after one read.
 A file `claim-<period>` beside the rows lets only one session start the background read. A period has 30 seconds.

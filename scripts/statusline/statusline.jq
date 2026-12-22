@@ -115,10 +115,15 @@ def staff_rows:
    | objects | select(.kind != "producer" and .kind != "test_producer" or (has("retired_producer") | not))];
 
 # Give the assignment text, its color role and the name of the review count file of one session.
+# A staff member that starts again with /clear keeps its row under the old session id until the SessionStart hook ends.
+# "moves" tells that the row of the session before this one in the pane can still change to this session.
 def session_fields($id):
   staff_rows as $rows
   | first(($rows[] | select(.current_session == $id)), null) as $row
-  | if $row == null then {assignment: "unassigned", role: "unassigned", count_file: $id}
+  | if $row == null then
+      ($ARGS.named.previous // "") as $previous
+      | {assignment: "unassigned", role: "unassigned", count_file: $id,
+         moves: ($previous != "" and $id != "" and any($rows[]; .current_session == $previous))}
     else
       ($row.name + " " + $row.kind) as $named
       | first(($rows[] | select(.id == $row.parent) | " for " + .name), "") as $parent
@@ -137,21 +142,27 @@ def shared_fields:
   | ($ARGS.named.shared | try fromjson catch null) as $shared
   | (if ($shared | type) == "object" and ($shared.at | type) == "number" and ($shared.codex_accounts | type) == "object"
      then now - $shared.at else -1 end) as $age
+  | ($age >= 0 and $age <= shared_rows_seconds) as $new
   | session_fields($id | strings // "") as $fields
-  | (if $age >= 0 and $age <= shared_rows_seconds then "use"
-     elif $codex_home != "" and ($age < 0 or $age > shared_rows_limit) then
-       (if $ARGS.named.last == "" then "wait rows" else "none" end)
-     else "start \(now / shared_read_seconds | floor)" end) as $state
-  # A new session has no tokens. Its staff row can come after the first draw, from the SessionStart hook.
-  | {state: (if $codex_home == "" and $ENV.HERDR_ENV == "1" and $ARGS.named.last == ""
-                and $fields.role == "unassigned" and (.context_window.total_input_tokens? // 0) == 0
-             then "wait staff" else $state end),
+  | "start \(now / shared_read_seconds | floor)" as $start
+  | (if $codex_home == "" then
+       # A Claude line needs the read only for the comparison refresh.
+       if $fields.moves and $ARGS.named.last == "" then "wait staff"
+       elif $new or ($age >= 0 and now < ($shared.comparison_due | numbers // 0)) then "use"
+       else $start end
+     elif $ARGS.named.last == "" and ($age < 0 or $age > shared_rows_limit or ($shared.codex_accounts | has($codex_home) | not))
+     then "wait rows"
+     elif $age < 0 or $age > shared_rows_limit then "none"
+     elif $new then "use"
+     else $start end) as $state
+  | {$state,
      fields: ($fields + {codex_account: ($shared.codex_accounts[$codex_home]? // "")})};
 
 (if type == "object" then . else error("Expected one status payload") end)
 | ($ARGS.named | has("shared")) as $from_shell
 | (if $from_shell then shared_fields else {state: "use", fields: $ARGS.named} end) as {$state, fields: $render}
-| if $state | startswith("wait ") then "\($state)\n" + tojson else
+| (.session_id? | strings // "" | if test("\\A[A-Za-z0-9_-]+\\z") then . else "" end) as $session
+| if $state | startswith("wait ") then "\($state)\n\($session)\n" + tojson else
 ($ARGS.named.colors // "" | color_config) as $colors
 | (if ($ENV.STATUSLINE_CODEX_HOME // "") != "" then
      # The label of the Claude config home never names a Codex account.
@@ -198,7 +209,7 @@ def shared_fields:
 | [$first_line, $second_line] | map(select(. != "")) | join("\n")
 | if $from_shell then
     # The shell adds the branch of a unit's folder to the end of the first row, and the review count as the last row.
-    "\($state)\n"
+    "\($state)\n\($session)\n"
     + ($render.count_file | if test("\\A[A-Za-z0-9_-]+\\z") then . else "" end) + "\n"
     + (" " | color($colors; "counts.adhoc_items") | .[:index(" ")]) + "\n"
     + (if ($render.role | . == "unit-director" or . == "test_unit") and ($d | contains("\n") | not) then $d else "" end)

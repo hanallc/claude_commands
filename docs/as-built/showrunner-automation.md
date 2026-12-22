@@ -1301,7 +1301,7 @@ Pane labels do not identify a consultation.
   It gets the account label from the local Codex home and account notes.
   The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `statusline.sh` reads the shared rows, as for the Claude footer.
+  `statusline.sh` takes the account label from the shared rows. The Claude footer uses only the age and the comparison time of those rows.
   The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read that waits for new shared rows can take over five seconds under load.

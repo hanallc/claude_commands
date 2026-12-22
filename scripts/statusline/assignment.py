@@ -23,15 +23,20 @@ CODEX_HOME_VARIABLE = "STATUSLINE_CODEX_HOME"
 # A read that hangs ends after this time and releases the lock.
 READ_LIMIT_SECONDS = 30
 CLAIM_NAMES = "claim-*"
+# statusline.sh writes the session id of each Herdr pane here. A live pane writes a removed file again.
+PANES_FOLDER = "panes"
+PANE_FILE_SECONDS = 24 * 3600
 
 
 class SharedRows(TypedDict):
     at: float
+    # A Claude line starts no read before this time.
+    comparison_due: float
     codex_accounts: dict[str, str]
 
 
-def refresh_comparison() -> None:
-    """Start one comparison when the cache is due or expires during the read."""
+def refresh_comparison() -> float:
+    """Start one comparison when the cache is due or expires during the read. Else give the time when it is due."""
     from scripts.lib import conf
     from scripts.statusline import rebuild_row
 
@@ -39,30 +44,63 @@ def refresh_comparison() -> None:
     answer = rebuild_row.read_comparison_cache(config, time.time)
     if answer.refresh_due or 0 < answer.comparison_deadline <= time.time():
         _ = rebuild_row.start_refresh(config)
+        return 0.0
+    return float(answer.comparison_deadline)
 
 
-def codex_accounts() -> dict[str, str]:
-    """Give the account label of each Codex home."""
-    homes = [home for home in sorted(Path.home().glob(".codex*")) if home.is_dir()]
+def _login_unreadable(home: Path) -> bool:
+    """Tell whether the home has a login file that this read cannot use. A home with no file is signed out."""
+    try:
+        _ = cast(object, json.loads((home / "auth.json").read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def codex_accounts(saved: dict[str, str]) -> dict[str, str]:
+    """Give the account label of each Codex home. A home that this read cannot use keeps its saved label.
+
+    A home outside ~/.codex* comes from the footer that uses it, and stays while its folder exists.
+    """
+    homes = {home for home in (*Path.home().glob(".codex*"), *map(Path, saved)) if home.is_dir()}
     if named := os.environ.get(CODEX_HOME_VARIABLE, ""):
-        homes.append(Path(named))
+        homes.add(Path(named))
     if not homes:
         return {}
     from scripts.whoami.agent_accounts import codex_home_role_label
 
     labels: dict[str, str] = {}
-    for home in homes:
-        with suppress(OSError, ValueError):
-            labels[str(home)] = codex_home_role_label(home)
+    for home in sorted(homes):
+        label = saved.get(str(home), "")
+        if not label or not _login_unreadable(home):
+            with suppress(OSError, ValueError):
+                label = codex_home_role_label(home)
+        if label:
+            labels[str(home)] = label
     return labels
 
 
-def _made_since(target: Path, asked: float) -> bool:
+def _saved_rows(target: Path) -> SharedRows:
+    """Give the last rows. A missing or damaged file gives rows of time 0 with no labels."""
     try:
-        made = cast(dict[str, object], json.loads(target.read_text(encoding="utf-8")))["at"]
-        return isinstance(made, float) and asked <= made <= time.time()
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+        rows = cast(object, json.loads(target.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        rows = None
+    fields = cast(dict[str, object], rows) if isinstance(rows, dict) else {}
+    at, accounts = fields.get("at"), fields.get("codex_accounts")
+    labels = cast(dict[str, object], accounts) if isinstance(accounts, dict) else {}
+    return SharedRows(at=at if isinstance(at, float) else 0.0, comparison_due=0.0,
+                      codex_accounts={home: label for home, label in labels.items() if isinstance(label, str)})
+
+
+def _remove_old_pane_files(folder: Path) -> None:
+    limit = time.time() - PANE_FILE_SECONDS
+    for path in folder.glob("*"):
+        with suppress(OSError):
+            if path.stat().st_mtime < limit:
+                path.unlink()
 
 
 def _write_private(target: Path, text: str) -> None:
@@ -79,17 +117,21 @@ def make_shared_rows(target: Path) -> None:
     asked = time.time()
     target.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(target.with_suffix(".lock")):
-        if _made_since(target, asked):
+        saved = _saved_rows(target)
+        if asked <= saved["at"] <= time.time():
             return
         # A claim that appears during this read belongs to the next read.
         claims = list(target.parent.glob(CLAIM_NAMES))
         at = time.time()
+        comparison_due = 0.0
         # A comparison failure must leave the account labels available.
         with suppress(Exception):
-            refresh_comparison()
-        _write_private(target, json.dumps(SharedRows(at=at, codex_accounts=codex_accounts())))
+            comparison_due = refresh_comparison()
+        _write_private(target, json.dumps(SharedRows(at=at, comparison_due=comparison_due,
+                                                     codex_accounts=codex_accounts(saved["codex_accounts"]))))
         for claim in claims:
             claim.unlink(missing_ok=True)
+        _remove_old_pane_files(target.parent / PANES_FOLDER)
 
 
 def main() -> None:

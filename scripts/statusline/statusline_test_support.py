@@ -138,7 +138,7 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
     """Run statusline.jq once over every input and return its output lines.
 
     `colors` is a file path or temporary config text; empty text omits the argument.
-    The four lines that statusline.sh takes from the start of each answer are left out.
+    The five lines that statusline.sh takes from the start of each answer are left out.
     """
     stdin = "\n".join(json.dumps(each) for each in inputs)
     stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
@@ -158,7 +158,7 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
             env={**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TZ": USER_ZONE.key, **ZONE_FILES, **marks},
         )
     answers = [cast(str, json.loads(answer)) for answer in result.stdout.splitlines()]
-    return [line for answer in answers for line in answer.split("\n")[4:]]
+    return [line for answer in answers for line in answer.split("\n")[5:]]
 
 
 def seed_rebuild_cache(home: Path, configuration: Path, row: str = "", *, cache: Path | None = None) -> None:

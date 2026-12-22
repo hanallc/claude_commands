@@ -52,17 +52,30 @@ export TZ="${zone:-America/New_York}"
 # A session with its own settings has its own shared file.
 shared_folder="${SHOWRUNNER_STATE_DIR:-$HOME/.local/state/showrunner}/counts/statusline${CONF_DIR:+/$CONF_DIR}"
 shared="$shared_folder/rows.json"
-# A new session waits this many seconds for the SessionStart hook to write its staff row.
-staff_wait_seconds=10
+# After /clear, the first draw of a staff member waits this many seconds for the SessionStart hook to move its staff row.
+staff_wait_seconds=5
+# A Herdr pane keeps the id of the last session that drew in it. Only a session with a new id can wait, one time.
+pane_file=
+previous=
+if [ "${HERDR_ENV:-}" = 1 ] && [ -n "${HERDR_PANE_ID:-}" ] && [ -z "${STATUSLINE_CODEX_HOME:-}" ]; then
+  pane_name="${HERDR_SESSION:-default}-$HERDR_PANE_ID"
+  case $pane_name in
+    *[!A-Za-z0-9_:-]*) ;;
+    *)
+      pane_file="$shared_folder/panes/$pane_name"
+      { read -r previous < "$pane_file"; } 2>/dev/null
+      ;;
+  esac
+fi
 
 set -- -r --arg pwd "$PWD" --arg account "$account" --arg legacy_home "$legacy_home" --rawfile home_config "$home_config" \
-  --slurpfile labels "$labels" --rawfile staff "$staff" \
+  --slurpfile labels "$labels" --rawfile staff "$staff" --arg previous "$previous" \
   --rawfile colors "$colors" -f "$statusline/statusline.jq"
 
 newline='
 '
 
-# Give the state on the first line. After "wait", the payload follows. Else the name of the review count file,
+# Give the state and the session id on the first two lines. After "wait", the payload follows. Else the name of the review count file,
 # the color of the review count, the folder of the branch and the rows follow. The argument "last" ends each wait.
 draw() {
   rows=$shared
@@ -121,29 +134,45 @@ next_line() {
   drawn=${drawn#*"$newline"}
 }
 
-drawn=$(draw --arg last "" "$@") || exit 1
-next_line
-waited=0
-while [ "$line" = "wait staff" ]; do
-  sleep 1
-  waited=$((waited + 1))
-  last=
-  [ "$waited" -lt "$staff_wait_seconds" ] || last=1
-  drawn=$(printf '%s' "$drawn" | draw --arg last "$last" "$@") || exit 1
+# Move the state and the session id of the drawn text to "state" and "session".
+next_state() {
   next_line
+  state=$line
+  next_line
+  session=$line
+}
+
+drawn=$(draw --arg last "" "$@") || exit 1
+next_state
+seconds_left=0
+if [ -n "$pane_file" ] && [ -n "$session" ] && [ "$session" != "$previous" ]; then
+  # Write the id before the wait, so that a draw that Claude Code stops does not wait again.
+  [ -d "$shared_folder/panes" ] || mkdir -p "$shared_folder/panes" 2>/dev/null
+  # With no saved id, the next draw waits again. So this draw does not wait.
+  if { printf '%s\n' "$session" > "$pane_file"; } 2>/dev/null; then seconds_left=$staff_wait_seconds; fi
+fi
+while [ "$state" = "wait staff" ]; do
+  last=1
+  if [ "$seconds_left" -gt 0 ]; then
+    sleep 1
+    seconds_left=$((seconds_left - 1))
+    [ "$seconds_left" -eq 0 ] || last=
+  fi
+  drawn=$(printf '%s' "$drawn" | draw --arg last "$last" "$@") || exit 1
+  next_state
 done
-if [ "$line" = "wait rows" ]; then
+if [ "$state" = "wait rows" ]; then
   make_shared_rows
   drawn=$(printf '%s' "$drawn" | draw --arg last 1 "$@") || exit 1
-  next_line
+  next_state
   # The Codex footer keeps its last good footer when this draw fails.
-  [ "$line" != none ] || exit 1
+  [ "$state" != none ] || exit 1
 fi
-case $line in
+case $state in
   "start "*)
     # The first session that creates the claim starts one read. A read that succeeds removes the claims before it.
     [ -d "$shared_folder" ] || mkdir -p "$shared_folder" 2>/dev/null
-    if (set -C && : > "$shared_folder/claim-${line#start }") 2>/dev/null; then
+    if (set -C && : > "$shared_folder/claim-${state#start }") 2>/dev/null; then
       # The refresh closes the output of this draw. A reader waits until each process that holds it ends.
       { exec >/dev/null 2>&1; make_shared_rows; } &
     fi
