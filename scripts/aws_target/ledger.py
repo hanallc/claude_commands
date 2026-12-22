@@ -3935,6 +3935,43 @@ def _report_digest(*values: object) -> str:
     return sha256(repr(values).encode()).hexdigest()
 
 
+# Keep the JSON spelling of each value. SQLite converts large numbers if we use json_each.value.
+PACKED_ACCOUNT_SCHEMA = (
+    """CREATE TABLE account_parts (
+        id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL)""",
+    """CREATE INDEX account_field ON account_parts(epoch, name, octet_length(value))""",
+    """CREATE TABLE account_revision_ids (
+        id INTEGER PRIMARY KEY, epoch TEXT NOT NULL, revision TEXT NOT NULL, UNIQUE(epoch, revision))""",
+    """CREATE TABLE account_revision_parts (
+        revision_id INTEGER NOT NULL, position INTEGER NOT NULL, part_id INTEGER NOT NULL,
+        PRIMARY KEY(revision_id, position)) WITHOUT ROWID""",
+    """CREATE VIEW account_revisions AS
+        SELECT r.epoch, r.revision, (SELECT '{' || coalesce(group_concat(
+            p.name || ':' || p.value, ',' ORDER BY m.position), '') || '}'
+            FROM account_revision_parts m JOIN account_parts p ON p.id = m.part_id
+            WHERE m.revision_id = r.id) AS evidence
+        FROM account_revision_ids r""",
+    """CREATE TRIGGER account_revision_insert INSTEAD OF INSERT ON account_revisions BEGIN
+        INSERT INTO account_revision_ids(epoch, revision) VALUES (new.epoch, new.revision);
+        INSERT INTO account_parts(epoch, name, value)
+            SELECT new.epoch, f.name, f.value FROM (
+                SELECT CASE WHEN substr(fullkey, 3, 1) = '"' THEN substr(fullkey, 3) ELSE json_quote(key) END AS name,
+                       new.evidence -> fullkey AS value FROM json_each(new.evidence)
+            ) f WHERE NOT EXISTS (
+                SELECT 1 FROM account_parts p WHERE p.epoch = new.epoch AND p.name = f.name
+                AND octet_length(p.value) = octet_length(f.value) AND p.value = f.value);
+        INSERT INTO account_revision_parts
+            SELECT r.id, e.id, p.id FROM json_each(new.evidence) e
+            JOIN account_revision_ids r ON r.epoch = new.epoch AND r.revision = new.revision
+            -- Read each JSON field once before looking for its stored value.
+            CROSS JOIN account_parts p ON p.epoch = new.epoch
+                AND p.name = CASE WHEN substr(e.fullkey, 3, 1) = '"' THEN substr(e.fullkey, 3) ELSE json_quote(e.key) END
+                AND octet_length(p.value) = octet_length(new.evidence -> e.fullkey)
+                AND p.value = new.evidence -> e.fullkey;
+    END""",
+)
+
+
 class _GateBookingHistory:
     def __init__(self, directory: Path) -> None:
         self.path: Path = directory / GATE_BOOKING_HISTORY_NAME
@@ -4110,11 +4147,11 @@ class _GateBookingHistory:
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=rw', uri=True)) as db, db:
                 db.execute('PRAGMA synchronous=FULL').close()
+                db.execute('BEGIN IMMEDIATE').close()
                 self._index_box_hours(db)
-                db.execute('''CREATE TABLE IF NOT EXISTS account_revisions (
-                    epoch TEXT NOT NULL, revision TEXT NOT NULL, evidence TEXT NOT NULL,
-                    PRIMARY KEY (epoch, revision)
-                )''').close()
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name='account_revisions'").fetchone() is None:
+                    for statement in PACKED_ACCOUNT_SCHEMA:
+                        db.execute(statement).close()
                 db.execute('INSERT INTO account_revisions VALUES (?, ?, ?)',
                            (epoch, revision, json.dumps(document, separators=(',', ':')))).close()
         except (OSError, sqlite3.Error) as error:
