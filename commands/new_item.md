@@ -42,7 +42,11 @@ The producer writes a short summary title. A Bug or Enhancement title starts wit
    `<CLI> <type> <assignee> "<description>" ["<extra>"]`
    Add `--for-nate` when you relay nate's request. File your own request with your current session.
    For `scheduled`, first run with `--preview`. On success, show the start and repeat. Then run without `--preview` to save.
-   On failure, show the error and stop.
+   If the preview fails for your own words, show the error and stop.
+   For nate's words, run without `--preview` even if the start or repeat fails.
+   The command saves a Task in New if the start is missing, unreadable, or past.
+   An unsupported or unreadable repeat has the same result.
+   The Task keeps all the words and has no schedule. The producer gets a request to set the start.
    Use nate's zone unless the start includes an IANA zone or a UTC offset.
    For a time that occurs twice, give the offset and the zone. Use a form like 01:30-08:00[America/Los_Angeles].
    Use the current year if the start omits the year.

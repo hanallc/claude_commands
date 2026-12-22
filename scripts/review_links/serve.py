@@ -3621,8 +3621,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.pending_draft_response()
             return
         except new_item.FilingRefused as error:
-            status = 400 if error.reason is new_item.FilingRefusal.INVALID_SCHEDULE else 409
-            self.json_response(status, {"error": str(error)})
+            self.json_response(409, {"error": str(error)})
             return
         except record_store.SubmissionConflict as error:
             self.json_response(409, {"error": str(error)})
@@ -5992,7 +5991,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     try:
                         if fields.get("kind") == new_item_dialog.SCHEDULED_KIND:
                             scheduled = new_item_dialog.read_scheduled_request(fields)
-                            _ = new_item.check_scheduled_request(scheduled, live_words_limit=limits.words_chars)
+                            new_item.check_scheduled_request(scheduled, live_words_limit=limits.words_chars)
                     except record_store.SubmissionError as error:
                         self.hold_admission_refusal(route.path, 400, str(error))
                         return

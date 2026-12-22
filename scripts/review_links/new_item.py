@@ -842,11 +842,23 @@ def file_bug(assignee: staff.StaffId, words: str, *, request_key: str) -> str:
     raise record_store.SubmissionError(_server_error(reply))
 
 
-def _checked_schedule(words: str) -> Scheduled:
+@dataclass(frozen=True)
+class MissingStart:
+    words: str
+    reason: str
+
+
+def _read_start(words: str) -> Scheduled | MissingStart:
     try:
-        schedule = read_schedule(words, now=the_list.now(), zone=user_zone())
+        return read_schedule(words, now=the_list.now(), zone=user_zone())
     except (ValueError, OverflowError) as error:
-        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, str(error)) from error
+        return MissingStart(words, str(error))
+
+
+def _checked_schedule(words: str) -> Scheduled:
+    schedule = _read_start(words)
+    if isinstance(schedule, MissingStart):
+        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, schedule.reason)
     return schedule
 
 
@@ -855,12 +867,14 @@ class ScheduledFiling:
     keeper: staff.StaffId
     member: staff.StaffRow
     producer: staff.StaffId
-    schedule: Scheduled
+    schedule: Scheduled | MissingStart
     assignment: str
     readback: tuple[str, str]
 
     @property
     def instruction(self) -> str:
+        if isinstance(self.schedule, MissingStart):
+            return self.schedule.words
         run = self.schedule.first if isinstance(self.schedule, list_records.ScheduledSeries) else self.schedule
         return run.words
 
@@ -870,17 +884,21 @@ class ScheduledFiling:
              before_save: Callable[[int], None] | None = None, source: str = SOURCE,
              requested_by: list_records.ListRequester = list_records.RequestedBy.NATE) -> list_records.ListItem:
         changes: the_list.ItemChanges = {
-            "state": list_records.ItemState.SCHEDULED, "schedule": self.schedule, "producer": self.producer,
+            "state": list_records.ItemState.NEW, "producer": self.producer,
             "description": self.instruction,
             "unit": self.member.name if base_kind(self.member.kind) == "unit" else "", "item_type": list_records.ItemType.TASK,
         }
+        if not isinstance(self.schedule, MissingStart):
+            changes["state"] = list_records.ItemState.SCHEDULED
+            changes["schedule"] = self.schedule
         return the_list.add(self.keeper, review_submissions.submission_title(self.instruction), owner=self.member.id,
                             source=source, changes=changes,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
                             requested_by=requested_by)
 
 
-def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, members: staff.StaffSnapshot, *,
+def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled | MissingStart,
+                      members: staff.StaffSnapshot, *,
                       producer: staff.StaffRow | None = None) -> ScheduledFiling:
     """Check the schedule, owner and producer before the List write."""
     if isinstance(assignee, str):
@@ -899,35 +917,40 @@ def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, membe
         except record_store.SubmissionConflict as error:
             raise FilingRefused(FilingRefusal.UNAVAILABLE_PRODUCER, str(error)) from error
     keeper = the_list.list_producer_row(members).id
-    run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
-    if run.start.astimezone(UTC) <= the_list.now():
-        raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, "The start must be in the future.")
+    if isinstance(schedule, MissingStart):
+        assignment = assignment_receipt(ItemType.TASK, member, mapped, members, this_session=False)
+        readback = ("No start time was read.", f"{mapped.producer.name} sets the start.")
+        return ScheduledFiling(keeper, member, mapped.producer.id, schedule, assignment, readback)
     assignment = assignment_receipt(new_item_dialog.SCHEDULED_KIND, member, mapped, members, this_session=False)
     return ScheduledFiling(keeper, member, mapped.producer.id, schedule, assignment, schedule_lines(schedule))
 
 
 def _assignment_notices(title: str, producer_id: staff.StaffId, keeper: staff.StaffId, member: staff.StaffRow,
-                        members: staff.StaffSnapshot, *, producer_assigns: bool = False
+                        members: staff.StaffSnapshot, *, needs_start: bool, producer_assigns: bool = False
                         ) -> tuple[tuple[review_submissions.ListAssignmentNotice, ...], str]:
-    if producer_id == keeper:
+    if producer_id == keeper and not needs_start:
         return (), ""
     producer = members.by_id(producer_id)
     if producer is None:
         return (), "At least one assignment notice failed. The List item is saved."
     title = title if title.endswith((".", "?", "!")) else title + "."
+    text = title
+    if needs_start:
+        text += " No start time was read. Set the start. Use --state Scheduled with --start and --do."
     if producer_assigns:
-        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it.",
-                                                            producer_name=producer.name),), ""
+        text += " You assign it."
+    if producer_assigns or producer_id == keeper:
+        return (review_submissions.ListAssignmentNotice(producer.id, "producer", text, producer_name=producer.name),), ""
     showrunner = producer_map.showrunner_of(member, members)
     if base_kind(showrunner.kind) == "showrunner":
         notices = (
-            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}.",
+            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{text} Its showrunner is {showrunner.name}.",
                                                     producer_name=producer.name),
             review_submissions.ListAssignmentNotice(showrunner.id, "showrunner", f"{title} "
                 + f"Send design questions on this item to {producer.name}.", producer_name=producer.name),
         )
         return notices, ""
-    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.",
+    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{text} The item has no assigned showrunner.",
                                                        producer_name=producer.name)
     return (notice,), "At least one assignment notice failed. The List item is saved."
 
@@ -979,16 +1002,13 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
-                            live_words_limit: int) -> Scheduled | record_store.SubmissionError:
-    """Refuse invalid schedules unless a filing record can recover the original send."""
+def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *, live_words_limit: int) -> None:
+    """Check the text at the hold. Read the start only when the draft needs a new item."""
     try:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
-        return _checked_schedule(words)
-    except record_store.SubmissionError as error:
+        _ = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+    except record_store.SubmissionError:
         if not has_filing_record(request.request_id.value, receipt_only=False):
             raise
-        return error
 
 
 def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
@@ -998,12 +1018,10 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-    schedule = check_scheduled_request(request, live_words_limit=live_words_limit)
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:
-        if isinstance(schedule, record_store.SubmissionError):
-            raise schedule
+        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
         with investigation.recipient_locks(request.recipient_id):
             members = staff.snapshot()
             recipient = review_submissions.selected_recipient(request.recipient_id, members)
@@ -1011,9 +1029,10 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
                 raise record_store.SubmissionError("Pick a producer.")
             producer = recipient if request.producer_route else None
             owner = review_submissions.assigned_member(request.assignment, recipient, members)
-            filing = prepare_scheduled(owner, schedule, members, producer=producer)
+            filing = prepare_scheduled(owner, _read_start(words), members, producer=producer)
             notices, warning = _assignment_notices(
                 filing.instruction, filing.producer, filing.keeper, owner, members,
+                needs_start=isinstance(filing.schedule, MissingStart),
                 producer_assigns=request.producer_route and isinstance(request.assignment, new_item_dialog.ProducerAssigns))
             claim = review_submissions.ListDraftClaim(digest, filing.keeper, filing.assignment, filing.readback, notices, warning)
             draft = review_submissions.NewItemDraft(request.request_id, claim)
@@ -1050,7 +1069,8 @@ def scheduled_notice(item: list_records.ListItem, keeper: staff.StaffId, members
     member = members.by_id(staff.StaffId(item.owner))
     if member is None:
         return "The owner is unavailable. The List item is saved."
-    notices, warning = _assignment_notices(item.description or item.title, item.producer, keeper, member, members)
+    notices, warning = _assignment_notices(item.description or item.title, item.producer, keeper, member, members,
+                                           needs_start=item.state is list_records.ItemState.NEW)
     send = cast(AssignmentSender, getattr(the_list, "_send_assignment_notice"))
     if warning and notices:
         print(f"the_list: {item.id} was saved. The showrunner notice to {item.owner} failed. "
@@ -1265,8 +1285,12 @@ def main(arguments: list[str] | None = None) -> int:
             command_filing = _command_filing(session, words_author, members)
         check_words = words_author is new_item_dialog.FilingWords.FILER and args.item_type not in DESCRIPTION_KINDS
         if args.item_type == new_item_dialog.SCHEDULED_KIND:
-            words = f"{args.description} {args.extra}"
-            schedule = _checked_schedule(words)
+            words = f"{args.description} {args.extra}" if args.extra else args.description
+            if check_words:
+                schedule = _checked_schedule(words)
+            else:
+                settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+                schedule = _read_start(new_item_dialog.read_words(words, "Your words", settings.whole("new_item.max_words_chars")))
             filing = prepare_scheduled(args.assignee, schedule, members)
             key = console_text.draft_key("new-item", args.session, filing.member.id, args.item_type)
             if check_words:

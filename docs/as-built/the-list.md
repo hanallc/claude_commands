@@ -200,7 +200,14 @@ If the line exceeds the limit, the List ends the title at a full word and adds a
 If no word fits, the List cuts the first word. The limit includes the ellipsis.
 The New item message asks the producer for a short summary title.
 A Scheduled item uses the same title rule for its instruction. Its description and run keep the full instruction.
-The start must be a valid future time. `--preview` checks the start and repeat without saving.
+If nate gives no valid future start or gives an invalid repeat, New item saves a Task in New.
+The Task keeps all the words, the owner, and the producer. It has no schedule.
+The receipt shows Task and the List number.
+The page and the command show “No start time was read.” and “<producer name> sets the start.”
+The producer gets one request to set the start.
+The producer uses `--state Scheduled` with `--start` and `--do`.
+A session's own words still require a valid future start and a supported repeat.
+`--preview` checks the start and repeat without saving.
 
 | Type | Bad title | Good title |
 | --- | --- | --- |

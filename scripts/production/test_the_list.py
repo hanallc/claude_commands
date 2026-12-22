@@ -1678,6 +1678,17 @@ class TheListTests(unittest.TestCase):
         fields["schedule"] = json.dumps(schedule)
         store.write(identity, fields, body)
 
+    def test_assigned_producer_sets_the_start_of_a_new_task(self) -> None:
+        item = self.add("Read the figures.", changes={"producer": BOB.id, "state": list_records.ItemState.NEW,
+                                                      "item_type": list_records.ItemType.TASK})
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": BOB.current_session}):
+            code, _, errors = self.command("update", "--id", item.id, "--source", BOB.name, "--state", "Scheduled",
+                                           "--start", "2099-11-30T09:00Z", "--do", item.title)
+        self.assertEqual(code, 0, errors)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIs(saved.state, list_records.ItemState.SCHEDULED)
+        self.assertEqual(saved.schedule, list_records.ScheduledRun(datetime(2099, 11, 30, 9, tzinfo=UTC), item.title))
+
     def test_scheduled_items_round_trip_and_list_their_next_run(self) -> None:
         start = "2026-11-30T09:00[America/Los_Angeles]"
         stamp = "2026-11-30T09:00:00-08:00[America/Los_Angeles]"

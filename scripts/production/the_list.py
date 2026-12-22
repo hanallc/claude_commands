@@ -2876,8 +2876,9 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             item = replace(marked, log=(replace(added, what=event), *item.log[1:]))
         if isinstance(assignee_copy, ScheduledAssigneeCopy):
             assert isinstance(item.opened, datetime)
+            label = "Task" if item.state is ItemState.NEW else "Scheduled item"
             message = new_item_dialog.append_feedback(
-                f"New Scheduled item {item.id}. You are the assignee.", assignee_copy.words)
+                f"New {label} {item.id}. You are the assignee.", assignee_copy.words)
             notice = PageFeedback(assignee_copy.draft.value, message,
                                   action="scheduled-assignee", recipient=assignee_copy.recipient)
             item = replace(item, log=(*item.log, ItemChange(item.opened, notice, PAGE_SOURCE)))

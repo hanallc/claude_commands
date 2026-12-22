@@ -409,6 +409,7 @@ class NewItemTests(ServerFixture):
         _ = write_config_fixture(self.config.parent / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         now = datetime(2026, 11, 23, 18, tzinfo=UTC)
         cases = (
+            ("", "Give the instruction followed by Start and a date and time."),
             ("Start Fri Nov 20 13:00.", "The start must be in the future."),
             ("Start Fri Nov 27 13:00. Repeat twice a day.", "Use a repeat from the List menu or a Custom repeat."),
             ("Start Sun Nov 7 2027 01:30 America/Los_Angeles.", "This start time occurs twice. Give its UTC offset and time zone."),
@@ -422,7 +423,7 @@ class NewItemTests(ServerFixture):
               mock.patch.object(the_list, "now", return_value=now)):
             for start, reason in cases:
                 for flags in ((), ("--preview",)):
-                    with self.subTest(start=start, flags=flags):
+                    with self.subTest(start=start, flags=flags), mock.patch.dict(os.environ, {"CODEX_THREAD_ID": SPACETIME.current_session}):
                         code, output, errors = self.run_main("scheduled", "natedev", f"Check the chart. {start}", *flags)
                         self.assertEqual((code, output, errors), (new_item.Outcome.REFUSED, "", f"new_item: {reason}\n"))
             available = self.scheduled_members()
@@ -1410,7 +1411,22 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(the_list.item_description(item), words)
                     reader.assert_not_called()
 
-    def test_new_item_send_checks_the_title_before_filing(self) -> None:
+            with mock.patch.object(the_list, "_send_assignment_notice") as notice:
+                with redirect_stdout(io.StringIO()) as output, mock.patch.dict(os.environ, {"CODEX_THREAD_ID": keeper.current_session}):
+                    outcome = new_item.main(["scheduled", keeper.name, words, "--for-nate"])
+                self.assertEqual(outcome, new_item.Outcome.FILED)
+                reason, producer, receipt = output.getvalue().splitlines()
+                self.assertEqual((reason, producer), ("No start time was read.", f"{keeper.name} sets the start."))
+                self.assertTrue(receipt.startswith("Task → "), receipt)
+                task, = (row for row in the_list.records(keeper.id) if row.state is list_records.ItemState.NEW
+                         and row.item_type is list_records.ItemType.TASK)
+                self.assertEqual(task.description, words)
+                self.assertIs(task.schedule, list_records.NoSchedule.UNSET)
+                notice.assert_called_once()
+                self.assertIn("No start time was read. Set the start.", cast(str, notice.call_args.args[1]))
+                reader.assert_not_called()
+
+    def test_question_hold_keeps_all_words_and_replays_one_item(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
         server.setUp()
@@ -1511,7 +1527,7 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(item.title, expected)
                     self.assertIn(words, the_list.item_description(item))
 
-    def test_scheduled_send_checks_instruction_title_before_filing(self) -> None:
+    def test_scheduled_send_shortens_only_the_title_and_replays_the_saved_run(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
         server.setUp()

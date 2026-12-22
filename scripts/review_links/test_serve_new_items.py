@@ -6377,54 +6377,57 @@ addEventListener('DOMContentLoaded', async () => {
  const reviewDocument = draft.ownerDocument;
  const nav = document.querySelector('[data-page="studio"]');
  nav.click();
- const dialog = await until(() => {
-  const doc = frame('studio')?.contentDocument;
-  return doc?.defaultView?.reviewNewItem && doc.querySelector('#review-new-item');
- }, 'The console did not load the Studio dialog.');
- const studio = dialog.ownerDocument.querySelector('[data-owner-new]');
- studio.click();
- const recipients = dialog.querySelector('[data-recipients]');
- const producer = () => [...recipients.querySelectorAll('input')].find(input => input.value === __PRODUCER__);
- if (!producer()) await new Promise(resolve => {
-  const observer = new MutationObserver(() => {
-   if (producer()) { observer.disconnect(); resolve(); }
+ for (const [number, text] of [[1, 'Check the Scheduled item. Start 2099-11-30T09:00Z.'],
+                               [2, 'Check the Scheduled item. Start 2000-11-30T09:00Z.']]) {
+  const dialog = await until(() => {
+   const doc = frame('studio')?.contentDocument;
+   return doc?.defaultView?.reviewNewItem && doc.querySelector('#review-new-item');
+  }, 'The console did not load the Studio dialog.');
+  const studio = dialog.ownerDocument.querySelector('[data-owner-new]');
+  studio.click();
+  const recipients = dialog.querySelector('[data-recipients]');
+  const producer = () => [...recipients.querySelectorAll('input')].find(input => input.value === __PRODUCER__);
+  if (!producer()) await new Promise(resolve => {
+   const observer = new MutationObserver(() => {
+    if (producer()) { observer.disconnect(); resolve(); }
+   });
+   observer.observe(recipients, {childList:true});
   });
-  observer.observe(recipients, {childList:true});
- });
- producer().click();
- dialog.querySelector('[name="kind"][value="scheduled"]').click();
- const words = dialog.querySelector('[name="words"]');
- const send = dialog.querySelector('[type="submit"]');
- function submit(text) {
+  producer().click();
+  dialog.querySelector('[name="kind"][value="scheduled"]').click();
+  const words = dialog.querySelector('[name="words"]');
+  const send = dialog.querySelector('[type="submit"]');
   words.value = text;
   words.dispatchEvent(new InputEvent('input', {bubbles:true}));
   if (send.disabled) throw new Error('The dialog disabled Scheduled Send.');
   send.click();
   if (dialog.open) throw new Error('Send did not close the dialog.');
+  await until(() => document.querySelector('[data-send-undo] button'), 'The Undo button did not appear.');
+  const toast = await until(() => [...document.querySelectorAll('[data-report-receipt]')].find(
+   el => el.textContent.includes('List item ' + number + '.')), 'The receipt did not appear.');
+  if (dialog.open || toast.querySelector('button')) throw new Error(toast.textContent);
+  if (number === 1) {
+   if (!toast.textContent.includes('List item 1.\nStarts: ') ||
+       !toast.textContent.includes('\nDoes not repeat')) throw new Error(toast.textContent);
+  } else if (!toast.textContent.includes('Task → dwight. List item 2.\nNo start time was read.\ndwight sets the start.') ||
+             toast.textContent.includes('Starts:') ||
+             toast.textContent.includes('Scheduled') || toast.textContent.includes('repeat')) throw new Error(toast.textContent);
+  if (toast.querySelector('a')) throw new Error('The receipt must use plain text.');
+  await until(() => frame('studio').contentDocument?.querySelector(
+   '[data-list-item][data-key="' + CSS.escape(__ITEM__ + number) + '"]'), 'Studio did not show the saved item.');
  }
- const past = 'Check the Scheduled item. Start 2000-11-30T09:00Z.';
- submit(past);
- await until(() => dialog.open || document.querySelector('[data-send-undo]'), 'No response to the past start.');
- if (!dialog.open || words.value !== past || dialog.querySelector('.new-item-error').textContent !== 'The start must be in the future.')
-  throw new Error('The past start needs an immediate refusal with the original words.');
- submit('Check the Scheduled item. Start 2099-11-30T09:00Z.');
- await until(() => document.querySelector('[data-send-undo] button'), 'The Undo button did not appear.');
- const toast = await until(() => document.querySelector('[data-report-receipt]'), 'The receipt did not appear.');
- if (dialog.open || toast.querySelector('button') || !toast.textContent.includes('List item 1.\nStarts: ') ||
-     !toast.textContent.includes('\nDoes not repeat')) throw new Error(toast.textContent);
- if (toast.querySelector('a')) throw new Error('The Scheduled receipt must use plain text.');
- await until(() => frame('studio').contentDocument?.querySelector(
-  '[data-list-item][data-key="' + CSS.escape(__ITEM__) + '"]'), 'Studio did not show the saved item.');
  if (frame('review').contentDocument !== reviewDocument || !draft.isConnected ||
      draft.value !== 'Keep this unsent Review draft.')
   throw new Error('The receipt lost the Review draft.');
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1")).replace(
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L")).replace(
                 "__QUESTION__", json.dumps(question)).replace(
                 "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000))}, browser.session)
             self.finish_new_item_posts()
         self.assertNotIn("exceptionDetails", result, result)
-        item, = the_list.records(keeper.id)
+        item, task = sorted(the_list.records(keeper.id), key=lambda row: row.number)
+        self.assertEqual((task.state, task.description), (list_records.ItemState.NEW, "Check the Scheduled item. Start 2000-11-30T09:00Z."))
+        self.assertIs(task.schedule, list_records.NoSchedule.UNSET)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
         draft = item.new_item_draft_id
@@ -6432,21 +6435,43 @@ addEventListener('DOMContentLoaded', async () => {
         filed = self.new_item_http(query=f"?request_id={draft.id.value}", headers={"X-New-Item-Route": "producer"})
         self.assertEqual((filed.status, json.loads(filed.body)), (200, {"filed": True}))
 
-    def test_scheduled_hold_checks_start_and_repeat_and_recovers_a_filed_draft(self) -> None:
+    def test_scheduled_hold_reads_the_start_at_send_and_recovers_the_saved_item(self) -> None:
         _ = self.review_fixture()
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                    "page_recipient": "producer", "recipient_id": keeper.id, "request_id": "s1-" + uuid4().hex}
         headers = {send_hold.HOLD_HEADER: "1"}
-        for words in ("Check. Start 2000-01-01T12:00Z.", "Check. Start 2099-01-01T12:00Z. Repeat hourly."):
-            body = json.dumps({**request, "words": words}).encode()
-            direct = self.new_item_http(body, finished=True)
-            self.assertEqual(direct.status, 400, direct.body)
-            for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
-                status, _, fields = self.held_http("POST", path, body, headers=headers)
-                self.assertEqual((status, fields), (400, {"reason": json.loads(direct.body)["error"]}))
-        self.assertEqual(self.hold_states(), [])
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        cases = ("Check the queue.", "Check. Start 2000-01-01T12:00Z.",
+                 "Check. Start 2099-01-01T12:00Z. Repeat hourly.", "Check. Start 2099-01-01T12:00Z.")
+        for words in cases:
+            send_year = 2100 if words == cases[-1] else 2026
+            with self.subTest(words=words), patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")) as notify:
+                body = json.dumps({**request, "words": words, "request_id": "s1-" + uuid4().hex}).encode()
+                for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
+                    status, _, fields = self.held_http("POST", path, body, headers=headers)
+                    self.assertEqual(status, 202, fields)
+                    hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+                    with patch.object(the_list, "now", return_value=datetime(send_year, 1, 1, tzinfo=timezone.utc)):
+                        self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
+                        status, _, filed = self.held_http("GET", hold)
+                    self.assertEqual(status, 200, filed)
+                    self.finish_new_item_posts()
+                    direct = self.new_item_http(body, finished=True)
+                    self.assertEqual((direct.status, json.loads(direct.body)), (200, filed))
+                    item = list_records.load(keeper.id, cast(str, filed["id"]))
+                    self.assertEqual((item.item_type, item.state), (list_records.ItemType.TASK, list_records.ItemState.NEW))
+                    self.assertEqual((item.owner, item.producer), (keeper.id, keeper.id))
+                    self.assertEqual((item.description, item.title), (words, words))
+                    self.assertIs(item.schedule, list_records.NoSchedule.UNSET)
+                    self.assertEqual(filed["readback"], ["No start time was read.", f"{keeper.name} sets the start."])
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[0], keeper.id)
+                message = cast(str, notify.call_args.args[2])
+                self.assertEqual(message.count("No start time was read. Set the start."), 1)
+                self.assertIn("--state Scheduled with --start and --do", message)
+        self.assertEqual(len(the_list.records(keeper.id)), len(cases))
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
@@ -6457,7 +6482,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
             status, _, replay = self.held_http("GET", hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
-        self.assertEqual(len(the_list.records(keeper.id)), 1)
+        self.assertEqual(len(the_list.records(keeper.id)), len(cases) + 1)
 
     def test_scheduled_new_item_keeps_the_selected_producer_and_assignee(self) -> None:
         case = self.review_fixture()
