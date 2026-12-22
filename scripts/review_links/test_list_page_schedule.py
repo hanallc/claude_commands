@@ -853,7 +853,35 @@ document.body.append(result);
                 self.assertTrue(markup.startswith('<p>Check the result.</p><p>Run this command:</p>'))
                 self.assertIn('<pre><code>' + html.escape(command) + '</code></pre>', markup)
                 self.assertIn(page_frame.COPY_BUTTON, markup)
-        for source in ("Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
+        for before, inline, after, below in (
+            ("Start Hana on the Mac with mac_run.sh and close it.\n\nRun this command:",
+             "grep -Fc 'Image publication failed' /tmp/mac_run_hana.log",
+             " It prints 0 after the repair.", "It prints 0 after the repair."),
+            ("Run this command:", "pwd", ".", ""),
+            ("On the Mac, run this command:", "pwd", "", ""),
+            ("(On the Mac, run this command:", "pwd", ".)", ")"),
+            ("Check `x`. Run this command:", command, ". Read `x`.", "Read `x`."),
+            ("Run this command:", "pwd", ", then open https://example.org/.", ", then open https://example.org/."),
+        ):
+            source = f"{before} `{inline}`{after}"
+            with self.subTest(source=source):
+                progress = list_page.ListProgress("", NOW, source, "")
+                block = '<div class="list-command">' + page_frame.copy_code_block(inline) + '</div>'
+                expected = list_page.item_text_html(before, paragraphs=True) + block
+                if below:
+                    expected += list_page.item_text_html(below, paragraphs=True)
+                self.assertEqual(progress.next_step_html(), expected)
+        self.assertEqual(list_page.ListProgress("", NOW, "Run this command:`pwd`", "").next_step_html(),
+                         list_page.ListProgress("", NOW, "Run this command: `pwd`", "").next_step_html())
+        for source in ("Run this command: `pwd`. Then run this command: `ls`.",
+                       "Run this command: `pwd`\n\nRun this command:",
+                       "~~~text\nRun this command: `pwd`\n~~~", "```text\nRun this command: `pwd`",
+                       "Run this command: `pwd`\n\n```text\nRun this command: `ls`\n```",
+                       "If you see `Please run this command:` press `Cancel`.",
+                       "If you see `Please run this command:`, press `Cancel`.",
+                       "Run this command: ``", "Run this command: `  `",
+                       "Run this command: `pwd\nls`", "Rerun this command: `pwd`",
+                       "Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
                        "Run this command:\n\n ", "Run this command:\n\nprintf x\n\nRead the result.",
                        "Run this command:\n\nprintf x\n\nRun this command:\n\nprintf y"):
             with self.subTest(source=source):
