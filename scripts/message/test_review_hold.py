@@ -1,7 +1,7 @@
 """Check producer batch recovery with private state."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager, redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -148,7 +148,7 @@ class TimerHost:
 
 
 @contextmanager
-def held_release_inbox(root: Path) -> Iterator[Path]:
+def held_release_inbox(root: Path) -> Generator[Path]:
     """Keep requests in a private inbox without starting a worker."""
     with mock.patch.object(review_hold, "message_state_directory", return_value=root / "message"):
         inbox = review_hold.release_inbox()
