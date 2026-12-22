@@ -3413,12 +3413,29 @@ def command_ticket_holder(reference: str, ledger: Ledger) -> staff.StaffRow:
     """Resolve a command name inside this ledger's style production."""
     record = ledger.staff_resolver().record
     row = record.by_id(staff.StaffId(reference))
-    if row is not None:
+    writer = _command_writer(ledger)
+    if writer is None and row is not None:
         return ticket_holder(reference, record)
     from scripts.agents import remote
 
-    context = record.by_worktree(remote.local_machine(), ledger.repo)
-    if context is None:
+    context = record.by_worktree(remote.local_machine(), ledger.repo) if row is None else None
+    if writer is not None:
+        parent = record.parent_of(context) if context is not None else None
+        source = _decision(writer, "command", {"holder": {
+            "reference": reference, "fixed": row.kind if row else None,
+            "worktree": context.kind if context else None, "parent": parent.kind if parent else None}})
+        if source == "fixed":
+            assert row is not None
+            return row
+        if source == "bulk":
+            owner = ledger.bulk_holder()
+        elif source == "worktree":
+            assert context is not None
+            owner = context
+        else:
+            assert source == "parent" and parent is not None
+            owner = parent
+    elif context is None:
         owner = ledger.bulk_holder()
     elif context.kind == "showrunner":
         owner = context

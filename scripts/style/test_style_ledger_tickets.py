@@ -1768,6 +1768,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 _ = db.execute(f"UPDATE {table} SET {key}='old-unit-1',unit=?", (first.name,))
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            assert isinstance(first.worktree, staff.PresentWorktree)
+            with mock.patch.object(copy, "repo", first.worktree.path):
+                for reference in (str(first.id), first.name):
+                    self.assertEqual(style_ledger.command_ticket_holder(reference, copy).id, first.id)
+                with self.assertRaisesRegex(style_ledger.LedgerError, "missing: staff ticket ownership is unavailable under style-owner"):
+                    _ = style_ledger.command_ticket_holder("missing", copy)
             resolver = type(copy.staff_resolver())
             with (mock.patch.object(resolver, "unit_worktree", return_value=staff.PresentWorktree("remote", self.repo)),
                   mock.patch.object(resolver, "unit_config", return_value=None),
