@@ -8347,6 +8347,8 @@ function markListItem(item,highlight=listHighlighter()){
 function highlightItemFields(item,highlight){
  const row=item.querySelector('.list-row');
  highlight.number(row.querySelector('.list-toggle-number'));
+ for(const number of row.querySelectorAll('.wait-item .stop-number a')) highlight.number(number);
+ highlight.fields(row,'[data-wait-title]');
  highlight.fields(row,'[data-label="Item"] strong,.list-owner-name,[data-label="State"] .list-state');
  const detail=recordDetails(item);
  if(detail?.firstChild) highlight.fields(detail,'[data-description-text] > *');
@@ -8408,11 +8410,13 @@ function syncUnread(item,form,unread,unreadSort){
  }
  syncSuggestedAction(item,form);
 }
+const approvalStates=new WeakMap();
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
+  approvalStates.get(view===tableView ? item : rowIn(content,item.dataset.key))?.sync(item);
   hidePendingPictureRows(detail);
   if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
@@ -8885,8 +8889,9 @@ function bindStudioQuestion(item,card,form,view){
   const draftKey=reviewFormKey(form);
   const submittedDraft=rememberReviewDraft(form,true);
   const closes=action==='answer';
-  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
   const resultItem=view===tableView ? item : rowIn(content,key) ?? item;
+  const preview=closes && resultItem!==item ? holdCard(resultItem,()=>tableView.applyAction()) : null;
+  const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();});
   tableView.startAction(resultItem,{questionKey});
   let saved=false;
   startListSave();
@@ -8901,7 +8906,7 @@ function bindStudioQuestion(item,card,form,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:true,undoText:'Saving.',
-   sending:()=>{setCardSubmitting(form,true);hold.preview();},
+   sending:()=>{setCardSubmitting(form,true);hold.preview();preview?.hide();},
    confirmedSave:result=>{
     saved=true;
     confirmReviewDraft(draftKey,submittedDraft,confirmedReviewWords(data,result),form);
@@ -8921,7 +8926,8 @@ function bindStudioQuestion(item,card,form,view){
    finished:()=>{
     hold.restore();
     // An answered question stays off the page until the next refresh brings its saved state.
-    if(saved && closes) holdCard(resultItem).hide();
+    if(!saved) preview?.restore();
+    else if(closes && !preview) holdCard(resultItem).hide();
     saving--;
     view.preserveRecordRowTop(()=>{
      if(saved && closes){
@@ -9003,7 +9009,11 @@ function presentListDetail(item,result,view=tableView){
 }
 // Keep the default order for the return from Needs me. A refresh can change the unread ranks.
 let beforeWaiting;
-function orderWaitingItems(items){
+function waitingPriority(active,items){
+ if(active.show!=='needs-me'){
+  beforeWaiting=undefined;
+  return;
+ }
  if(!beforeWaiting) beforeWaiting=new Map(items.map(item=>[item.dataset.key,item.dataset.order]));
  else if(items.length===beforeWaiting.size && items.every(item=>beforeWaiting.has(item.dataset.key))){
   for(const item of items){
@@ -9011,17 +9021,7 @@ function orderWaitingItems(items){
    if(item.dataset.order!==order) item.dataset.order=order;
   }
  }
- const table=studioTable(content),focus=document.activeElement;
- const waits=items.filter(item=>!item.hidden && item.dataset.waitStart &&
-  (item.anchor ?? item).parentNode===table).sort((a,b)=>Number(a.dataset.waitStart)-Number(b.dataset.waitStart));
- let previous=table.tHead;
- for(const item of waits){
-  const node=item.anchor ?? item;
-  if(previous.nextSibling!==node) previous.after(node);
-  previous=node;
- }
- if(focus?.isConnected && table.contains(focus) && document.activeElement!==focus) focus.focus({preventScroll:true});
- return waits.length;
+ return (a,b)=>Number(a.dataset.waitStart ?? Infinity)-Number(b.dataset.waitStart ?? Infinity);
 }
 const waitsHeading=()=>content.querySelector('[data-waits-heading]');
 const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
@@ -9046,7 +9046,7 @@ const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
  },
 });
 const tableView=createRecordTable({content:()=>content,
- pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,
+ pendingRows:()=>pendingStudioRows,orderRows:orderStudioRows,rowPriority:waitingPriority,rowControl:visibleRowControl,
  sortValues:data=>{
   const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
@@ -9137,8 +9137,9 @@ const tableView=createRecordTable({content:()=>content,
   }
   const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
   const waiting=active.show==='needs-me';
-  if(!waiting) beforeWaiting=undefined;
-  const wideCount=waiting ? orderWaitingItems(items) : 0;
+  const table=studioTable(content);
+  const wideCount=waiting ? items.filter(item=>!item.hidden && item.dataset.waitStart &&
+   (item.anchor ?? item).parentNode===table).length : 0;
   const byKey=stops.count() ? new Map(rows.map(row=>[row.dataset.key,row.dataset])) : new Map();
   const producerRow=filterControl.row(content,'producer'),typeRow=filterControl.row(content,'type');
   function addStop(row,value){
@@ -9206,9 +9207,15 @@ function listOwnsFocus(){
  return frame!==null && frame.ownerDocument.activeElement===frame;
 }
 let pendingQuestionFocus=null;
-function visibleRowControl(row){
+function visibleRowControl(row,previous){
  const title=row.querySelector('[data-wait-title]');
- return title?.getClientRects().length ? title : row.querySelector('.list-toggle');
+ if(!title?.getClientRects().length) return row.querySelector('.list-toggle');
+ if(previous?.hasAttribute('data-wait-answer')){
+  const source=CSS.escape(previous.dataset.waitAnswer);
+  return row.querySelector('[data-wait-answer="'+source+'"]') ?? title;
+ }
+ if(previous?.hasAttribute('data-wait-open')) return row.querySelector('[data-wait-open]') ?? title;
+ return title;
 }
 function resumeQuestionFocus(){
  const pending=pendingQuestionFocus;
@@ -10973,6 +10980,54 @@ function goNotice(data,message){
  line.textContent=message+' ('+data.get('id')+')';
  content.before(line);
 }
+// A card can load while its approval is in flight. Keep the waits until the server accepts them.
+function approvalState(row){
+ if(!approvalStates.has(row)){
+  const waits=new Set(row.querySelectorAll('[data-wait-cell] .wait-item'));
+  const blocked=new Map();
+  function sync(item){
+   for(const box of recordDetails(item)?.querySelectorAll('[data-ask]') ?? []){
+    const copies=blocked.get(box.dataset.ask);
+    if(copies) detach(box,copies);
+    else if(blocked.has(box.dataset.ask)) box.remove();
+   }
+  }
+  function detach(box,copies){
+   const place=document.createComment('Approval');
+   box.replaceWith(place);
+   copies.set(box,place);
+  }
+  function begin(id){
+   if(blocked.has(id)) return;
+   const copies=new Map();
+   blocked.set(id,copies);
+   const wait=[...waits].find(node=>node.querySelector('[data-go-form]')?.elements.ask.value===id);
+   if(wait) detach(wait,copies);
+   sync(row);
+   const dialog=activeListCard()?.item;
+   if(dialog?.dataset.key===row.dataset.key) sync(dialog);
+   const held=wait && !row.querySelector('.wait-item') && !waitsHeading().hidden && !row.hidden;
+   if(held){row.dataset.sendHeld='';tableView.applyAction();}
+   return saved=>{
+    if(saved){
+     waits.delete(wait);
+     for(const place of copies.values()) place.remove();
+     blocked.set(id,null);
+    }else{
+     blocked.delete(id);
+     for(const [box,place] of copies) place.replaceWith(box);
+    }
+    const remaining=[...waits];
+    if(remaining.length) row.dataset.waitStart=String(Math.min(...remaining.map(node=>Number(node.dataset.waitStart))));
+    else delete row.dataset.waitStart;
+    if(!remaining.length || remaining.some(node=>node.parentNode)) delete row.dataset.sendHeld;
+    return {needs_me:String(remaining.length>0),open_ask:String(remaining.some(node=>node.querySelector('[data-go-form]')))};
+   };
+  }
+  approvalStates.set(row,{begin,sync});
+ }
+ return approvalStates.get(row);
+}
 document.addEventListener('submit',async event=>{
  const form=event.target instanceof Element ? event.target.closest('form[data-go-form]') : null;
  if(!form) return;
@@ -10984,56 +11039,47 @@ document.addEventListener('submit',async event=>{
  const data=new URLSearchParams(new FormData(form)),path=form.action;
  data.set('page',location.href);
  const item=recordFromDetail(form),key=item.dataset.key;
- const hadFocus=box.contains(document.activeElement),asks=box.parentElement;
- const placeholder=document.createComment('Go');
+ const hadFocus=box.contains(document.activeElement);
+ const row=view===tableView ? item : rowIn(content,key) ?? item;
  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
- data.set('words',feedback?.value ?? drafts.get(key)?.words ?? '');
+ data.set('words',wide ? '' : feedback?.value ?? drafts.get(key)?.words ?? '');
+ const finish=approvalState(row).begin(data.get('ask'));
+ if(!finish) return;
  startListSave();
  const submission=view.startAction(item);
  let refreshListToken=false,result;
  try{
-  result=await sendGoAnswer(path,data,()=>{
-   box.replaceWith(placeholder);
-   if(wide && !asks.querySelector('.wait-item')){
-    item.dataset.sendHeld='';
-    view.applyAction();
-   }
-  },(reason,refused)=>{
-   placeholder.replaceWith(box);
-   if(!box.isConnected) goNotice(data,'Not sent: '+reason);
-   else{
-    refreshListToken=refused && reason===listTokenRefusal;
-    const message='Not sent: '+unsentListWords(reason,data.get('words'));
-    if(wide){
-     delete item.dataset.sendHeld;
-     showActionFailure(wide.querySelector('[role=alert]'),message);
-     view.applyAction();
-     if(hadFocus) void view.settled().then(()=>{
-      if(listOwnsFocus() && document.activeElement===document.body) form.querySelector('button').focus();
-     });
-    }else view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'failure',message});
-   }
+  result=await sendGoAnswer(path,data,()=>{},(reason,refused)=>{
+   finish(false);
+   refreshListToken=refused && reason===listTokenRefusal;
+   const message='Not sent: '+unsentListWords(reason,data.get('words'));
+   tableView.applyAction();
+   if(wide && !waitsHeading().hidden && !row.hidden){
+    showActionFailure(wide.querySelector('[role=alert]'),message);
+    if(hadFocus) void view.settled().then(()=>{
+     if(listOwnsFocus() && document.activeElement===document.body) form.querySelector('button').focus();
+    });
+   }else if(box.isConnected) view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'failure',message});
+   else goNotice(data,message);
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
   },message=>goNotice(data,message));
   if(!result) return;
-  placeholder.remove();
+  const state=finish(true);
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
-  view.preserveRecordRowTop(()=>{
-   if(wide){
-    delete item.dataset.sendHeld;
-    applyListReply(item,result);
-    item.dataset.openAsk=result.open_ask ?? String(Boolean(asks.querySelector('form')));
-    const remaining=[...asks.querySelectorAll('.wait-item')];
-    if(remaining.length) item.dataset.waitStart=String(Math.min(...remaining.map(row=>Number(row.dataset.waitStart))));
-    else delete item.dataset.waitStart;
-   }else if(!asks.childNodes.length) asks.remove();
-   recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);
-   view.applyAction();
-   if(item.hidden && view.opened.has(key)){view.closeCard(key);view.applyAction();}
+  tableView.preserveRecordRowTop(()=>{
+   const updated={...result,...state};
+   if(result.item_state==='Closed' || result.parked==='true' || result.needs_me==='false') updated.needs_me='false';
+   applyListReply(row,updated);
+   row.dataset.openAsk=state.open_ask;
+   for(const target of new Set([row,item])){
+    recordDetails(target)?.querySelector('[data-feedback-form]')?.applySavedState?.(updated);
+   }
+   tableView.applyAction();
+   if(row.hidden && tableView.opened.has(key)){tableView.closeCard(key);tableView.applyAction();}
   });
   if(hadFocus && listOwnsFocus()){
-   if(item.hidden) focusAfterQuestion(item);
+   if(item.hidden) focusAfterQuestion(wide ? null : item);
    else if(wide) visibleRowControl(item)?.focus();
    else (recordDetails(item)?.querySelector('[data-go-form] button') ?? item.querySelector('.list-toggle')).focus();
   }
@@ -11363,7 +11409,7 @@ function applyListSnapshot(fresh){
  const topLink=field?.matches('[data-top-band] .list-top-link') ? field.getAttribute('href') : null;
  const action=field?.matches('button[name="action"]') ? field.value : '';
  const copyCommand=field?.matches('.list-command [data-copy-code]');
- const focusedRow=action || copyCommand || field?.matches('.list-toggle') ? recordFromDetail(field) : null;
+ const focusedRow=action || copyCommand || field?.matches('.list-toggle,[data-wait-title],[data-wait-answer],[data-wait-open]') ? recordFromDetail(field) : null;
  const copyInDetail=copyCommand && recordDetails(focusedRow)?.contains(field);
  recordDetails(tableView.openItem)?.querySelector('[data-feedback-form]')?.retainDraft?.();
  tableView.holdLog();
@@ -11470,7 +11516,7 @@ function applyListSnapshot(fresh){
   const scope=copyInDetail ? recordDetails(row) : row?.querySelector('[data-label="Next step"]');
   const button=copyCommand ? scope?.querySelector('.list-command [data-copy-code]') :
    action && recordDetails(row)?.querySelector('button[name="action"][value="'+CSS.escape(action)+'"]:enabled');
-  (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
+  (button || (row && visibleRowControl(row,field)) || content.querySelector('#list-search')).focus({preventScroll:true});
  }
  watchClosedRowsEnd();
 }
@@ -11901,8 +11947,8 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
    const cached=linkedListDetails.get(source);
    detail.innerHTML=cached && cached.version===source.dataset.listCardVersion ? cached.text : '';
   }
-  const fallback=detail.querySelector('[data-studio-question-card]');
-  if(fallback?.dataset.loaded==='loading') delete fallback.dataset.loaded;
+  const questions=detail.querySelectorAll('[data-studio-question-card]');
+  for(const question of questions) if(question.dataset.loaded==='loading') delete question.dataset.loaded;
   item.hidden=false;
   mountTitleControls(item);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
@@ -11920,8 +11966,10 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
   showDescriptionAvailability(item);
-  const question=fallback?.querySelector('[data-review-form]');
-  if(fallback?.dataset.loaded==='ready' && question) bindStudioQuestion(item,fallback,question,card.view);
+  for(const question of questions){
+   const form=question.querySelector('[data-review-form]');
+   if(question.dataset.loaded==='ready' && form) bindStudioQuestion(item,question,form,card.view);
+  }
  }else{
   const notice=document.createElement('p');
   notice.role='status';
