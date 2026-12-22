@@ -186,7 +186,7 @@ def moved_receipt(root: Path, key: str, request: str, words: str) -> Receipt:
 def _message_receipt(root: Path, row: list_records.ScannedListRow | moved_saves.StoredRecord,
                      request: str, words: str) -> Receipt:
     if isinstance(row, moved_saves.StoredRecord):
-        draft = moved_saves.task_draft(request)
+        draft = moved_saves.question_draft(request)
         filing = _filing(root, draft)
         if not isinstance(filing, Done):
             return filing

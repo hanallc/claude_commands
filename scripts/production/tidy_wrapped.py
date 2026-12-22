@@ -320,6 +320,9 @@ def transfer_list_questions(source: staff.StaffId, target: staff.StaffId) -> Non
         staged = new.with_name(".wrap-" + new.name)
         if record.owner == source:
             if not questions.pending_review_reply(record):
+                if staged.exists() and staged.read_bytes() == old.read_bytes():
+                    staged.unlink()
+                    atomic_file.sync_folder(staged.parent)
                 continue
             # The reader selects the owner in the item. Stage its path before the owner changes.
             atomic_file.write_text_atomic(staged, old.read_text(), new_file_mode=0o600)

@@ -60,10 +60,14 @@ class ReviewPageTests(ReviewPageFixture):
   form.requestSubmit(form.querySelector('[value="read"]'));
   const toast=()=>top.document.querySelector('[data-send-undo]');
   await until(()=>toast()?.getAnimations().length,'Undo did not start.');
+  const duration=toast().getAnimations()[0].effect.getTiming().duration;
   toast().getAnimations()[0].finish();
   const link=()=>top.document.querySelector('[data-report-receipt] a');
   await until(link,'The receipt has no item link.');
-  if(link().textContent!=='List item 52' || new URL(link().href).searchParams.get('at.studio')!==studio_url)
+  const receipt=link().closest('[data-report-receipt]');
+  if(receipt.getAnimations()[0].effect.getTiming().duration!==duration) failures.push('Wrong receipt duration.');
+  if(link().textContent!=='52' || link().parentElement.textContent!=='Saved on List item 52.'
+     || new URL(link().href).searchParams.get('at.studio')!==studio_url)
    failures.push(link().outerHTML);
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

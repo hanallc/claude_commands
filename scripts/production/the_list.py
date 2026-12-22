@@ -4681,7 +4681,7 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
                 if existing is not None and existing.native_question != origin:
                     raise ListError("Another question owns the reserved List number.")
                 target = link.read_text().strip()
-                if target == f"{record.owner}/{record.path.name}":
+                if target == f"{private.owner}/{record.path.name}":
                     public = (_merge_private_question(existing, item) if existing is not None else
                               replace(item, number=destination.number, producer=route.producer, unit=route.unit))
                     _require_active_producers((public.producer,), staff.authority_snapshot())

@@ -201,6 +201,13 @@ class InitialDelivery:
 
 
 @dataclass(frozen=True)
+class MovedQuestionDelivery(InitialDelivery):
+    """Use the owner of the stored record for a question from an old form."""
+
+    route: ListFilingRoute = field(kw_only=True)
+
+
+@dataclass(frozen=True)
 class NoInitialDelivery:
     """File the native record without scheduling its first message."""
 
@@ -2001,7 +2008,7 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
         page_assignee=owner.id if owner is not None and page != "studio" else staff.StaffId(""))
 
 
-def _file_question_for_remote_owner(recipient: staff.StaffRow, title: str, members: staff.StaffSnapshot,
+def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members: staff.StaffSnapshot,
                                     outgoing: update_registration.QuestionFromReview
                                     ) -> update_registration.QuestionRecord:
     owner = recipient.id
@@ -2022,14 +2029,14 @@ def _file_question_for_remote_owner(recipient: staff.StaffRow, title: str, membe
 
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
-          before_write: Callable[[str, Path], None]) -> NativeSubmittedRecord:
+          before_write: Callable[[str, Path], None], *, moved_question: bool = False) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
     why = f"{recipient.name} answers this"
     match kind:
         case SubmissionKind.QUESTION:
             outgoing = update_registration.QuestionFromReview(words, why, details, before_write)
-            if base_kind(recipient.kind) == "showrunner" and _has_remote_document(recipient):
-                return _file_question_for_remote_owner(recipient, title, members, outgoing)
+            if moved_question or (base_kind(recipient.kind) == "showrunner" and _has_remote_document(recipient)):
+                return _file_question_in_owner_store(recipient, title, members, outgoing)
             identities = update_registration.QuestionStaff.for_record(members)
             scope = update_registration.question_scope(recipient, members)
             parts = update_registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
@@ -2328,13 +2335,18 @@ def _locked_browser_request(address: SubmissionAddress, members: staff.StaffSnap
 
 
 @contextmanager
-def _locked_browser_recipient(address: SubmissionAddress, page: str, page_recipient: new_item_dialog.PageRecipient
-                              ) -> Generator[SubmissionLookup]:
+def _locked_browser_recipient(address: SubmissionAddress, page: str, page_recipient: new_item_dialog.PageRecipient,
+                              *, moved_question: bool = False) -> Generator[SubmissionLookup]:
     owners = {address.recipient_id}
     while True:
         with investigation.recipient_locks(*owners):
             current = staff.snapshot()
-            recipient = _send_recipient(address, page, current, page_recipient)
+            if moved_question:
+                recipient = current.by_id(address.recipient_id)
+                if recipient is None:
+                    raise SubmissionConflict("The question owner changed. Send the form again.")
+            else:
+                recipient = _send_recipient(address, page, current, page_recipient)
             if recipient.id not in owners:
                 owners.add(recipient.id)
                 continue
@@ -2666,12 +2678,6 @@ def refuse_scheduled_draft_reuse(
         raise SubmissionConflict(f"This draft ID is for {label}. Start a new draft for this item type.")
 
 
-def moved_task_limits(message: str) -> NewItemLimits:
-    """Allow the full text of an accepted form with its button and link."""
-    limits = new_item_dialog.read_new_item_limits()
-    return replace(limits, words_chars=max(limits.words_chars, len(message)))
-
-
 def submit(
     request: NewItemRequest | new_item_dialog.UnverifiedDraftRetry | ListDraftSend, *, members: staff.StaffSnapshot | None = None,
     limits: NewItemLimits | None = None,
@@ -2795,9 +2801,10 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                 or not (legacy_draft or list_draft)):
         state = replace(state, viewport=None, include_screenshot=False)
     request = replace(request, kind=kind, evidence=evidence, page_state=state)
+    moved_question = kind == SubmissionKind.QUESTION and isinstance(initial_delivery, MovedQuestionDelivery)
     try:
         if list_draft:
-            locked = _locked_browser_recipient(address, request.page, request.page_recipient)
+            locked = _locked_browser_recipient(address, request.page, request.page_recipient, moved_question=moved_question)
         elif browser_draft:
             locked = _locked_browser_request(address, members, page=request.page,
                                              page_recipient=request.page_recipient, refusal=refusal)
@@ -2879,7 +2886,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             assert current is not None
             recipient = lookup.recipient
             assert recipient is not None
-            if isinstance(initial_delivery, InitialDelivery) and base_kind(recipient.kind) != "producer":
+            if not moved_question and isinstance(initial_delivery, InitialDelivery) and base_kind(recipient.kind) != "producer":
                 # A pending record can resume with its original recipient and payload.
                 if (not isinstance(hint, (PendingFiling, NativeSubmissionDestination))
                         or not (folder / "pending.json").is_file()
@@ -2890,7 +2897,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if kind == SubmissionKind.PROPOSAL and isinstance(destination, NoNativeFolder):
                 raise SubmissionError("Select a recipient with a native proposal folder.")
             route: ListFilingRoute | ListFilingUnavailable | NoListFiling = NoListFiling()
-            if producer_route:
+            if isinstance(initial_delivery, MovedQuestionDelivery):
+                route = initial_delivery.route
+                if not moved_question or route["owner"] != recipient.id:
+                    raise SubmissionConflict("The question owner changed. Send the form again.")
+            elif producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
                     source = (initial_delivery.command_source(notice) if isinstance(notice, new_item_dialog.SubmissionNotice)
@@ -2969,7 +2980,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             try:
                 if not isinstance(notice, new_item_dialog.SubmissionNotice) or not notice.from_command:
                     new_item_dialog.log_page_send(request.page, request_id)
-                record = _file(kind, recipient, words, details, current, destination, before_write)
+                record = _file(kind, recipient, words, details, current, destination, before_write, moved_question=moved_question)
             except Exception:
                 if not browser_draft or not staging_started:
                     raise
