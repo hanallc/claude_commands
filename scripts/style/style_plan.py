@@ -4040,8 +4040,13 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
             repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
             try:
                 if times is None:
-                    return _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
-                return times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                else:
+                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                if state.wait_registered or not style_next_adapter.BoardNotRead().required_by(reply):
+                    return result
+                # The wait must commit before the board read. A failed read leaves the wait in place.
+                state = replace(state_with_board(), wait_registered=True)
             except style_next_adapter.RefillNeedsReselection as refusal:
                 if refusal.ticket in added:
                     refused_new_work[added[refusal.ticket]] = str(refusal)
@@ -4083,7 +4088,7 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
                       if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
                       for issue in ledger.ticket_proposals(ticket["id"]))
             try:
-                _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit),
+                _refill_decisions(style_config.proposals_folder(refill.doc), unit,
                                   reads=reads, direct=direct)
             except (OSError, Refusal, UnicodeError) as error:
                 raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
@@ -4270,7 +4275,8 @@ def _note_line(note: Mapping[str, object]) -> str:
     value = style_reader.json_text
     match value(note["kind"]):
         case "rank_wait":
-            return f"waiting: {value(note['path'])} has open {value(note['higher_family'])} work"
+            family = " " + value(note["family"]) if "family" in note else ""
+            return f"waiting{family}: {value(note['path'])} has open {value(note['higher_family'])} work"
         case "unsynced_change":
             return (f"waiting for sync: {value(note['ticket'])}: {value(note['path'])} changed in "
                     + f"{value(note['commit'])[:7]}, not in the synced tip {value(note['synced_tip'])[:7]}")
@@ -4278,12 +4284,11 @@ def _note_line(note: Mapping[str, object]) -> str:
             return f"waiting {value(note['ticket'])}: {value(note['reason'])}"
         case "follow":
             return _follow_note_line(note)
-        case "decision_skip":
-            return f"skipped {value(note['issue'])}: {value(note['reason'])}"
-        case "decision_close":
-            return f"closed {value(note['issue'])}: {value(note['reason'])}"
-        case "decision_wait":
-            return f"waiting {value(note['issue'])}: {value(note['reason'])}"
+        case "decision_skip" | "decision_close" | "decision_wait" as kind:
+            verb = {"decision_skip": "skipped", "decision_close": "closed", "decision_wait": "waiting"}[kind]
+            issue = value(note["issue"])
+            reason = value(note["reason"]).removeprefix(f"{issue}: ")
+            return f"{verb} {issue}: {reason}"
         case "finding_wait":
             count = style_reader.json_integer(note["count"])
             return (f"waiting {value(note['issue'])}: {value(note['path'])} {value(note['reason'])} "
@@ -4314,7 +4319,7 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
             identity = text(ticket["id"])
             write_rust_phase(refill.ledger, refill.ledger.ticket_get(identity), refill.plan, refill.text,
                              style_reader.json_object(ticket["phase"]), write=write)
-            return PhaseWritten(identity)
+            return PhaseWritten(identity, number(reply.get("count", 0)))
         case "resume":
             return Resumed(text(reply["ticket"]))
         case "merge_wait":
