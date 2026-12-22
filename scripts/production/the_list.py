@@ -1588,6 +1588,7 @@ class ClosedRowDisplay(TypedDict):
     question_update: str
     question_read_updates: list[str]
     review_keys: tuple[str, ...]
+    feedback: tuple[str, str, str]
     choice_failures: NotRequired[tuple[staff.StaffId, ...]]
     choice_names: NotRequired[dict[staff.StaffId, str]]
     prose_numbers: list[int]
@@ -1607,6 +1608,7 @@ class StudioRowFacts(TypedDict):
     state_entered: str
     follow_scheduled: bool
     repair_step: bool
+    feedback: tuple[str, str, str]
     choice_failures: NotRequired[tuple[staff.StaffId, ...]]
     choice_names: NotRequired[dict[staff.StaffId, str]]
     answer_deliveries: tuple[str, ...]
@@ -10509,7 +10511,8 @@ def mark_read_edit(keeper: staff.StaffId, identity: str, *, source: str,
         if changed:
             return with_marks(item, item.marks - {ItemMark.NEW_ANSWER})
         read = with_marks(_clear_unread(item), item.marks - {ItemMark.NEW_ANSWER})
-        if shown or not isinstance(page_request, PageRequest) or not _waits_for_nate(item, moment):
+        if shown or not isinstance(page_request, PageRequest) or not _waits_for_nate(
+                item, parked=parking_active(item.parked_until, moment)):
             return read
         return with_marks(read, read.marks - {ItemMark.NEEDS_ME})
     return _change(keeper, identity, edit, lambda read: MarkedRead() if read.state is ItemState.CLOSED else read_event,
@@ -10622,7 +10625,7 @@ def withdraw_ask(keeper: staff.StaffId, identity: str, ask_id: str, reason: str,
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError(f"{identity} has no open ask {ask_id}")
         ask = replace(_item_ask(item, ask_id), status=AskWithdrawnState(moment))
-        return _close_ask(item, ask)
+        return _close_ask(item, ask, moment)
 
     def event(changed: ListItem) -> AskWithdrawn:
         return AskWithdrawn(next(ask for ask in changed.asks if ask.ask_id == ask_id), reason)
@@ -10645,18 +10648,19 @@ def _same_question(sentence: str, what: str) -> bool:
     return sentence.split() == what.split()
 
 
-def _close_ask(item: ListItem, ask: Ask) -> ListItem:
+def _close_ask(item: ListItem, ask: Ask, moment: datetime) -> ListItem:
     closed = _replace_ask(item, ask)
     if not _open_sentence(closed) or (ask.kind is AskKind.CHOICE and _same_question(closed.needs_me_sentence, ask.what)):
         closed = replace(closed, needs_me_sentence="")
-    return _clear_settled_mark(closed)
-
-
-def _clear_settled_mark(closed: ListItem) -> ListItem:
-    if (closed.needs_me_sentence or has_open_question(closed) or has_open_question_to_nate(closed)
-            or (open_asks(closed) and answerable_asks(closed, staff.snapshot()))):
+    if closed.needs_me_sentence and not isinstance(ask.status, AskGiven):
         return closed
-    return with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+    return _clear_settled_mark(closed, parked=parking_active(closed.parked_until, moment))
+
+
+def _clear_settled_mark(item: ListItem, *, parked: bool) -> ListItem:
+    if _waits_for_nate(item, parked=parked):
+        return with_marks(item, item.marks - {ItemMark.NEEDS_ME})
+    return item
 
 
 def save_words_recipients(item: ListItem, feedback: PageFeedback) -> PageFeedback:
@@ -10715,7 +10719,7 @@ def choice_feedback_note(item: ListItem, keeper: staff.StaffId, recipient: staff
 
 def settled_item(item: ListItem) -> ListItem:
     if item.needs_me_sentence and not _open_sentence(item):
-        return _clear_settled_mark(replace(item, needs_me_sentence=""))
+        return _clear_settled_mark(replace(item, needs_me_sentence=""), parked=item.parked_until is not NoTimestamp.UNSET)
     return item
 
 
@@ -10743,10 +10747,10 @@ def separate_needs_me_sentence(item: ListItem, members: staff.StaffSnapshot) -> 
 
 
 def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, source: str, answer: str = "") -> ListEdit:
-    """Close the ask with the go id; mark the item read when no answerable ask stays open.
+    """Close the ask and keep the mark while parking is active or another question or answerable ask remains.
 
-    When the Go closes the last answerable ask, clear the Needs me mark if no question stays open.
-    The same write saves a notice that asks the item's producer for the next step, as Mark read does.
+    A choice answer also keeps the mark for a separate sentence.
+    A plain Go clears the sentence with the mark. Clearing the mark requests the next step from the producer.
     """
     def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
@@ -10764,7 +10768,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
         else:
             status = AskGiven(moment, go_id)
         finished = replace(ask, status=status)
-        return _close_ask(item, finished)
+        return _close_ask(item, finished, moment)
 
     def event(changed: ListItem) -> GoGiven:
         return GoGiven(_item_ask(changed, ask_id))
@@ -10816,7 +10820,7 @@ def _change_go(keeper: staff.StaffId, identity: str, ask_id: str, source: str, *
         if ask.state is not expected:
             raise ListError(f"{ask_id} is {ask.state}; this change requires {expected}")
         changed = replace(ask, status=transition(ask, moment))
-        return _close_ask(item, changed) if ask.is_open else _replace_ask(item, changed)
+        return _close_ask(item, changed, moment) if ask.is_open else _replace_ask(item, changed)
 
     def event(item: ListItem) -> GoStateChanged:
         return GoStateChanged(_item_ask(item, ask_id))
@@ -11148,11 +11152,11 @@ def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], m
     return StudioCount(total, bool(failures.unavailable))
 
 
-def _waits_for_nate(item: ListItem, moment: datetime) -> bool:
+def _waits_for_nate(item: ListItem, *, parked: bool) -> bool:
     """Return True for an unparked item that waits for nate with no open question and no ask that nate can answer."""
     return (ItemMark.NEEDS_ME in item.marks and not has_open_question(item)
             and not has_open_question_to_nate(item)
-            and not answerable_asks(item, staff.snapshot()) and not parking_active(item.parked_until, moment))
+            and not parked and not (open_asks(item) and answerable_asks(item, staff.snapshot())))
 
 
 def go_next_step_request(go_id: str) -> str:
@@ -11852,7 +11856,11 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             feedback = feedback_requests(item).get(request)
         if feedback is None or not feedback.can_deliver():
             return
-        if feedback.state == "sent" and not (retry_words and feedback.action_words_unconfirmed):
+        words_retry = retry_words and feedback.carries_action_words
+        if not (feedback.state == "pending"
+                or (feedback.state == "alerted" and (feedback.retry_after_alert or words_retry
+                                                      or feedback.action is ReportVerdict.NOT_FIXED))
+                or (words_retry and feedback.action_words_unconfirmed)):
             return
         result = send(item, feedback)
         if result == feedback:
@@ -13030,6 +13038,8 @@ def _cli_open_ask(args: argparse.Namespace, record: staff.StaffSnapshot, keeper:
     suffix = ""
     if isinstance(result, ChoiceAlreadyOpen):
         suffix = ", already open"
+        if opened.target != target:
+            suffix += " to " + record.page_name(opened.target)
         if isinstance(opened.details, ChoiceDetails) and (opened.target != target or opened.details != details):
             suffix += ", " + " / ".join(opened.details.answers)
     console_text.clear_refusal(key)

@@ -379,6 +379,44 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_pending_refresh_yields_and_protects_a_pressed_button(self) -> None:
+        _ = self.add("A visible row", number=1)
+        marker = "const pageRefresh=createPageRefresh("
+        probe = "window.readStudio=refresh;window.readSeen=()=>deliveredSeen;"
+        script = list_page.SCRIPT.replace(marker, probe + marker)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const original=window.fetch;
+ const button=row(1).querySelector('.list-toggle');
+ const pointer=type=>button.dispatchEvent(new PointerEvent(type,{isPrimary:true,pointerId:9,bubbles:true}));
+ let calls=0,active=true;
+ window.fetch=async()=>{
+  calls++;
+  if(calls>1) active=false;
+  return new Response(null,{status:202});
+ };
+ setTimeout(()=>{active=false;},0);
+ await window.readStudio(false,()=>active);
+ check(calls===1,'The timer stops the next request.');
+ const seen=window.readSeen();
+ pointer('pointerdown');
+ calls=0;
+ window.fetch=async()=>{
+  calls++;
+  if(calls>1) return new Response(null,{status:202});
+  return new Response(null,{status:202,headers:{'X-Delivered-Seen':'["held"]'}});
+ };
+ const read=window.readStudio(false,()=>calls<2);
+ await paint();
+ check(window.readSeen()===seen,'A pressed button holds the delivery update.');
+ pointer('pointerup');
+ await read;
+ check(window.readSeen()?.has('held'),'The release applies the delivery update.');
+ window.fetch=original;
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_answered_studio_question_stays_off_the_page(self) -> None:
         item = self.studio_team_question()
         followup = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
@@ -395,11 +433,18 @@ class ListPageTests(ListPageFixture):
             self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
  const original=window.fetch;
- let posts=0,release,requested;
+ let posts=0,release,requested,continued=0;
  const refreshing=new Promise(resolve=>requested=resolve),held=new Promise(resolve=>release=resolve);
  window.fetch=async(path,options={})=>{
   if(options.method==='POST') posts++;
-  else if(posts && new URL(path,location.href).pathname===location.pathname){requested();await held;}
+  else if(posts && String(path).split('?')[0]===location.pathname){
+   requested();await held;
+   if(continued<2){
+    continued++;
+    check(!row(1)?.getClientRects().length,'The answer stays hidden during retry '+continued);
+    return new Response(null,{status:202});
+   }
+  }
   return original(path,options);
  };
  const item=row(1);
@@ -414,6 +459,7 @@ class ListPageTests(ListPageFixture):
  release();
  await until(()=>!row(1) || row(1)!==item || row(1).dataset.state==='Closed');
  await paint();
+ check(continued===2,'Both pending replies precede the new version.');
  check(!row(1)?.getClientRects().length,'The answered question stays off the page after the refresh.');
 """)
         saved = list_records.load(MORTY.id, item.id)

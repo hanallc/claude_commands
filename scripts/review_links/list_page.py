@@ -43,6 +43,7 @@ from scripts.review_links.review_page import linked_review_keys as linked_review
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import picture_links, question_record, schedule_controls
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
+from scripts.review_links.sequence_unlinks import HeldSequenceUnlink, HeldSequenceUnlinks, SequenceUnlinkTarget
 from scripts.statusline import rebuild_row
 
 PAGE_PATH = page_frame.LIST_PAGE_PATH
@@ -1815,12 +1816,12 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
     return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
 
 
-def notice_failures(keeper: staff.StaffId, notices: Iterable[list_records.PageFeedback]) -> dict[staff.StaffId, str]:
+def notice_failures(notices: Iterable[list_records.PageFeedback]) -> dict[staff.StaffId, str]:
     """Use the same missing recipients for the row and the saved words lookup."""
     missing: dict[staff.StaffId, str] = {}
     for notice in notices:
         names = dict(notice.recipient_names)
-        for person in notice.missed(keeper):
+        for person in notice.failed_recipients:
             missing[person] = names.get(person, missing.get(person, staff.NAME_UNAVAILABLE))
     return missing
 
@@ -1833,6 +1834,17 @@ def choice_failure_line(people: Iterable[staff.StaffId], names: staff_names.Staf
         return ""
     missing = html.escape(", ".join(recipients))
     return f'<small data-choice-failure role="alert" data-missing="{html.escape(json.dumps(recipients))}">Not sent to {missing}.</small>'
+
+
+def feedback_notice_html(feedback: tuple[str, str, str], names: staff_names.StaffNames, today: datetime) -> str:
+    sent, recipient_id, alerted_to = feedback
+    if not sent and not alerted_to:
+        return ""
+    alert = names.html(alerted_to) + " told" if alerted_to else "no showrunner for alert"
+    if sent:
+        recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
+        alert = "not sent to " + recipient + "; " + alert + ", " + html.escape(list_time(datetime.fromisoformat(sent), today))
+    return '<small data-feedback-notice>' + alert + '</small>'
 
 
 def words_note(entry: ListRecord, names: staff_names.StaffNames, today: datetime) -> str:
@@ -2757,45 +2769,15 @@ def delay_note_html(item: list_records.ListItem) -> str:
             + f' {item_names(the_list.after_numbers(item))}</small>')
 
 
-@dataclass(frozen=True)
-class HeldSequenceUnlink:
-    """An unlink that the server still holds for Undo."""
-
-    hold: str
-    target: SequenceUnlinkTarget
-    undo_until: float
-
-
-@dataclass(frozen=True)
-class SequenceUnlinkTarget:
-    """Identify the member to unlink and the Sequence on the source card."""
-
-    folder: Path
-    keeper: staff.StaffId
-    source: int
-    number: int
-    links: tuple[the_list.SequenceLink, ...]
-
-    @property
-    def removed_links(self) -> frozenset[the_list.SequenceLink]:
-        return frozenset(link for link in self.links if link.involves(self.number))
-
-    def replacement_links(self) -> set[the_list.SequenceLink]:
-        kept = the_list.sequence_links_after_unlink(self.keeper, self.links, self.source, self.number)
-        return kept.difference(self.links)
-
-    @staticmethod
-    def read(body: str) -> SequenceUnlinkTarget | None:
-        if parse_qs(body).get("action") != ["sequence-unlink"]:
-            return None
-        fields = list_action_fields(body)
-        keeper, identity, _, _ = _list_request(fields)
-        number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
-                                    number, links)
-
-
-type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
+def sequence_unlink_target(body: str) -> SequenceUnlinkTarget | None:
+    """Read the member that a request removes from its Sequence."""
+    if parse_qs(body).get("action") != ["sequence-unlink"]:
+        return None
+    fields = list_action_fields(body)
+    keeper, identity, _, _ = _list_request(fields)
+    number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
+    return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
+                                number, links)
 
 
 @dataclass(frozen=True)
@@ -4209,6 +4191,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
     state += choice_failure_line(facts.get("choice_failures", ()), names, facts.get("choice_names", {}))
+    state += feedback_notice_html(facts["feedback"], names, today)
     overdue = timed and not scheduled and due is not None and due < today
     eta_class = "list-eta warning" if overdue else "list-eta"
     full_eta = html.escape(eta_text(eta, today)) if timed else "—"
@@ -4848,7 +4831,7 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
     recipients = tuple(recipient_name(recipient, members, names.get(recipient, staff.NAME_UNAVAILABLE))
                        for recipient in notice.remaining_recipients(keeper))
     preview = WordsRetryPreview(words=words, recipients=recipients)
-    if missed := notice.missed(keeper):
+    if missed := notice.failed_recipients:
         preview["failed"] = tuple(recipient_name(person, members, names.get(person, staff.NAME_UNAVAILABLE))
                                   for person in missed)
     return preview
@@ -4920,7 +4903,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
         retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
-    missing = notice_failures(keeper, the_list.feedback_requests(item).values())
+    missing = notice_failures(the_list.feedback_requests(item).values())
     return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()))
 
 
@@ -4935,7 +4918,7 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
     if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed:
         return change_page.DeliveryConfirmed()
     if notice is not None and (notice.state == "alerted" or notice.failed_recipients):
-        if missed := notice.missed(delivery.keeper):
+        if missed := notice.failed_recipients:
             return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
                                               item.id, missing_names(missed, staff.snapshot(), notice.recipient_names))
         return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
@@ -5336,7 +5319,8 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
 def _with_action_words(keeper: staff.StaffId, item: list_records.ListItem, request: str,
                        action: ListActionNotice, words: str) -> ListActionSubmission:
     if words and isinstance(notice := the_list.action_words_notice(item, request), list_records.PageFeedback) and notice.can_deliver():
-        delivery = (action if isinstance(action, ListFeedbackDelivery) and action.request == notice.request
+        primary = action.delivery if isinstance(action, ListUnparkSubmission) else action
+        delivery = (primary if isinstance(primary, ListFeedbackDelivery) and primary.request == notice.request
                     else ListFeedbackDelivery(keeper, item.id, notice.request))
         return ListActionWithWords(action, delivery)
     return action
@@ -5348,13 +5332,13 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
     notice = the_list.feedback_requests(item).get(request)
     if notice is None or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
-    if notice.typed_words:
-        return ListFeedbackDelivery(keeper, item.id, request)
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
-    if notice.studio_save_notice:
+    if notice.studio_save_notice or (notice.typed_words and notice.action == "park"):
         return review_actions.StudioNoticeDelivery(keeper, item.id, request, status)
-    return ListFeedbackDelivery(keeper, item.id, request)
+    if notice.state == "pending" or notice.retry_after_alert:
+        return ListFeedbackDelivery(keeper, item.id, request)
+    return change_page.NoMessageDelivery()
 
 
 def alert_showrunners(item: list_records.ListItem, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -5475,7 +5459,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         recipients = feedback.remaining_recipients(delivery.keeper)
         attempted = True
         members = staff.snapshot()
-        previous = feedback.missed(delivery.keeper)
+        previous = feedback.failed_recipients
         if previous and not any(person in members.rows_by_id for person in recipients):
             outcome = change_page.FailedDelivery(feedback.request, source, item.id,
                                                  missing_names(previous, members, feedback.recipient_names))
@@ -5500,18 +5484,21 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                             (person in previous or any(f.recipient == person for f in failed)))
             feedback = replace(feedback.with_failures(missing, members), confirmed_recipients=tuple(confirmed))
             if failed:
-                targets = delivery_alert_targets(delivery.keeper, item, members, failed)
-                reason = (failed[-1].error if feedback.action == "action-words" and not feedback.choice_ids
-                          else missing_names(missing, members, feedback.recipient_names))
+                report_error = (isinstance(delivery, RepairFeedbackDelivery)
+                                or feedback.action == "action-words" and not feedback.choice_ids)
+                reason = failed[-1].error if report_error else missing_names(missing, members, feedback.recipient_names)
                 outcome = change_page.FailedDelivery(feedback.request, source, item.id, reason)
                 if feedback.state == "alerted":
                     return feedback
-                reached = change_page.alert_delivery_failures(
-                    failed, 1, source=source, row=item.id, message=message, recipients=targets,
-                    attempt=feedback.request, title="List feedback needs attention", allow_failed_recipient=True)
+                targets = delivery_alert_targets(delivery.keeper, item, members, failed)
+                reached = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=message,
+                    recipients=targets, attempt=feedback.request, title="List feedback needs attention",
+                    allow_failed_recipient=True)
                 return replace(feedback, state="alerted" if reached else "pending",
                                alerted_to=missing_names(targets, members) if reached else "")
             if missing:
+                outcome = change_page.FailedDelivery(feedback.request, source, item.id,
+                                                     missing_names(missing, members, feedback.recipient_names))
                 return feedback
             if failures:
                 if feedback.carries_action_words:
@@ -5898,7 +5885,8 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
 
 
 def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
-    return feedback.can_deliver() and (feedback.state != "sent" or feedback.action_words_unconfirmed)
+    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                                       or feedback.state == "alerted" and feedback.retry_after_alert)
 
 
 def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
@@ -6281,7 +6269,18 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                 if has_picture_link_text(link.text):
                     pictures[link.text] = None
     notices = tuple(the_list.feedback_requests(item).values())
-    missing = notice_failures(keeper, notices)
+    missing = notice_failures(notices)
+    feedback = ("", "", "")
+    if isinstance(sent := the_list.feedback_notice_time(item), datetime):
+        latest = next(notice for notice in reversed(notices) if notice.can_deliver())
+        if latest.state == "alerted" and not latest.retry_after_alert:
+            feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
+    if not feedback[0]:
+        for notice in reversed(notices):
+            if notice.failed_recipients and notice.state == "alerted" and notice.alerted_to:
+                # The failure line already names the missing recipients.
+                feedback = ("", "", notice.alerted_to)
+                break
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
                         if isinstance(question_kind, list_records.QuestionItemKind) else ())
@@ -6305,6 +6304,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "state_entered": entered.isoformat() if isinstance(entered := item.state_entered, datetime) else "",
         "follow_scheduled": the_list.follow_scheduled(item) is not None,
         "repair_step": bool(progress.repair_producer_html),
+        "feedback": feedback,
         "answer_deliveries": tuple(ask.go_id for ask in item.asks if ask.go_id),
         "choice_names": missing,
         "choice_failures": tuple(missing),
@@ -6332,6 +6332,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_update": the_list.question_row_revision(question_updates, NO_CHANGE_KEYS),
         "question_read_updates": question_read_updates,
         "review_keys": linked_review_keys(item),
+        "feedback": feedback,
         "choice_failures": facts["choice_failures"], "choice_names": facts["choice_names"],
         "prose_numbers": numbers,
         "prose_tags": tags,
@@ -6415,6 +6416,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     elif display["review_keys"]:
         state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
     state += choice_failure_line(display.get("choice_failures", ()), names, display.get("choice_names", {}))
+    state += feedback_notice_html(display["feedback"], names, today)
     eta = (f'<span class="list-eta" id="list-eta-{html.escape(row_id)}" tabindex="0" title="—">'
            '<span class="list-eta-text">—</span><span class="list-eta-full" aria-hidden="true">—</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names, definition=definition), eta,
@@ -8261,6 +8263,9 @@ function finishStudioPointerHold(event){
 for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioPointerHold,true);
 document.documentElement.addEventListener('pointerleave',finishStudioPointerHold);
 window.addEventListener('blur',()=>clearStudioPointerHold(studioPointerHold));
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden) clearStudioPointerHold(studioPointerHold);
+});
 async function waitForStudioPointerHold(){
  while(studioPointerHold) await studioPointerHold.promise;
 }
@@ -12084,7 +12089,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   refreshAfterListSave(true);
   return false;
  };
- const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
  const params=new URLSearchParams();
  if(delivery) params.set('delivery',delivery.delivery);
@@ -12092,10 +12096,34 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeDialogCard &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
- const headers=etag ? {'If-None-Match':etag} : undefined;
+ let headers={'X-Studio-Refresh':'new',...(etag ? {'If-None-Match':etag} : {})};
  if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
- const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
+ async function applyDelivery(response){
+  const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
+  const finished=delivery && response.headers?.get('X-Item-Delivery-Pending')==='false';
+  if(seenHeader){
+   await waitForStudioPointerHold();
+   if(!current() || pageRefresh.pageHidden()) return;
+   applyDeliveredSeen(seenHeader);
+  }
+  if(finished){
+   if(!seenHeader) await waitForStudioPointerHold();
+   if(current() && !pageRefresh.pageHidden()) tableView.finishDeliveryWindow(delivery);
+  }
+ }
+ let response,signal;
+ do{
+  signal=listRequestSignal();
+  response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
+  if(response.status!==202) break;
+  if(!current() || pageRefresh.pageHidden()) return;
+  const continuation=response.headers?.get('X-Studio-Refresh');
+  if(continuation) headers={...headers,'X-Studio-Refresh':continuation};
+  await applyDelivery(response);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  if(!current() || pageRefresh.pageHidden()) return;
+ }while(true);
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
@@ -12103,7 +12131,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const timing=response.headers?.get("''' + studio_page.RENDER_HEADER + r'''");
  const [seconds,renderMedian,renderCount]=timing?.split(',') ?? [];
  const requestFacts=timing ? {renderSeconds:Number(seconds),renderMedian,renderCount} : {};
- const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -12116,11 +12143,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- if(seenHeader){
-  await waitForStudioPointerHold();
-  if(!current()) return;
-  applyDeliveredSeen(seenHeader);
- }
+ await applyDelivery(response);
+ if(!current() || pageRefresh.pageHidden()) return;
  const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
@@ -12205,12 +12229,11 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  await waitForStudioPointerHold();
  if(!current() || held() || tableView.openItem!==open || activeListCard()?.item!==overlay) return newer;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
+ if(freshEtag && freshEtag!==initialTag) delete studioStatus.dataset.studioOld;
  refreshNeeded=false;
  resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);
  finishListRefresh();
- if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
-  tableView.finishDeliveryWindow(delivery);
  scheduleParkExpiry(facts,requestStarted);
  return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
@@ -13776,7 +13799,7 @@ const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,u
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
 // The server sent a kept page that is out of date. This read waits for the new version.
 if(studioStatus.dataset.studioOld!==undefined)
- void pageRefresh.refresh(true).then(()=>{delete studioStatus.dataset.studioOld;});
+ void pageRefresh.refresh(true);
 restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;

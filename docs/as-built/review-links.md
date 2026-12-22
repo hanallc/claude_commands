@@ -2240,8 +2240,9 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
 This limit includes the start query, which stays in the cache.
-When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
-The cache can exceed the limit while renders run.
+When the cache is full, a new query removes the eligible query with the oldest read.
+The query limit protects active renders and each refresh query for one request timeout after its last refresh.
+The cache can exceed the query limit while these protections apply.
 When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
 A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
@@ -2271,11 +2272,37 @@ A read gets the kept page while these inputs stay the same.
 - Studio checks the Review copies and inline question targets that the render used.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
-Otherwise the read renders again, so a read after a write shows the write.
+Studio starts no source check at or after the refresh deadline.
+A check that starts before the deadline can still accept the page after the deadline.
+Studio can skip the source checks if the render started at or after both the read start and the last completed save.
+If the page also shows the saved inputs, Studio accepts it and wakes the worker to check for later changes.
+In all other cases, Studio accepts the page if its inputs and sources are current.
+A save that leaves them unchanged requires no new render.
+
+The live server sets the refresh deadline at half of `page_request_timeout_seconds`. Delivery checks use the same deadline.
+The other half allows time for a check already in progress.
+The browser sends `X-Studio-Refresh: new` with its first request. Only a request with this header has the deadline.
+When the wait ends, the server can return an empty `202` with `Cache-Control: no-store` and the delivery headers.
+A client without the header, such as curl, waits for the complete page and gets no `202`.
+The shared render continues. The browser returns the `X-Studio-Refresh` of the reply on each retry.
+This header identifies the server cache and the original start time on its monotonic clock.
+A malformed time, a nonfinite time, a future time or a different server starts a new read.
+Any later render can serve the read, even after the cache replaces the query slot.
+The slot keeps the last render failure for reads that began before or at that render start.
+A new read can try again. A successful render clears the failure.
+
+The browser waits for a pressed button before it applies the delivery headers.
+A timer gives the browser control before each retry. Each request has its own timeout.
+The browser checks visibility and request ownership again after the timer.
+A hidden page, a save or a newer refresh stops retries.
+The browser keeps the rows, draft, focus, scroll position and version until it can apply a new version.
+A real request failure uses the usual error status.
+
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once and wakes the worker, which renders the new version.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
-- After a save, an answer or an Undo from a browser, a load waits for a page whose render started after that save ended.
+- After a save, an answer or an Undo from a browser, a load uses the kept page only if it is current.
+  Otherwise, the load waits for a render that includes the save.
   An item that the user answered does not come back in an old page.
 - The first load after a server start has no kept page, so it waits for the render.
 - A link to one item gets the old page only if that page shows the item.
@@ -2288,7 +2315,7 @@ A background worker keeps the start query (no filters) and each query read in th
 - Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
 - Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
 - The Studio worker reuses the last local staff read while the staff file stamp matches.
-- When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
+- When the server closes, the cache blocks new renders and waits up to 5 seconds for active renders.
 - After a write, it renders the query again before the next read.
 - The shared inotify reader wakes the Studio worker for a source event.
 - The Studio worker checks stamps as soon as its watch registration changes.
@@ -2300,7 +2327,7 @@ A background worker keeps the start query (no filters) and each query read in th
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
 A clock or warm deadline can wake the worker while its file watches are quiet.
-A failed render keeps no page, and the next read tries again.
+A failed render leaves the last successful page intact.
 A failed start render tries again at the clock age.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
@@ -3303,7 +3330,9 @@ The browser removes each request after confirmed delivery or a final refusal.
 **Retry words** uses the saved recipient, text, and delivery key.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
-At startup and each minute, the server retries pending and alerted notices and words that need confirmation.
+At startup and each minute, the server retries pending notices and words that need confirmation.
+It also retries an alerted notice that saved its missing recipients, has `typed_words` set to true, or is a Studio save notice.
+An older alerted record without these fields requires an explicit retry.
 The timer starts a new run only after the previous run ends.
 Only startup recovery prepares priority words and restores saved questions.
 The question timer retries unsent questions separately.
@@ -3322,7 +3351,9 @@ The request becomes alerted only when at least one showrunner receives the alert
 A failed alert leaves the request pending. Each retry uses the same alert key.
 The failure stays visible through later item updates. Only typed words have a **Retry words** button.
 A repeated POST retries a pending request without adding another pending log entry.
-A confirmed recipient receives no retry. An alert does not stop delivery retries.
+The server also retries failed Studio notices for Mark read, Unpause and Park every five seconds.
+It skips confirmed recipients. A repeated failure sends no second alert after the first alert reaches its recipient.
+The row names the recipient of the latest alert beside the failure line.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
 The State cell shows a notice only when delivery fails.
@@ -3500,9 +3531,9 @@ An accepted click does these steps in this order:
    The file lock `go-ledger/.lock` orders each ledger change across processes and threads.
    The server holds it from this record to the end of the List save in step 2.
 2. The List closes the ask with the go id and logs “**Go** — nate: <what> → <agent>” (or **Approved**).
-   When no ask that shows a box stays open, the item leaves Needs me.
-   The Go clears Needs me on an unparked item when no answerable ask or question stays open.
-   The same write logs the state change and saves a next-step notice for the item's producer, as Mark read does.
+   On an unparked item, a plain Go clears Needs me and its sentence when no answerable ask or question stays open.
+   A choice answer keeps the mark for a separate open sentence.
+   When Go clears the mark, the same write saves a next-step notice for the producer.
    When the Go makes the item read, it also logs “Marked read” after the state change, as Mark read does.
    A later unread walk stops there, so a later Go on the same item can make it read again.
    The notice has the request id `<go id>-next-step`, so its delivery key differs from the key of the Go message.

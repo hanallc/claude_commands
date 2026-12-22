@@ -504,6 +504,11 @@ class PageFeedback:
     confirmed_recipients: tuple[staff.StaffId, ...] = ()
     failed_recipients: tuple[staff.StaffId, ...] = ()
 
+    @property
+    def retry_after_alert(self) -> bool:
+        # A record without saved failures is older than the automatic retry.
+        return self.typed_words or self.studio_save_notice or bool(self.failed_recipients)
+
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
 
@@ -531,12 +536,6 @@ class PageFeedback:
             if person not in names and (row := members.by_id(person)) is not None:
                 names[person] = row.name
         return replace(self, failed_recipients=people, recipient_names=tuple(names.items()))
-
-    def missed(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
-        # Older alerts did not save individual failures.
-        if self.state == "alerted" and not self.failed_recipients:
-            return self.remaining_recipients(keeper)
-        return self.failed_recipients
 
     def remaining_recipients(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         return tuple(person for person in self.recipient_ids(keeper) if person not in self.confirmed_recipients)
@@ -3846,12 +3845,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
                         form_words, parked_until,
                         recipient=staff_id(recipient, "feedback recipient") if recipient else LegacyFeedbackRecipient.KEEPER,
                         additional_recipients=recipients("additional_recipient"), origin=origin,
-                        typed_words=fields.get("typed_words") is True or (
-                            state != "sent" and origin is not PageNoticeOrigin.CLI and (
-                                action == "tell" and (origin is PageNoticeOrigin.STUDIO or state == "alerted")
-                                or action == "not works" and bool(words.strip())
-                                or fields.get("carries_action_words") is True
-                                or action in ("action-words", "read", "unpause") and bool(form_words.strip()))),
+                        typed_words=fields.get("typed_words") is True,
                         choice_ids=tuple(field_text(value, "feedback choice") for value in cast(list[object], choices)),
                         delivered_at=time_value(field_text(fields.get("delivered_at", ""), "delivery time")),
                         recipient_names=tuple((staff_id(person, "recipient"), field_text(name, "recipient name"))

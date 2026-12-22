@@ -530,7 +530,8 @@ class TheListTests(unittest.TestCase):
     def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        for version, change, decodes in ((10, "copy", 0), (9, "feedback", 1), (9, "copy", 0), (8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (7, "legacy", 1), (6, "copy", 0), (6, "same", 0),
+        for version, change, decodes in ((10, "copy", 0), (9, "feedback", 1), (9, "copy", 0), (8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (7, "legacy", 1),
+                                          (7, "parked", 1), (7, "old alert", 1), (6, "copy", 0), (6, "same", 0),
                                           (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -541,6 +542,23 @@ class TheListTests(unittest.TestCase):
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
                     item = list_records.load(MORTY.id, item.id)
+                if change == "parked":
+                    _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                                        "needs_me_sentence": "Which date?"}, source=MORTY.name)
+                    choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+                        what="Which date?", why="Choose a date.", config=False, requester=MORTY.id, source=MORTY.name,
+                        details=list_records.ChoiceDetails(("Today", "Tomorrow"), "We set the date."))
+                    _ = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source="nate")
+                    item = the_list.give_go(MORTY.id, item.id, choice.ask.ask_id, "a" * 32, source="nate", answer="Today").item
+                    self.assertIn(list_records.ItemMark.NEEDS_ME, item.marks)
+                if change == "old alert":
+                    old = list_records.PageFeedback("b" * 32, "Please check.", state="alerted", alerted_to="Sam",
+                                                    origin=list_records.PageNoticeOrigin.STUDIO)
+                    item = replace(item, log=(*item.log, list_records.ItemChange(START, old, list_records.PAGE_SOURCE)))
+                    store = list_records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, item)
+                    self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[old.request].typed_words)
                 if change in ("feedback", "legacy"):
                     _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
@@ -908,7 +926,7 @@ class TheListTests(unittest.TestCase):
 
         saved = list_records.load(MORTY.id, follower.id)
         notice, = the_list.feedback_requests(saved).values()
-        self.assertEqual(notice.missed(MORTY.id), (RUNNER.id,))
+        self.assertEqual(notice.failed_recipients, (RUNNER.id,))
         self.assertEqual(notice.state, "pending")
         self.assertIsInstance(saved.log[-1].what, list_records.FieldChange)
         with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
@@ -5808,7 +5826,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             path = list_records.folder(MORTY.id) / f"{item.id}.md"
             original_bytes = path.read_bytes()
             for old, new, suffix in (("Which view?", "Which   view?", ""), ("Undo", "Cancel", ", Keep / Undo"),
-                                     (RUNNER.id, OWNER.id, ", Keep / Undo"),
+                                     (RUNNER.id, OWNER.id, f" to {RUNNER.name}, Keep / Undo"),
                                      ("The team updates the report.", "We check it.", ", Keep / Undo")):
                 with self.subTest(new=new):
                     repeat = tuple(new if word == old else word for word in args)
@@ -6183,6 +6201,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                       why="It needs nate.", config=False, requester=MORTY.id, source="morty")
                      for target in targets)
         return list_records.load(MORTY.id, item.id), asks
+
+    def test_go_clears_a_separate_sentence_and_asks_for_the_next_step(self) -> None:
+        item, (ask,) = self.read_with_go_asks(ItemState.WORKING, OWNER.id)
+        _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                            "needs_me_sentence": "Which date?"}, source=BOB.name)
+        given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "a" * 32, source="nate").item
+        self.assertNotIn(list_records.ItemMark.NEEDS_ME, given.marks)
+        self.assertEqual(given.needs_me_sentence, "")
+        notice, = the_list.feedback_requests(given).values()
+        self.assertEqual((notice.recipient, notice.request), (BOB.id, the_list.go_next_step_request("a" * 32)))
 
     def test_go_keeps_the_reply_after_a_partial_mark_read(self) -> None:
         item, (ask,) = self.read_with_go_asks(list_records.ItemState.WORKING, OWNER.id,

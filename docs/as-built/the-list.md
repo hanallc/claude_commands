@@ -759,6 +759,7 @@ Only `done` and `refused` store `result` and `result_at`.
   The List checks open choices on the item while it holds the write lock.
   A repeat question ignores extra spaces and returns the open ask ID with exit code 0.
   The command prints `L5 A1, already open` and leaves the item and log unchanged.
+  If the target differs, the command names the original target, as in `L5 A1, already open to Sam, Keep / Undo`.
   If the target, answers or next step differ, the line also shows the original answers.
   An answer or withdrawal lets you ask the same question again.
   `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
@@ -774,7 +775,9 @@ Only `done` and `refused` store `result` and `result_at`.
   The List refuses a different question until the sentence changes.
   If the owner changes the sentence after the choice opens, both questions appear.
   An answer or withdrawal clears only the matching sentence. A different sentence keeps the Needs me mark.
-  The mark clears when no sentence or question remains. Set the mark again with a sentence if nate must act.
+  On an unparked item, the mark clears when no sentence, question or answerable ask remains.
+  A parked item keeps its mark after Go, a choice answer, No or withdrawal.
+  When parking ends, the mark appears again. The List sends no next-step notice for this change.
   The List checks the order of the log entries.
   A sentence that matches a choice stays hidden after an answer or withdrawal.
   If the owner sets the sentence again, the same words start a new question.
