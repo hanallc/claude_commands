@@ -2523,8 +2523,6 @@ def _ignored_paths(data: dict[str, object]) -> tuple[str, ...]:
 
 
 def _is_ignored(path: str, patterns: tuple[str, ...]) -> bool:
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return bool(_decision(_inventory_writer(), "rule-tree-ignored", path, patterns))
     return _python_ignored(path, patterns)
 
 
@@ -4409,19 +4407,6 @@ class Ledger:
         if commit in self._synced_cell_ancestors:
             return self._synced_cell_ancestors[commit]
         key = (facts.object_store, commit)
-        if facts.rust and self._ticket_writer is not None:
-            answer, change = cast(tuple[bool, tuple[str, str] | None], self._history(self._ticket_writer, {
-                "ancestor": {"store": facts.object_store, "commit": commit, "tip": tip}}))
-            self._synced_cell_ancestors[commit] = answer
-            if change is not None:
-                action, witness = change
-                request = facts.rust
-
-                def save() -> None:
-                    _ = request(action, *key, witness)
-
-                facts.publish(save)
-            return answer
         stored = cast(tuple[str] | None, self._connection.execute(
             "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
         if stored is not None and self._judgment_objects_available((commit, stored[0])):
@@ -9121,9 +9106,6 @@ class Ledger:
 
     def _anchor_candidates(self, finding: HeldFinding) -> tuple[str, ...]:
         history = self._finding_history(finding)
-        if self._ticket_writer is not None:
-            reply = self._anchor_read(self._ticket_writer, history.judging, "candidates", finding, history.anchor_commit)
-            return tuple(map(text, json_list(reply["candidates"])))
         candidates = ((finding.follow.commit,) if isinstance(finding.follow, FollowedDeclaration)
                       else (history.anchor_commit,) if history.anchor_commit else history.judging[0] if history.judging else ())
         return tuple(dict.fromkeys(resolved.commit for candidate in candidates if candidate
@@ -10310,12 +10292,8 @@ class Ledger:
     def _read_reference_names(self, commit: str, names: frozenset[str]) -> None:
         """Read known reservation names together. Dynamic searches share the word index."""
         specs = ("*.rs", "*.md")
-        if self._ticket_writer is not None:
-            missing = cast(list[str], _decision(self._ticket_writer, "search-references",
-                                                [(name, (commit, name, specs) in self._named_files) for name in names]))
-        else:
-            missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
-                             and name.isascii() and re.fullmatch(r"\w+", name))
+        missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
+                         and name.isascii() and re.fullmatch(r"\w+", name))
         if not missing:
             return
         reply = self._ticket_read("files_naming", commit=commit, files="rust_and_markdown",
@@ -13473,19 +13451,12 @@ class Ledger:
 
     def _refuse_open_build_ticket(self, finding: HeldFinding) -> None:
         if isinstance(finding.build_ticket, BuildTicket):
-            if self._ticket_writer is not None:
-                _ = _decision(self._ticket_writer, "finding-open-build", finding.finding_id, finding.build_ticket.ticket)
-                return
             ticket = self._ticket(finding.build_ticket.ticket)
             _refuse_open_ticket(finding.finding_id, ticket["id"], ticket["state"])
 
     def _linked_tickets(self, finding: HeldFinding) -> tuple[LinkedTicket, ...]:
         """The tickets that built or hold the finding: its build ticket and each ticket whose finding ids list it."""
         build_ticket = finding.build_ticket.ticket if isinstance(finding.build_ticket, BuildTicket) else ""
-        if self._ticket_writer is not None:
-            rows = json_list(_decision(self._ticket_writer, "finding-links", finding.finding_id, build_ticket))
-            return tuple((text(ticket), cast(TicketState, text(state)), text(checkpoint))
-                         for ticket, state, checkpoint in map(json_list, rows))
         return tuple(cast(list[LinkedTicket], self._connection.execute(
             "SELECT id,state,checkpoint FROM tickets "
             + "WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id",
