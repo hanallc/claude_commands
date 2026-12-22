@@ -30,7 +30,7 @@ from io import StringIO, TextIOWrapper
 from importlib import import_module
 from hashlib import sha256
 from functools import cache, cached_property, partial
-from threading import Event, Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Never, Protocol, cast, final, overload, override
@@ -90,7 +90,7 @@ if TYPE_CHECKING:
     from scripts.agents.restart import ProfileSwitchLaunch, ProfileSwitchPane, ProfileWorkState, StopReadArguments
     from scripts.herdr import worker_panes
     from scripts.notify.push_texts import RenderedPush
-    from scripts.production import unit_lookup
+    from scripts.production import unit_lookup, worker
     from scripts.production.staff import StaffRow, StaffSnapshot, ClaudeBackend, CodexBackend, BackendUnavailable, StaffId
 
 
@@ -1339,6 +1339,7 @@ class MoveStopAttempt:
     command_tick: float | None = None
     exit_time: ConfirmedExit | ExitNotConfirmed = ExitNotConfirmed.PENDING
     launched: sessions.LiveSessionProcess | None = None
+    worker_reads: worker.MoveWorkerReads | None = None
 
     @contextmanager
     def admission(self) -> Generator[None]:
@@ -1525,6 +1526,7 @@ class MoveBatch:
     intent: moves.FollowGroupAccount | moves.ExplicitMoveTarget
     origin: NewMoveRequest | DetachedMoveRequest | moves.PendingMoveRequest
     target: str
+    worker_reads: worker.MoveWorkerReads | None = field(default=None, init=False)
     is_retry_command: bool = False
     automatic: bool = field(default=False, kw_only=True)
     transfer_held: bool = field(default=False, kw_only=True)
@@ -2559,6 +2561,10 @@ def _stop(session: str, kind: str = "", *,
     first_signal: float | None = None
 
     def confirm_exit() -> None:
+        if isinstance(attempt, MoveStopAttempt) and attempt.worker_reads is not None:
+            owner = attempt.target.member.owner
+            if isinstance(owner, pane_launch.StaffLaunchReference):
+                attempt.worker_reads.stopped.add(owner.id)
         if isinstance(attempt, MoveStopAttempt) and first_signal is not None:
             exited = monotonic()
             attempt.step_times[moves.MoveStep.CONFIRMED_EXIT] = exited - first_signal
@@ -3811,7 +3817,13 @@ def _resume_opening_message(identity: str, row: StaffRow | None, record: StaffSn
             workers = mode
         elif row is not None and not keep_workers:
             with moves.time_step(moves.MoveStep.WORKER_RECOVERY):
-                workers = worker.resume_workers(row.id, record)
+                move = _move_resume.get()
+                reads = move.attempt.worker_reads if isinstance(move, MoveResume) and move.attempt else None
+                if reads is not None and base_kind(row.kind) == "unit":
+                    reads.stopped.add(row.id)
+                    workers = worker.resume_workers(row.id, record, reads=reads)
+                else:
+                    workers = worker.resume_workers(row.id, record)
     except (OSError, ValueError) as error:
         print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
     with moves.time_step(moves.MoveStep.OPENING_BUILD):
@@ -5831,6 +5843,9 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             _publish_batch_progress(batch, ended=True)
             return [batch.results[aliases[session]] for session in sessions if session in aliases]
     finally:
+        if batch.worker_reads is not None:
+            batch.worker_reads.finished = True
+            batch.worker_reads = None
         _move_batch.reset(token)
         if entries or batch.native_sessions:
             _try_pending_alert(batch, entries)
@@ -6573,6 +6588,9 @@ def _stop_move(attempt: MoveStopAttempt, deadline: float) -> StopResult:
         if isinstance(attempt.scheduled, ScheduledStop):
             attempt.scheduled.signal_or_exit.set()
         _move_stop_target.reset(token)
+        owner = attempt.target.member.owner
+        if attempt.worker_reads is not None and isinstance(owner, pane_launch.StaffLaunchReference):
+            attempt.worker_reads.stopped.add(owner.id)
 
 
 def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTarget],
@@ -6714,9 +6732,25 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
               prepare: Callable[[str], MoveStopTarget | RowHeld | MoveResult] | None = None) -> list[MoveResult]:
     """Stop and resume each selected row independently."""
     from scripts.herdr import worker_panes
+    from scripts.production import worker
 
     began = monotonic()
     batch = _move_batch.get()
+
+    reads = batch.worker_reads or worker.MoveWorkerReads()
+
+    def start_reads() -> None:
+        if batch.worker_reads is not None:
+            return
+        batch.worker_reads = reads
+        parents = (unit.id for member in batch.members.values()
+                   if (unit := member.staff_row(admitted_record)) is not None
+                   and base_kind(unit.kind) == "unit" and not isinstance(unit.paused, staff.Paused))
+        try:
+            Thread(target=reads.prepare, args=(parents, admitted_record), daemon=True).start()
+        except RuntimeError as error:
+            print(f"anomaly: early worker read: {error}", file=sys.stderr)
+
     trust_failures: dict[str, str] = {}
     label = note_file.parse_account_label(target)
     if not isinstance(label, note_file.NumberedAccountLabel) or label.tool == "claude":
@@ -6985,7 +7019,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             attempt = MoveStopAttempt(plan, partial(_prepare_move_request, session, plan, target, why, cause,
                                                     source_accounts.get(session, ""), names, batch),
                                       group_intent=batch.intent if isinstance(batch.intent, moves.SelectedGroupMove) else None,
-                                      batch_id=batch.request_id,
+                                      batch_id=batch.request_id, worker_reads=reads,
                                       retry_command=_move_lock_command(batch, plan.identity, target),
                                       fence=fences.get(session, BaseMoveAdmission.BASE),
                                       remote_checked=session in remote_checked,
@@ -7099,7 +7133,10 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             submitted[session] = pool.submit(run_member, session, attempt,
                 units.get(session, _REPORT_MOVE_FAILURE_NOW), session in deferred_workers, dict(worker_policies))
             if isinstance(scheduled, ScheduledStop):
+                start_reads()
                 _ = scheduled.signal_or_exit.wait(max(0.0, wait_until - monotonic()))
+        if submitted:
+            start_reads()
 
     with (ThreadPoolExecutor(max_workers=len(selected)) as watches,
           ThreadPoolExecutor(max_workers=len(selected)) as pool):

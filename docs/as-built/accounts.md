@@ -994,6 +994,13 @@ Source release preserves each stop reason and gives the next action.
 The [family handoff](long-lived-workers.md#family-handoff-and-retry) defines its named results and native source evidence.
 A session move's opening message selects only its [own worker children](shutdown-and-restart.md#worker-resume-results).
 
+Each move batch shares one reader. A background task reads recorder files and plain transcripts while the units run.
+It skips units that already stopped. No unit waits for the task.
+After exit, the unit checks the device, inode, modification time in nanoseconds and size of each file.
+It reads changed files again. It reuses a transcript receipt only for the same path and pass.
+It checks legacy launchers, compressed transcripts and recorded events after exit.
+Only work after exit counts toward `worker_recovery`. The batch discards the reader when it ends.
+
 ### Move test world
 
 `MoveWorld` in `scripts/accounts/move_test_support.py` runs whole account moves on made-up accounts and sessions.
