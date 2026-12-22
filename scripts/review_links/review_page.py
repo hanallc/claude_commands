@@ -704,7 +704,18 @@ class ReviewSnapshot:
                 return studio_report_url(item, targets=self.item_targets)
             if isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange) and handoff.hides_card:
                 return self.saved_links.get(item.key) or filed_item_target(handoff.destination, self.item_targets).studio_url()
+            return self.withdrawn_change_url(item)
         return ""
+
+    def withdrawn_change_url(self, item: ReviewItem) -> str:
+        """Open the item in the Item column. A withdrawal takes the change off the reviews of that item."""
+        if not isinstance(source := item.source, review_items.ChangeSource):
+            return ""
+        if source.row.get("Verdict") != change_page.change_review.WITHDRAWN or item.key in self.saved_links:
+            return ""
+        number = source.row.get(change_page.change_review.ITEM, "").removeprefix("L")
+        target = self.item_targets.get(int(number)) if number.isdecimal() else None
+        return target.studio_url() if target is not None else ""
 
     def list_review_at(self, root: Path, address: str, key: str) -> ReviewItem:
         """Select the Review copy linked from this List item."""
@@ -2538,11 +2549,25 @@ def legacy_number_item(root: Path, reference: str, legacy: str, snapshot: Review
     copies = review_items.records_by_key(root, reference, snapshot.members, kinds=kinds, states=(ReviewState.DONE,))
     if exact := pick_list_review(copies, snapshot.members):
         return exact
-    completed = review_items.completed_records_by_shown_id(root, reference, snapshot.members, kinds)
-    shown = reference.casefold()
-    matches = {item.key: item for item in chain(completed, snapshot.records.values())
-               if item.type in kinds and shown in (item.id.casefold(), item.id.rpartition("/")[2].casefold())}
+    matches = legacy_number_matches(root, reference, snapshot, kinds)
     return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def legacy_number_matches(root: Path, reference: str, snapshot: ReviewSnapshot,
+                          kinds: tuple[ReviewType, ...], *, owner: str = '', source: str = '',
+                          saved: Iterable[ReviewItem] = ()) -> dict[str, ReviewItem]:
+    """Match a displayed number in the active and completed records."""
+    def matches_owner(identity: str, wanted: str) -> bool:
+        return not wanted or wanted.casefold() in (identity.casefold(), snapshot.members.page_name(identity).casefold())
+
+    lookup = reference
+    if owner and '/' not in reference and not source:
+        lookup = snapshot.members.page_name(owner, owner) + '/' + reference
+    completed = review_items.completed_records_by_shown_id(root, lookup, snapshot.members, kinds)
+    shown = reference.casefold()
+    return {item.key: item for item in chain(saved, completed, snapshot.records.values())
+            if item.type in kinds and shown in (item.id.casefold(), item.id.rpartition("/")[2].casefold())
+            and matches_owner(item.owner, owner) and matches_owner(item.source_unit, source)}
 
 
 def legacy_completed_item(root: Path, path: str, query: str, snapshot: ReviewSnapshot) -> str:
@@ -2585,6 +2610,14 @@ def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[R
 
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str,
                    allow_shown_id: bool = False) -> ReviewItem | None:
+    if reference.startswith('action/'):
+        try:
+            action = ActionStore().get(reference)
+        except ActionStoreError:
+            return None
+        if action.status in ('done', 'withdrawn'):
+            return for_you.review_item(for_you.action_row(action, action.requested_by), members)
+        return None
     kinds = LEGACY_ITEM_TYPES.get(legacy, TYPES)
     copies = review_items.records_by_key(root, reference, members, kinds=kinds, states=(ReviewState.DONE,))
     item = pick_list_review(copies, members)
@@ -2908,6 +2941,8 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
     reason = section('Reason', row.reason) if row.reason else ''
+    if row.status in ('done', 'withdrawn'):
+        reason += section(row.status.capitalize(), row.evidence)
     link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
     if rebuild:
         why: list[str] = []

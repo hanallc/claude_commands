@@ -31,7 +31,7 @@ from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import (
-    investigation, issues, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, list_settings, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -1252,9 +1252,12 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     paths = _hint_paths(address, hint)
     owner = hint.owner if paths and isinstance(hint, NativeSubmissionDestination) else address.recipient_id
     if (paths and isinstance(hint, NativeSubmissionDestination) and address.kind == SubmissionKind.QUESTION
-            and hint.path.parent.name == "unallocated-list" and not hint.path.exists()):
+            and ((hint.path.parent.name == "unallocated-list" and not hint.path.exists())
+                 or (not update_registration.list_question_path(hint.path)
+                     and list_settings.is_moved(list_settings.Family.QUESTIONS)))):
         current = update_registration.numbered_question(owner, hint.id, request_id=address.request_id)
-        if current is not None:
+        if current is not None and (hint.path.parent.name == "unallocated-list"
+                                    or update_registration.list_question_path(current.path)):
             paths = (current.path, *paths)
     unreadable: OSError | None = None
     for path in paths:

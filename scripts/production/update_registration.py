@@ -39,7 +39,7 @@ if __name__ == "__main__":
     sys.modules["scripts.production.update_registration"] = sys.modules[__name__]
 
 from scripts.list_stop.admission import admitted
-from scripts.production import list_destination, list_records
+from scripts.production import list_destination, list_records, list_settings
 from scripts.production.production_doc import (
     EnrolledPaths, Production, Refusal, read_production, resolve_production_paths,
 )
@@ -1434,6 +1434,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
                               index_only: bool = False) -> list[QuestionRecord]:
     """Select by status and owner before decoding the question registration."""
     def wanted(issue: Issue) -> bool:
+        nonlocal moved
         production = record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner)
         if issue.value("record_type") != "question":
             return False
@@ -1441,7 +1442,11 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             return False
         if owner_ids is not None:
             owner_ids.add(production)
-        if statuses and issue.value("status") in ("open", "closed") and issue.value("status") not in statuses:
+        status = issue.value("status")
+        if statuses and status == "open" and not list_question_path(issue.path):
+            moved = list_settings.is_moved(list_settings.Family.QUESTIONS, sources=sources) if moved is None else moved
+            status = "closed" if moved else status
+        if statuses and status in ("open", "closed") and status not in statuses:
             return False
         if not shown_id:
             return True
@@ -1452,6 +1457,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
         identity = cast(dict[str, object], fields).get("review_id", issue.path.stem) if isinstance(fields, dict) else ""
         return isinstance(identity, str) and identity.casefold() == shown_id
 
+    moved: bool | None = None
     issues: list[Issue] = []
     keys = frozenset(("record_type", "status", "production_id"))
     if shown_id:
@@ -1472,7 +1478,7 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
             fields = record_store.read_header(path, sources=sources, keys=keys, select=wanted)
         if fields:
             issues.append(Issue(path, fields))
-    return _question_records(issues, legacy_owner=owner)
+    return _question_records(issues, legacy_owner=owner, sources=sources)
 
 
 def question_records_for_owner(owner: staff.StaffId, *, statuses: tuple[str, ...] = (),
@@ -1492,9 +1498,11 @@ def unowned_question_records(identities: QuestionStaff, *, statuses: tuple[str, 
     return records
 
 
-def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[QuestionRecord]:
-    """Read canonical question fields from their issue records."""
+def _question_records(issues: list[Issue], *, legacy_owner: str = "",
+                      sources: list[Path] | None = None) -> list[QuestionRecord]:
+    """Read canonical question fields. After the move of the questions, each old file is a closed record."""
     records: list[QuestionRecord] = []
+    moved: bool | None = None
     for issue in issues:
         if issue.value("record_type") != "question":
             continue
@@ -1520,6 +1528,9 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         status = issue.value("status")
         if status not in {"open", "closed"}:
             raise RegistrationFailure("questions", f"{path}: question status must be open or closed")
+        if status == "open" and not list_question_path(path):
+            moved = list_settings.is_moved(list_settings.Family.QUESTIONS, sources=sources) if moved is None else moved
+            status = "closed" if moved else status
         closed_by = issue.value("closed_by") or fields.get("closed_by", "")
         if not isinstance(closed_by, str) or "\n" in closed_by or "\r" in closed_by:
             raise RegistrationFailure("questions", f"{path}: invalid question closer")
@@ -2278,6 +2289,8 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                 if record.status == "closed":
                     committed.append(record.path)
         return
+    if list_settings.is_moved(list_settings.Family.QUESTIONS):
+        raise RegistrationFailure("questions", f"{record.path}: the List item holds this question. The old file is read only.")
     write = write_text_atomic if write is None else write
     with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
         if identity := _numbered_question_id(record):
@@ -2402,6 +2415,9 @@ def question_request(record: QuestionRecord) -> reply_proofs.StaffQuestionReques
 
 
 def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun, legacy_owner: str = "") -> int:
+    if not list_question_path(path) and list_settings.is_moved(list_settings.Family.QUESTIONS):
+        # The move keeps the old note unchanged. Do not start a proof journal for it.
+        return 0
     owner = staff.StaffId(legacy_owner)
     if not owner:
         try:
@@ -3002,11 +3018,19 @@ class KeyedStaffQuestion:
 _QUESTION_FROM_STAFF = QuestionFromStaff()
 
 
+def _prefer_registered_questions(matches: list[QuestionRecord]) -> list[QuestionRecord]:
+    """Keep the List record when the move saved both copies of one question."""
+    if len(matches) < 2 or not list_settings.is_moved(list_settings.Family.QUESTIONS):
+        return matches
+    registered = [record for record in matches if list_question_path(record.path)]
+    return registered or matches
+
+
 def keyed_question(production: QuestionScope, identities: QuestionStaff, key: reply_proofs.StaffQuestionRequestKey) -> QuestionRecord | None:
     records = native_question_records(production, identities, strict=True)
     if any("request_key" in record.item for record in records):
         raise RegistrationFailure("ask", "Move the question proofs before retrying a staff question.")
-    matches = [record for record in records if question_request(record) == key]
+    matches = _prefer_registered_questions([record for record in records if question_request(record) == key])
     if len(matches) > 1:
         raise RegistrationFailure("ask", "More than one question for this request.")
     return matches[0] if matches else None
@@ -3328,6 +3352,7 @@ def _find_question(owner: staff.StaffId, identity: str, action: QuestionAction, 
     paths = _known_question_paths(owner, *folders, document=document, strict=True)
     issues = [fields for fields, number in _question_ids(owner, paths) if number == identity]
     found = [record for record in _question_records(issues, legacy_owner=owner) if _question_request_id(record) == request_id]
+    found = _prefer_registered_questions(found)
     if len(found) > 1:
         raise RegistrationFailure(action, f"{owner}/{identity}: more than one Question has this ID")
     return found[0] if found else None

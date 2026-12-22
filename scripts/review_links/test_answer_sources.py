@@ -25,7 +25,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, settled_as_given
 from scripts.lib import atomic_file
@@ -445,6 +445,47 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native(name, fields)
         path = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[-1]
         return update_registration.read_question_record(path)
+
+    def test_moved_question_uses_the_first_log_zone_when_since_has_no_zone(self) -> None:
+        record = self.cut_native_question("old-zone", answered=True)
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        with patch.dict(os.environ, {"USER_ZONE": "Asia/Taipei"}):
+            moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        exchange, = moved.exchanges
+        self.assertEqual(exchange.asked_at, START)
+        self.assertIsInstance(exchange.answer, list_exchange.ExchangeAnswer)
+        assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+        self.assertEqual((exchange.answer.text, exchange.answer.time), ("Use the local runner.", FIRST_REPLY))
+
+    def test_move_keeps_a_closed_submission_without_a_reply(self) -> None:
+        request = origin("request-1234567890")
+        key = self.native("unanswered", {
+            "since": FILED, "text": "Choose a runner", "question": "Which runner should we use?",
+            "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(request),
+            "review_log": encode((ReviewLog(FIRST_REPLY, "nate", "feedback sent: Cancel this request."),)),
+        }, status="closed")
+        record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
+        exchange, = moved.exchanges
+        self.assertEqual(exchange.source_key, "submission/question/" + request.request_id)
+        self.assertEqual(exchange.question, "Which runner should we use?")
+        self.assertEqual((exchange.asker, exchange.asked_at), (list_exchange.Nate.USER, START))
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
+        self.assertIsNone(moved.registration)
+
+    def test_moved_route_keeps_the_planned_state_of_an_unanswered_question(self) -> None:
+        record = self.cut_native_question("planned-state")
+        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        destination = list_destination.ListDestination(KEEPER.id, item.number)
+        list_settings.write_routes(list_records.folder(KEEPER.id), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        stored = update_registration.read_question_record(record.path)
+        self.assertEqual(stored.status, "closed")
+        moved = answer_sources.moved_question(stored, item, destination, MEMBERS, was_open=True)
+        exchange, = moved.exchanges
+        self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
     def test_studio_question_keeps_its_answer_box_after_a_zone_change(self) -> None:
         record = self.cut_native_question("zone-change")

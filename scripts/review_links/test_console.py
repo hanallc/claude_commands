@@ -29,7 +29,9 @@ from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, producer_map, record_store, staff, the_list, workflow
+from scripts.production import (
+    investigation, list_records, list_settings, producer_map, record_store, staff, the_list, workflow,
+)
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -38,6 +40,7 @@ from scripts.review_links import (
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
 from scripts.review_links.list_page_test_support import complete_studio_detail
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.test_page_frame import WINDOW_BROWSERS, window_probe_results
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.statusline import rebuild_row
@@ -67,6 +70,43 @@ class AccountsMoveRequestTests(unittest.TestCase):
                        {"percent": "7", "measure": "fable"}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 _ = console.accounts_move_request({**request, **fields})
+
+
+class OldConsoleAddressTests(ReviewLinksServerFixture):
+    def test_saved_console_places_follow_the_family_route(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        members = self.server.review_cache.get().members
+        morty = next((member.id for member in members.rows if member.name == "morty"), "morty")
+        folder = list_records.folder(row.keeper)
+        headers = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+
+        def wrapper(page: str, place: str) -> str:
+            return "/console/?" + urlencode({"page": page, "at." + page: place})
+
+        studio = page_frame.STUDIO_PAGE_PATH
+        selected = wrapper("review", "/console/review.html?show=all#" + urlencode({"jump": key}))
+        untyped = wrapper("review", "/console/review.html#q=layout")
+        list_settings.write_routes(folder, {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
+        self.assertEqual(self.request(untyped, headers=headers).status, 200)
+        reply = self.request(selected, headers=headers)
+        self.assertEqual((reply.status, reply.headers.get("location")),
+                         (303, wrapper("studio", studio + "#show=all&" + urlencode({"item": row.key}))))
+        list_settings.write_routes(folder, {family: list_settings.Route.MOVED for family in list_settings.Family})
+        for bookmark, place in (
+            (untyped, studio + "#q=layout"),
+            (wrapper("questions", "/console/questions.html#showrunner=morty&q=layout"),
+             studio + "#type=question&owner=" + morty + "&q=layout"),
+            (wrapper("questions", "/console/changes.html?type=questions#showrunner=page-owner"),
+             studio + "#type=question&owner=" + case.fixture.showrunner_id),
+            (wrapper("investigations", "/console/investigations.html?sort=Owner&dir=desc"),
+             studio + "#type=investigation&sort=Owner&dir=desc"),
+            (wrapper("changes", "/console/changes.html?state=working"), studio + "#show=working"),
+            (wrapper("review", "/console/review.html#" + urlencode({"filter-key": key})),
+             studio + "#" + urlencode({"key": row.key})),
+        ):
+            with self.subTest(bookmark=bookmark):
+                reply = self.request(bookmark, headers=headers)
+                self.assertEqual((reply.status, reply.headers.get("location")), (303, wrapper("studio", place)))
 
 
 class ConsoleTests(unittest.TestCase):
