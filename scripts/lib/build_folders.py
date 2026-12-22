@@ -5081,7 +5081,7 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
     def removal_roots() -> list[Path]:
         roots = (inherited_temporary_parent(), Path.home(),
                  *folder_publication.configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
-        return sorted({root.absolute() for root in roots}, key=lambda root: -len(root.parts))
+        return [root.absolute() for root in sorted(set(roots), key=lambda root: -len(root.parts))]
 
     if isinstance(requested, Path):
         root = requested.absolute()
