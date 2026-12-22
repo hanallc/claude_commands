@@ -5185,8 +5185,7 @@ class AdmissionServer:
         if between:
             inputs = replace(inputs, running=(*inputs.running, *between))
         if self.clock.monotonic() >= self.next_progress_sweep:
-            self.progress_history.prune(now - step_estimator.HISTORY_DAYS * 86400, sweep_seconds,
-                rank=profile_rank, share_percent=profile_share)
+            self.progress_history.prune(now - step_estimator.HISTORY_DAYS * 86400, sweep_seconds)
             self.next_progress_sweep = self.clock.monotonic() + config.running_pass_seconds
         local = self._progress_inputs(self._inputs_with_current_slots(inputs, ordered), dict(evidence.processes),
                                       config.policy, profile_rank, profile_share)
