@@ -589,8 +589,10 @@ class ListPageFixture(unittest.TestCase):
                     finally:
                         chrome.navigate("about:blank")
                 else:
-                    with self.firefox().single_origin_page(destination, 1440, 960, reduced_motion=True):
-                        self.assertTrue(complete.wait(20), "Firefox did not report the Studio refresh.")
+                    firefox = self.firefox()
+                    with firefox.single_origin_page(destination, 1440, 960, reduced_motion=True):
+                        if not complete.wait(20):
+                            self.fail(firefox.probe_failure("Firefox did not report the Studio refresh."))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -613,11 +615,11 @@ class ListPageFixture(unittest.TestCase):
                 if complete is None:
                     browser.wait_for_load(destination)
                 elif not complete.wait(45):
-                    raise TimeoutError("Firefox did not report the page result")
+                    raise TimeoutError(browser.probe_failure("Firefox did not report the page result."))
                 if path is not None:
                     browser.screenshot(path)
         except (OSError, RuntimeError) as error:
-            raise RuntimeError(f"Firefox could not show {destination}") from error
+            raise RuntimeError(f"Firefox could not show {destination}. {error}") from error
         return subprocess.CompletedProcess(destination, 0, "", "")
 
     def firefox_probe(self, page: bytes, *, window_size: tuple[int, int] | None = None) -> list[list[str]]:
@@ -966,7 +968,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   form().querySelector('[value="remove"]').click();
   if(testCase==='scoped' || closed){
    const scope=closed ? 'this' : 'all';
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    dialog.querySelector('[value="'+scope+'"]').click();
    dialog.querySelector('[data-done]').click();
    await studioUntil(()=>post,'Remove sends the chosen scope.');
@@ -3665,7 +3667,7 @@ async function applyActionWords(""", 1)
                 browser = self.firefox()
                 with browser.page(f"http://127.0.0.1:{server.server_port}/proof", 1440, 900):
                     if not complete.wait(45):
-                        self.fail(f"Firefox did not report the result. {browser.script('return document.title;', [])}")
+                        self.fail(browser.probe_failure("Firefox did not report the result."))
                 self.assertEqual(results, [[]])
             finally:
                 release_write.set()

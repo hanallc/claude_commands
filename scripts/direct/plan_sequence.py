@@ -16,8 +16,8 @@ from dataclasses import dataclass
 from scripts.direct.plan_history import MARKDOWN_FENCE_PATTERN
 
 _HEADING = re.compile(r"^ {0,3}#{1,3}[ \t][^\n]*$", re.MULTILINE)
-_ITEM = re.compile(r" {0,3}###[ \t]+Item(?:\b|(?=[0-9]))")
-_LINE = re.compile(r"###[ \t]+Item(?P<number>[ \t]+[1-9][0-9]*)?[ \t]+—[ \t]+(?P<title>\S.*?)[ \t]*")
+_ITEM = re.compile(r" {0,3}###[ \t]+Item(?:\b|(?=[0-9]))(?:[ \t]*([1-9][0-9]*))?")
+_LINE = re.compile(r"###[ \t]+Item(?:[ \t]+[1-9][0-9]*)?[ \t]+—[ \t]+(?P<title>\S.*?)[ \t]*")
 _OWNER = re.compile(r"^\*\*Owner:\*\*(?P<name>[^\n]*)$", re.MULTILINE)
 _AFTER = re.compile(r"^\*\*After:\*\*(?P<work>[^\n]*)$", re.MULTILINE)
 _REFERENCE = re.compile(r'(?:item[ \t]+([1-9][0-9]*)|"([^"\n]+)")', re.IGNORECASE)
@@ -30,6 +30,7 @@ class UnreadLine:
 
     text: str
     reason: str
+    number: int | None
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,7 @@ class SequencedPlan:
                     if titles[line.title] == 1}
         text = self.text
         for parsed, number in reversed(tuple(zip(self.parsed, given, strict=True))):
-            if any(isinstance(entry, LineTitle) for entry in parsed.line.after):
+            if any(isinstance(entry, LineTitle) and entry.title in by_title for entry in parsed.line.after):
                 start, end = parsed.after_span
                 text = f"{text[:start]} {_after_text(parsed.line.after, by_title)}{text[end:]}"
             if parsed.line.number is None:
@@ -136,9 +137,10 @@ def read(text: str) -> SequencedPlan:
     parsed: list[_ParsedLine] = []
     unread: list[UnreadLine] = []
     for heading, end in zip(headings, ends[1:], strict=True):
-        if not _ITEM.match(heading[0]):
+        item = _ITEM.match(heading[0])
+        if item is None:
             continue
-        result = _line(heading, text[heading.end():end], fences)
+        result = _line(heading, text[heading.end():end], fences, int(item[1]) if item[1] else None)
         if isinstance(result, UnreadLine):
             unread.append(result)
         else:
@@ -146,26 +148,27 @@ def read(text: str) -> SequencedPlan:
     return SequencedPlan(text, tuple(parsed), tuple(unread))
 
 
-def _line(heading: re.Match[str], body: str, fences: list[range]) -> _ParsedLine | UnreadLine:
+def _line(heading: re.Match[str], body: str, fences: list[range], number: int | None) -> _ParsedLine | UnreadLine:
+    def unread(reason: str) -> UnreadLine:
+        return UnreadLine(heading[0] + body, reason, number)
+
     def fields(pattern: re.Pattern[str]) -> list[re.Match[str]]:
         return [field for field in pattern.finditer(body)
                 if not any(heading.end() + field.start() in fence for fence in fences)]
 
     match = _LINE.fullmatch(heading[0])
     if match is None:
-        return UnreadLine(heading[0] + body, 'Write "### Item — <title>" or "### Item <number> — <title>".')
+        return unread('Write "### Item — <title>" or "### Item <number> — <title>".')
     owners = fields(_OWNER)
     owner = owners[0]["name"].strip() if owners else None
     if len(owners) > 1 or owner == "":
-        return UnreadLine(heading[0] + body, 'Use at most one "**Owner:** <staff name>" or "**Owner:** none" line.')
+        return unread('Use at most one "**Owner:** <staff name>" or "**Owner:** none" line.')
     found = fields(_AFTER)
     if len(found) != 1:
-        return UnreadLine(heading[0] + body, 'Write one line with "**After:** item <number>" or "**After:** none".')
-    number = int(match["number"]) if match["number"] else None
+        return unread('Write one line with "**After:** item <number>" or "**After:** none".')
     after = _after(found[0]["work"])
     if after is None:
-        return UnreadLine(heading[0] + body,
-                          'Use "**After:** none" or separate "item <number>" entries and quoted titles with one comma.')
+        return unread('Use "**After:** none" or separate "item <number>" entries and quoted titles with one comma.')
     line = PlanLine(number=number, title=match["title"], after=after,
                     owner=None if owner is None or owner.casefold() == "none" else owner, body=body)
     start, end = found[0].span("work")

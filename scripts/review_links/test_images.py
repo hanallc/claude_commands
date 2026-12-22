@@ -183,9 +183,8 @@ class ImagesFixture(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
-                                                       window_size=(1200, 900), timeout=timeout),
-                                "Firefox did not post the probe result.")
+                firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
+                                       window_size=(1200, 900), timeout=timeout)
             finally:
                 release()
                 server.shutdown()
