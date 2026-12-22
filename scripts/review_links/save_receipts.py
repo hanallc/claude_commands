@@ -20,7 +20,7 @@ from scripts.production import change_review, list_exchange, list_records, pause
 from scripts.review_links import (
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger,
     image_store, images, list_page, list_question_delivery, new_item, org_chart, pause_actions, question_record, review_actions,
-    review_items, review_link, review_page, review_submissions, send_hold, serve, settings_page, settings_zone,
+    review_items, review_link, review_page, review_save_bug, review_submissions, send_hold, serve, settings_page, settings_zone,
     studio_page, unapplied_saves,
 )
 from scripts.whoami import agent_accounts
@@ -118,7 +118,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
             notice = the_list.feedback_requests(item).get(fields["request"])
             if notice is not None and notice.action == "park" and notice.state != "sent":
                 return Partly("owner-message")
-        outcome = _review(root, attempt)
+        outcome = _review(root, attempt, path=route.path)
         if fields.get("row", "").startswith(("question/", "submission/question/")) and fields.get("outcome") in ("question", "answer"):
             notice = _conversation(root, fields["row"], attempt)
             if isinstance(notice, Partly) or isinstance(outcome, NotDone):
@@ -214,7 +214,7 @@ def _conversation(root: Path, key: str, attempt: str) -> Receipt:
     return NotDone()
 
 
-def _review(root: Path, attempt: str, *, card: str = "") -> Receipt:
+def _review(root: Path, attempt: str, *, card: str = "", path: str = "") -> Receipt:
     if not re.fullmatch("[0-9a-f]{32}", attempt):
         return NotDone()
     attempts = serve.ReviewSaveAttempts(root / serve.REVIEW_SAVE_ATTEMPTS_FOLDER)
@@ -242,6 +242,9 @@ def _review(root: Path, attempt: str, *, card: str = "") -> Receipt:
                     return NotDone()
             return Partly("owner-message")
         receipt = receipt.with_delivery_result(outcome, receipt.delivery_outcome.failure_attempt)
+    if path and isinstance(target, serve.ResponseFeedbackDeliveryTarget):
+        page = review_save_bug.SavePage.STUDIO if path == list_page.STUDIO_CARD_PATH else review_save_bug.SavePage.REVIEW
+        serve.ReviewLinksHandler.clear_review_save_fault(page)
     return Done({"outcome": "saved", **receipt.reply_fields()})
 
 

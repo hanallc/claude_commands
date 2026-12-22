@@ -144,16 +144,41 @@ class ListPageFirefoxTests(ListPageFixture):
   observer.observe(node,{attributes:true,childList:true,subtree:true});finish();
  });
  try{
+  for(const method of ['close','escape']){
+   link.click();
+   const opened=dialog.querySelector('iframe');
+   await new Promise(resolve=>opened.addEventListener('load',resolve,{once:true}));
+   const field=opened.contentDocument.querySelector('textarea[name=feedback]');
+   if(method==='close'){
+    field.value='Keep the review draft.';
+    field.dispatchEvent(new opened.contentWindow.Event('input',{bubbles:true}));
+    dialog.querySelector('[data-close]').click();
+   }else{
+    check(field.value==='Keep the review draft.','Close keeps the review draft.');
+    dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+   }
+   if(dialog.open) throw new Error(method+' did not close the dialog.');
+  }
+  const search=document.querySelector('#list-search');
+  search.value='no matching title';
+  search.dispatchEvent(new Event('input',{bubbles:true}));
+  check(!row.hidden,'The linked draft keeps the parent item.');
+  search.value='';
+  search.dispatchEvent(new Event('input',{bubbles:true}));
   link.click();
   const frame=dialog.querySelector('iframe');
   await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
   const view=frame.contentWindow,card=frame.contentDocument,form=card.querySelector('[data-review-form]');
+  check(form.elements.feedback.value==='Keep the review draft.','Escape keeps the review draft.');
+  form.elements.feedback.value='';
+  form.elements.feedback.dispatchEvent(new view.Event('input',{bubbles:true}));
   const toast=()=>top.document.querySelector('[data-send-undo]');
   const hold='a'.repeat(24);
   view.fetch=async(url)=>{
    if(String(url).endsWith('/confirm')) return view.Response.json({});
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:400});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},
+    {status:400,headers:{'X-Send-Hold-Outcome':'result'}});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';

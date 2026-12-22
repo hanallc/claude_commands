@@ -5287,6 +5287,9 @@ A failed send restores the item and its draft with the failure message.
 Review and Studio keep a card with unsent words visible through refreshes, searches, and filter changes.
 If another session closes the item, its row stays until the user sends or deletes the words.
 The user can collapse the row and open it again to edit the words.
+After a reload, the form follows the original request ID until the outbox receives the result.
+A confirmed save clears only the submitted draft. A refusal keeps the words and shows the reason.
+The duty holder receives the alert. The card omits the alert text.
 If the action no longer applies, the server keeps the words on the item.
 This includes a **Later** note that reaches the server after its deadline.
 Once the server saves a Response, the page clears the submitted words and closes the card.
@@ -5349,9 +5352,9 @@ The server continues delivery if the attempt record write fails after the native
 The server updates the record with the delivery result. The Undo result uses that record to report the outcome.
 An attempt in progress stays pending. A refused attempt shows the refusal and the alert status.
 An interrupted write stays pending if the server cannot confirm the save.
-If the delivery result write fails for Response feedback, recovery checks the native delivery status.
-A confirmed delivery updates the attempt record and clears the entry.
-A failed delivery can still retry with its original delivery ID.
+For Response feedback and follow-up questions, the hold stays pending if delivery fails, even after an HTTP 200 reply.
+The server repeats only the message with the same delivery ID.
+Recovery checks the delivery receipt and clears the page alert when it confirms delivery.
 If the server has no record of the attempt, Review reports the connection error.
 The server does not accept a late request for an attempt it reported missing. A retry sends a new attempt.
 A saved attempt clears its entry when the outcome confirms that the server saved the words and reports no delivery failure.

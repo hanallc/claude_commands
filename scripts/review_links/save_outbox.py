@@ -387,6 +387,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
    return copy;
   });
  }
+ // Join a save after a reload. Only the outbox can start its next attempt.
+ function follow(id){
+  const entry=find(id);
+  if(entry) return send(entry);
+  if(replies.has(prefix+id)) return Promise.resolve(saved({key:prefix+id}));
+ }
  function resumeHold(id,seconds,onPending){
   const entry=find(id);
   if(entry) return send(entry,undefined,undefined,onPending);
@@ -405,7 +411,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,follow,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
  else resume();
 })();
