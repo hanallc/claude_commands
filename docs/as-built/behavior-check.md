@@ -29,13 +29,38 @@ It accepts moves within a crate and renames to a type name ending in `Error` wit
 
 Name each declaration in a Studio Approval ask's What.
 Use backticks around `crate kind name` or `crate kind Parent::name`.
-The check requires Nate's saved Studio Go or an entry in `scripts/lib/public_items_start.toml`.
+The check requires Nate's saved Studio Go, a saved yes record, or an entry in `scripts/lib/public_items_start.toml`.
+Nate gives the yes in the dwight tab, or on the Review, List or Mockups page. He types nothing more for a page yes.
+After the yes, dwight or the producer runs
+`~/.claude/scripts/lib/py ~/.claude/scripts/review_links/public_yes.py record --names-file <file> [--source <source>]`.
+The names file holds one name a line in the check form. `--at <ISO time with zone>` selects a past yes.
+`--source` takes a session id, a List item such as `L2615`, a picture id, or a record path. The caller's session is the default.
+For a List item, the tool reads the List record and each staff question filed on the item, found by the `filed_exchanges` source key.
+So a yes saved only in the staff question record counts, as in List 2615. A picture id selects the List item of the picture.
+`behavior_request.source_words` reads the words: typed prompts with a prompt record line, List page Tell feedback, Mockups page answers, and Review page answers.
+The tool refuses a question, a part yes, no yes word, and a prompt not in the prompt record.
+A part yes holds a word such as "but", "rename", "next", "skip" or "more" in any line. It refuses the whole prompt.
+Otherwise the tool reads each line. One line that is a clear yes makes the prompt a yes.
+A line is not a clear yes when it holds a question mark or a question word, for example "what", "does", "mean", "should" or "concern".
+So "approved" in one line and a question in the next line is a yes. A question in the next line can be about the same item, so dwight reads the prompt before he runs `record`.
+The text that Nate saw must show each name.
+In a session, that is the assistant text before the yes. It starts after the last earlier clear yes, so it holds a question of Nate and its answer.
+In a saved record, each answer keeps only the text it answers (`behavior_request.source_answers`): a Mockups answer the texts of its picture, a List question answer the words of the question, a List page Tell the item text, and a staff question answer its own fields.
+A refusal makes no record and tells dwight to ask Nate again.
+Each record in `typed-yes` under the review root keeps the session or the source record path, the time, Nate's exact words and the names.
+The check reads each source again, so a changed or hand-written record approves nothing.
+Known limit: an agent can write the session record, and the prompt record covers only the prompt words, so the shown text before the yes is not chained.
 A `pub use` can use an approval for a declaration of the same name and a different kind in the same crate.
 Known limit: a session that holds the Studio page token can submit a Go as Nate.
 Review of the start file is the guard for changes to the start approvals.
 The check lists the crate, file, and declaration for each missing approval.
 The stop message directs the caller to ask the item's producer to open an Approval ask that names each item.
 
+The check counts only names that another crate can reach.
+A `pub` item in a private module counts only when a `pub use` names it, its type, or one of its modules, or a glob `pub use` names one of its modules.
+A member counts when its type is public in a reachable module or a `pub use` names the type, so an impl in a private module still counts.
+A module file that no `mod` declaration reaches counts as reachable.
+A library whose `crate-type` holds only `cdylib` or `staticlib` has no public names.
 The check reads added public names. Dwight's review covers changed signatures, new trait impls, enum variants, and trait methods.
 The check skips macro output.
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
@@ -26,8 +26,11 @@ import unittest
 from unittest.mock import ANY, call, patch
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target import config as aws_config
+from scripts.aws_target.controller_lock import control_lock
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
-from scripts.aws_target import cloud_gate, gpu_size_trial, ledger
+from scripts.agents import detached_wait_test_support as waiter_fixture
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_size_trial, ledger
 from scripts.aws_target.ledger_test_support import install_aws_fixture_settings
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_records as records, admission_wire
@@ -48,7 +51,7 @@ from scripts.lint import memory_admit
 from scripts.lint.memory_test_support import admission_policy_fixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import claim_state
-from scripts.message import send, send_budget
+from scripts.message import review_hold, send, send_budget
 from scripts.production import staff
 
 
@@ -61,6 +64,10 @@ def wait_for_zombie(process: Path) -> None:
         time.sleep(0.01)
 
 
+LEGACY_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
+               '(read -r end) <&0 & exec 0</dev/null; exec "$@"')
+
+
 class KillActionTests(unittest.TestCase):
     root: Path = Path()
 
@@ -71,20 +78,32 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", self.root / "cgroups"))
         # Each test owns its message state and sends nothing, so no test reads the machine's message state.
         _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
+        _ = self.enterContext(patch.object(review_hold, "request_kept_delivery"))
+        _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
         # The test run source reads the machine's live queue; a test that needs it patches it again.
         _ = self.enterContext(patch.object(kill_action, "live_gate_targets", return_value={}))
 
+    def assert_queued_result(self, path: Path) -> None:
+        record = worker_lifecycle.read_json_object(path)
+        mailbox = send.queue_path(send.staff_queue_key(staff.StaffId(str(record["staff_id"]))))
+        entry, = send.read_queue(mailbox)
+        self.assertEqual(entry["key"], "detached-run:" + path.stem)
+        self.assertIn(f"exit {record['exit_code']}", entry["text"])
+
     def launch_record(self, caller: detached_runs.Caller, command: list[str],
                       launch_supervisor: Callable[[list[str], IO[bytes]], object]) -> Path:
         runs = self.root / detached_runs.DETACHED_RUNS_DIR
         before = set(runs.glob("*.json"))
-        _ = write_config_fixture(self.root / "detached_runs.conf", "live_run_limit=2\n")
+        _ = write_config_fixture(self.root / "detached_runs.conf")
+        _ = write_config_fixture(self.root / "send.conf")
+        _ = write_config_fixture(self.root / "user_zone.conf")
+        _ = write_config_fixture(self.root / "machines.conf")
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:
-            if len(argv) == 4 and Path(argv[1]).name == "detached_runs.py" and argv[2] == "supervise":
+            if len(argv) == 3 and Path(argv[0]).name == "detached_wait.sh":
                 return launch_supervisor(argv, cast(IO[bytes], options["stdout"]))
             return popen(argv, **options)
 
@@ -123,6 +142,12 @@ class KillActionTests(unittest.TestCase):
                        "supervisor_started": route.supervisor_start, **fields})
         _ = route.record.write_text(json.dumps(record))
 
+    def expire_run(self, target: kill_action.KillTarget) -> None:
+        path = target.route.record
+        record = worker_lifecycle.read_json_object(path)
+        record["finished_at"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        _ = path.write_text(json.dumps(record))
+
     def finish_run(self, target: kill_action.KillTarget, **fields: object) -> None:
         path = target.route.record
         if fields:
@@ -130,20 +155,8 @@ class KillActionTests(unittest.TestCase):
             record.update(fields)
             _ = path.write_text(json.dumps(record))
 
-        def deliver_result(record_path: Path) -> int:
-            current = worker_lifecycle.read_json_object(record_path)
-            if not current.get("stop_pass_requested"):
-                current["delivery"] = "sent: fixture"
-                atomic_file.write_text_atomic(record_path, json.dumps(current))
-            return 0
-
-        with (patch.object(detached_runs, "_run", return_value=143),
-              patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
-              patch.object(detached_runs, "_finish_command_slice"),
-              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
-              patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
-              patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
-            self.assertEqual(detached_runs.command_supervise(Namespace(record=str(path))), 0)
+        with patch.object(detached_runs, "_finish_command_slice"):
+            self.assertEqual(waiter_fixture.finish(path, 143), 0)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
 
     def saved_action(self, target: kill_action.KillTarget) -> kill_action.SavedKillAction:
@@ -191,7 +204,7 @@ class KillActionTests(unittest.TestCase):
         _ = (proc / "cgroup").write_text("0::/app.slice/app-agents.slice/test.scope\n")
         self.assertEqual(kill_action.outside_stop_route(run, queued.recipient), kill_action.OutsideCommandTree())
 
-        def current_targets() -> dict[str, kill_action.OutsideKillTarget]:
+        def current_targets(_reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
             route = kill_action.outside_stop_route(run, queued.recipient)
             if isinstance(route, kill_action.NoStopRoute):
                 return {}
@@ -465,7 +478,7 @@ class KillActionTests(unittest.TestCase):
         run = kill_action.OutsideKillCandidate(810, "200", "test.py")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                                "test, worker", "test", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
         expected = tuple(process_stop.ProcessLifetime(pid, observed[pid].start) for pid in (812, 813, 810))
 
@@ -553,7 +566,7 @@ class KillActionTests(unittest.TestCase):
         self.assertEqual(route, kill_action.OutsideCommandTree())
         assert isinstance(route, kill_action.OutsideCommandTree)
         target = kill_action.OutsideKillTarget(run, route, recipient, "test, worker", "test", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         delivered: list[str] = []
 
         def deliver(action: kill_action.SavedKillAction) -> kill_action.DeliveryState:
@@ -731,7 +744,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         other_run = replace(run, row_pid=18)
         other_target = replace(target, candidate=other_run)
         targets = {run.reference: target, other_run.reference: other_target}
-        actions = kill_action.KillActions(self.root, lambda: targets)
+        actions = kill_action.KillActions(self.root, lambda _: targets)
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
 
         def stop(service: kill_action.KillActions, reference: str) -> int | None:
@@ -748,7 +761,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             legacy_result = cast(dict[str, object], legacy["result"])
             _ = legacy_result.pop("kill_number", None)
             _ = record.write_text(json.dumps(legacy))
-            resumed = kill_action.KillActions(self.root, lambda: targets)
+            resumed = kill_action.KillActions(self.root, lambda _: targets)
             resumed.resume()
             _, (old_result,) = resumed.options(15)
             after_legacy = stop(resumed, run.reference)
@@ -782,7 +795,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 write_process(kill_action.PROC, 918, parent=run.row_pid, start="200")
                 _ = (kill_action.PROC / "918/cmdline").write_bytes(b"python3\0-m\0unittest\0")
 
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
               patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
               patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
@@ -1005,14 +1018,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         def waiting_shell(script: str) -> ManagedProcess[bytes]:
             read_end, write_end = os.pipe()
             try:
-                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command"], stdin=read_end))
+                process = self.enterContext(launch(["/bin/sh", "-c", script, "detached-command", sys.executable, "detached_runs.py"], stdin=read_end))
             finally:
                 os.close(read_end)
             self.addCleanup(process.wait, TEST_HANG_GUARD_SECS)
             self.addCleanup(os.close, write_end)
             return process
 
-        shell = waiting_shell(detached_runs.COMMAND_GATE)
+        shell = waiting_shell(LEGACY_GATE)
         other = waiting_shell("read -r line")
         processes = memory_admit.process_table(kill_action.PROC)
         self.assertTrue(kill_action.detached_watcher(shell.pid, processes))
@@ -1045,8 +1058,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             # The fixture kill ends the watcher before the pipe closes, so it never runs supervisor-gone.
             read_end, write_end = os.pipe()
             try:
-                copies = self.enterContext(launch(["/bin/sh", "-c", detached_runs.COMMAND_GATE, "detached-command",
-                                                   sys.executable, str(folder / "unused-watcher.py"), *command],
+                copies = self.enterContext(launch(["/bin/sh", "-c", LEGACY_GATE, "detached-command",
+                                                   sys.executable, str(folder / "detached_runs.py"), *command],
                                                   stdin=read_end))
             finally:
                 os.close(read_end)
@@ -1172,7 +1185,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_remote_verify_kill_stops_its_copies_run(self) -> None:
         caller = staff.StaffRow(staff.StaffId("stable-id"), "unit", "report", staff.StaffRoot(),
                                 current_session=staff.StaffId("session"))
-        for machine, booked in (("hana-gpu", True), ("hana-gpu", False), ("mac", False)):
+        for machine, booked in (("hana-gpu", True), ("hana-gpu", False), ("mac", False), ("cargo-aws", True)):
             case_root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.root)))
             with self.subTest(machine=machine, booked=booked), patch.object(self, "root", case_root):
                 copies = self.gate_run("verify.sh", detached=machine == "mac")
@@ -1181,7 +1194,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                           if process.parent == copies.pid and kill_action.program(pid, processes) == "verify.sh")
                 run = LiveBuildRun(child, processes[child].start, 0)
                 start = captured_reading().explanation.now - 30
-                scope = claim_state.WHOLE_MAC if machine == "mac" else claim_state.RepositoryScope("hana")
+                scope = claim_state.WHOLE_MAC if machine == "mac" else claim_state.RepositoryScope("cargo-liner" if machine == "cargo-aws" else "hana")
                 claim = placement.ProviderClaimReference(
                     "mac" if machine == "mac" else "ssh", machine, scope,
                     execution_identity.assigned_claim_id("episode", "attempt"), "episode", "attempt")
@@ -1213,6 +1226,9 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 booking = ledger.GateReservation(
                     "fixture-box", 100, 200, Decimal(1), Decimal(1), state=ledger.GateRunning("i-fixture"),
                     trial=ledger.GateTrialBudget(claim.claim_id, Decimal(10)), region="us-east-1")
+                if machine == "cargo-aws":
+                    booking = replace(booking, attempt=claim.claim_id, trial=ledger.NoGateTrial(),
+                                      placement_claim=claim.claim_id)
                 if booked:
                     with book.transaction() as state:
                         state.gate_reservations.append(booking)
@@ -1226,16 +1242,24 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     self.assertEqual(unit, expected_unit)
                     return process_stop.UserUnitReading(unit_state, "", "")
 
-                with (patch.object(admission_client, "view", return_value=reading),
+                with (ExitStack() as worker,
+                      patch.object(admission_client, "view", return_value=reading),
                       patch.object(store, "host_name", return_value="natedev"),
                       patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((caller,))),
                       patch.object(claim_state, "state_paths", return_value=paths),
                       patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(self.root)}),
-                      patch.object(gpu_size_trial, "trial_root", return_value=self.root / "trials"),
+                      patch.object(aws_config, "gpu_trial_root", return_value=self.root / "trials"),
                       patch.object(admission_client, "placement_status",
                                    return_value=admission_wire.PlacementStatusReply(active)) as read_status,
                       patch.object(process_stop, "read_user_unit", side_effect=read_user_unit),
                       patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as deliver):
+                    if machine == "cargo-aws":
+                        _ = worker.enter_context(control_lock(aws_config.gpu_trial_root() / claim.claim_id))
+                        tool = self.root / "systemctl"
+                        _ = tool.write_text('#!/bin/sh\necho "$*" >> "$BUILD_TARGETS_STATE_DIR/stop-record"\n')
+                        tool.chmod(0o700)
+                        path_override = patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+                        _ = cast(object, worker.enter_context(path_override))
                     offers, _ = actions.options(15)
                     self.assertEqual(len(offers), 1)
                     reference, = offers
@@ -1251,7 +1275,11 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                     self.assertEqual(saved.result["stop"], kill_action.StopState.UNCONFIRMED)
                     deliver.assert_not_called()
                     unit_state = process_stop.UserUnitState.GONE
-                    if machine == "hana-gpu":
+                    if machine == "cargo-aws":
+                        self.assertIn("--user --no-block stop cloud-gate-" + claim.claim_id + ".service",
+                                      (self.root / "stop-record").read_text().splitlines())
+                        worker.close()
+                    if machine in ("hana-gpu", "cargo-aws"):
                         closed = replace(active, state=placement.ClosedAssignment("lost"))
                         read_status.return_value = admission_wire.PlacementStatusReply(closed)
                         resumed._recover((reference,))  # pyright: ignore[reportPrivateUsage]
@@ -1743,6 +1771,21 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             _ = self.enterContext(context)
         return target, table, member_scope
 
+    def test_one_kill_options_request_reads_the_queue_the_staff_rows_and_the_processes_once(self) -> None:
+        # List 2801: each target source read the whole admission view and the staff rows again.
+        target, _, _ = self.scoped_target()
+
+        def outside(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
+            _ = (reads.view, reads.members, reads.processes)
+            return {}
+
+        with (patch.object(admission_client, "view", wraps=admission_client.view) as view,
+              patch.object(staff, "snapshot", wraps=staff.snapshot) as members,
+              patch.object(memory_admit, "process_table", wraps=memory_admit.process_table) as processes):
+            offers, _ = kill_action.KillActions(self.root, outside).options(15)
+        self.assertEqual(list(offers), [target.candidate.reference])
+        self.assertEqual((view.call_count, members.call_count, processes.call_count), (1, 1, 1))
+
     def test_detached_route_matches_the_saved_slice_for_a_step_scope(self) -> None:
         target, table, member_scope = self.scoped_target()
         run, route = target.candidate, target.route
@@ -1773,7 +1816,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_launcher_record_without_a_published_supervisor_has_no_kill_offer(self) -> None:
         target, _, _ = self.scoped_target(published=False)
         record = worker_lifecycle.read_json_object(target.route.record)
-        self.assertNotIn("supervisor_started", record)
+        self.assertNotIn("command_started", record)
         self.assertNotIn("completion_after_slice_cleanup", record)
 
         with patch.object(detached_runs, "command_group") as group:
@@ -1866,10 +1909,11 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 0\n")
         install_aws_fixture_settings(self.root)
+        _ = write_config_fixture(self.root / "send.conf")
         _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         folder = self.root / ("a" * 32)
-        unit = cloud_gate.gate_unit(folder)
+        unit = cloud_gate_run.gate_unit(folder)
         invocation = "b" * 32
 
         def abandoned_submission() -> int:
@@ -1880,13 +1924,13 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 environment = dict(argument.removeprefix("--setenv=").split("=", 1)
                                    for argument in command if argument.startswith("--setenv="))
                 with (patch.dict(os.environ, {**environment, "INVOCATION_ID": invocation}),
-                      patch.object(sys, "argv", command[command.index("-m") + 1:]),
+                      patch.object(sys, "argv", command[command.index("scripts.aws_target.cloud_gate"):]),
                       patch.object(cloud_gate, "cleanup_folder", side_effect=interrupted_cleanup)):
                     return cloud_gate.main()
 
             with (patch("scripts.lib.process_stop._cgroup_path", return_value=member_scope),
                   patch.object(process_stop, "read_user_unit", side_effect=AssertionError("The client died"))):
-                return int(not cloud_gate.submit_attempt_cleanup(folder, self.root, client))
+                return int(not cloud_gate_run.submit_attempt_cleanup(folder, self.root, client))
 
         environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
                        process_stop.DETACHED_SLICE_ENV: run_slice["unit"],
@@ -1927,8 +1971,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         if receipt:
             send.assert_called_once()
         else:
-            self.assertIn(f"{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.",
-                          errors.getvalue())
+            self.assertIn(f"Its cause is in the cleanup log: {unit}.", errors.getvalue())
             self.assertNotIn("ExecStopPost", errors.getvalue())
             send.assert_not_called()
 
@@ -1939,8 +1982,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         actions = kill_action.KillActions(self.root)
-        (reference,) = kill_action.live_targets()
-        offered = kill_action.live_targets()[reference]
+        (reference,) = kill_action.live_targets(kill_action.LiveReads())
+        offered = kill_action.live_targets(kill_action.LiveReads())[reference]
         assert isinstance(offered, kill_action.KillTarget)
         self.assertEqual((offered.route, offered.recipient, offered.recipient_role),
                          (target.route, target.recipient, "unit director"))
@@ -1992,7 +2035,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
             stop.assert_called_once_with(route.run_slice, 2, 5)
             send.assert_not_called()
-            current = kill_action.live_targets()[reference]
+            current = kill_action.live_targets(kill_action.LiveReads())[reference]
             assert isinstance(current, kill_action.KillTarget)
             self.assertEqual(self.saved_action(current).remote_claims, (claim,))
 
@@ -2008,8 +2051,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertEqual(actions.options(15), ({}, []))
         self.write_run(target, command=["bash", "/fixture/verify.sh", "lint", "+", "test"])
 
-        (reference,) = kill_action.live_targets()
-        offered_call = kill_action.live_targets()[reference]
+        (reference,) = kill_action.live_targets(kill_action.LiveReads())
+        offered_call = kill_action.live_targets(kill_action.LiveReads())[reference]
         assert isinstance(offered_call, kill_action.KillTarget)
         initial, _ = actions.options(15)
         step_shell = table.pop(run.holder_pid).parent
@@ -2091,29 +2134,24 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1])), {TEST_HANG_GUARD_
         supervisors: list[subprocess.Popen[bytes]] = []
 
         def supervise(argv: list[str], log: IO[bytes]) -> subprocess.Popen[bytes]:
-            # Keep delivery and the independent pipe watcher outside this fixture.
-            process = popen([sys.executable, "-c", """
+            source = """
 import sys
-from argparse import Namespace
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.lib import process_stop
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.command_deliver(Namespace(record=str(path)))
+from scripts.message import review_hold, send
 
-with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; shift 2; exec "$@"'),
-      patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[-1]).parent.parent / "cgroups"),
-      patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
-      patch.object(detached_runs, "_completion_sources", return_value=nullcontext()),
-      patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
-      patch.object(detached_runs, "deliver", return_value="sent: fixture"),
-      patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
-    sys.exit(detached_runs.main(sys.argv[2:]))
-""", *argv[-3:]], stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, start_new_session=True)
+with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent / "cgroups"),
+      patch.object(send, "STATE", Path(sys.argv[2]).parent.parent / "message"),
+      patch.object(review_hold, "request_kept_delivery")):
+    status = detached_runs.main(sys.argv[1:])
+    sys.exit(detached_runs.FINISH_FAILED if sys.argv[1] == "finish" and status == 1 else status)
+"""
+            waiter = waiter_fixture.private_waiter(self.root / "waiter-tools", source)
+            process = popen([str(waiter), *argv[1:]], stdin=subprocess.DEVNULL, stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True)
             supervisors.append(process)
             self.addCleanup(self.reap_fixture_supervisor, process)
             return process
@@ -2193,7 +2231,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
             self.assertEqual(supervisor.wait(TEST_HANG_GUARD_SECS), 0, path.with_suffix(".log").read_text())
             record = worker_lifecycle.read_json_object(path)
             self.assertEqual((record["status"], record["exit_code"]), ("finished", 128 + signal.SIGTERM))
-            self.assertIs(record["completion_pending"], False)
+            self.assert_queued_result(path)
             result = self.resume(expect_recovery=not finish_during_stop)
             if finish_during_stop:
                 self.assertEqual(result, outcome)
@@ -2211,7 +2249,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         run = kill_action.OutsideKillCandidate(route.group, route.started, "test.py")
         target = kill_action.OutsideKillTarget(run, route, queued.recipient, queued.starter,
                                                queued.recipient_name, queued.recipient_role)
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
 
         def term(_directory: int, run_slice: process_stop.RunSliceIdentity) -> None:
             self.assertEqual(run_slice, route.run_slice)
@@ -2267,7 +2305,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         reply = self.root / "reply.txt"
         _ = reply.write_text(f"DONE {instance}\n")
         completion = progress_history.HookCompletion(turn_end.TurnOutcome.DONE, str(reply), actions_done=True,
-            pane_closed=True, role_released=True, recording_done=True, sender_native_id="codex:fixture")
+            pane_closed=True, recording_done=True, sender_native_id="codex:fixture")
         passed: dict[str, object] = {
             "status": "completed", "instance_id": instance, "hook_completion": asdict(completion),
         }
@@ -2318,7 +2356,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
               patch.object(kill_action, "live_targets", return_value={reference: target}),
               patch.object(kill_action, "stop_route", return_value=target.route),
               patch.object(memory_admit, "process_table", return_value={}),
-              patch.object(turn_end, "stop_pass", wraps=turn_end.stop_pass) as complete,
+              patch.object(progress_history, "stop_dispatch", wraps=progress_history.stop_dispatch) as cancel,
               patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
             offers, _ = actions.options(15)
             pending = actions.stop(reference, offers[reference]["handle"], "")
@@ -2337,18 +2375,22 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
             self.assertEqual(record["status"], "running")
             self.assertEqual(record["pending_hold_stop_requests"], [hold_request])
             self.assertNotIn("finished_at", record)
-            complete.assert_not_called()
+            cancel.assert_not_called()
             send.assert_not_called()
 
             connection.shutdown(socket.SHUT_WR)
             self.assertEqual(connection.recv(1), b"")
             _ = events.write_text("populated 0\n")
+            owner = detached_runs.command_temp_folder(
+                path, cast(detached_runs.RunRecord, json.loads(path.read_text()))).parent
+            self.assertTrue((owner / "tmp").is_dir())
             before = {file.name: file.read_bytes() for file in path.parent.iterdir()
-                      if not file.name.lstrip(".").startswith(path.stem + ".")}
+                      if file != owner and not file.name.lstrip(".").startswith(path.stem + ".")}
             result = self.resume()
             self.assertEqual((result["stop"], result["delivery"]),
                              (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
             self.assertEqual(detached_runs.reap_orphans(str(self.root)), [])
+            self.assertFalse(os.path.lexists(owner))
             after = {file.name: file.read_bytes() for file in path.parent.iterdir()
                      if not file.name.lstrip(".").startswith(path.stem + ".")}
             self.assertIn(peer.name, after)
@@ -2358,9 +2400,9 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
             self.assertEqual(record["hold_stop_requests"], [hold_request])
             self.assertNotIn("pending_hold_stop_requests", record)
             self.assertIn("finished_at", record)
-            self.assertIs(record.get("completion_pending"), False)
+            self.assert_queued_result(path)
 
-        complete.assert_called_once()
+        cancel.assert_not_called()
         send.assert_called_once()
 
     def test_reaper_checks_the_supervisor_start_time_for_the_saved_pid(self) -> None:
@@ -2373,7 +2415,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         route = target.route
 
         with (patch.object(detached_run_process, "supervises", return_value=True),
-              patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture") as complete):
+              patch.object(detached_runs, "_send_result", wraps=cast(object, getattr(detached_runs, "_send_result"))) as complete):
             detached_runs.reap_orphan(path)
             self.assertEqual(path.read_bytes(), original)
             complete.assert_not_called()
@@ -2417,7 +2459,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
                       patch.object(staff, "snapshot", return_value=snapshot),
                       patch.object(memory_admit, "process_table", return_value={}),
                       patch.object(kill_action, "stop_route", return_value=route)):
-                    (target,) = kill_action.live_targets().values()
+                    (target,) = kill_action.live_targets(kill_action.LiveReads()).values()
                 self.assertEqual(target.recipient, caller.id)
                 self.assertEqual(target.starter, f"current name, a {'unit director' if kind == 'unit' else kind}")
 
@@ -2512,7 +2554,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
 
-        def finish() -> dict[str, kill_action.KillTarget]:
+        def finish(_reads: kill_action.LiveReads) -> dict[str, kill_action.KillTarget]:
             self.finish_run(target)
             return {}
 
@@ -2547,6 +2589,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         self.assertEqual(saved.route, target.route)
         self.assertTrue(saved.message.endswith("\nWait for release."))
         self.finish_run(target)
+        self.expire_run(target)
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(process_stop, "slice_has_ended", return_value=True)):
             self.assertEqual(detached_runs.prune_finished(target.route.record.parent), [target.route.record.stem])
@@ -2575,6 +2618,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
                     and os.path.samestat(os.fstat(fd), lock_path.stat())):
                 pruned = True
                 self.finish_run(target)
+                self.expire_run(target)
                 self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
             flock(descriptor, operation)
 
@@ -2618,6 +2662,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
         record = cast(dict[str, object], json.loads(path.read_text()))
         self.assertEqual(record["stop_notice_id"], saved.id)
         self.finish_run(target)
+        self.expire_run(target)
         finished = datetime.now(timezone.utc).replace(microsecond=0)
 
         def prune_before_send(action: kill_action.SavedKillAction) -> kill_action.DeliveryState:
@@ -2957,6 +3002,7 @@ with (patch.object(detached_runs, "COMMAND_GATE", 'read -r ready || exit 125; sh
             self.assertEqual(action, self.saved_action(target))
             self.finish_run(target, stop_reason=action.message.partition("\n")[0],
                             stop_pass_requested=True, stop_notice_id=action.id)
+            self.expire_run(target)
             return False
 
         def send(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:

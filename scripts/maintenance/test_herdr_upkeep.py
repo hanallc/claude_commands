@@ -3,19 +3,21 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Literal, override
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
+from scripts.hooks import staff_session_identity
 from scripts.herdr import herdr, detection_rules, herdr_types
 from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -23,7 +25,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import gate, staff, the_list
+from scripts.production import gate, showrunners, staff, the_list
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, private_publication_peer
 from scripts.whoami import account
 
@@ -99,6 +101,28 @@ class UpkeepTests(unittest.TestCase):
         with patch.object(job, "__file__", str(script)):
             self.assertEqual(job.run_job(), 0)
 
+    def test_copy_check_reads_the_panes_once_and_checks_only_stale_units_and_showrunners(self) -> None:
+        parent = staff.ReportsTo(staff.StaffId("parent"))
+        members: tuple[tuple[str, staff.Kind], ...] = (
+            ("alpha", "unit"), ("beta", "unit"), ("gamma", "unit"),
+            ("director", "showrunner"), ("producer", "producer"), ("worker", "worker"))
+        rows = tuple(staff.StaffRow(staff.StaffId(name), kind, name, parent, current_session=staff.StaffId(name))
+                     for name, kind in members)
+        launches = {row.name: {"staff_id": row.id, "pane_id": row.name, "written_at": "2026-12-20"} for row in rows}
+        reports = {row.name: f"old-{row.name}" for row in rows}
+        reports["beta"] = "beta"
+        panes = [{"pane_id": pane, "session_id": value} for pane, value in reports.items()]
+        read_panes = Mock(return_value=panes)
+        with (patch.object(pane_record, "read_strict", return_value=launches) as read,
+              patch.object(herdr, "Herdr", return_value=Mock(panes=read_panes)),
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(staff_session_identity, "rebind_copy") as repair):
+            self.assertEqual(job._copy_panes("agents"), (launches, reports))  # pyright: ignore[reportPrivateUsage]
+        read.assert_called_once_with("agents")
+        read_panes.assert_called_once_with()
+        self.assertEqual(repair.call_args_list, [
+            call(row, entries={row.name: launches[row.name]}, reports=reports) for row in (rows[0], rows[2], rows[3])])
+
     def test_layout_and_rule_refresh_share_the_current_running_sessions(self) -> None:
         current = herdr.SessionEntry(name="shared", running=True, default=False,
             session_dir="/tmp/shared", socket_path="/tmp/shared.sock")
@@ -111,6 +135,60 @@ class UpkeepTests(unittest.TestCase):
         layout.assert_called_once_with({"shared"})
         rules.assert_called_once_with({"shared"}, herdr.reload_agent_rules)
         self.assertEqual(self.scheduled_starts, [timedelta(seconds=120)])
+
+    def test_nightly_check_runs_last_and_retries_all_due_alerts_when_the_owner_returns(self) -> None:
+        _ = write_config_fixture(self.root / "gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")
+        state = self.root / "merge-gate"
+        main = state / "main-red"
+        main.mkdir(parents=True)
+        finished = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        for number in range(26):
+            gate.save_main_red(main, gate.MainRedResult(f"main-{number}", "example/test_case.py",
+                "commit", "tree", "commit", finished, "quiet", ()))
+        steps = Mock()
+        with (patch.object(herdr, "restore_server") as restore,
+              patch.object(herdr, "refresh_pane_shell", return_value=""),
+              patch.object(herdr, "live_sessions", return_value=[]),
+              patch.object(herdr, "save_shared_layout") as scan,
+              patch.object(detection_rules, "refresh") as rules,
+              patch.object(accounts, "producer_upkeep_members", return_value=()) as producers,
+              patch.object(showrunners, "registered_showrunners",
+                           return_value=showrunners.ShowrunnerDiscovery()) as lookup,
+              patch.object(showrunners, "send_to_address",
+                  return_value=showrunners.NoticeDelivery(("told quiet",))) as send,
+              redirect_stdout(io.StringIO()) as output):
+            for name, action in (("restore", restore), ("scan", scan), ("rules", rules),
+                                 ("producers", producers), ("lookup", lookup)):
+                steps.attach_mock(action, name)
+            job.upkeep()
+            lookup.assert_called_once_with()
+            send.assert_not_called()
+            self.assertEqual([action[0] for action in steps.mock_calls],
+                             ["restore", "scan", "rules", "producers", "lookup"])
+            self.assertEqual(output.getvalue().count("quiet is not running"), 1)
+            self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertUnsent)
+                                 for path in main.glob("*.json")), 26)
+
+            lookup.return_value = showrunners.ShowrunnerDiscovery([
+                showrunners.Showrunner(name="quiet", session="quiet", socket="/fixture.sock",
+                                         address="session:quiet", zone="", doc="")])
+            job.upkeep()
+        self.assertEqual(lookup.call_args_list, [call(), call()])
+        self.assertEqual(send.call_count, 26)
+        self.assertEqual({args.args[1] for args in send.call_args_list},
+                         {f"main-red-unassigned:main-{number}" for number in range(26)})
+        self.assertEqual(sum(isinstance(gate.read_main_red(path).alerted, gate.NightlyAlertSent)
+                             for path in main.glob("*.json")), 26)
+
+    def test_restore_failure_runs_the_nightly_check_and_fails_the_job(self) -> None:
+        with (patch.object(herdr, "restore_server", side_effect=OSError("restore failed")) as restore,
+              patch.object(gate, "check_nightly_assignments") as check,
+              patch.object(sys, "argv", ["herdr_upkeep.py", "--work"]),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(job.main(), 1)
+        restore.assert_called_once()
+        check.assert_called_once_with()
+        self.assertIn("herdr-upkeep: restore failed", errors.getvalue())
 
     def test_upkeep_skips_rows_during_live_restart(self) -> None:
         with (shutdown_record.active_operation(), patch.object(herdr, "restore_server") as restore,
@@ -184,7 +262,7 @@ class UpkeepTests(unittest.TestCase):
                     for name, folder in folders.items()}
         _ = staff.set_hold(str(rows["paused"].id), staff.Paused("now", "user", "keep stopped"))
         _ = staff.set_hold(str(rows["exited"].id), staff.Exited("now", "user", "keep stopped"))
-        _ = write_registry(case.root / "configuration/models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+        _ = write_registry(case.root / "configuration/models.conf", {'roles': {'producer': 'claude:opus:max'}})
         ready = False
         restores: list[str] = []
         attempts: list[str] = []
@@ -303,7 +381,13 @@ class UpkeepTests(unittest.TestCase):
             self.assertEqual(set(launches), {*before, rows["failed"].current_session})
             _ = errors.truncate(0)
             _ = errors.seek(0)
-            job.upkeep()
+            for name in ("alpha", "failed", "omega"):
+                _ = staff.set_home(rows[name].id, staff.SessionHome(case.root / ".claude3"))
+            with (patch.object(staff, "row_operation", wraps=staff.row_operation) as lock,
+                  patch.object(case.client, "scan_row_panes", wraps=case.client.scan_row_panes) as scan):
+                job.upkeep()
+                lock.assert_not_called()
+                scan.assert_not_called()
             self.assertEqual(attempts.count("omega"), 1)
             self.assertEqual(restores, ["agents"] * 3)
 

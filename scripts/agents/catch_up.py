@@ -30,22 +30,10 @@ import sys
 from typing import BinaryIO, cast
 
 from scripts.lib import conf, transcripts
+from scripts.production.nate_turns import transcript_prompts, typed_words
 
 CODEX_FOLDERS = ("sessions", "archived_sessions")
 TIME_FORMAT = "%m-%d %H:%M:%S"
-GENERATED_TAGS = "|".join((
-    "system-reminder", "task-notification", "agent-message", "cross-session-message", "teammate-message",
-    "environment_context",
-    "hook-output", "local-command-caveat", "local-command-stdout", "local-command-stderr",
-))
-GENERATED_BLOCK = re.compile(rf"<(?P<tag>{GENERATED_TAGS})(?:\s[^>]*)?>.*?</(?P=tag)>", re.DOTALL)
-GENERATED_START = re.compile(rf"^<(?:{GENERATED_TAGS})(?:\s|>)")
-GENERATED_PREFIXES = (
-    "# AGENTS.md instructions\n", "Another Claude session sent a message", "[Cross-session ",
-    "[SYSTEM NOTIFICATION", "Your claude.ai usage limit has reset.", "UserPromptSubmit hook ",
-    "SessionStart hook ",
-)
-EMPTY_PASTE = re.compile(r'<pasted_content(?: id="(?P<id>[^"]+)")?>\s*</pasted_content(?: id="(?P=id)")?>')
 
 
 @dataclass(frozen=True)
@@ -86,15 +74,6 @@ def _parts(value: object) -> list[dict[str, object]]:
     return [_fields(part) for part in cast(list[object], value)] if isinstance(value, list) else []
 
 
-def _clean_prompt(text: str) -> str:
-    start = text.lstrip()
-    if GENERATED_START.match(start) or start.startswith(GENERATED_PREFIXES):
-        return ""
-    text = GENERATED_BLOCK.sub("", text)
-    stripped = text.strip()
-    return "" if not stripped or EMPTY_PASTE.fullmatch(stripped) else text
-
-
 def _text(content: object, kinds: tuple[str, ...], *, clean_prompt_parts: bool = False) -> str:
     """Join the text parts of one message."""
     parts: Iterable[str] = (content,) if isinstance(content, str) else (
@@ -102,7 +81,7 @@ def _text(content: object, kinds: tuple[str, ...], *, clean_prompt_parts: bool =
         if part.get("type") in kinds and isinstance(text := part.get("text"), str)
     )
     if clean_prompt_parts:
-        return "\n".join(text for part in parts if (text := _clean_prompt(part)))
+        return "\n".join(text for part in parts if (text := typed_words(part, all_ages=True)))
     return "\n".join(parts)
 
 
@@ -119,7 +98,7 @@ def _codex_blocks(at: str, payload: dict[str, object], *, user_prompts: bool) ->
         yield Block(at, "result", _text(payload.get("output"), ("input_text", "output_text")), one_line=True)
 
 
-def _claude_blocks(at: str, record: dict[str, object], *, user_prompts: bool) -> Iterator[Block]:
+def _claude_blocks(at: str, record: dict[str, object]) -> Iterator[Block]:
     if record.get("isSidechain") or record.get("isMeta"):
         return
     content = _fields(record.get("message")).get("content")
@@ -135,8 +114,6 @@ def _claude_blocks(at: str, record: dict[str, object], *, user_prompts: bool) ->
         yield Block(at, "compaction summary", _text(content, ("text",)))
         return
     text = _text(content, ("text",))
-    if user_prompts:
-        text = _clean_prompt(text)
     if text:
         yield Block(at, "user", text)
     for part in _parts(content):
@@ -151,9 +128,7 @@ def _read_record(line: bytes) -> dict[str, object]:
         return {}
 
 
-def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]:
-    """Read the blocks of one transcript line of either family."""
-    record = _read_record(line)
+def _record_blocks(record: dict[str, object], *, user_prompts: bool) -> Iterator[Block]:
     at = record.get("timestamp")
     at = at if isinstance(at, str) else ""
     kind = record.get("type")
@@ -161,14 +136,16 @@ def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]
         yield Block(at, "compaction", "The Codex summary is encrypted.", one_line=True)
     elif kind == "response_item":
         yield from _codex_blocks(at, _fields(record.get("payload")), user_prompts=user_prompts)
-    elif kind in ("user", "assistant"):
-        if user_prompts:
-            content = _fields(record.get("message")).get("content")
-            if (record.get("isSynthetic") or record.get("isVisibleInTranscriptOnly")
-                    or "sourceToolAssistantUUID" in record
-                    or any(part.get("type") == "tool_result" for part in _parts(content))):
-                return
-        yield from _claude_blocks(at, record, user_prompts=user_prompts)
+    elif user_prompts and kind in ("user", "attachment"):
+        for words in transcript_prompts((record,), all_ages=True):
+            yield Block(words.time.isoformat(), "user", words.text)
+    elif not user_prompts and kind in ("user", "assistant"):
+        yield from _claude_blocks(at, record)
+
+
+def record_blocks(line: bytes, *, user_prompts: bool = False) -> Iterator[Block]:
+    """Read the blocks of one transcript line of either family."""
+    yield from _record_blocks(_read_record(line), user_prompts=user_prompts)
 
 
 def _nonempty_blocks(line: bytes) -> Iterator[Block]:
@@ -274,9 +251,11 @@ def _utc_time(value: str, zone: tzinfo) -> datetime:
 
 
 def _prompts_near(path: Path, near: datetime, minutes: int, zone: tzinfo) -> Iterator[tuple[datetime, str]]:
+    claude: list[tuple[datetime, str]] = []
     with transcripts.open_transcript(path) as stream:
         for line in stream:
-            for block in record_blocks(line, user_prompts=True):
+            record = _read_record(line)
+            for block in _record_blocks(record, user_prompts=True):
                 if block.label != "user":
                     continue
                 try:
@@ -286,7 +265,11 @@ def _prompts_near(path: Path, near: datetime, minutes: int, zone: tzinfo) -> Ite
                 if abs(at - near).total_seconds() / 60 > minutes:
                     continue
                 if text := block.text.strip():
-                    yield at, text
+                    if record.get("type") == "response_item":
+                        yield at, text
+                    else:
+                        claude.append((at, text))
+    yield from sorted(claude, key=lambda prompt: prompt[0])
 
 
 def render(block: Block, chars: int, tool_chars: int, zone: tzinfo) -> str:

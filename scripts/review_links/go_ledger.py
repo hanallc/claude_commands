@@ -11,11 +11,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 
+from scripts.production import list_records
 from scripts.lib import atomic_file, file_lock
 from scripts.production import staff, the_list
 from scripts.review_links import change_page, new_item_dialog
 
 GO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go"
+GO_NO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go-no"
 GO_CHECK_PATH = f"/{change_page.CONSOLE_FOLDER}/go-check"
 LEDGER_FOLDER = "go-ledger"
 CHECK_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py"
@@ -43,6 +45,7 @@ class GoRecord(TypedDict):
     feedback: NotRequired[str]
     target_name: NotRequired[str]
     words_unconfirmed: NotRequired[list[str]]
+    copy_fallback: NotRequired[str]
 
 
 class GoCheckAnswer(TypedDict):
@@ -65,7 +68,7 @@ def _read(path: Path) -> GoRecord:
     value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     states = [fields.get(name) for name in ("sent", "reported")]
-    optional = {"origin", "feedback", "target_name", "tracks_request", "words_unconfirmed"}
+    optional = {"origin", "feedback", "target_name", "tracks_request", "words_unconfirmed", "copy_fallback"}
     words_unconfirmed = fields.get("words_unconfirmed", [])
     if (fields.keys() - optional != GoRecord.__annotations__.keys() - optional
             or ("origin" in fields and fields["origin"] != "Studio") or not isinstance(fields["used"], bool)
@@ -108,11 +111,11 @@ def delivery_lock(root: Path, go_id: str) -> AbstractContextManager[file_lock.Lo
     return file_lock.exclusive(_path(root, go_id).with_suffix(".lock"))
 
 
-def closed_ask(entry: GoRecord) -> tuple[staff.StaffId, the_list.ListItem, the_list.Ask] | None:
+def closed_ask(entry: GoRecord) -> tuple[staff.StaffId, list_records.ListItem, list_records.Ask] | None:
     """Find the closed List ask that holds this go id with the same target and What."""
     keeper, _, identity = entry["item"].partition("/")
     try:
-        item = the_list.load(staff.StaffId(keeper), identity)
+        item = list_records.load(staff.StaffId(keeper), identity)
     except (OSError, ValueError):
         return None
     ask = next((ask for ask in item.asks if ask.go_id and ask.go_id == entry["go_id"]), None)
@@ -121,14 +124,17 @@ def closed_ask(entry: GoRecord) -> tuple[staff.StaffId, the_list.ListItem, the_l
     return staff.StaffId(keeper), item, ask
 
 
-def record(root: Path, *, ask: the_list.Ask, item: str, recipients: Iterable[staff.StaffId], client: str, page: str,
-           moment: datetime, feedback: str = "", target_name: str = "") -> GoRecord:
+def record(root: Path, *, ask: list_records.Ask, item: str, recipients: Iterable[staff.StaffId], client: str, page: str,
+           moment: datetime, feedback: str = "", target_name: str = "",
+           copy_fallback: staff.StaffId | None = None) -> GoRecord:
     """Write the unused, unsent record before the List saves the Go."""
     entry: GoRecord = {"go_id": secrets.token_hex(16), "ask": ask.ask_id, "item": item, "target": ask.target,
                        "what": ask.what, "time": moment.isoformat(), "client": client, "page": page, "used": False,
                        "sent": dict.fromkeys(recipients, False), "reported": dict.fromkeys(recipients, False),
                        "origin": "Studio"}
-    if ask.kind is the_list.AskKind.GO:
+    if copy_fallback is not None:
+        entry["copy_fallback"] = copy_fallback
+    if ask.kind is list_records.AskKind.GO:
         entry["tracks_request"] = True
     if feedback:
         entry["feedback"] = feedback
@@ -202,7 +208,7 @@ def check(root: Path, go_id: str, caller: str) -> GoCheckAnswer:
             return {"ok": False, "text": "this Go was already used."}
         if entry.get("tracks_request"):
             keeper, item, ask = found
-            if ask.state in (the_list.GoState.RUNNING, the_list.GoState.DONE, the_list.GoState.REFUSED):
+            if ask.state in (list_records.GoState.RUNNING, list_records.GoState.DONE, list_records.GoState.REFUSED):
                 return {"ok": False, "text": "this Go was already used."}
             try:
                 _ = the_list.start_go(keeper, item.id, ask.ask_id, go_id, caller=staff.StaffId(caller))
@@ -220,9 +226,9 @@ def check(root: Path, go_id: str, caller: str) -> GoCheckAnswer:
         return {"ok": True, "text": entry["what"]}
 
 
-def message(item: the_list.ListItem, ask: the_list.Ask, entry: GoRecord, agent: str) -> str:
+def message(item: list_records.ListItem, ask: list_records.Ask, entry: GoRecord, agent: str) -> str:
     """Name what nate approved; carry only the go id and the check command."""
-    button = "Go" if ask.kind is the_list.AskKind.GO else "Approved"
+    button = "Go" if ask.kind is list_records.AskKind.GO else "Approved"
     go_id = entry["go_id"]
     agent = entry.get("target_name", agent)
     message = (f"{entry.get('origin', 'List page')}: nate pressed {button} for item {item.number}.\n"

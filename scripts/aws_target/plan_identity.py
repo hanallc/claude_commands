@@ -44,7 +44,6 @@ READ_ACTIONS = (
     'ec2:DescribeRouteTables',
     'ec2:DescribeSpotPriceHistory',
     'ec2:DescribeSubnets',
-    'ec2:DescribeVolumes',
     'ec2:DescribeVpcs',
     'servicequotas:GetServiceQuota',
     'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota',

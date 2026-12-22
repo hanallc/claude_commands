@@ -15,7 +15,7 @@ import unittest
 from scripts.lib import conf
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.shell_test_support import fixture_zsh_environment
-from scripts.lib.test_conf import AGENT_LIMIT_CASES, write_agent_limit_codex_cache
+from scripts.lib.test_conf import AGENT_LIMIT_CASES, agent_limit_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 SHELL_READER = Path(__file__).with_name("conf.sh")
@@ -247,7 +247,7 @@ class ShellConfTests(unittest.TestCase):
 
     def test_agent_limits_use_the_selected_catalog_and_report_the_bad_part(self) -> None:
         self.env["PATH"] += os.pathsep + os.environ.get("PATH", os.defpath)
-        self.env["CODEX_MODELS_CACHE_FILE"] = str(write_agent_limit_codex_cache(self.root))
+        self.env.update(agent_limit_environment(self.root))
         for case in AGENT_LIMIT_CASES:
             with self.subTest(case=case):
                 case.write_config(self.config)

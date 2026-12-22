@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Literal, cast, override
 from unittest.mock import patch
 
-from scripts.herdr import herdr, pane_launch, side_pane, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_launch, side_pane, worker_panes
 from scripts.herdr import herdr_types
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
@@ -115,8 +115,8 @@ class SidePaneTests(StaffTestCase):
         _, _, arguments = self.world.foreground[first.pane]
         observed = self.world.processes[self.world.foreground[first.pane][0]]
         self.world.processes[456] = observed
-        self.world.processes[457] = herdr.NativeAgentProcess(
-            herdr.EnvironmentThread(fixture_runtime_id("consultation-child")), "fixture-start", {})
+        self.world.processes[457] = pane_reader.NativeAgentProcess(
+            pane_reader.EnvironmentThread(fixture_runtime_id("consultation-child")), "fixture-start", {})
         self.world.foreground[first.pane] = 456, "codex", arguments
         read = self.world.result
 
@@ -171,7 +171,7 @@ class SidePaneTests(StaffTestCase):
                               "HERDR_PANE_ID": result.pane}),
                           patch.object(sys, "stdin", io.StringIO(json.dumps({
                               "source": "startup", "session_id": identity, "cwd": str(prepared.directory)}))),
-                          patch.object(herdr, "session_socket_request", side_effect=proof.request),
+                          patch.object(pane_reader, "session_socket_request", side_effect=proof.request),
                           patch.object(pane_record, "RECORD_DIR", pane_launch.record_directory()),
                           patch.object(pane_record, "process_arguments", return_value=["claude", *arguments]),
                           patch.object(os, "getppid", return_value=pid),
@@ -407,7 +407,7 @@ class SidePaneTests(StaffTestCase):
                 raise herdr_types.HerdrFailure("process read is unavailable")
             return activity(pane)
 
-        def read_native(pane: str, kind: str, timeout: float) -> herdr.NativeAgentProcess:
+        def read_native(pane: str, kind: str, timeout: float) -> pane_reader.NativeAgentProcess:
             reads.append(pane)
             if pane in ("w1:p0", "w2:p9"):
                 raise herdr_types.HerdrFailure("native process read is unavailable")
@@ -487,12 +487,14 @@ class SidePaneTests(StaffTestCase):
                 processes = [case.world.foreground[first.pane]]
                 case.world.activate(fixture_runtime_id("other-consultation"), first.pane, "claude")
                 processes.append(case.world.foreground[first.pane])
+                for pid, _, argv in processes:
+                    foreground_test_support.write_argv(case.world.process_root, pid, argv)
                 read = case.world.result
 
                 def ambiguous(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
                     result = read(*arguments, deadline=deadline)
                     if arguments == ("pane", "process-info", "--pane", first.pane):
-                        info = herdr.json_object(result["process_info"], "fixture processes")
+                        info = pane_reader.json_object(result["process_info"], "fixture processes")
                         return {"process_info": {**info, "foreground_processes": [
                             {"pid": pid, "name": name, "argv": argv} for pid, name, argv in processes]}}
                     return result
@@ -630,7 +632,7 @@ class SidePaneTests(StaffTestCase):
         result = self.start()
         pid = self.world.foreground[result.pane][0]
         process = self.world.processes[pid]
-        self.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+        self.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
         path = pane_launch.record_directory() / "agents.json"
         entry: pane_launch.PaneLaunch = {"kind": "codex", "pane_id": result.pane,
             "session_id": self.world.processes[self.world.foreground[result.pane][0]].identity.id, "config_dir": str(self.root / "codex"),

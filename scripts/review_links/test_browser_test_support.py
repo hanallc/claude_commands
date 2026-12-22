@@ -1,16 +1,29 @@
 """Tests of the shared browser helpers."""
 from __future__ import annotations
 
+import io
 import os
+import select
 import shutil
+import socket
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
+from contextlib import ExitStack, nullcontext, suppress
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import Mock, patch
 
-from scripts.lib.process_supervisor import ManagedProcess
+from scripts.review_links.server_test_support import JoiningHTTPServer
+from scripts.lib.process_group import STOP_WAIT_SECONDS
+from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links import browser_test_support
 
 DEV_SHM = "/dev/shm/"
@@ -40,7 +53,189 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
                          [(process_cache, "kept")] * 2)
 
 
+class ChromeStartTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_discards_session_storage_written_on_pagehide(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        with tempfile.TemporaryDirectory() as root:
+            page = Path(root) / "page.html"
+            _ = page.write_text("""<script>
+                addEventListener('pagehide', () => sessionStorage.setItem('draft', 'previous test'));
+            </script>""")
+            browser.navigate(page.as_uri())
+            browser.close_test_pages()
+            browser.navigate(page.as_uri())
+            reply = browser.command("Runtime.evaluate", {"expression": "sessionStorage.getItem('draft')",
+                                                         "returnByValue": True}, browser.session)
+            self.assertIsNone(cast(dict[str, object], reply["result"])["value"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_keeps_the_tab_after_dom_removes_its_script(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        target = browser.target
+        with tempfile.TemporaryDirectory() as root:
+            page = Path(root) / "page.html"
+            _ = page.write_text('<p id="marker">Local page</p>')
+            result = browser.dom(page, "marker", reduced_motion=True, window_size=(900, 700))
+            self.assertIn("Local page", result.stdout)
+            browser.close_test_pages()
+            self.assertEqual(browser.target, target)
+            browser.navigate(page.as_uri())
+            _ = browser.command("Runtime.evaluate", {"expression": "sessionStorage.setItem('x', '1')"}, browser.session)
+            browser.close_test_pages()
+            self.assertNotEqual(browser.target, target)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_server_closes_connections_after_aborted_fetches(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        connections: list[socket.socket] = []
+
+        class Page(BaseHTTPRequestHandler):
+            @override
+            def handle(self) -> None:
+                connection = cast(socket.socket, self.connection)
+                connections.append(connection)
+                connection.settimeout(10)
+                with suppress(ConnectionError):
+                    super().handle()
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                _ = self.wfile.write(b'<link rel="icon" href="data:,">')
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = JoiningHTTPServer(("127.0.0.1", 0), Page)
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,))
+        worker.start()
+        try:
+            browser.navigate(f"http://127.0.0.1:{server.server_port}/")
+            # Vary the abort time so Chrome can connect before it sends a request.
+            script = """(async () => {
+                async function step(i) {
+                    const controller = new AbortController();
+                    const reply = fetch('/' + i, {signal: controller.signal}).catch(() => {});
+                    if (i % 5 === 1) await Promise.resolve();
+                    if (i % 5 >= 2) await new Promise(resolve => setTimeout(resolve, i % 5 - 2));
+                    controller.abort();
+                    await reply;
+                }
+                for (let i = 0; i < 300; i += 6)
+                    await Promise.all(Array.from({length: 6}, (_, j) => step(i + j)));
+            })()"""
+            result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result)
+            self.assertGreater(len(connections), 1)
+            _ = browser.command("Target.createTarget", {"url": "about:blank", "browserContextId": browser.context})
+        finally:
+            server.shutdown()
+            worker.join()
+            try:
+                browser.close_test_pages()
+                closer = threading.Thread(target=server.server_close)
+                closer.start()
+                closer.join(8)
+                self.assertFalse(closer.is_alive(), "A Chrome connection still blocks server_close")
+            finally:
+                for connection in connections:
+                    with suppress(OSError):
+                        connection.shutdown(socket.SHUT_RDWR)
+                server.server_close()
+
+        self.assertEqual([tab["targetId"] for tab in browser.tabs()], [browser.target])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_removes_scripts_from_later_documents(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument",
+                            {"source": "window.fixtureScript = true"}, browser.session)
+
+        def script_ran() -> object:
+            browser.navigate("data:text/html,<title>Fixture</title>")
+            reply = browser.command("Runtime.evaluate", {"expression": "window.fixtureScript === true",
+                                                         "returnByValue": True}, browser.session)
+            return cast(dict[str, object], reply["result"])["value"]
+
+        self.assertIs(script_ran(), True)
+        browser.close_test_pages()
+        self.assertIs(script_ran(), False)
+
+    def test_the_first_chrome_command_waits_for_a_cold_start(self) -> None:
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)
+        process = Mock(stdin=Mock(fileno=Mock(return_value=write_end)))
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(browser_test_support, "start_pipe_chrome", return_value=(process, None)),
+              patch.object(browser_test_support.Chrome, "command", side_effect=StartRefused) as command):
+            with self.assertRaises(StartRefused):
+                _ = browser_test_support.Chrome(Path(temporary))
+        self.assertEqual(command.call_args_list[0].args[0], "Target.createBrowserContext")
+        self.assertEqual(command.call_args_list[0].kwargs.get("timeout"), TEST_HANG_GUARD_SECS)
+
+
 class MarionettePortTests(unittest.TestCase):
+    def startup_connection(self) -> tuple[Mock, Mock]:
+        messages = (b"{}", b"[1,1,null,{}]", b'[1,2,null,{"value":"window"}]')
+        reader = io.BytesIO(b"".join(str(len(message)).encode() + b":" + message for message in messages))
+        command_timeout = Mock()
+        connection = Mock(spec=socket.socket, makefile=Mock(return_value=reader), settimeout=command_timeout)
+        return Mock(return_value=nullcontext(connection)), command_timeout
+
+    def test_the_review_firefox_start_uses_the_hang_guard(self) -> None:
+        from scripts.review_links.test_review_page import ReviewPageTests
+
+        connect, command_timeout = self.startup_connection()
+        with tempfile.TemporaryFile() as output:
+            _ = output.write(b"Listening on port 2828\n")
+            _ = output.seek(0)
+            process = Mock(spec=ManagedProcess, stdout=output)
+            select_output = Mock(return_value=[object()])
+            selector = Mock(select=select_output)
+            with (patch("selectors.DefaultSelector", return_value=nullcontext(selector)),
+                  patch.object(socket, "create_connection", connect),
+                  patch.object(time, "monotonic", return_value=100),
+                  ReviewPageTests.marionette_commands(process)):
+                command_timeout.assert_called_once_with(45)
+        select_output.assert_called_once_with(timeout=TEST_HANG_GUARD_SECS)
+        connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
+
+    def test_the_shared_and_private_firefox_starts_use_the_hang_guard(self) -> None:
+        for start in (browser_test_support.MarionetteFirefox, browser_test_support.Firefox):
+            process = Mock(spec=ManagedProcess)
+            connect, command_timeout = self.startup_connection()
+            with (self.subTest(browser=start.__name__), tempfile.TemporaryDirectory() as temporary,
+                  patch.object(browser_test_support, "launch", return_value=process),
+                  patch.object(browser_test_support, "marionette_port", return_value=2828) as port,
+                  patch.object(socket, "create_connection", connect),
+                  patch.object(time, "monotonic", return_value=100)):
+                root = Path(temporary)
+                browser = start(root)
+                self.addCleanup(browser.close)
+                port.assert_called_once_with(root, process, 100 + TEST_HANG_GUARD_SECS)
+                connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
+                command_timeout.assert_called_once_with(45)
+
+    def test_firefox_launch_uses_a_private_folder_for_the_startup_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for browser in (browser_test_support.Firefox, browser_test_support.MarionetteFirefox):
+                with self.subTest(browser=browser.__name__):
+                    run = root / browser.__name__
+                    run.mkdir()
+                    with (patch.dict(os.environ, {"TMPDIR": temporary}),
+                          patch("subprocess.Popen", side_effect=StartRefused) as start):
+                        with self.assertRaises(StartRefused):
+                            _ = browser(run)
+                    environment = cast(dict[str, str], start.call_args.kwargs["env"])
+                    folder = Path(environment["TMPDIR"])
+                    self.assertEqual(folder.parent, run / "firefox")
+                    self.assertTrue(folder.is_dir())
+
     def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
         # Firefox creates the port file empty and then writes the port. An empty read is not the port.
         with tempfile.TemporaryDirectory() as temporary:
@@ -57,6 +252,45 @@ class MarionettePortTests(unittest.TestCase):
             with patch.object(time, "sleep", side_effect=write_port) as sleep:
                 port = browser_test_support.marionette_port(root, firefox, time.monotonic() + 30)
         self.assertEqual((port, sleep.call_count), (2828, 1))
+
+
+class BrowserCleanupTests(unittest.TestCase):
+    def test_interrupt_ends_ownership_before_the_socket_folder_is_removed(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as temporary, ExitStack() as fixture:
+            root = Path(temporary)
+            config = root / "config"
+            _ = write_config_fixture(config / "build_folders.conf")
+            fixture.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
+            sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=root)
+            folder = Path(sockets.name)
+            with launch([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        stdin=subprocess.PIPE) as process:
+                browser = browser_test_support.Browser(process, sockets)
+                cleanup = sockets.cleanup
+                wait = process.wait
+
+                def cleanup_after_exit() -> None:
+                    self.assertIsNotNone(process.poll())
+                    cleanup()
+
+                def interrupt_wait(timeout: float | None = None) -> int:
+                    if timeout == STOP_WAIT_SECONDS:
+                        raise KeyboardInterrupt
+                    return wait(timeout)
+
+                try:
+                    with (patch.object(process, "send_group_signal"),
+                          patch.object(process, "wait", side_effect=interrupt_wait),
+                          patch.object(sockets, "cleanup", side_effect=cleanup_after_exit)):
+                        with self.assertRaises(KeyboardInterrupt):
+                            browser.close()
+                    self.assertTrue(browser.closed)
+                    self.assertIsNotNone(process.poll())
+                    self.assertFalse(folder.exists())
+                    browser.close()
+                finally:
+                    process.close()
+                    cleanup()
 
 
 def dev_shm_files(group: int) -> set[str]:
@@ -97,6 +331,47 @@ class ChromeSharedMemoryTests(unittest.TestCase):
             finally:
                 page.close()
         self.assertEqual((fixture, shared), (set(), set()))
+
+
+@unittest.skipUnless(shutil.which("google-chrome"), "The test needs Chrome")
+class SharedChromeLifetimeTests(unittest.TestCase):
+    def test_chrome_starts_when_the_session_bus_does_not_answer(self) -> None:
+        with (tempfile.TemporaryDirectory(dir="/tmp") as temporary,
+              socket.socket(socket.AF_UNIX) as bus, ExitStack() as cleanup):
+            root = Path(temporary)
+            address = root / "bus"
+            bus.bind(str(address))
+            bus.listen()
+            with patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={address}"}):
+                chrome = browser_test_support.Chrome(root)
+                _ = cleanup.callback(chrome.close)
+            self.assertEqual(select.select([bus], [], [], 0)[0], [])
+
+    def test_chrome_keeps_its_temporary_folder_when_the_first_fixture_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
+            root = Path(temporary)
+            # Chrome closes after the first fixture ends. Keep the removal rules available until then.
+            config = root / "config"
+            _ = write_config_fixture(config / "build_folders.conf")
+            cleanup.enter_context(patch.dict(os.environ, {"CONF_DIR": str(config)}))
+            with tempfile.TemporaryDirectory(dir="/tmp", prefix="move-") as fixture:
+                source = Path(fixture)
+                first_config = source / "config"
+                _ = write_config_fixture(first_config / "build_folders.conf", f"roots.system={source}\n")
+                with (patch.dict(os.environ, {"CONF_DIR": str(first_config), "XDG_CONFIG_HOME": str(first_config)}),
+                      patch.object(browser_test_support, "launch", wraps=launch) as start):
+                    chrome = browser_test_support.Chrome(root)
+                    _ = cleanup.callback(chrome.close)
+                environment = cast(dict[str, str], start.call_args.kwargs["env"])
+                socket_folder = Path(environment["TMPDIR"])
+                self.assertTrue(socket_folder.is_dir())
+            self.assertTrue(socket_folder.is_dir(), socket_folder)
+            self.assertEqual(Path(environment["XDG_CONFIG_HOME"]).parent, socket_folder)
+            chrome.navigate("data:text/html,<title>Next fixture</title>")
+            result = chrome.command("Runtime.evaluate", {"expression": "document.title", "returnByValue": True},
+                                    chrome.session)
+            self.assertEqual(cast(dict[str, object], result["result"])["value"], "Next fixture")
+        self.assertFalse(socket_folder.exists())
 
 
 if __name__ == "__main__":

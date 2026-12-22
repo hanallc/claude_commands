@@ -1,4 +1,4 @@
-"""The color tokens and base type of the console pages, in the light, dark and High contrast themes.
+"""The color tokens, base type and page list width of the console pages, in the light, dark and High contrast themes.
 
 page_frame owns the main column and the page title; this module holds no main or h1 rule.
 """
@@ -7,6 +7,9 @@ from __future__ import annotations
 # A page takes the tokens alone, or the tokens and the base rules.
 TOKENS_PLACEHOLDER = "/*__CONSOLE_TOKENS__*/"
 PLACEHOLDER = "/*__CONSOLE_THEME__*/"
+
+# The console page list and the Alerts section list use this width.
+PAGE_LIST_WIDTH = "244px"
 
 _LIGHT_QUOTA = "--error:#c22d2c;--warning:#8a5a00"
 _DARK_QUOTA = "--error:#ef7372;--warning:#e3a83f"
@@ -82,6 +85,12 @@ def scoped_tokens(scope: str) -> str:
 
 TOKENS = scoped_tokens("") + _CONTRAST_RULES
 QUOTA_TOKENS = palette(_LIGHT_QUOTA, _DARK_QUOTA, _CONTRAST_QUOTA)
+TOOLTIP_STYLE = palette("--tooltip-bg:#192339;--tooltip-ink:#fff",
+                        "--tooltip-bg:#e4eaf4;--tooltip-ink:#10151e",
+                        "--tooltip-bg:#fff;--tooltip-ink:#000") + (
+    ".tooltip{padding:7px 11px;background:var(--tooltip-bg);color:var(--tooltip-ink);border-radius:6px;"
+    "font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002;z-index:5}\n"
+)
 CSS = TOKENS + (
        "*{box-sizing:border-box}\n"
        'body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}\n'

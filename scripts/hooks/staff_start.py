@@ -13,13 +13,11 @@ from scripts.production import staff
 
 def record_hook_start(session: str, family: Literal["claude", "codex"]) -> None:
     """Read the native process for a test producer or a saved exit."""
-    from scripts.production.development_roles import is_test_role
-
     try:
         row = staff.local_snapshot().by_current_session(session)
         if row is None:
             return
-        test_producer = row.kind == "producer" and is_test_role(row.name)
+        test_producer = row.kind == "test_producer"
         if not test_producer and not isinstance(row.exited, staff.Exited):
             return
 

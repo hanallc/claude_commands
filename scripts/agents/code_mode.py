@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import cast
 
+from scripts.production.development_roles import base_kind
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
@@ -116,7 +117,7 @@ def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
 def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
                ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
     """Convert only a marked director with a proved ordinary transcript."""
-    if not isinstance(row.code_mode, staff.CodeMode) or row.kind not in ("unit", "showrunner"):
+    if not isinstance(row.code_mode, staff.CodeMode) or base_kind(row.kind) not in ("unit", "showrunner"):
         return ResumeConversation.CURRENT
     try:
         path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
@@ -149,13 +150,18 @@ def fresh_arguments(arguments: Sequence[str]) -> list[str]:
     return kept
 
 
+def live_mode(row: staff.StaffRow | None, environment: Mapping[str, str]) -> staff.CodeMode | staff.NoCodeMode:
+    """Use the staff setting or the launch environment of a live session, with no transcript read."""
+    if row is not None and isinstance(row.code_mode, staff.CodeMode):
+        return row.code_mode
+    return staff.CodeMode() if environment.get(CODE_MODE_ENV) == "1" else staff.NoCodeMode()
+
+
 def resume_mode(row: staff.StaffRow | None, session: str, saved: Mapping[str, str], *homes: Path
                 ) -> staff.CodeMode | staff.NoCodeMode:
     """Use the staff setting, the saved environment, or the transcript."""
-    if row is not None and isinstance(row.code_mode, staff.CodeMode):
-        return row.code_mode
-    if CODE_MODE_ENV in saved:
-        return staff.CodeMode() if saved[CODE_MODE_ENV] == "1" else staff.NoCodeMode()
+    if (row is not None and isinstance(row.code_mode, staff.CodeMode)) or CODE_MODE_ENV in saved:
+        return live_mode(row, saved)
     staff_home = (row.home.path,) if row is not None and isinstance(row.home, staff.SessionHome) else ()
     try:
         path = _saved_transcript(session, (*staff_home, *homes))

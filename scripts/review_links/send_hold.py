@@ -32,8 +32,9 @@ REPLAY_HEADER = "X-Undo-Replay"
 REPLAY_PROOF_HEADER = "X-Undo-Replay-Proof"
 LIST_COMMIT_HEADER = "X-Undo-List-Commit"
 HOLD_FOLDER = ".review-link-holds"
-# The request headers that a replay needs. The handlers read the body, its type, and the origin checks.
-REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept"))
+# Keep the body type, origin checks, and receipt request for replay.
+REVIEW_DELIVERY_RESULT_HEADER = "X-Review-Delivery-Result"
+REPLAY_HEADERS = frozenset(("content-type", "origin", "host", "accept", REVIEW_DELIVERY_RESULT_HEADER.lower()))
 # The server waits this long after the browser's Undo time ends, so a late Undo click still wins.
 RELEASE_GRACE_SECONDS = 1.0
 # A browser reads the result of a released send within this time; the sweep then deletes the result file.
@@ -41,6 +42,9 @@ RESULT_KEEP_SECONDS = 600.0
 RESULT_WAIT_SECONDS = 25.0
 # A handler that runs longer than this gives the "may have left" result.
 REPLAY_TIMEOUT_SECONDS = 300.0
+# A replay handler exits within this time after its answer. The result waits for the exit,
+# so a page read after the result no longer hides the card of the send.
+HANDLER_EXIT_SECONDS = 5.0
 NO_TRACKED_PATHS: frozenset[str] = frozenset()
 MAY_HAVE_LEFT = "The send may have left. Check before you send again."
 
@@ -351,7 +355,7 @@ class Holds:
             del self._replay_handlers[hold_id]
             if hold_id not in self._releasing:
                 del self._active[hold_id]
-                self._lock.notify_all()
+            self._lock.notify_all()
 
     @contextmanager
     def replay_handler(self, proof: str) -> Generator[bool]:
@@ -433,18 +437,23 @@ class Holds:
             if self._stopping or self._timers.pop(hold_id, None) is None:
                 return
             self._releasing.add(hold_id)
+        answered = False
         try:
-            self._send(hold_id)
+            answered = self._send(hold_id)
         finally:
             with self._lock:
+                if answered:
+                    _ = self._lock.wait_for(lambda: hold_id not in self._replay_handlers, HANDLER_EXIT_SECONDS)
                 self._releasing.remove(hold_id)
                 _ = self._replay_proofs.pop(hold_id, None)
                 if hold_id not in self._replay_handlers:
                     del self._active[hold_id]
                 self._lock.notify_all()
 
-    def _send(self, hold_id: str) -> None:
+    def _send(self, hold_id: str) -> bool:
+        """Replay the held send. Return whether its handler answered."""
         guarded = False
+        answered = False
         outcome: HoldReplayOutcome = HoldReplayRefused("The held send could not start.")
         try:
             try:
@@ -468,6 +477,7 @@ class Holds:
                                 self._replay_proofs[hold_id] = proof
                             headers = {**headers, REPLAY_PROOF_HEADER: f"{hold_id}.{proof}"}
                         outcome = self._replay(path, headers, body)
+                        answered = True
                 except TimeoutError:
                     # The handler can still finish after the replay stops waiting.
                     pass
@@ -475,6 +485,7 @@ class Holds:
                     outcome = HoldReplayUnconfirmed(f"The held send failed: {error}")
         finally:
             self._record_replay(hold_id, outcome, guarded=guarded)
+        return answered
 
     def _commit_list(self, hold_id: str, path: str, headers: Mapping[str, str], body: bytes) -> HoldReplayOutcome:
         proof = secrets.token_hex(32)

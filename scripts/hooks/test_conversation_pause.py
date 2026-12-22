@@ -20,10 +20,10 @@ from unittest.mock import patch
 from scripts.production import session_pane
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import review_hold, send
 from scripts.message.relay_identity import relay_session_name
-from scripts.message.test_review_hold import use_local_timer
+from scripts.message.test_review_hold import held_release_inbox, use_local_timer
 from scripts.production.unit_lookup import Place
 from scripts.hooks import hook_dispatch
 from scripts.lib import script_prompts, test_hang_guard
@@ -297,7 +297,8 @@ class ConversationPauseTests(ConversationPauseFixture):
         owner = fixture_member("showrunner", name="timer-owner")
         timer = self.create_instance(f"showrunner-{owner.id}", session_id=owner.id)
         current = staff.native_id(fixture_runtime_id("timer-owner-cleared"))
-        _ = staff.update_current_session(owner.current_session, current)
+        with held_release_inbox(self.root):
+            _ = staff.update_current_session(owner.current_session, current)
         unit = self.create_instance("unit-native", session_id=current)
         with patch.dict(os.environ, self.environment):
             self.assertEqual(conversation_pause.session_reports(current), [
@@ -334,6 +335,14 @@ class ConversationPauseTests(ConversationPauseFixture):
                 self.assertFalse(conversation_pause.is_return_question(prompt))
         self.assertTrue(conversation_pause.is_return_question(
             cross_session(relay_session_name(conversation_pause.WATCHER), QUESTION)))
+
+    def test_claude_notice_keeps_the_wrapped_message_source(self) -> None:
+        for sender, expected in (("send.py in linus", conversation_pause.PromptSource.PEER),
+                                 ("stall-watch", conversation_pause.PromptSource.SCHEDULED)):
+            with self.subTest(sender=sender):
+                envelope = cross_session(relay_session_name(sender), "Go.")
+                prompt = f"Another Claude session sent a message:\n{envelope}\n\nThis came from another Claude session."
+                self.assertIs(conversation_pause.prompt_source(prompt, frozenset, tuple), expected)
 
     def test_prompt_source_rows(self) -> None:
         def unexpected_sender_read() -> frozenset[str]:
@@ -490,12 +499,12 @@ class ConversationPauseTests(ConversationPauseFixture):
         relay = "From the user (via the showrunner): go on"
         with patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.pause_root),
                                      "HERDR_BIN": shutil.which("true") or "/bin/true"}), \
-                patch.object(herdr.Herdr, "panes", return_value=[{
+                patch.object(pane_reader.HerdrReader, "panes", return_value=[{
                     "pane_id": pane, "workspace_id": "w1", "session_id": SESSION}]), \
-                patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                     "shell_pid": 998041, "foreground_process_group_id": 998042,
                     "foreground_processes": [{"pid": 998042, "argv": ["claude"]}]}}), \
-                patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(SESSION), "fixture-start", {})), \
+                patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(SESSION), "fixture-start", {})), \
                 patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")):
             conversation_pause.record_scheduled_prompts(
                 SESSION, (conversation_pause.ScheduledTaskPrompt("resume", resume, False),))
@@ -605,7 +614,6 @@ class ConversationPauseTests(ConversationPauseFixture):
         key = review_hold.ProducerBatchKey(str(producer.id))
         config = self.root / "batch-config"
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
-        _ = write_config_fixture(config / "idle_update.conf")
         binaries = self.root / "bin"
         binaries.mkdir(exist_ok=True)
         for command in ("systemd-run", "systemctl"):

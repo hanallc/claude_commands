@@ -61,7 +61,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   A saved pane without a staff row uses its saved identity, account, and folder.
   Both routes send no opening prompt.
   They preserve the saved Remote Control setting and `disableAgentView`.
-  Producers use the current `producer_defaults.model` profile.
+  Producers use the current producer profile.
   Other Claude resumes use the model and effort from the latest real assistant turn.
   A saved-pane resume or worker account move uses the saved model when there is no usable turn.
   A worker account move uses the role model if the saved model is empty.
@@ -79,6 +79,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
 - Before a power-off, run `agents stop --all`. It saves each local live staff row before its stop.
 - After login, run `agents restart`. Stop starts nothing.
 - `agents restart --all` uses the same selection and stop loop, then starts the selected rows.
+- `restart.start_parallel` in `config/shutdown.conf` limits concurrent native history loads during a bulk restart.
 - The selection includes producers. A live session without a staff row prints one line and stays unsaved.
 - `agents restart` starts the missing rows from the saved row ID list.
 - Staff supplies the current session and worktree. Herdr saves tab order by staff row ID.
@@ -104,6 +105,18 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   `CLAUDE_CONFIG_DIR` and the names the entry keeps; every other value, a token included, is
   dropped as it is read. The Mac hides the environment of a system binary such as `/bin/zsh`,
   never of Claude.
+
+## Restart one idle agent
+
+`agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its Herdr pane.
+The command uses the active staff row ID and checks that the pane runs that row's conversation.
+It resumes the same conversation in the same pane.
+A director or showrunner receives a continuation that includes the reason.
+The command prints one result line.
+
+- Exit `0` means that the restart succeeded.
+- Exit `1` means that the request is invalid or the restart failed.
+- Exit `2` means that the command refused the restart because the agent or a required lock was busy.
 
 ## Codex panes
 
@@ -148,7 +161,11 @@ Each upkeep run uses this order:
 1. Restore or adopt the shared herdr server.
 2. Save the shared layout.
 3. Refresh the detection rules.
-4. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
+4. Close each launched pane whose agent ended and that nothing keeps, through `pane_end.sweep`.
+5. Check each selected producer. Call `stop_resume.resume_for_upkeep(row.id)` for recovery.
+6. Check unassigned nightly and main red results.
+
+If a Herdr step raises an exception, upkeep still checks those results and the job fails.
 
 `accounts.producer_upkeep_members()` reads the local staff snapshot.
 It selects local, unpaused producers from both families, including producers with exit holds.
@@ -157,8 +174,25 @@ One `accounts.settings_report_scope()` covers the operation.
 Invalid producer settings exclude each producer and produce one warning per operation.
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
-Resume uses its current conversation, the current `producer_defaults.model` profile, and family account.
-A live producer starts nothing.
+Resume uses its current conversation, the current producer profile, and family account.
+
+Upkeep first checks whether Claude copied the conversation in the same staffed pane.
+The foreground process must match the saved process ID and start time.
+Upkeep changes the staff row only if the Claude registry lists the previous ID in `formerNames[].sessionId`.
+Upkeep reads the launch records and the Herdr pane list once for the producer, showrunner and unit copy checks.
+It checks showrunner and unit processes only when the pane reports a different ID from the staff row.
+Upkeep records the new ID in staff if the row still names the former conversation.
+If staff, the registry and the foreground runtime agree on the new ID, upkeep can correct a different pane ID without that history.
+Upkeep sends the new session ID with `--seq` from `time.time_ns()` and `--session-start-source resume`.
+A current pane ID needs no write.
+Upkeep reads the pane again to verify the new ID before it restores the pane and tab labels from staff.
+If the report, verification or label change fails, upkeep prints one line with the member name.
+It leaves the same process running.
+
+Upkeep checks the current conversation and its account folder before it takes a row lock.
+It skips the lock and further pane scans when one live process matches the configured family and the recorded folder.
+Pending starts, admission records, and unconfirmed opening prompts still require the shared resume path.
+The same path checks missing or uncertain processes and repairs account records.
 A paused producer stays stopped.
 The resume path checks exit and pause holds under the producer's row lock.
 Upkeep does not admit a configured name that has no staff row.
@@ -180,7 +214,8 @@ After a reboot, the timer provides the same recovery when the user service start
 On natedev, the NixOS upkeep module starts with a graphical login.
 Recovery before login requires `users.users.${username}.linger = true` and `nate.jobs.herdr-upkeep.needsDesktop = false`.
 
-Claude launches write folder trust in the target account before the process starts.
+The Accounts launcher writes Claude trust after the final account selection, immediately before exec.
+It uses the current folder and the final account home.
 The write uses the repository trust key, or the folder itself outside a repository.
 A failed write prints one anomaly with the folder, account file, and error.
 The launch then returns its failure result without a process start.

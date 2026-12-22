@@ -7,7 +7,7 @@ from collections.abc import Iterable
 
 from scripts.usage.activity import (
     Atom, NeutralAtom, PostingStatus, RequestActivity, RequestEvidence, StatusAtom, WaitAtom, Waiting, WorkAtom,
-    Working, activity_name, claude_atoms, codex_atoms, decode_activity, exec_cell_atoms, shell_atoms, wait_action,
+    Working, activity_name, claude_atoms, codex_atoms, exec_cell_atoms, shell_atoms, wait_action,
 )
 
 BOARD = "bash ~/.claude/scripts/direct/board.sh"
@@ -224,14 +224,6 @@ class StoredActivityTests(unittest.TestCase):
         for value, name, action in values:
             with self.subTest(value=value):
                 self.assertEqual((activity_name(value), wait_action(value)), (name, action))
-                self.assertEqual(decode_activity(name, action), value)
-
-    def test_decoder_refuses_inconsistent_pairs(self) -> None:
-        for activity, action in (("wait", None), ("wait", ""), ("wait", 3), ("work", "sleep"),
-                                 ("status", "x"), ("unclassified", None), (None, None), ("napping", None)):
-            with self.subTest(activity=activity, action=action):
-                with self.assertRaises(ValueError):
-                    _ = decode_activity(activity, action)
 
 
 if __name__ == "__main__":

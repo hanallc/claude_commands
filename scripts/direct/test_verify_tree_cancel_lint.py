@@ -23,6 +23,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import process_start
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.process_supervisor import ManagedProcess
+from scripts.message import review_hold, send
 from scripts.production import staff
 
 
@@ -143,6 +144,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         record = cast(CompletedLintRun, json.loads((self.control / "lint-run.json").read_text()))
         log = (self.control / "lint-run.log").read_text()
         self.assertEqual((record["status"], record["exit_code"]), ("finished", 143), log)
+        self.assertIn("exit 143", (self.control / "lint-run.result").read_text())
         for group in self.started_groups:
             self.assertEqual(self.live_group_processes(group), [], "lint kept a verify process")
         with self.admission.loop_turn():
@@ -154,7 +156,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(list((self.root / "verify-steps").glob("*.json")), [])
         self.assert_no_cache_verdict()
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery):
+              patch.object(detached_runs, "_send_result") as delivery):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_not_called()
 
@@ -186,16 +188,13 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         _ = (self.control / "cleanup-armed").touch()
         command = self.terminate_command_group()
         self.wait_for_cleanup()
-        # The supervisor dies while verify cleans up, so the reaper must wait for the command group.
-        send_process_group(process.pid, signal.SIGTERM)
-        try:
-            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-        except subprocess.TimeoutExpired:
-            self.fail("The lint supervisor did not exit after SIGTERM.")
-        self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
+        # Kill the fixture waiter while Verify cleans up.
+        send_process_group(process.pid, signal.SIGKILL)
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
         path = self.control / "lint-run.json"
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery,
+              patch.object(send, "queue_run_result") as delivery,
+              patch.object(review_hold, "request_kept_delivery"),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
@@ -210,8 +209,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
             delivery.assert_called_once()
-            delivered = cast(detached_runs.CompletedCommand, delivery.call_args.args[1])
-            self.assertEqual(delivered.code, 143)
+            self.assertIn("exit 143", cast(str, delivery.call_args.args[2]))
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_called_once()
 
@@ -303,6 +301,9 @@ if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):''')
         self.assertEqual(len(list((self.board / "verify_cache").glob("*.pass"))), 1,
                          "lint rewrites prevented its final verdict from being recorded")
         self.assert_resources_released()
+        # Verify can report its status before its helpers exit.
+        for group in self.started_groups:
+            self.wait_for_group_exit(group)
 
     def test_edit_during_clippy_judgment_cancels_lint(self) -> None:
         process = self.start_verify("lint", TEST_BLOCK_STAGE="clippy")
@@ -310,6 +311,9 @@ if stage == os.environ.get("TEST_BLOCK_STAGE", "test"):''')
         self.assert_resources_held()
         self.edit_source()
         _ = self.assert_cancelled(process, "lint")
+        # Verify can report its status before its helpers exit.
+        for group in self.started_groups:
+            self.wait_for_group_exit(group)
         judgments = [args for args in self.cargo_calls() if args[:1] == ["clippy"] and "--fix" not in args]
         self.assertEqual(len(judgments), 1, "cancelled call restarted clippy")
 

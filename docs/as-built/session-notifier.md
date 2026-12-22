@@ -127,8 +127,8 @@ The notifier sends the prompt with `send.py --text`.
 For a live role, the key `notifier-<instance>` limits each instance to one queued tick.
 An undelivered tick replaces the previous queued tick for that instance.
 
-A scheduled test timer stores the role name in `TEST_ROLE`.
-Only an `i1716-` role name enables the `send.py scheduled-target` lookup.
+A scheduled test timer stores the staff kind in `TEST_ROLE`.
+A nonempty `TEST_ROLE` enables the `send.py scheduled-target` lookup.
 The notifier reads the staff address and owner generation from standard output.
 It sends to the staff address when the lookup returns a recorded owner.
 Each such tick has its own delivery ID.
@@ -190,7 +190,7 @@ With `HOLD=1`, a tick skips (`skip hold`) while `LAST_SENT > LAST_RESTART`, that
 `update_registration.py register` creates or retargets `showrunner-<staff id>` and stops it.
 The timer retains its owner's fixed staff id for discovery.
 Its configuration stores `PROMPT=scheduled` and targets `session:<staff id>`.
-For a test role, registration also passes `--test-role <name>`.
+For a test role, registration also passes `--test-role <kind>`.
 It stores no sender name.
 Registration creates no prompt file.
 The staff id preserves the instance across production renames and session changes.
@@ -242,12 +242,14 @@ A row without a run produces no health check.
 - Every message, `--help` text, comment and docstring under `scripts/` that names a run of `/unit:direct` calls it a "unit run" (`Unit run`, `unit run`, `mid-unit-run`) (user, 2026-10-08); `phase_table.py --help` reads `Show or refresh a unit run's plan phases.` Nothing is called "delegate" (user, 2026-10-20): the directories are `scripts/direct/` and `docs/direct/`, the config is `config/direct.conf`, the variables are `UNIT_*`, the hook module is `scripts/hooks/direct_run.py`, a run's directory is the "unit session directory" (the session-start hook prints `Unit session directory:`), and the agent that receives the work is a "worker". Stored data moves to new names: the history folder is `~/.local/state/unit-history` and the run archive `usage-model/unit-archive` once `unit_runs.py move-history` moves them on each machine; the buildlog field is `unit_session`, renamed in the log files on their next index read; findings record `--caught-by worker`. Until then, and for records already written, these readers keep the old word: the `plan-delegate` and `delegate-archive` folder names, the `plan-delegate` skill in old events, the `delegate_session` field rename, `--caught-by delegate` (accepted and stored as `worker`, and counted in old history), the `delegate.` task names in the history ledger, a phase's `delegated_phase_reservation_state.json`, `/tmp/claude/delegate` and the `delegate-` notifier prefix. The last three go with the old run folder. The roles audit still matches `/unit:delegate` in old transcripts and text.
   The dated review `docs/direct_footprint_review.md` also retains the name. The check: `git grep -niwE 'delegates?' -- scripts commands docs ':!docs/plans'`; any hit outside that list breaks the rule.
 
-- **Run folders and staff.** A new run goes in its director's session folder, `/session/<name>/run/<run id>/`
-  (user decision 8, 2026-11-15); before the session root exists it goes in `/tmp/claude/unit/<run id>/`.
-  Each `run` folder in a session folder is a run root, so a run keeps its id.
+- **Run folders and staff.** A unit has one run folder, `/session/<name>/unit/`, and one folder beside it for each piece of work
+  (user, 2026-12-20, List 5699). The recorder state in that folder holds the run id of the current start.
+  A new start moves the state of the ended run to `unit/ended_runs/<run id>.json`.
+  Without the director's session folder, `prepare_session.sh` exits 2 and starts no run.
+  An older open run stays in `/session/<name>/run/<run id>/` until it ends.
   `scripts/lib/unit_runs.py` reads all run roots at each call, the former `delegate` root included.
   The director's staff row stores the open run in `run`.
-  `prepare_session.sh` sets the pointer.
+  `prepare_session.sh` sets the pointer. With an open run, it prints the folder of that run.
   `end_session.sh` clears the pointer only while it still names that run.
 
 - `prepare_session.sh`'s last line is `Session ready at <dir>`; the `next_due=` or `notifier instance not created:` line comes before it.

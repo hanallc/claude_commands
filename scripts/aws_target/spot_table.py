@@ -1,6 +1,7 @@
 """Read the local Spot snapshot and the run ledger into tables for the AWS page."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -259,6 +260,9 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
     history = gate_pricing.history
     evidence = history.evidence
     runs = history.report.runs
+    runs_by_machine: dict[tuple[str, str], list[run_cost.FinishedGateRun]] = defaultdict(list)
+    for run in runs:
+        runs_by_machine[run.instance_type, run.region].append(run)
     bills = run_cost.spot_bills(book, start, end, now=now, settlement=settlement,
                                invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     paid_hourly = run_cost.paid_per_hour(bills)
@@ -302,7 +306,7 @@ def run_costs(directory: Path, now: int, sizes: tuple[str, ...], regions: tuple[
                 estimate = grid.get((region, size))
                 if estimate is not None:
                     estimates.append(Cheapest(estimate, size, region))
-                here = [run for run in runs if (run.instance_type, run.region) == (size, region)]
+                here = runs_by_machine[size, region]
                 scoped = [run for run in here if run.mode in scope.modes]
                 # Allocations split each bill between both kinds, so only the share of the scope's kinds counts here.
                 billed = run_cost.billed_runs(scoped, allocations)

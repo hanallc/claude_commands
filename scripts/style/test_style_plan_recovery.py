@@ -6,7 +6,6 @@ import io
 import sqlite3
 import unittest
 from contextlib import closing, redirect_stdout
-from pathlib import Path
 from typing import final
 from unittest import mock
 
@@ -27,23 +26,25 @@ from scripts.production import staff
 
 @final
 class StylePlanTests(StylePlanFixture):
-    def test_sync_wait_names_one_needed_main_path(self) -> None:
-        path = "crates/alpha/src/a.rs"
-        changes = style_plan.MainChanges(self.tip, frozenset((path, self.sources[2])))
-        result = style_plan.ticket_sync_wait(self.ledger(), changes, "listed", "crates/alpha", "rule-x", (path,))
-        reason = f"listed crates/alpha rule-x: main touched {path}"
-        self.assertEqual(result, style_plan.WaitingForSync(0, reason))
-        assert isinstance(result, style_plan.WaitingForSync)
-        self.assertEqual(style_plan.refill_outcome(result), f"waiting for sync: {reason}")
+    def test_unclassified_catalog_warns_while_classified_rules_refill(self) -> None:
+        _ = self.rule("legacy", "")
+        self.sync()
+        self.assertEqual(self.run_next(), (3, "waiting for sync\n", "unclassified: 1 rules — pull nate_style\n"))
+        read = self.rule("read")
+        self.sync()
+        self.assertEqual(self.run_next(), (0, "phase written: 1\n", "unclassified: 1 rules — pull nate_style\n"))
+        ticket, = self.ledger().ticket_open(ticket_owner_id("names"))
+        self.assertEqual(ticket["rules"], [read])
 
-    def test_sync_wait_names_first_three_of_five_needed_main_paths(self) -> None:
-        paths = tuple(f"crates/alpha/src/{name}.rs" for name in "edcba")
-        changes = style_plan.MainChanges(self.tip, frozenset((*paths, self.sources[2])))
-        result = style_plan.ticket_sync_wait(self.ledger(), changes, "listed", "crates/alpha", "rule-x", paths)
-        reason = "listed crates/alpha rule-x: main touched crates/alpha/src/a.rs, crates/alpha/src/b.rs, crates/alpha/src/c.rs +2"
-        self.assertEqual(result, style_plan.WaitingForSync(0, reason))
-        assert isinstance(result, style_plan.WaitingForSync)
-        self.assertEqual(style_plan.refill_outcome(result), f"waiting for sync: {reason}")
+    def test_board_reread_failure_keeps_the_registered_sync_wait(self) -> None:
+        _ = self.rule("read")
+        self.sync()
+        unavailable = berth_board.BoardUnavailable("second read failed")
+        with mock.patch.object(berth_board, "read_board", side_effect=[self.board(*self.sources), unavailable]):
+            result = style_plan.next_phase("names", self.plan, self.repo)
+        self.assertEqual(result, unavailable)
+        self.assertEqual([row[0] for row in self.sync_wait_rows()], [str(next(row.id for row in staff.initial_snapshot().find(kind="unit") if row.name == "names"))])
+        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names")), ())
 
     def test_refill_records_sync_wait_reason_in_ledger(self) -> None:
         _ = self.rule("read")
@@ -160,26 +161,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["files"], list(self.sources[2:]))
         self.assertEqual(self.sync_wait_rows(), [])
 
-    def test_refill_rechecks_after_registering_a_wait_and_finds_the_just_merged_crate(self) -> None:
-        _ = self.rule("read")
-        self.sync()
-        reads = 0
-
-        def board_after_merge(repo: Path) -> berth_board.Board:
-            nonlocal reads
-            self.assertEqual(repo, self.repo)
-            reads += 1
-            if reads == 2:
-                self.assertEqual([row[0] for row in self.sync_wait_rows()], [str(next(row.id for row in staff.initial_snapshot().find(kind="unit") if row.name == "names"))])
-            return self.board(*(self.sources if reads == 1 else self.sources[2:]))
-
-        with mock.patch.object(berth_board, "read_board", side_effect=board_after_merge):
-            self.assertEqual(style_plan.next_phase("names", self.plan, self.repo),
-                             style_plan.PhaseWritten("1"))
-        self.assertEqual(reads, 2)
-        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["crate"], "crates/alpha")
-        self.assertEqual(self.sync_wait_rows(), [])
-
     def test_refill_drops_a_busy_structure_ticket_once_and_reads_unheld_structure(self) -> None:
         self.style_units((StyleUnitAssignment("names", ("modules", "names")),
                           StyleUnitAssignment("types", ("types",)), StyleUnitAssignment("values", ("values",))))
@@ -199,25 +180,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["files"], list(self.sources[2:]))
         self.assertEqual(self.sync_wait_rows(), [])
         self.assertEqual(ledger.queued_tickets(ticket_owner_id("names")), ())
-
-    def test_edited_files_of_a_read_ticket_reads_no_synced_tip(self) -> None:
-        read = self.rule("read")
-        ledger = self.ledger()
-        ledger.ticket_add("1", ticket_owner_id("names"), "read", "names", "crates/alpha",
-                          list(self.sources[:2]), [read])
-        edits = style_plan.EditedFiles(self.repo, ledger, style_plan.NoUnitBranch())
-        self.assertEqual(edits.of_ticket(ledger.queued_tickets(ticket_owner_id("names"))[0]), self.sources[:2])
-        self.assertIsNone(edits.tip)
-
-    def test_board_failure_after_registering_a_wait_preserves_it_for_a_later_wake(self) -> None:
-        _ = self.rule("read")
-        self.sync()
-        unavailable = berth_board.BoardUnavailable("second read failed")
-        with mock.patch.object(berth_board, "read_board", side_effect=[self.board(*self.sources), unavailable]):
-            result = style_plan.next_phase("names", self.plan, self.repo)
-        self.assertEqual(result, unavailable)
-        self.assertEqual([row[0] for row in self.sync_wait_rows()], [str(next(row.id for row in staff.initial_snapshot().find(kind="unit") if row.name == "names"))])
-        self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names")), ())
 
     def test_resuming_an_assigned_ticket_clears_a_persisted_sync_wait(self) -> None:
         _ = self.rule("read")
@@ -252,34 +214,6 @@ class StylePlanTests(StylePlanFixture):
             self.assertEqual(self.run_next()[0], 5)
         self.assertEqual(self.sync_wait_rows(), expected)
 
-
-    def test_legacy_only_waits_with_action_and_mixed_catalog_selects_only_classified_rules(self) -> None:
-        _ = self.rule("legacy", "")
-        self.sync()
-        self.assertEqual(self.run_next(), (3, "waiting for sync\n", "unclassified: 1 rules — pull nate_style\n"))
-        read = self.rule("read")
-        self.sync()
-        self.assertEqual({rule for ticket in self.candidates() for rule in ticket.rules}, {read})
-        self.assertEqual(self.run_next()[0], 0)
-
-    def test_stalest_crate_is_first_and_read_tickets_cover_only_pending_cells(self) -> None:
-        first = self.rule("first")
-        second = self.rule("second")
-        self.sync()
-        self.record(first, self.sources[2], self.tip)
-        self.record(second, self.sources[0], self.tip)
-        self.write(self.sources[2], "pub fn revised() {}\n")
-        self.tip = self.commit()
-        self.sync()
-        self.unit_takes_tip()
-        tickets = self.candidates()
-        self.assertEqual(tickets[0].crate, "crates/beta")
-        states = {(cell.rule, cell.path): cell.state for cell in self.ledger().cells()}
-        for ticket in tickets:
-            for rule in ticket.rules:
-                for path in ticket.files:
-                    self.assertIn(states[rule, path], ("open", "stale"))
-        self.assertNotIn((second, self.sources[0]), {(rule, path) for ticket in tickets for rule in ticket.rules for path in ticket.files})
 
     def test_finished_phases_are_discarded_before_resuming_or_waiting_for_merge(self) -> None:
         _ = self.rule("read")

@@ -481,7 +481,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 3. Each type error goes to the unit that changed the code; a red goes to sdlc. A red or a failed start sends a message.
 4. The 03:00 `claude-nightly` job calls the verb, not `gate.py --nightly`. That is one prepared `/etc/nixos` hand step for nate: a diff of `modules/linux/claude-nightly.nix`, then `rebuild`. The job keeps its name, because the not-run push reads the next run time from `claude-nightly.timer`.
 5. The first run assigns the open errors.
-6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly` and `nightly_result_modules`. So no 03:00 run calls a removed flag.
+6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly`. So no 03:00 run calls a removed flag.
 
 **Files:**
 - `scripts/copies/copies.py`

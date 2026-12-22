@@ -11,7 +11,6 @@ from scripts.lib import conf
 class Part(str, Enum):
     NOTES = "notes"
     QUOTA = "quota"
-    PACER = "pacer"
     REFUSALS = "refusals"
     WATCHDOG = "watchdog"
     LOGINS = "logins"

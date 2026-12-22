@@ -96,10 +96,11 @@ const laneLimitsProof = previousPage === '--lane-limits';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
 const queueConflictProof = previousPage === '--queue-conflict';
-const newItemProof = previousPage === '--new-item-focus';
-const swapFocusProof = previousPage === '--swap-focus';
+const focusProof = previousPage === '--focus-controls';
+const newItemProof = focusProof || previousPage === '--new-item-focus';
+const swapFocusProof = focusProof || previousPage === '--swap-focus';
 const capMotionProof = previousPage === '--cap-motion';
-const parentSpaceProof = previousPage === '--parent-space';
+const parentSpaceProof = focusProof || previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
 const waitingReasonsProof = previousPage === '--waiting-reasons';
@@ -521,7 +522,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
         ['wait:gate-proof-aws-off', 'aws: cloud gates are off (check the switch and lane in build_targets.conf)'],
         ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
-        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
+        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now'],
       ];
       for (const [key, reason] of gateReasons) {
         const row = shown.rows.find(row => row.key === key);
@@ -530,7 +531,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       }
       const missingLane = await evaluate(`(() => {
         const sample = latest.waiters.find(row => row.key === 'gate-proof-aws-off');
-        const row = {...sample, runs_on:'natedev only', targets:['natedev'],
+        const row = {...sample, runs_on:'natedev', targets:['natedev'],
           why:'1 of 1 claude_commands runs on natedev',
           because:'mac-linux: busy · aws: The lane is missing. Set lanes.claude-aws.claude_commands in build_targets.conf.'};
         const probe = document.createElement('div');
@@ -542,7 +543,10 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           const value = name.nextElementSibling.textContent ? name.nextElementSibling
             : name.nextElementSibling.nextElementSibling;
           const style = getComputedStyle(value);
-          return [value.textContent, style.gridColumnStart, style.gridColumnEnd];
+          // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+          const words = value.cloneNode(true);
+          words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+          return [words.textContent, style.gridColumnStart, style.gridColumnEnd];
         };
         const result = ['Waits for', 'Because', 'Details'].map(field);
         probe.remove();
@@ -550,7 +554,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
       })()`);
       assert.deepEqual(missingLane, [
         ['1 of 1 claude_commands runs on natedev', '1', '-1'],
-        ['mac-linux: busy · AWS: no lane set', '1', '-1'],
+        ['[mac-linux] busy · [aws] no lane set', '1', '-1'],
         ['lanes.claude-aws.claude_commands in build_targets.conf', '1', '-1'],
       ], `The missing AWS lane hover differs at ${width} px.`);
     }
@@ -1020,6 +1024,8 @@ try {
   const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
   const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
     ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
+    : sharedFixture && process.env.CHROME_DEBUGGER && process.env.PAGE_PROOF_SOCKET_SETTINGS
+    ? JSON.parse(process.env.PAGE_PROOF_SOCKET_SETTINGS)
     : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
       'from pathlib import Path; import json,sys; ' + fixtureBuild + runningFixtures + readSocketSettings, folder],
       {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
@@ -1229,7 +1235,7 @@ try {
   let killHoldSeconds = 0;
   let killUndone = false;
   let submittedItem;
-  const rowRecipientReason = '(why bob? because bob is the producer of builds, and builds owns the Builds page)';
+  const rowRecipientReason = '(why avery? because avery is the producer of builds, and builds owns the Builds page)';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -1247,9 +1253,12 @@ try {
     return {revision:reading.move_revision, members, kept_runs:(reading.held_places ?? []).map(row => row.key)};
   };
   const lanePosts = [];
+  const laneHolds = new Set();
+  const laneUndos = [];
+  let laneSaveMode = 'save';
   const server = createServer(async (req, res) => {
     if (laneLimitsProof && req.url === '/console/tune') {
-      res.writeHead(200, {'Content-Type':'application/json'});
+      res.setHeader('Content-Type','application/json');
       if (req.method === 'GET') {
         res.end(JSON.stringify({token:'lane-token'}));
       } else {
@@ -1257,9 +1266,30 @@ try {
         for await (const chunk of req) chunks.push(chunk);
         const fields = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
         lanePosts.push(fields);
-        res.end(JSON.stringify({state:'saved', live_value:fields.key === 'lanes.claude-aws.claude_commands' ? '9' : '2',
-          live_read_at:readings.lane_limits.build_limits.lane_read_at + 1}));
+        assert.equal(req.headers['x-undo-hold'], '1');
+        if (laneSaveMode === 'hold') {
+          const hold = req.headers['x-undo-request'];
+          laneHolds.add(hold);
+          res.writeHead(202, {'X-Send-Hold':'held'}).end(JSON.stringify({hold, seconds:30}));
+          return;
+        }
+        if (laneSaveMode === 'refuse') {
+          res.writeHead(409).end(JSON.stringify({reason:'The fixture refused the change.'}));
+          return;
+        }
+        const liveValue = fields.key.startsWith('enabled.') ? fields.value
+          : fields.key === 'lanes.claude-aws.claude_commands' ? '9' : '2';
+        res.end(JSON.stringify({state:'saved', live_value:liveValue,
+          live_read_at:(fields.key.startsWith('enabled.') ? readings.lane_target_switches : readings.lane_limits)
+            .build_limits.lane_read_at + 1}));
       }
+      return;
+    }
+    if (laneLimitsProof && req.method === 'POST' && req.url.startsWith('/send-hold/') && req.url.endsWith('/undo')) {
+      const hold = req.url.split('/')[2];
+      assert.ok(laneHolds.delete(hold));
+      laneUndos.push(hold);
+      res.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({outcome:'undone'}));
       return;
     }
     if (req.url.split('?', 1)[0] === '/console/review/new-item') {
@@ -1278,8 +1308,8 @@ try {
       } else {
         const page = new URL(req.url, 'http://localhost').searchParams.get('page');
         res.end(JSON.stringify({token:'proof-token',recipients:[
-          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-bob',name:'bob',proposal:true}
-        ], ...(page === 'builds' ? {page_owner:'fixture-bob', row_recipient_reason:rowRecipientReason} : {})}));
+          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-avery',name:'avery',proposal:true}
+        ], ...(page === 'builds' ? {page_owner:'fixture-avery', row_recipient_reason:rowRecipientReason} : {})}));
       }
       return;
     }
@@ -1735,7 +1765,7 @@ try {
           assert.deepEqual(fixtureCard.editable,
             ['lanes.natedev.claude_commands','lanes.claude-aws.claude_commands',
               'lanes.natedev.hana','lanes.natedev.hana.gpu_tests','lanes.hana-gpu.hana.gpu_tests',
-              'lanes.natedev.cargo-liner','lanes.claude-aws.claude_commands']);
+              'lanes.natedev.bevy_brp','lanes.natedev.cargo-liner','lanes.claude-aws.claude_commands']);
           if (comparison) {
             const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:fixtureCard.clip});
             await writeFile(resolve(comparison), Buffer.from(shot.data, 'base64'));
@@ -1752,7 +1782,7 @@ try {
             const tipLimit = limits => limitTooltipRows(key, limits).find(row => row.label === 'Limit').value;
             const send = requestSettingSave;
             const sent = [];
-            requestSettingSave = fields => { sent.push(fields); return send(fields); };
+            requestSettingSave = (fields, undoText) => { sent.push(fields); return send(fields, undoText); };
             const observer = new MutationObserver(() => {
               if (value() !== '2') return;
               observer.disconnect();
@@ -1789,8 +1819,8 @@ try {
             }, 3000);
             select(selector + ' [data-step="-1"]').click();
             showTip(key, 0, 0, select(selector));
-            if (!select('#tip.on')?.innerHTML.includes('<dt>Limit</dt><dd>4</dd>')) {
-              reject(new Error('The open GPU tooltip does not show the original limit.'));
+            if (!select('#tip.on')?.innerHTML.includes('<dt>Limit</dt><dd>3</dd>')) {
+              reject(new Error('The open GPU tooltip does not show the pending limit.'));
             }
           })`);
           const request = {page:'builds',key:'lanes.hana-gpu.hana.gpu_tests',value:'3',shown_value:'4'};
@@ -1805,7 +1835,7 @@ try {
               .map(value => value.textContent);
             renderBuildLimits(proofData.build_limits);
             const observer = new MutationObserver(() => {
-              if (!sharedValues().includes('9')) return;
+              if (!sharedValues().includes('9') || document.querySelector('[data-lane-key="lanes.claude-aws.claude_commands"][aria-busy="true"]')) return;
               observer.disconnect();
               clearTimeout(timeout);
               resolve(sharedValues());
@@ -1816,6 +1846,87 @@ try {
           })`);
           assert.deepEqual(sharedSave, ['9','9']);
           assert.deepEqual(lanePosts[1], {page:'builds',key:'lanes.claude-aws.claude_commands',value:'9',shown_value:'8',token:'lane-token'});
+          const switches = await evaluate(`(async () => {
+            const limits = ${JSON.stringify(readings.lane_target_switches.build_limits)};
+            renderBuildLimits(limits);
+            const section = document.querySelector('#build-limits-content');
+            const targets = [...section.querySelectorAll('[data-lane-target]')].map(group => group.dataset.laneTarget);
+            const cell = () => section.querySelector('[data-tip="limit:cell:mac_linux:claude_commands"]');
+            const values = () => [...section.querySelectorAll('.build-limit-value')].map(node => node.textContent);
+            const guest = () => [cell().querySelector('.build-limit-value').textContent,
+              cell().classList.contains('build-limit-target-off'),
+              cell().querySelector('[data-step="1"]').disabled];
+            const before = guest();
+            const quotas = values();
+            const click = state => new Promise((resolve, reject) => {
+              const button = () => section.querySelector('[data-lane-target="mac-linux"] [data-target-state="' + state + '"]');
+              const observer = new MutationObserver(() => {
+                if (button().getAttribute('aria-pressed') !== 'true' || button().closest('[aria-busy="true"]')) return;
+                observer.disconnect();
+                clearTimeout(timer);
+                resolve(guest());
+              });
+              const timer = setTimeout(() => {
+                observer.disconnect();
+                reject(new Error('The target switch did not save.'));
+              }, 3000);
+              observer.observe(section, {childList:true, subtree:true});
+              button().click();
+            });
+            const on = await click('on');
+            const off = await click('off');
+            return {targets,before,on,off,kept:JSON.stringify(values()) === JSON.stringify(quotas)};
+          })()`);
+          assert.deepEqual(switches, {targets:['hana-gpu','natedev','mac','mac-linux','claude-aws'],
+            before:['1',true,true], on:['1',false,true], off:['1',true,true], kept:true});
+          assert.deepEqual(lanePosts.slice(2), [
+            {page:'builds', key:'enabled.mac-linux', value:'on', shown_value:'off', token:'lane-token'},
+            {page:'builds', key:'enabled.mac-linux', value:'off', shown_value:'on', token:'lane-token'},
+          ]);
+          const checkPendingSave = async (mode, control, button) => {
+            laneSaveMode = mode;
+            return evaluate(`(async () => {
+              const control = ${JSON.stringify(control)};
+              const button = ${JSON.stringify(button)};
+              const section = document.querySelector('#build-limits-content');
+              const value = () => section.querySelector(control).dataset.value;
+              const busy = () => section.querySelector(control).getAttribute('aria-busy') === 'true';
+              const until = read => new Promise((resolve, reject) => {
+                const observer = new MutationObserver(check);
+                const timer = setTimeout(() => {
+                  observer.disconnect();
+                  reject(new Error('The Builds save did not change state.'));
+                }, 3000);
+                function check() {
+                  const answer = read();
+                  if (!answer) return;
+                  observer.disconnect();
+                  clearTimeout(timer);
+                  resolve(answer);
+                }
+                observer.observe(document.body, {childList:true, subtree:true, attributes:true});
+                check();
+              });
+              const before = value();
+              section.querySelector(control + ' ' + button).click();
+              const pending = [value(), busy()];
+              if (${mode === 'hold'}) {
+                const undo = await until(() => document.querySelector('[data-send-undo] button'));
+                undo.click();
+              }
+              await until(() => !busy());
+              return [before, pending, value(), document.querySelector('#build-limit-status').textContent];
+            })()`);
+          };
+          for (const [control, button, before, pending] of [
+            ['[data-lane-key="lanes.mac.hana"]', '[data-step="-1"]', '1', '0'],
+            ['[data-lane-target="mac-linux"]', '[data-target-state="on"]', 'off', 'on'],
+          ]) {
+            assert.deepEqual(await checkPendingSave('hold', control, button), [before, [pending, true], before, '']);
+            assert.deepEqual(await checkPendingSave('refuse', control, button),
+              [before, [pending, true], before, 'The fixture refused the change.']);
+          }
+          assert.equal(laneUndos.length, 2);
           console.log(JSON.stringify({pass:true,proof:'Build limits',shot:comparison,rows:fixtureCard.editable.length}));
           break browserProof;
         }
@@ -1866,49 +1977,29 @@ try {
           console.log(JSON.stringify({shots,output:folder}));
           break browserProof;
         }
-        if (newItemProof) {
-          await checkNewItem(navigate, evaluate, call);
-          console.log(JSON.stringify({pass:true,proof:'New item focus'}));
-          break browserProof;
-        }
-        if (swapFocusProof) {
-          await navigate('memory_live.html', false);
-          const focus = await evaluate(`(() => {
-            document.querySelector('#pill').click();
-            const dialog = document.querySelector('#builds-swap-dialog');
-            const selector = '.pool-toggle[data-owner-key="pool:outside"]';
-            const button = dialog.querySelector(selector);
-            button.focus();
-            const before = dialog.matches(':modal') && document.activeElement === button;
-            render({...latest, read_at:latest.read_at + 1});
-            return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
-          })()`);
-          assert.deepEqual(focus, {before:true, replaced:true, restored:true});
-          console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
-          break browserProof;
-        }
-        if (parentSpaceProof) {
-          await navigate('memory_live.html');
-          const states = await evaluate(`(async () => {
-            const checked = [];
-            for (const tag of ['select', 'button']) {
-              const control = document.createElement(tag);
-              document.body.append(control);
-              await new Promise(resolve => {
-                window.addEventListener('message', () => {
-                  checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
-                  resolve();
-                }, {once:true});
-                parent.postMessage('console-space', location.origin);
-                control.focus();
-              });
-              control.remove();
-              if (paused) setPaused(false);
+        if (newItemProof || swapFocusProof || parentSpaceProof) {
+          const checks = [
+            [newItemProof, 'New item focus', () => checkNewItem(navigate, evaluate, call)],
+            [swapFocusProof, 'Swap focus', () => checkSwapFocus(navigate, evaluate)],
+            [parentSpaceProof, 'Parent Space', () => checkParentSpace(navigate, evaluate)],
+          ];
+          const proofs = {};
+          for (const [enabled, name, check] of checks) {
+            if (!enabled) continue;
+            if (!focusProof) {
+              await check();
+              console.log(JSON.stringify({pass:true, proof:name}));
+              break browserProof;
             }
-            return checked;
-          })()`);
-          assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
-          console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
+            try {
+              await check();
+              proofs[name] = 'pass';
+            } catch (error) {
+              proofs[name] = String(error?.stack ?? error);
+            }
+          }
+          assert.deepEqual(Object.keys(proofs), ['New item focus', 'Swap focus', 'Parent Space']);
+          console.log(JSON.stringify({pass:true, proofs}));
           break browserProof;
         }
         if (runningTipProof) {
@@ -1929,11 +2020,14 @@ try {
             const cells = document.querySelector('tr.wait');
             const box = chart.getBoundingClientRect();
             const right = cells.getBoundingClientRect().right;
-            return {text:note.textContent, fits:note.scrollWidth <= note.clientWidth,
+            // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+            const words = note.cloneNode(true);
+            words.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+            return {text:words.textContent, fits:note.scrollWidth <= note.clientWidth,
               width:innerWidth, scale:devicePixelRatio, dark:matchMedia('(prefers-color-scheme: dark)').matches,
               clip:{x:box.left + scrollX,y:box.top + scrollY,width:right - box.left,height:box.height,scale:1}};
           })()`);
-          assert.equal(row.text, 'natedev: memory pressure · mac: busy');
+          assert.equal(row.text, '[natedev] memory pressure · [mac] busy');
           assert.deepEqual([row.fits, row.width, row.scale, row.dark], [true, 1440, 1, true], JSON.stringify(row));
           const {data} = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:row.clip});
           await writeFile(join(folder, 'waiting-reasons-dark.png'), Buffer.from(data, 'base64'));
@@ -2826,9 +2920,10 @@ try {
                 && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
               followsRunning:section.previousElementSibling?.matches('.running-card'),
               nextCard:section.nextElementSibling?.id,
-              headers:Array.from(section.querySelectorAll('thead th'), cell => cell.textContent),
+              headers:Array.from(section.querySelectorAll('thead th:not(.row-action)'), cell => cell.textContent),
+              actions:section.querySelectorAll('.outside-queue-row > .row-action > .row-add').length,
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
-                cells:Array.from(row.children, cell => cell.textContent),
+                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action)'), cell => cell.textContent),
                 color:row.querySelector('[data-color-text]')?.getAttribute('data-color-text'),
               })),
               emptyText:section.querySelector('#outside-queue-rows').textContent,
@@ -2852,6 +2947,7 @@ try {
           assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
           assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
+          assert.equal(result.actions, result.rows.length, 'List 595: each run outside the queue has a New item button.');
           assert.deepEqual(result.rows, [
             {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
               color:'role.showrunner'},
@@ -3097,7 +3193,7 @@ try {
                 ['Step','nextest'],['Folder','/Mac/hana']]);
               const {row, facts, staff} = result;
               assert.deepEqual([staff.title, staff.unit, staff.visible], ['builder', 'builder', true]);
-              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev only');
+              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev');
               assert.equal(row.find(field => field.label === 'Because').value, 'creates a Linux install');
               assert.equal(row.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
               assert.equal(facts.call, "verify final sample --local 'creates a Linux install'");
@@ -3274,7 +3370,8 @@ try {
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
               assert.equal(rows.keptStep, 'test all');
-              assert.match(rows.keptNote, /last run failed in test all/);
+              // The failed job is the Step cell, so the note does not repeat it (List 2696).
+              assert.match(rows.keptNote, /its last run failed$/);
               assert.doesNotMatch(rows.keptNote, /\bgate\b/);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
@@ -3297,7 +3394,10 @@ try {
                   const box = tooltip.getBoundingClientRect();
                   const viewport = document.documentElement;
                   const labels = [...tooltip.querySelectorAll('dt')];
-                  const fields = Object.fromEntries(labels.map(cell => [cell.textContent, cell.nextElementSibling.textContent]));
+                  // nate, 12-16 (L2918): Runs on shows machine icons; read each icon by its name.
+                  const shown = cell => cell.textContent || [...cell.querySelectorAll('[role=img]')]
+                    .map(icon => icon.getAttribute('aria-label')).join(' ');
+                  const fields = Object.fromEntries(labels.map(cell => [cell.textContent, shown(cell.nextElementSibling)]));
                   const card = document.querySelector('#walk').closest('.card').getBoundingClientRect();
                   const left = Math.min(card.left, box.left), top = Math.min(card.top, box.top);
                   const right = Math.max(card.right, box.right), bottom = Math.max(card.bottom, box.bottom);
@@ -3507,26 +3607,30 @@ try {
           const wait = base.waiters.find(row => row.kind !== 'cloud');
           const machines = ['natedev', 'mac', 'mac-linux', 'hana-gpu'];
           const running = [...machines, 'aws', 'claude-aws'].map(machine =>
-            ({...run, machine, key:machine, name:machine}));
+            ({...run, machine, key:machine, name:machine, targets:['natedev']}));
           const waiting = [
             ...machines.map(machine => ({...wait, place:undefined, key:machine, name:machine,
-              machine:'natedev', targets:[machine]})),
-            {...wait, place:undefined, key:'either', name:'either', targets:['natedev', 'mac-linux']},
+              machine:'natedev', targets:[machine], because:''})),
+            {...wait, place:undefined, key:'either', name:'either', targets:['natedev', 'mac-linux'], because:''},
             {...wait, place:undefined, key:'fallback', name:'fallback', targets:[], machine:'mac-linux'},
+            {...wait, place:undefined, key:'claude-aws', name:'claude_commands test affected',
+              targets:['natedev', 'claude-aws'], because:'natedev: AWS is on',
+              machine_waits:[{machine:'natedev', place:1, reason:'AWS is on'},
+                {machine:'claude-aws', place:1, reason:'AWS slot'}]},
           ];
           const reading = {...base, walk:running, waiters:waiting,
             held_places:[{kind:'held', key:'mac-kept', unit:'sample', position:2,
               kept_until:'20:00', step:'test', targets:['mac']}],
             move_revision:undefined, queued_priority_units:[]};
           const cases = [
-            ['linux', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
+            ['natedev', ['natedev'], [['wait:natedev', '1'], ['wait:either', '6']]],
             ['mac', ['mac', 'mac-linux'],
               [['held:mac-kept', '2'], ['wait:mac', '3'], ['wait:mac-linux', '4'], ['wait:either', '6'], ['wait:fallback', '7']]],
             ['cloud', ['hana-gpu', 'aws', 'claude-aws'],
-              [['wait:hana-gpu', '5']]],
+              [['wait:hana-gpu', '5'], ['wait:claude-aws', '8']]],
           ];
           const allWaiting = [['wait:natedev', '1'], ['held:mac-kept', '2'], ['wait:mac', '3'],
-            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7']];
+            ['wait:mac-linux', '4'], ['wait:hana-gpu', '5'], ['wait:either', '6'], ['wait:fallback', '7'], ['wait:claude-aws', '8']];
           const filterCenters = `(() => {
             const bounds = selector => document.querySelector(selector).getBoundingClientRect();
             const group = bounds('#machine-filter'), machine = bounds('#walk thead .machine'), title = bounds('#walk-title');
@@ -3564,6 +3668,11 @@ try {
             await call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
             servedReading = reading;
             await navigate('memory_live.html', false);
+            const localButton = await evaluate(`(() => {
+              const button = document.querySelector('[data-machine-filter=natedev]');
+              return [button.getAttribute('aria-label'), button.title];
+            })()`);
+            assert.deepEqual(localButton, ['natedev', 'natedev']);
             const state = selected => evaluate(`(() => {
               const buttons = [...document.querySelectorAll('#machine-filter button')];
               const selected = ${JSON.stringify(selected)};
@@ -3634,14 +3743,18 @@ try {
           assert.ok(Math.abs(scroll.before.machine - scroll.after.machine - scroll.distance) <= 1);
 
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
-          servedReading = reading;
+          await call('Emulation.setEmulatedMedia', {features:[
+            {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value:'no-preference'},
+          ]});
+          servedReading = {...reading, waiters:waiting.filter(row => row.key !== 'claude-aws')};
           await navigate('memory_live.html', false);
           const motion = await evaluate(`(() => {
             const before = ${filterCenters};
             const gib = 1024 ** 3;
             const d = latest, ram = d.ram;
-            renderReading({...d, cap:d.cap + 8, room:d.room + 8, read_at:d.read_at + 1,
-              ram:{...ram, cap_bytes:ram.cap_bytes + 8*gib, room_bytes:ram.room_bytes + 8*gib}});
+            const change = 16;
+            renderReading({...d, cap:d.cap + change, room:d.room + change, read_at:d.read_at + 1,
+              ram:{...ram, cap_bytes:ram.cap_bytes + change*gib, room_bytes:ram.room_bytes + change*gib}});
             const tableAnimations = document.querySelector('#walk .walk-table').getAnimations();
             if (!tableAnimations.length) throw new Error('The table must move when the cap changes.');
             const animations = [...tableAnimations, ...document.querySelector('#machine-filter').getAnimations()];
@@ -3683,7 +3796,7 @@ try {
               firstGrip = focused.grip;
             }
             assert.equal(firstGrip, 'move-0');
-            assert.deepEqual(visitedFilters, ['linux', 'mac', 'cloud']);
+            assert.deepEqual(visitedFilters, ['natedev', 'mac', 'cloud']);
             await evaluate(`window.pressMoveKey = (id, key) => {
               const grip = document.querySelector('.queue-grip[data-move-id="' + id + '"]');
               grip.focus({preventScroll:true});
@@ -3803,6 +3916,44 @@ try {
         }
       }
 
+      async function checkSwapFocus(navigate, evaluate) {
+        await navigate('memory_live.html', false);
+        const focus = await evaluate(`(() => {
+          document.querySelector('#pill').click();
+          const dialog = document.querySelector('#builds-swap-dialog');
+          const selector = '.pool-toggle[data-owner-key="pool:outside"]';
+          const button = dialog.querySelector(selector);
+          button.focus();
+          const before = dialog.matches(':modal') && document.activeElement === button;
+          render({...latest, read_at:latest.read_at + 1});
+          return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
+        })()`);
+        assert.deepEqual(focus, {before:true, replaced:true, restored:true});
+      }
+
+      async function checkParentSpace(navigate, evaluate) {
+        await navigate('memory_live.html');
+        const states = await evaluate(`(async () => {
+          const checked = [];
+          for (const tag of ['select', 'button']) {
+            const control = document.createElement(tag);
+            document.body.append(control);
+            await new Promise(resolve => {
+              window.addEventListener('message', () => {
+                checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
+                resolve();
+              }, {once:true});
+              parent.postMessage('console-space', location.origin);
+              control.focus();
+            });
+            control.remove();
+            if (paused) setPaused(false);
+          }
+          return checked;
+        })()`);
+        assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
+      }
+
       async function checkNewItem(navigate, evaluate, call) {
         const openDraft = async () => {
           await navigate('memory_live.html', false);
@@ -3816,21 +3967,21 @@ try {
           await call('Input.insertText', {text:'Hello world'});
           await evaluate('draft.setSelectionRange(5, 5)');
         };
-        const draftState = () => evaluate(`({
+        const draftState = `({
           focus:document.activeElement === draft ? 'textarea' : document.activeElement.id,
           caret:draft.selectionStart, end:draft.selectionEnd,
           text:draft.value
-        })`);
+        })`;
         const expected = {focus:'textarea',caret:5,end:5,text:'Hello world'};
         await openDraft();
-        assert.deepEqual(await draftState(), expected);
+        assert.deepEqual(await evaluate(draftState), expected);
         await evaluate('render({...latest, read_at:latest.read_at+1})');
-        const queue = await draftState();
+        const queue = await evaluate(draftState);
         await evaluate("draft.focus(); renderReport({kind:'IndexUnavailable', reason:'Proof report update'})");
-        const report = await draftState();
+        const report = await evaluate(draftState);
         await call('Input.dispatchKeyEvent', {type:'keyDown', code:'Space', key:' ', text:' ', windowsVirtualKeyCode:32});
         await call('Input.dispatchKeyEvent', {type:'keyUp', code:'Space', key:' ', windowsVirtualKeyCode:32});
-        const space = {...await draftState(), paused:await evaluate('paused')};
+        const space = await evaluate(`({...${draftState}, paused})`);
         assert.deepEqual({queue,report,space}, {
           queue:expected, report:expected,
           space:{focus:'textarea',caret:6,end:6,text:'Hello  world',paused:false},
@@ -3956,6 +4107,7 @@ try {
           return true;
         })()`);
         await waitForLine('unit-board · test affected moved from 2 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
         const moveStart = await grip('typesafe');
         const moveTarget = await cell('aws', 'machine');
@@ -4033,6 +4185,8 @@ try {
         assert.ok(await evaluate(`document.querySelector('.wrow[data-tip="wait:mac-only"]').textContent.includes('Newest eligible copy starts first')`));
         assert.equal(await evaluate(`document.querySelector('.wrow[data-tip="wait:mac-only"] .amounts').textContent`), '');
 
+        // The move answer changes the unnamed row's position in the stub.
+        await sent();
         unnamedPlace = 1;
         queueFixture.move_revision += 'head-undo';
         await evaluate('pageRefresh.refresh(true)');
@@ -4282,7 +4436,10 @@ try {
           tip.innerHTML = pageTooltipHtml(${JSON.stringify('wait:' + key)}, displayedQueue);
           const because = [...tip.content.querySelectorAll('dt')].find(label => label.textContent === 'Because');
           const value = because?.nextElementSibling;
-          return value?.textContent || value?.nextElementSibling?.textContent || '';
+          const shown = value?.textContent ? value : value?.nextElementSibling;
+          // nate, 12-16 (L2918): a machine shows as its icon; read each icon as [name].
+          shown?.querySelectorAll('[role=img]').forEach(icon => icon.replaceWith('[' + icon.getAttribute('aria-label') + ']'));
+          return shown?.textContent || '';
         })()`);
         await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1200,deviceScaleFactor:1,mobile:false});
         await navigate('memory_live.html', false);
@@ -4293,7 +4450,7 @@ try {
             ['aws','1st','AWS slot']],
           icons:['natedev', 'mac', 'mac-linux', 'aws'],
           aligned:true, widest:true, oldWait:false, because:false, extraReasons:false});
-        assert.equal(await rowTip(), 'aws: cloud slots full');
+        assert.equal(await rowTip(), '[aws] cloud slots full');
         if (waitingMachineShot) {
           const clip = await evaluate(`(() => {
             const bounds = ${row}.getBoundingClientRect();
@@ -4316,7 +4473,7 @@ try {
         assert.deepEqual(await tooltip(), {...before,
           waits:[['natedev','1st','its turn'], ['mac','3rd','the target is busy'], ['aws','1st','AWS slot']],
           icons:['natedev', 'mac', 'aws']});
-        assert.equal(await rowTip(), 'mac-linux: the target does not support this repository · aws: cloud slots full');
+        assert.equal(await rowTip(), '[mac-linux] the target does not support this repository · [aws] cloud slots full');
         servedReading = readings.machine_waits_empty;
         await evaluate('pageRefresh.refresh(true)');
         assert.ok(await evaluate(`Boolean(${row})`));
@@ -4331,7 +4488,10 @@ try {
         assert.equal(await evaluate("document.querySelector('#tip').classList.contains('on')"), false);
 
         for (const [reading, waits] of [
-          [readings.macroute_held, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','build hold by fixture owner until released — fixture hold']]]]],
+          [readings.macroute_held, [[8100, 'mac', [
+            ['natedev', '1st', 'memory'],
+            ['mac', '1st', "build hold by fixture owner until released — fixture hold | nate's words: not recorded"],
+          ]]]],
           [readings.macroute_hold_fallback, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','blocked by fixture owner until released']]]]],
           [readings.macroute_other_repository, [[8100, 'mac', [['natedev','1st','memory'], ['mac','1st','—']]]]],
           [readings.aws_slot_wait, [[8100, 'aws', [['aws','1st','AWS slot']]], [700001, 'aws', [['aws','—','launch']]],
@@ -4372,7 +4532,7 @@ try {
       }
 
       async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
-        // nate, 12-01 (List 1086), bob 22:20: the tooltip is as wide as its longest line plus its padding.
+        // nate, 12-01 (List 1086), producer 22:20: the tooltip is as wide as its longest line plus its padding.
         // The values share one column, so the longest line is the larger of the title with its status
         // and the widest label plus the widest value. The charts and captions are not lines.
         const longestTipLine = `((card, labels) => {
@@ -4555,15 +4715,16 @@ try {
                 const lines = cell => { const range = document.createRange(); range.selectNodeContents(cell);
                   return new Set([...range.getClientRects()].map(line => Math.round(line.top))).size; };
                 const bumpCell = [...card.querySelectorAll(':scope > dd')].find(cell => cell.textContent === ${JSON.stringify(bump)});
-                return {width:${width}, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
-                  narrow:box.width <= 24 * parseFloat(getComputedStyle(document.documentElement).fontSize) + 0.5,
+                return {width:${width}, tooltipWidth:box.width, x:Math.round(x), inside:box.left >= 0 && box.right <= right,
                   full:[card, ...card.querySelectorAll(':scope > dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1),
                   bump:Boolean(bumpCell), wrapped:[bumpCell, card.querySelector(':scope > dd.folder')].every(cell => cell && lines(cell) > 1),
                   zoom:card.style.zoom};
               });
             })()`);
-            assert.ok(placed.every(place => place.inside && place.narrow && place.full && place.bump && place.wrapped && !place.zoom),
-              'The run tooltip must be narrow, stay inside the window, and wrap long values in full. ' + JSON.stringify(placed));
+            assert.ok(placed.every(place => Math.abs(place.tooltipWidth - 376) <= 0.5),
+              'The tooltip with long values must be 376 px wide. ' + JSON.stringify(placed));
+            assert.ok(placed.every(place => place.inside && place.full && place.bump && place.wrapped && !place.zoom),
+              'The run tooltip must stay inside the window and wrap long values in full. ' + JSON.stringify(placed));
           }
           servedReading = {...base, walk:[run], waiters:[], held_places:[]};
           // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
@@ -5733,8 +5894,8 @@ try {
               }
               if(state==='unavailable') tokenReading.tokens={kind:'TokenPoolUnavailable',reason:'steve exited 1.'};
               await show(tokenReading);
-              await evaluate("showTip('tokens',200,200)");
               const tokenView=await evaluate(`(() => {
+                showTip('tokens',200,200);
                 const tip=document.querySelector('#tip');
                 const box=tip.getBoundingClientRect();
                 return {rows:tooltipRows('tokens',latest),grids:tip.querySelectorAll('dl.tip').length,
@@ -6288,7 +6449,9 @@ try {
               return rows.map(({row,index})=>{
                 const chart=document.querySelector('.wrow[data-run="'+proofRun(index)+'"]');
                 const table=document.querySelector('.walk-table tr[data-tip="'+proofTip('row',index)+'"]');
-                return {name:chart.querySelector('.name').textContent,stage:table.querySelector('.place').textContent,
+                return {owner:chart.querySelector('.owner').textContent,
+                  jobs:document.querySelector('tr[data-tip="'+proofTip('row',index)+'"] .vcpus').textContent,
+                  name:chart.querySelector('.name').textContent,stage:table.querySelector('.place').textContent,
                   step:table.querySelector('.step').textContent,percent:table.querySelector('.done').textContent,
                   underBar:!!chart.querySelector('.progress-amount'),
                   used:chart.querySelector('.seg-remote').getBoundingClientRect().width,
@@ -6303,11 +6466,8 @@ try {
             assert.deepEqual(macProof.map(row=>row.name),['trunk-p172-assembly-rows','trunk','cargo-liner']);
             assert.deepEqual(macProof.map(row=>row.percent),['60.4%','64.7%','98.3%']);
             assert.deepEqual(macProof.map(row=>row.step),['build','nextest','nextest']);
-            const macLabels=await evaluate(`latest.walk.map((row,index)=>({row,index})).filter(({row})=>row.kind==='mac-build').map(({index})=>({
-              owner:document.querySelector('.wrow[data-run="'+proofRun(index)+'"] .owner').textContent,
-              jobs:document.querySelector('tr[data-tip="'+proofTip('row',index)+'"] .vcpus').textContent}))`);
-            assert.deepEqual(macLabels.map(row=>row.owner),['','hana','']);
-            assert.deepEqual(macLabels.map(row=>row.jobs),['—','12','6']);
+            assert.deepEqual(macProof.map(row=>row.owner),['','hana','']);
+            assert.deepEqual(macProof.map(row=>row.jobs),['—','12','6']);
             for(const row of macProof) {
               assert.equal(row.stage,'building');
               assert.ok(Math.abs(row.used-row.expected)<1);
@@ -6316,14 +6476,18 @@ try {
               assert.ok(Math.abs(row.chartTop-row.tableTop)<1);
               assert.ok(/<dt>In queue cap<\/dt><dd>no<\/dd>/.test(row.tip));
             }
-            await show(readings.mac_failed);
-            const failedMac=await evaluate(`({rows:document.querySelectorAll('.wrow[data-run]').length,
-              text:document.querySelector('#walk').textContent,
-              unknown:document.querySelector('.walk-table tr[data-tip="'+proofTip('row',latest.walk.findIndex(row=>row.kind==='mac-unavailable'))+'"] .place').textContent})`);
-            assert.ok(failedMac.text.includes('Mac reading is old'));
-            assert.ok(!failedMac.text.includes('private raw error'));
-            assert.ok(!failedMac.text.includes('Progress unavailable: Mac process'));
-            assert.equal(failedMac.unknown,'—');
+            for (const [reading, status] of [
+              [readings.mac_failed, 'Mac reading is old · age 9m'],
+              [readings.mac_not_read, 'Mac not read yet'],
+            ]) {
+              await show(reading);
+              const failedMac=await evaluate(`({text:document.querySelector('#walk').textContent,
+                unknown:document.querySelector('.walk-table tr[data-tip="'+proofTip('row',latest.walk.findIndex(row=>row.kind==='mac-unavailable'))+'"] .place').textContent})`);
+              assert.ok(failedMac.text.includes(status));
+              assert.ok(!failedMac.text.includes('private raw error'));
+              assert.ok(!failedMac.text.includes('Progress unavailable: Mac process'));
+              assert.equal(failedMac.unknown,'—');
+            }
             await show(base);
 
             // Waiting step names must leave Duration and Step in place.
@@ -7107,7 +7271,7 @@ try {
           }
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           await call('Emulation.setDeviceMetricsOverride',{width:1400,height:1200,deviceScaleFactor:1,mobile:false});
-          const lines=['natedev or mac','natedev only','natedev only (Mac state unknown)'];
+          const lines=['natedev or mac','natedev','natedev (Mac state unknown)'];
           for (const [index,line] of lines.entries()) {
             const reading=structuredClone(after);
             reading.waiters[0].runs_on=line;
@@ -7139,8 +7303,8 @@ try {
           const cloud=structuredClone(readings.cloud.waiters.find(row=>row.kind==='cloud')||readings.step_owners.waiters.find(row=>row.kind==='cloud'));
           Object.assign(cloud,{since:fixtureTime-3*60,name:'claude gate',unit:'builds',reason:'waits for a cloud slot: 9 of 9 in use',
             runs_on:'AWS (natedev only when AWS cannot start the gate)'});
-          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:oldRoom},behind,cloud]],
-            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev only',head_room:room},second,cloud]]];
+          const cases=[['before','before.html',[{...owner,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:oldRoom},behind,cloud]],
+            ['after','memory_live.html',[{...head,priority_text:priority,priority_entries:[{unit:'research'}],runs_on:'natedev',head_room:room},second,cloud]]];
           for (const theme of ['light','dark']) {
             await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:theme}]});
             for (const [version,path,waiters] of cases) {
@@ -7357,8 +7521,9 @@ try {
         }
         await navigate('memory_live.html');
         await show(readings.macroute);
+        // nate, 12-16 (L2918): the machines show as icons, so the first row lists the natedev and mac icons.
         const routeLines = [
-          'natedev or mac',
+          ['natedev', 'mac'],
           'edits the tree',
           'direct cargo command'];
         const routeTips = [];
@@ -7366,9 +7531,11 @@ try {
           await evaluate(`showTip(proofTip('wait',${index}),700,420)`);
           const tip = await evaluate(`(() => {
             const node=document.querySelector('#tip');
-            return {text:node.innerText,html:${comparisonImages} ? node.innerHTML : undefined};
+            return {text:node.innerText,html:${comparisonImages} ? node.innerHTML : undefined,
+              icons:[...node.querySelectorAll('dd [role=img]')].map(icon => icon.getAttribute('aria-label'))};
           })()`);
-          assert.ok(tip.text.includes(line),tip.text);
+          if (Array.isArray(line)) assert.deepEqual(tip.icons.filter(name => line.includes(name)), line, tip.text);
+          else assert.ok(tip.text.includes(line),tip.text);
           if(index>0) assert.ok(!tip.text.includes("Mac: no,"),tip.text);
           if (comparisonImages) routeTips.push(tip.html);
         }
@@ -7534,7 +7701,10 @@ try {
                 const tip=document.querySelector('#tip'), rect=tip.getBoundingClientRect();
                 return {grids:tip.querySelectorAll('dl.tip').length,rows:tooltipRows(${JSON.stringify(key)},latest),
                   text:tipText(${JSON.stringify(key)},latest),
-                  htmlText:[...tip.querySelectorAll('dd')].map(cell=>cell.previousElementSibling?.tagName==='DT'?
+                  // nate, 12-16 (L2918): a cell with machine icons shows no words, so the text check skips it.
+                  iconLabels:[...tip.querySelectorAll('dd')].filter(cell=>cell.querySelector('[role=img]')
+                    && cell.previousElementSibling?.tagName==='DT').map(cell=>cell.previousElementSibling.textContent),
+                  htmlText:[...tip.querySelectorAll('dd')].filter(cell=>!cell.querySelector('[role=img]')).map(cell=>cell.previousElementSibling?.tagName==='DT'?
                     (cell.previousElementSibling.textContent+'  '+cell.textContent).trimEnd():cell.textContent).join('\\n'),
                   values:[...tip.querySelectorAll('dd:not(.caption):not(.long)')].map(cell=>({
                   text:cell.textContent,align:getComputedStyle(cell).textAlign,
@@ -7547,7 +7717,8 @@ try {
               assert.equal(alignment.rows.filter(row=>row.kind==='title').length,1);
               assert.ok(!alignment.rows.some(row=>/:$/.test(row.label)||/[a-z]\.$/.test(row.value)),
                 `${kind} ${key}: sentence punctuation`);
-              assert.equal(alignment.htmlText,alignment.text.filter(Boolean).join('\n'));
+              assert.equal(alignment.htmlText,alignment.text.filter(Boolean).join('\n').split('\n')
+                .filter(line=>!alignment.iconLabels.some(label=>line===label||line.startsWith(label+'  '))).join('\n'));
               for(const row of alignment.rows) if(row.kind==='caption') assert.ok(row.value.length<=44);
               assert.equal(new Set(alignment.rows.map(row=>row.label+'  '+row.value)).size,alignment.rows.length,
                 `${kind} ${key}: a repeated row`);
@@ -7568,7 +7739,7 @@ try {
               const node=document.querySelector('#tip'), rect=node.getBoundingClientRect();
               return {text:node.innerText,left:rect.left,right:rect.right};
             })()`);
-            assert.ok(tip.text.includes('natedev only') && tip.text.includes(localReason),tip.text);
+            assert.ok(tip.text.includes('natedev') && tip.text.includes(localReason),tip.text);
             assert.equal(tip.text.split(localReason).length-1,1,tip.text);
             assert.ok(!tip.text.includes('Mac: no,'),tip.text);
             const memory=await evaluate(`Object.fromEntries(tooltipRows(proofTip('wait', 2),latest).map(row=>[row.label,row.value]))`);
@@ -7601,7 +7772,7 @@ try {
               {label:'− Builds',gib:10.2},
               {label:'− Build reserved',gib:8.1},{label:'= Free',gib:0}]}},
           {name:'cables build',unit:'cables',showrunner:'hana',since:shotAt-51*3600,
-            place:2,why:'its turn',need:1,free:0,runs_on:'natedev only',because:localReason}];
+            place:2,why:'its turn',need:1,free:0,runs_on:'natedev',because:localReason}];
         const waitingState = {...mockState,waiters:[{...mockState.waiters[1],place:1,why:'memory',
           first_in_line:true,because:'edits the merged checkout'}]};
         mockState.walk = [{name:'cables build',unit:'cables',showrunner:'hana',runner:'worker',worker:'codex2',
@@ -7611,7 +7782,7 @@ try {
         // Compare every global legend reference in both covered and shortfall states.
         for(const state of [mockState,readings.head_memory,readings.head_shortfall,readings.head_swap_shortfall]) {
           await show(state);
-          const references = await evaluate(`(() => {
+          const {references,swapNote,capSums} = await evaluate(`(() => {
             const legend = Object.fromEntries([
               ...RAM_BLOCKS.map(([key,name])=>[name,document.getElementById('v-'+key).textContent]),
               ['Builds',document.querySelector('#v-g-builds').textContent],
@@ -7621,18 +7792,19 @@ try {
               ['Everything else',document.querySelector('#v-g-else').textContent]]);
             const keys=Object.keys(TIPS).filter(key=>key!=='shortfall')
               .concat(latest.waiters.flatMap((row,index)=>row.head_room?[proofTip('wait',index)]:[]));
-            return keys.flatMap(key=>tooltipRows(key,latest).flatMap(row=> {
+            const references = keys.flatMap(key=>tooltipRows(key,latest).flatMap(row=> {
               const label=row.label.replace(/^[+−=] /,'');
               return label in legend ? [{key,label,value:row.value,legend:legend[label]}] : [];
             }));
+            const swapNote = document.querySelector('#swap-reserve').textContent;
+            const capSums = Object.keys(TIPS).concat((latest.waiters||[]).map((row,index)=>proofTip('wait',index)))
+              .map(key=>({key,rows:tooltipRows(key,latest)})).filter(tip=>tip.rows.some(row=>row.label==='Queue cap'));
+            return {references,swapNote,capSums};
           })()`);
           for(const reference of references) assert.equal(reference.value,reference.legend,
             'A tooltip changes a legend amount: '+JSON.stringify(reference));
-          const swapNote = await evaluate("document.querySelector('#swap-reserve').textContent");
           const swapLegend = references.find(reference=>reference.key==='swap' && reference.label==='Swap coming back');
           assert.equal(swapNote,`Swap coming back: ${swapLegend.legend}`);
-          const capSums=await evaluate(`Object.keys(TIPS).concat((latest.waiters||[]).map((row,index)=>proofTip('wait',index)))
-            .map(key=>({key,rows:tooltipRows(key,latest)})).filter(tip=>tip.rows.some(row=>row.label==='Queue cap'))`);
           for(const tip of capSums) assert.ok(!tip.rows.some(row=>/Safety net|Swap coming back/.test(row.label)),
             'A cap sum includes a system reserve: '+tip.key);
           if (comparisonImages) comparisons.push({legendReferences:references});
@@ -7812,7 +7984,7 @@ try {
         })()`);
         const checkRowAsk = dialog => {
           assert.deepEqual({...dialog,evidence:undefined},
-            {open:true,recipient:'fixture-bob',reason:rowRecipientReason,kind:'question',
+            {open:true,recipient:'fixture-avery',reason:rowRecipientReason,kind:'question',
               sameTip:true,fits:true,evidence:undefined});
           assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
@@ -7830,7 +8002,7 @@ try {
             return {closedAtSend,id:detail.id};
           })()`);
           assert.deepEqual(result, {closedAtSend:true,id:'Q1'});
-          assert.equal(submittedItem.recipient_id, 'fixture-bob');
+          assert.equal(submittedItem.recipient_id, 'fixture-avery');
           assert.equal(submittedItem.page, undefined);
           assert.equal(submittedItem.words, 'Can we check this gate?');
           const evidence = submittedItem.evidence;
@@ -7849,7 +8021,7 @@ try {
         await submitRowAsk(gateRow);
 
         const waiting = await openRowAsk("'tr.wait .row-add'");
-        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-bob', rowRecipientReason]);
+        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-avery', rowRecipientReason]);
         await evaluate("document.querySelector('dialog:modal [data-cancel]').click()");
 
         const evidenceReading = structuredClone(gateReading);

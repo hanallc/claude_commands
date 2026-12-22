@@ -35,6 +35,7 @@ from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test.mirror_root import (
     MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
 )
+from scripts.production.hold_words import HoldWords, WordsNotRecorded
 
 if TYPE_CHECKING:
     from scripts.buildlog.repository import MacSourceRepository
@@ -143,6 +144,7 @@ class PendingMacBlock:
     showrunner: Showrunner
     ci: CiSwitch
     waiting_on: WaitingOn
+    words: HoldWords | WordsNotRecorded = WordsNotRecorded()
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,7 @@ class ActiveMacBlock:
     showrunner: Showrunner
     ci: CiSwitch
     free_message: FreeMessage
+    words: HoldWords | WordsNotRecorded = WordsNotRecorded()
 
 
 MacBlockState = NoMacBlock | PendingMacBlock | ActiveMacBlock
@@ -394,23 +397,8 @@ class RemoteJobClaim(ClaimOwnerRecord):
 RunRecord = ProcessBoundClaim | RemoteJobClaim
 
 
-@dataclass(frozen=True)
-class RepositoryScope:
-    """A claim that excludes only other claims for the same repository."""
-
-    name: str
-    key: str = ""
-
-
-@dataclass(frozen=True)
-class WholeMacScope:
-    """This claim names no repository and excludes every other claim."""
-
-
-ClaimScope = RepositoryScope | WholeMacScope
-
-
-WHOLE_MAC = WholeMacScope()
+from scripts.mac_test.claim_scope import WHOLE_MAC as WHOLE_MAC, ClaimScope as ClaimScope
+from scripts.mac_test.claim_scope import RepositoryScope as RepositoryScope, WholeMacScope as WholeMacScope
 
 
 class MacRepositoryRecord(TypedDict):

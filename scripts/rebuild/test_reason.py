@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, for_you, review_items, review_page, staff_names
+from scripts.review_links import change_browser, change_page, for_you, review_page, staff_names
 from scripts.statusline import assignment, rebuild_row
 
 
@@ -102,7 +102,7 @@ class RebuildReasonTests(unittest.TestCase):
         members = staff.snapshot()
         inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
                                               {}, ZoneInfo("America/New_York"), staff_names.StaffNames(members))
-        return review_page.details(review_items.for_you_item(row, members), inputs)
+        return review_page.details(for_you.review_item(row, members), inputs)
 
     def test_comparison_shows_the_same_commit_subjects_on_review_and_rebuilds(self) -> None:
         active = self.commit("Running settings", ("settings.nix",))

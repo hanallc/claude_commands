@@ -28,6 +28,12 @@ RETIRED_FILTER_HISTORY = frozenset({
 })
 
 
+def retired_name(line: str) -> re.Match[str] | None:
+    if "agent" not in line and "AGENT" not in line:
+        return None
+    return OLD_NAMES.search(line)
+
+
 class ModelNameTests(unittest.TestCase):
     def test_retired_command_matches_sentence_punctuation_but_not_other_paths(self) -> None:
         command = "/ag" + "ent"
@@ -37,6 +43,7 @@ class ModelNameTests(unittest.TestCase):
                                (f"scripts{command}/tool", False), ("/default_models.", False)):
             with self.subTest(text=text):
                 self.assertEqual(OLD_NAMES.search(text) is not None, rejected)
+                self.assertEqual(retired_name(text) is not None, rejected)
 
     def test_current_files_use_the_model_names(self) -> None:
         files = subprocess.check_output(
@@ -59,6 +66,6 @@ class ModelNameTests(unittest.TestCase):
             except UnicodeDecodeError:
                 continue
             for number, line in enumerate(lines, 1):
-                if match := OLD_NAMES.search(line):
+                if match := retired_name(line):
                     problems.append(f"{name}:{number}: {match.group()}")
         self.assertEqual(problems, [], "\n".join(problems))

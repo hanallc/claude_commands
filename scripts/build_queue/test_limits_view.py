@@ -16,6 +16,7 @@ from typing import cast
 from unittest import mock
 from xml.etree import ElementTree
 
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import gpu_size_trial
 from scripts.build_queue import admission_protocol as wire, admission_records as records, limits_view, placement, queue_view
 from scripts.build_queue import snapshot_codec, test_memory_hover
@@ -206,7 +207,7 @@ class BuildLimitsTests(unittest.TestCase):
                                      "repo": "cargo-liner", "repo_identity": origin}
         clone: records.Reservation = {**fixture_reservation(102, 0, step="gate"),
                                       "repo": "cargo-liner-port", "repo_identity": origin}
-        policy = records.RepositoryRunLimits({"natedev.cargo-liner": 1, "natedev.cargo-liner-port": None})
+        policy = records.RepositoryRunLimits({"natedev.cargo-liner": 1, "natedev.cargo-liner-port": 99})
         reading = replace(base, explanation=replace(base.explanation,
             policy=replace(base.explanation.policy, repository_runs=policy),
             local_occupancy=records.LocalAdmissionOccupancy((gate, clone, clone), {})))
@@ -216,6 +217,13 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual((row.natedev.used, row.natedev.limit, row.natedev.other_used), (1, 1, 0))
         self.assertEqual(shown.natedev.unattributed, 1)
         self.assertFalse(any("cargo-liner" in meter.label for meter in shown.natedev.shared))
+
+    def test_a_step_on_a_lane_of_zero_names_the_closed_lane(self) -> None:
+        wait = records.RunLimitWait(0, 0, "bevy_brp", "natedev")
+        self.assertEqual(limits_view.wait_words(wait).one, "1 run waits because the bevy_brp lane on natedev is 0.")
+        self.assertEqual(records.run_limit_text(wait), "the bevy_brp lane on natedev is 0")
+        self.assertEqual(limits_view.wait_words(records.RunLimitWait(1, 1, "bevy_brp", "natedev")).one,
+                         "1 run waits because the run limit for bevy_brp on natedev is full.")
 
     def test_a_check_outside_the_repository_lane_counts_in_the_machine_heading(self) -> None:
         base = head_reading()
@@ -322,7 +330,6 @@ class BuildLimitsTests(unittest.TestCase):
             for value, limit, policy in (
                 ("4", 4, limits_view.CellPolicy.CONFIGURED),
                 ("0", 0, limits_view.CellPolicy.CONFIGURED),
-                ("unlimited", None, limits_view.CellPolicy.NO_LIMIT),
             ):
                 with self.subTest(value=value):
                     _ = write_config_fixture(root / "build_targets.conf",
@@ -396,12 +403,12 @@ class BuildLimitsTests(unittest.TestCase):
                 claims.append(claim_state.HeldClaim(claim_state.WHOLE_MAC, path, record))
             with (mock.patch.object(claim_state, "read_claims", return_value=tuple(claims)),
                   mock.patch.object(process_start, "process_start", side_effect=owners.__getitem__),
-                  mock.patch.object(gpu_size_trial, "assigned_gpu_cleanup_confirmed",
+                  mock.patch.object(gpu_trial_records, "assigned_gpu_cleanup_confirmed",
                                     side_effect=[True, False, True, False]) as cleanup):
                 routes = limits_view.aws_routes()
                 self.assertTrue(all(claim.path.exists() for claim in claims))
                 with claim_state.locked(paths.lock):
-                    kept = gpu_size_trial.live_gpu_claims(paths)
+                    kept = gpu_trial_records.live_gpu_claims(paths)
             self.assertEqual(cleanup.call_args_list,
                              [mock.call(f"{pid:032x}", holder_ended=True) for pid in (3, 4, 3, 4)])
             self.assertEqual([claim.record["pid"] for claim in kept], [1, 4, 5])
@@ -440,7 +447,7 @@ class BuildLimitsTests(unittest.TestCase):
                     "remote_host": "fixture-host", "submitting_session": "", "pid": 5, "proc_start": "start",
                     "what": "Hana GPU test", "since": "2026-12-04T00:00:00+00:00", "worktree": directory}
                 with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-                      mock.patch.object(gpu_size_trial, "assigned_gpu_cleanup_confirmed", return_value=False)):
+                      mock.patch.object(gpu_trial_records, "assigned_gpu_cleanup_confirmed", return_value=False)):
                     with claim_state.locked(paths.lock):
                         gpu_size_trial.write_json(paths.run, record)
                         during_update = limits_view.aws_routes()
@@ -448,7 +455,7 @@ class BuildLimitsTests(unittest.TestCase):
                     with claim_state.shared_lock(paths.lock):
                         after_update = limits_view.aws_routes()
                     with claim_state.locked(paths.lock):
-                        kept, = gpu_size_trial.live_gpu_claims(paths)
+                        kept, = gpu_trial_records.live_gpu_claims(paths)
 
                 self.assertEqual(kept.record["claim_id"], claim_id)
                 assert isinstance(during_update, limits_view.AwsRoutes)
@@ -464,7 +471,6 @@ class BuildLimitsTests(unittest.TestCase):
         cases = (
             ("on", "0", target_config.ClosedLane(), 0, ""),
             ("on", "4", target_config.CappedLane(4), 4, ""),
-            ("on", "unlimited", target_config.UnlimitedLane(), None, limits_view.PAGE_WORDS["no_limit"]),
             ("off", "4", limits_view.CloudGateDisabled(), 0, ""),
         )
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
@@ -484,6 +490,50 @@ class BuildLimitsTests(unittest.TestCase):
                     shown = limits_view.build_limits(reading, (), (), {}, {}, saved, UTC)
                     metric = next(metric for metric in shown.aws.shared if metric.label == "cloud")
                     self.assertEqual((metric.limit, metric.qualifier), (count, qualifier))
+
+    def test_mac_lanes_are_editable_down_to_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"CONF_DIR": directory}):
+            _ = write_config_fixture(Path(directory) / "build_targets.conf",
+                "enabled.mac=on\n# whole: 0..1\nlanes.mac.bevy_brp=1\n# whole: 0..1\nlanes.mac.hana=0\n"
+                + "enabled.mac-linux=on\n# whole: 0..1\nlanes.mac-linux.claude_commands=1\n")
+            settings = limits_view.lane_settings(conf.read("build_targets"))
+            _ = write_config_fixture(Path(directory) / "build_targets.conf",
+                "enabled.mac=on\n# whole: 0..1\nlanes.mac.bevy_brp=1\n"
+                + "enabled.mac-linux=off\n# whole: 0..1\nlanes.mac-linux.claude_commands=1\n")
+            guest_off = limits_view.lane_settings(conf.read("build_targets"))
+        self.assertEqual(settings["mac"]["bevy_brp"], limits_view.LaneSetting("lanes.mac.bevy_brp", "1", "0", "1"))
+        self.assertEqual(settings["mac"]["hana"], limits_view.LaneSetting("lanes.mac.hana", "0", "0", "1"))
+        self.assertEqual(settings["mac_linux"]["claude_commands"],
+                         limits_view.LaneSetting("lanes.mac-linux.claude_commands", "1", "0", "1"))
+        self.assertEqual(guest_off["mac_linux"], {})
+        self.assertIn("bevy_brp", guest_off["mac"])
+
+    def test_disabled_mac_shows_its_stored_quota_and_refuses_placement(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(directory)}))
+        _ = (directory / "build_targets.conf").write_text("enabled.mac=off\nlanes.mac.hana=1\n")
+        registry = conf.read("build_targets")
+        snapshot = targets.TargetSnapshot(target_config.SshTarget("mac", "macos", directory / "mac.conf"),
+                                          (targets.Free(),), (), eligibility.NO_BACKOFF)
+        table = limits_view.lane_table_settings(registry)
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None))
+        shown = limits_view.build_limits(head_reading(), (snapshot,), (), {}, {}, saved, UTC,
+            mac=limits_view.read_mac(snapshot), settings=table.edits, table_settings=table)
+        row, = shown.repositories
+
+        self.assertEqual(eligibility.mac_step_eligibility(registry, directory, "hana", "nextest"),
+                         eligibility.IneligibleMacStep("off"))
+        self.assertEqual(row.mac.limit, 1)
+        html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+            renderBuildLimits(data.build_limits);
+            return $('build-limits-content').innerHTML;
+        })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+        assert isinstance(html, str)
+        cell = ElementTree.fromstring(f"<root>{html}</root>").find(".//td[@data-tip='limit:cell:mac:hana']")
+        assert cell is not None
+        self.assertEqual(cell.get("class"), "build-limit-target-off")
+        self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), "1")
+        self.assertEqual(len(cell.findall(".//button[@disabled]")), 2)
 
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
         with (tempfile.TemporaryDirectory() as directory,
@@ -530,7 +580,7 @@ class BuildLimitsTests(unittest.TestCase):
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         _ = write_config_fixture(fixture.root / "build_targets.conf",
-            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\nlanes.exempt_unit=natemerge\n")
+            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\n")
 
     def hana_request(self, fixture: AdmissionFixture, step: str = "gate") -> wire.AdmitRequest:
         request = fixture.request(need=0, step=step)
@@ -1018,7 +1068,7 @@ class BuildLimitsTests(unittest.TestCase):
         cell = project_row.natedev
         self.assertEqual((cell.used, cell.limit, cell.runs, cell.merge_above), (2, 1, ["regular"], ["merge-owner"]))
         self.assertEqual(wait_names(cell.waits), {"1 run waits because the run limit for project on natedev is full.": ["Run limit"]})
-        self.assertEqual(quiet.natedev, limits_view.Cell(used=0, policy=limits_view.CellPolicy.NO_LIMIT))
+        self.assertEqual(quiet.natedev, limits_view.Cell())
         self.assertEqual(shown.natedev.unattributed, 1)
         self.assertEqual(shown.natedev.waits, {})
         self.assertEqual(shown.mac.waits, {})
@@ -1032,7 +1082,7 @@ class BuildLimitsTests(unittest.TestCase):
                 local_occupancy=records.LocalAdmissionOccupancy((*reservations, check_quiet), {}))))
             self.assertEqual(running.natedev.unattributed, 2)
             known = next(row.natedev for row in running.repositories if row.name == "quiet")
-            self.assertEqual((known.used, known.runs), (0, []))
+            self.assertEqual((known.used, known.runs), (None, []))
         unbound = show(replace(queue, view=replace(queue.view, waiting=unbound_waits),
             explanation=replace(explanation,
                 local_occupancy=records.LocalAdmissionOccupancy((*reservations, unbound_reservation), {}))))
@@ -1309,7 +1359,7 @@ class BuildLimitsTests(unittest.TestCase):
         quiet = next(row for row in table.findall(".//tbody/tr") if row.findtext("th") == "quiet")
         cells = quiet.findall("td")
         self.assertEqual([cell.findtext(".//span[@class='build-limit-value']") for cell in cells],
-                         ["∞", "—", quiet_aws_limit])
+                         ["—", "—", quiet_aws_limit])
         self.assertEqual(len(quiet.findall(".//button[@disabled]")), 6)
 
     def check_cache_expiry(self) -> None:

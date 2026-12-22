@@ -22,7 +22,7 @@ from scripts.lib import detached
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.production import session_pane
 from scripts.message import sessions
-from scripts.herdr.herdr import AgentBlocked
+from scripts.herdr.pane_reader import AgentBlocked
 
 FLAG_WAIT = 60.0
 ATTEMPT_WAIT = 30.0

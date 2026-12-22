@@ -64,7 +64,7 @@ def read_claim(fields: dict[str, object], payload_hash: str) -> ListDraftClaim:
             and isinstance(readback, list)):
         raise ValueError("Invalid List draft details.")
     if not keeper or Path(keeper).name != keeper or keeper in (".", ".."):
-        raise ValueError("Invalid List keeper staff ID.")
+        raise ValueError("Invalid List producer staff ID.")
     lines = cast(list[object], readback)
     if len(lines) != 2 or not isinstance(lines[0], str) or not isinstance(lines[1], str):
         raise ValueError("Invalid List readback.")

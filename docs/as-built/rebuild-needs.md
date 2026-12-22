@@ -127,6 +127,8 @@ A successful evaluation clears the failure record.
 `rebuild.eval_timeout` in `config/statusline.conf` sets the evaluation time limit to 120 seconds.
 Other commands retain their 30-second limit.
 `rebuild.interval` sets the refresh interval to 60 seconds.
+A status line read starts a refresh only when no refresh runs: the reader takes the refresh lock and passes it to the refresh.
+The refresh holds that lock until it ends (List 2924).
 
 ## Clear rule
 

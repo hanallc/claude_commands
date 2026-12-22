@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import time
 
 from scripts.lib import build_folder_lock, build_folders, cargo_target_config, finished_output, git_files
 from scripts.lib.atomic_file import write_bytes_atomic
@@ -243,7 +244,7 @@ def check_step(argv: list[str], cwd: Path, locks: ExitStack, environment: Mappin
         except OutsideBuildFolders as error:
             if enforce:
                 raise
-            print(f"cargo: {error}", file=sys.stderr)
+            report_outside(error, cwd)
         _stamp_assignment(output.path, workspace.checkout)
         return CheckedOutputLock(descriptor)
     path = output.path
@@ -273,8 +274,17 @@ def checked_step(argv: list[str], cwd: Path, locks: ExitStack,
         if enforce:
             raise
         if note_outside:
-            print(f"cargo: {error}", file=sys.stderr)
+            report_outside(error, cwd)
         return NoOutputLock()
+
+
+def report_outside(error: OutsideBuildFolders, cwd: Path) -> None:
+    """Give the report-mode note and record it, so the count of calls that enforce would refuse is known."""
+    print(f"cargo: {error}", file=sys.stderr)
+    # The recorder loads only here, so a call with no finding does not pay its import time.
+    from scripts.buildlog import record
+
+    record.folder_check(str(error), str(cwd), time.time())
 
 
 def clean_output(argv: list[str], cwd: Path) -> CleanExit:

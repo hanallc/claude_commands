@@ -29,6 +29,7 @@ class LaunchOptions(TypedDict):
     proc_start: NotRequired[str]
     retirement_write_id: NotRequired[str]
     producer_binding: NotRequired[bool]
+    profile_revision: NotRequired[str]
     implicit_claude_home: NotRequired[str]
 
 
@@ -118,7 +119,7 @@ def validate_pane_launch(path: Path, pane_id: str, value: object, *, required_st
     else:
         _ = saved_kind(cast(NativePaneLaunch, cast(object, launch)))
     for field in ("pane_id", "session_id", "staff_id", "config_dir", "cwd", "name", "model", "written_at",
-                  "retirement_write_id"):
+                  "retirement_write_id", "profile_revision"):
         if field not in launch and field not in required_strings:
             continue
         if not isinstance(launch.get(field), str):

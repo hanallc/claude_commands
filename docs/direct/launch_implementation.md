@@ -11,14 +11,17 @@ completes.
    (the repository's full `HEAD` id) and `${PHASE_DIR}/progress_baseline_status`
    (`git status --short`) at the phase's first launch, before the worker opens.
    A git failure stops the launch. Later launches, including fixes and reopened
-   phases, keep both first baselines. Ad hoc work uses `${SESSION_DIR}/phases/adhoc`.
+   phases, keep both first baselines.
 2. Close the outgoing phase before opening this one, per <PassOwnership/>: when a
    finished phase's record is still active, run `progress_history.py finish-phase
    --session-dir "${SESSION_DIR}" --status completed` first. A phase opened
    beside one still running leaves that one open. Then run
    `progress_history.py start-phase --session-dir "${SESSION_DIR}"
    --phase-id <id> --phase-title <title> --work-order-file
-   "${PHASE_DIR}/implementation_prompt.md"`. Use `ad hoc` plus scope without a
+   "${PHASE_DIR}/implementation_prompt.md"`. When the phase heading is only in a
+   phase worktree's plan, add `--plan-doc <that plan>`. Add `--item L<n>` when
+   the work serves a List item that neither the phase id nor a `List <n>` line in
+   the prompt names. Use `ad hoc` plus scope without a
    phased plan; pass the original prompt only. Both run before the dispatch in
    step 4, never after it.
 3. `~/.claude/config/models.conf` owns worker family/model/effort, one row

@@ -16,8 +16,6 @@ import sys
 
 from typing import TypedDict, cast
 
-from scripts.production import showrunners  # noqa: E402
-
 
 class HookInput(TypedDict, total=False):
     session_id: str
@@ -40,6 +38,9 @@ Continue from the current `next` list."""
 
 def main() -> None:
     payload = cast(HookInput, json.loads(sys.stdin.read()))
+    source = payload.get("source")
+    if payload.get("hook_event_name") != "SessionStart" or source not in ("compact", "resume"):
+        return
     session_id = payload.get("session_id", "")
     codex = payload.get("native_family") == "codex"
     if session_id and (codex or sys.argv[1:] == ["--restore-role"]):
@@ -47,11 +48,10 @@ def main() -> None:
 
         if director_turn(session_id) is DirectorTurn.HOLD:
             return
+    from scripts.production import showrunners
+
     doc = showrunners.production_of(session_id) if session_id else None
     if doc is None:
-        return
-    source = payload.get("source")
-    if payload.get("hook_event_name") != "SessionStart" or source not in ("compact", "resume"):
         return
     context = CODEX_CONTEXT if codex else CONTEXT
     print(json.dumps({"hookSpecificOutput": {

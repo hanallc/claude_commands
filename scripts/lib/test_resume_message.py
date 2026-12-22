@@ -22,6 +22,11 @@ class DirectorResumeTests(unittest.TestCase):
         self.assertNotIn("Continue pass", text)
         self.assertNotIn("worker-one", text)
 
+    def test_a_busy_pass_with_no_reason_gives_no_empty_reason(self) -> None:
+        text = resume_message("", move=AccountMove("claude1", "claude4"), own_pass=BusyPass("own-pass"))
+        self.assertIn("You were stopped and resumed. You were moved from claude1 to claude4.\nContinue pass own-pass", text)
+        self.assertNotIn("because", text)
+
     def test_active_director_keeps_the_existing_opening(self) -> None:
         self.assertEqual(resume_message("maintenance", pause=staff.Active()),
             '<system-reminder source="script"> You were stopped and resumed because maintenance. Continue where you stopped. '

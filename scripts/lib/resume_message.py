@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 
+from scripts.production.development_roles import base_kind
 from scripts.direct import assign_gate, phase_reservation, progress_history
 from scripts.lib.script_envelope import script_prompt
 from scripts.production import staff
@@ -124,11 +125,11 @@ def resume_message(why: str, *, pause: staff.Paused | staff.Active = _ACTIVE,
                    own_pass: BusyPass | NoOwnPass = NO_OWN_PASS,
                    unit: staff.StaffRow | None = None, detached: str = "") -> str:
     moved = f" You were moved from {move.source} to {move.destination}." if isinstance(move, AccountMove) else ""
+    stopped = f"You were stopped and resumed because {why}." if why else "You were stopped and resumed."
     if isinstance(pause, staff.Paused):
-        stopped = f"You were stopped and resumed because {why}." if why else "You were stopped and resumed."
         return script_prompt(f"{stopped}{moved} {paused_message(pause, backend)}")
     if isinstance(own_pass, BusyPass):
-        opening = context or f"You were stopped and resumed because {why}.{moved}"
+        opening = context or f"{stopped}{moved}"
         return script_prompt(f"{opening}\nContinue pass {own_pass.dispatch_id} in this conversation. Keep the same pass id."
                              + ("\n" + detached if detached else ""))
     lines: list[str] = []
@@ -137,7 +138,7 @@ def resume_message(why: str, *, pause: staff.Paused | staff.Active = _ACTIVE,
         lines.append(opening.rstrip() + " First run `~/.claude/scripts/lib/py ~/.claude/scripts/message/send.py pending` "
                      + "for messages kept while you were down, then continue from there; if you were waiting on the user, keep waiting. "
                      + "Background commands can still be running or can have finished. Follow ~/.claude/docs/direct/restart_takeover.md before repeating one.")
-    if unit is not None and unit.kind == "unit":
+    if unit is not None and base_kind(unit.kind) == "unit":
         command = staff.unit_command(unit)
         path = command.removeprefix("/").replace(":", "/")
         lines.append(f"Read ~/.claude/commands/{path}.md for {command} before continuing.")

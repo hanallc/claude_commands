@@ -20,11 +20,11 @@ from scripts.accounts import accounts
 from scripts.agents import pane_record, producer_transfer, remote, restart, shutdown
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import herdr, pane_launch
-from scripts.lib import build_folders
+from scripts.lib import build_folders, models_registry, folder_publication
+from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
-from scripts.lib.test_models_registry import write_registry
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id
 
 OLD_PANE = "w1:p7"
 OLD_SESSION = staff.native_id(fixture_runtime_id("previous-dwight"))
@@ -78,19 +78,19 @@ class TransferFixture:
 
     def restart(self, *, stop_all: bool, only: tuple[str, ...], why: str) -> int:
         row = staff.initial_snapshot().by_id(staff.StaffId(only[0]))
-        assert stop_all and row is not None and "transfer dwight" in why
+        assert stop_all and row is not None and f"transfer {row.name}" in why
         self.locked_at_restart = "STAFF_ROW_FD_" + row.id in os.environ
         self.steps.append(f"restart {row.current_session}")
         return 0
 
-    def producer(self, session: str = OLD_SESSION) -> staff.StaffRow:
-        return fixture_member("producer", name="dwight", runtime_id=session,
+    def producer(self, session: str = OLD_SESSION, *, name: str = "dwight") -> staff.StaffRow:
+        return fixture_member("producer", name=name, runtime_id=session,
                               doc=staff.LiveDoc(remote.local_machine(), self.world.folder / "current.md"))
 
-    def transfer(self) -> str:
+    def transfer(self, name: str = "dwight") -> str:
         output = io.StringIO()
         with redirect_stdout(output):
-            code = producer_transfer.transfer("dwight")
+            code = producer_transfer.transfer(name)
         assert code == 0
         return output.getvalue()
 
@@ -100,7 +100,8 @@ def transfer_fixture(kind: Literal["claude", "codex"], settings: str) -> Generat
     with producer_first_fixture(kind) as world, ExitStack() as scope:
         case = world.case
         fixture = TransferFixture(world)
-        _ = write_registry(fixture.registry, {"producer_defaults": {"model": settings}}, update=True)
+        case.set_test_accounts()
+        _ = write_registry(fixture.registry, {'roles': {'producer': settings}}, update=True)
         world.active = True
         world.environment = {"HERDR_SESSION": "agents", "HERDR_PANE_ID": world.pane,
                              "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME": str(world.home)}
@@ -152,11 +153,11 @@ class ProducerTransferTests(unittest.TestCase):
                     environment["HOME"] = str(account_home)
                     for context in (
                         patch.dict(os.environ, environment),
-                        patch.object(build_folders, "active_test_run_folder", return_value=None),
-                        patch.object(build_folders, "_publication_inherited_run", None),
-                        patch.object(build_folders, "pwd",
+                        patch.object(folder_publication, "active_test_run_folder", return_value=None),
+                        patch.object(folder_publication, "_publication_inherited_run", None),
+                        patch.object(folder_publication, "pwd",
                                      SimpleNamespace(getpwuid=Mock(return_value=SimpleNamespace(pw_dir=str(account_home))))),
-                        patch("scripts.lib.python_startup.sitecustomize.within_test_limit", return_value=False),
+                        patch("scripts.lib.python_startup.runtime_test_proof.within_test_limit", return_value=False),
                     ):
                         _ = cast(object, scope.enter_context(context))
                 old = workspace / "former"
@@ -183,8 +184,7 @@ class ProducerTransferTests(unittest.TestCase):
                 self.assertEqual(moved.current_session, world.identity)
                 self.assertIn("remains unresolved", build_folders.publication_removal_use(former_names))
                 if not managed:
-                    state = cast(Callable[[tuple[Path, ...]], Path], getattr(build_folders, "_publication_state"))
-                    invalid = state(()) / "pending" / "unrelated.json"
+                    invalid = folder_publication.publication_state(()) / "pending" / "unrelated.json"
                     invalid.parent.mkdir(parents=True)
                     _ = invalid.write_text("invalid journal", encoding="utf-8")
                 with patch.object(staff, "_store", side_effect=AssertionError("transfer wrote the row again")):
@@ -238,6 +238,7 @@ class ProducerTransferTests(unittest.TestCase):
                 self.assertFalse(fixture.locked_at_restart)
                 binding = pane_record.read("agents")[world.pane]
                 self.assertEqual((binding.get("staff_id"), binding.get("producer_binding", False)), (row.id, True))
+                self.assertNotIn("profile_revision", binding)
                 resumed = restart.producer_resume(moved, binding)[2]
                 if kind == "claude":
                     self.assertEqual(resumed[resumed.index("--remote-control") + 1], "dwight")
@@ -253,6 +254,29 @@ class ProducerTransferTests(unittest.TestCase):
                 _ = fixture.transfer()
                 self.assertEqual(fixture.steps, ["title dwight", f"restart {world.identity}"])
                 self.assertEqual(fixture.state(), before)
+
+        live_cases: tuple[tuple[Literal["claude", "codex"], str, str, list[str]], ...] = (
+            ("codex", "codex:gpt-test:medium", "gpt-test medium", ["--model", "gpt-test", "-c", 'model_reasoning_effort="high"']),
+            ("codex", "codex:gpt-test:", "gpt-test medium", ["--model", "gpt-test"]),
+            ("claude", "claude:opus:", "Opus 4.6 medium", ["--model", "opus"]),
+        )
+        for kind, profile, footer, arguments in live_cases:
+            with self.subTest(profile=profile), transfer_fixture(kind, "claude:opus:high") as fixture:
+                world = fixture.world
+                name = f"i1716-{uuid4().hex[:8]}-5-producer"
+                row = fixture.producer(name=name)
+                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}": profile}}, update=True)
+                world.arguments.append(arguments)
+                catalog = claude_catalog_environment(world.home, {"opus": "claude-opus-4-6"}) if kind == "claude" else {}
+                configuration = models_registry.launch_snapshot()
+                with (patch.dict(os.environ, catalog), patch.object(world.case.client, "footer", return_value=(footer,))):
+                    _ = fixture.transfer(name)
+                moved = staff.by_id(row.id)
+                assert moved is not None
+                self.assertEqual(moved.current_session, world.identity)
+                binding = pane_record.read("agents")[world.pane]
+                self.assertTrue(binding.get("producer_binding"))
+                self.assertEqual(binding.get("profile_revision"), configuration.revision)
 
     def test_a_refused_transfer_changes_nothing(self) -> None:
         other = accounts.NamedAccount("claude9", Path("/fixture/.claude9"))
@@ -284,12 +308,38 @@ class ProducerTransferTests(unittest.TestCase):
                 self.assertEqual(fixture.state(), before)
                 self.assertNotIn(world.pane, pane_record.read("agents"))
 
+        for footer, stale_revision, reason in (
+            ("Sonnet 4.6 high", False, "live profile does not match"),
+            ("Opus 4.6 low", False, "live profile does not match"),
+            ("Opus 4.6 high", True, "profile revision changed before transfer"),
+        ):
+            with (self.subTest(footer=footer, stale_revision=stale_revision),
+                  transfer_fixture("claude", "claude:opus:high") as fixture):
+                name = f"i1716-{uuid4().hex[:8]}-5-producer"
+                _ = fixture.producer(name=name)
+                _ = write_registry(fixture.registry, {"roles": {f"producer.{name}": "claude:opus:high"}}, update=True)
+                world = fixture.world
+                world.arguments.append(["--model", "opus", "--effort", "high"])
+                catalog = claude_catalog_environment(world.home, {"opus": "claude-opus-4-6"})
+                environment = models_registry.launch_snapshot().environment(catalog)
+                if stale_revision:
+                    _ = write_registry(fixture.registry, {'roles': {'producer': 'claude:sonnet:high'}},
+                                       update=True)
+                before = fixture.state()
+                with (patch.dict(os.environ, environment),
+                      patch.object(world.case.client, "footer", return_value=(footer,)),
+                      self.assertRaisesRegex(ValueError, reason)):
+                    _ = fixture.transfer(name)
+                self.assertEqual(fixture.steps, [])
+                self.assertEqual(fixture.state(), before)
+                self.assertNotIn(fixture.world.pane, pane_record.read("agents"))
+
         with self.subTest(case="owner moved"), transfer_fixture("claude", "claude:opus:high") as fixture:
             prefix = f"i1716-{uuid4().hex[:8]}-1"
             name = f"{prefix}-producer"
             world = fixture.world
             machine = remote.local_machine()
-            row = fixture_member("producer", name=name, runtime_id=fixture_runtime_id(f"{prefix}-original"),
+            row = fixture_member("test_producer", name=name, runtime_id=fixture_runtime_id(f"{prefix}-original"),
                                  doc=staff.LiveDoc(machine, world.folder / "current.md"))
             started = datetime(2026, 12, 6, tzinfo=timezone.utc)
             original = staff.publish_owner(row, row.current_session, "claude", machine, started_at=started)
@@ -315,6 +365,7 @@ class ProducerTransferTests(unittest.TestCase):
 
     def test_transfer_refuses_the_reserved_suffix_before_stopping_the_producer(self) -> None:
         with transfer_fixture("claude", "claude:opus:high") as fixture:
+            _ = fixture_list_producer()
             name = "dwight-unit"
             _ = staff.rename(fixture.producer().id, name)
             before = fixture.state()

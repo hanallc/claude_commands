@@ -26,7 +26,7 @@ PENDING_DECISION_HEADING = re.compile(
     r"^\*\*Pending decision:\s*(?P<subject>[^*\n]+)\*\*\s*$", re.MULTILINE
 )
 WORK_ORDER_HEADING = re.compile(r"^#### Work Order\s*$", re.MULTILINE)
-PHASE_ID = r"[A-Z]?\d+(?:\.\d+)?[a-z]{0,2}"
+PHASE_ID = r"[A-Z]?\d+(?:\.\d+[a-z]{0,2}|[a-z]{1,2}\d*)?"
 PHASE_HEADING = re.compile(rf"^### Phase[ \t]+(?P<identifier>{PHASE_ID})\b(?!\.\d)(?P<title>.*)$", re.MULTILINE)
 SECTION_HEADING = re.compile(r"^## ", re.MULTILINE)
 CODE_SPAN = re.compile(r"`([^`]+)`")

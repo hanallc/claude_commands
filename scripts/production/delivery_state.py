@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -119,6 +119,34 @@ def _text(fields: dict[str, object], key: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"Invalid delivery field {key}.")
     return value
+
+
+@dataclass(frozen=True)
+class FailedDelivery:
+    """The last attempt failed after all retries. A later success clears this result."""
+
+    attempt: str
+    review_list: Path
+    row: str
+    last_error: str
+    change_verdict: bool = False
+
+
+@dataclass(frozen=True)
+class NoFailedDelivery:
+    """This row has no saved delivery failure."""
+
+
+def decode_delivery_failure(closeout: Mapping[str, object]) -> FailedDelivery | NoFailedDelivery:
+    """Read the saved failure and validate the fields that identify its delivery."""
+    if "failed_delivery" not in closeout:
+        return NoFailedDelivery()
+    fields = _object(closeout["failed_delivery"])
+    change_verdict = fields.get("change_verdict", False)
+    if not isinstance(change_verdict, bool):
+        raise ValueError("Invalid delivery field change_verdict.")
+    return FailedDelivery(_text(fields, "attempt"), Path(_text(fields, "review_list")),
+                          _text(fields, "row"), _text(fields, "last_error"), change_verdict)
 
 
 def _positive_int(fields: dict[str, object], key: str) -> int:

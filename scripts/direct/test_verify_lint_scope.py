@@ -60,7 +60,7 @@ class VerifyLintScopeTests(support.VerifyLintScopeFixture):
         _ = self.verify("lint", "sample")
         self.assert_workspace_taplo_check()
         assert_clippy_calls(self)
-        self.assertEqual(self.calls("mend"), [["--all-targets", "--workspace", "--fix"]])
+        self.assertEqual(self.calls("mend"), [["--all-targets", "--workspace", "--fix", "--fail-on-warn"]])
         self.assertEqual(self.calls("+nightly"), [
             ["fmt", "--version"], ["fmt", "-p", "sample"],
             ["fmt", "-p", "sample"],

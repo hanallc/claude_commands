@@ -22,12 +22,16 @@ from uuid import UUID, uuid4
 
 from scripts.accounts import accounts, moves, role_map
 from scripts.agents import clone_session, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
+from scripts.astra import astra_work
 from scripts.direct import claude_worker
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
+from scripts.lib.source_scan_test_support import selected_nodes
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import staff, worker_admission
+from scripts.production import document_job, staff, worker_admission
+from scripts.whoami import note_file
 
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
@@ -83,9 +87,6 @@ _NON_LAUNCH_LINES = {
     "scripts/agents/member_launch.py": {  # The Codex command builder and its shell handoff.
         ('codex_command', 'effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"] if settings.effort else []'),
         ('codex_command', 'tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []'),
-        ('codex_command', 'options = ["--model", settings.model, "-c", f"model_reasoning_effort={json.dumps(settings.effort)}",'),
-        ('codex_command', 'effort = ["-c", f"model_reasoning_effort={json.dumps(settings.effort)}"]'),
-        ('codex_command', 'tier = ["-c", f"service_tier={json.dumps(settings.service_tier)}"] if settings.service_tier else []'),
         ('codex_command', 'options[:0] = ["--model", settings.model, "--sandbox", sandbox, "--ask-for-approval", "never",'),
         ('codex_command', 'options[:0] = models_registry.codex_model_arguments(settings)'),
         ('codex_command', 'options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]'),
@@ -132,13 +133,13 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/shot_report/shot_report.py": {  # Report sources.
         ('_host_coverage', 'else frozenset(("codex", "timings")))'),
+        ('_scan_locked', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
         ('_mac_evidence', 'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:'),
         ('report', '("codex", "Codex transcripts"),'),
         ('scan', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
     },
     "scripts/usage/collect.py": {  # Report sources.
         ('collect_local', '("claude", claude, claude_state), ("codex", codex, codex_state), ("history", history, history_state))'),
-        ('read_mac', '("claude", claude), ("codex", codex), ("history", history))'),
     },
     "scripts/whoami/agent_accounts.py": {  # Account probes.
         ('prepare_codex_home', 'executable("codex"), "app-server", "--listen", "stdio://",'),
@@ -147,9 +148,8 @@ _NON_LAUNCH_LINES = {
 }
 
 
-def _python_scopes(tree: ast.AST) -> dict[int, str]:
+def _python_scopes(functions: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> dict[int, str]:
     scopes: dict[int, str] = {}
-    functions = (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     for function in sorted(functions, key=lambda node: node.lineno):
         scopes.update((line, function.name) for line in range(function.lineno, (function.end_lineno or function.lineno) + 1))
     return scopes
@@ -229,7 +229,7 @@ def _heredoc_launch_lines(body: str, depth: int) -> set[int]:
         tree = ast.parse(textwrap.dedent(body))
     except SyntaxError:
         return _shell_launch_lines(body, depth)
-    return _python_launch_lines(tree, _python_scopes(tree), "") | _shell_launch_lines(body, depth)
+    return _python_launch_lines(tree, "")[0] | _shell_launch_lines(body, depth)
 
 
 def _shell_arithmetic_end(source: str, cursor: int) -> int:
@@ -458,18 +458,35 @@ def _family_data(node: ast.expr) -> bool:
             return False
 
 
-def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) -> set[int]:
+def _python_launch_lines(tree: ast.Module, path: str) -> tuple[set[int], dict[int, str]]:
     found = _accounts_program_lines(tree) if path == "scripts/accounts/accounts.py" else set[int]()
     builders = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "codex_command"
                 and path == "scripts/agents/member_launch.py"]
     builder = set(_function_nodes(builders[0])) if len(builders) == 1 else set[ast.AST]()
-    nodes = list(ast.walk(tree))
-    names = _import_names(nodes)
-    calls = {node: _call_name(node.func, names) for node in nodes if isinstance(node, ast.Call)}
+    functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    imports: list[ast.AST] = []
+    assignments: list[ast.Assign] = []
+    commands: list[ast.List | ast.Tuple | ast.Call] = []
+    contexts: list[ast.Compare | ast.Subscript | ast.Call] = []
+    for node in selected_nodes(tree, {ast.FunctionDef, ast.AsyncFunctionDef, ast.Import, ast.ImportFrom,
+                                      ast.Assign, ast.List, ast.Tuple, ast.Call, ast.Compare, ast.Subscript}):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        elif isinstance(node, ast.Assign):
+            assignments.append(node)
+        elif isinstance(node, (ast.List, ast.Tuple, ast.Call)):
+            commands.append(node)
+        if isinstance(node, (ast.Compare, ast.Subscript, ast.Call)):
+            contexts.append(node)
+    scopes = _python_scopes(functions)
+    names = _import_names(imports)
+    calls = {node: _call_name(node.func, names) for node in commands if isinstance(node, ast.Call)}
     handled_vectors: set[ast.expr] = set()
     process_programs = {node: _process_programs(node, name, found, handled_vectors) for node, name in calls.items()}
     data: set[ast.expr] = set()
-    for node in nodes:
+    for node in contexts:
         if isinstance(node, ast.Compare):
             data.update(part for expression in (node.left, *node.comparators) if _family_data(expression)
                         for part in ast.walk(expression) if isinstance(part, ast.expr))
@@ -479,7 +496,7 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
             data.update(node.args[:1])
             data.update(keyword.value for keyword in node.keywords if keyword.arg == "args")
     variables: set[tuple[str, str]] = set()
-    for node in nodes:
+    for node in commands:
         programs: list[ast.expr] = []
         if isinstance(node, (ast.List, ast.Tuple)) and node.elts and node not in data:
             if node not in handled_vectors:
@@ -502,20 +519,39 @@ def _python_launch_lines(tree: ast.Module, scopes: dict[int, str], path: str) ->
                 found.add(program.lineno)
             elif isinstance(program, ast.Name):
                 variables.add((scopes.get(program.lineno, ""), program.id))
-    for node in nodes:
-        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+    for node in assignments:
+        if any(isinstance(target, ast.Name)
                 and (scopes.get(target.lineno, ""), target.id) in variables for target in node.targets
                 ) and (_codex_program(node.value) or _shell_launch_lines(_command_text(node.value))):
             found.add(node.value.lineno)
-    return found
+    return found, scopes
 
 
-def codex_launch_bypasses(path: str, source: str) -> list[str]:
+def codex_launch_files(root: Path) -> set[Path]:
+    """Select tracked production scripts across the whole repository."""
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
+    selected: set[Path] = set()
+    for relative in filter(None, os.fsdecode(files).split("\0")):
+        path = root / relative
+        if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
+                or not path.is_file()):
+            continue
+        if path.suffix not in {".py", ".sh", ".bash", ".zsh"}:
+            if path.suffix or not path.stat().st_mode & 0o111:
+                continue
+            with path.open("rb") as script:
+                if not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", script.readline()):
+                    continue
+        selected.add(path)
+    return selected
+
+
+def codex_launch_bypasses(path: str, source: str, tree: ast.Module | None = None) -> list[str]:
     lines = source.splitlines()
     if path.endswith(".py") or (lines and re.match(r"^#!.*\bpython[0-9.]*\b", lines[0])):
-        tree = ast.parse(source)
-        scopes = _python_scopes(tree)
-        found = _python_launch_lines(tree, scopes, path)
+        if tree is None:
+            tree = ast.parse(source, filename=path)
+        found, scopes = _python_launch_lines(tree, path)
     else:
         scopes = _shell_scopes(lines)
         found = _shell_launch_lines(source)
@@ -527,33 +563,6 @@ def codex_launch_bypasses(path: str, source: str) -> list[str]:
 
 
 class CodexCommandTests(unittest.TestCase):
-    def test_one_module_builds_codex_start_arguments(self) -> None:
-        """Check tracked production Python and sh, Bash, and Zsh scripts.
-
-        Check command vectors, direct process calls, shell commands, and Python here documents.
-        Check visible aliases and CodexCommand construction.
-        Report shell commands that exceed the nesting limit.
-        Generated commands and indirect uses can escape this scan. They must use the builder.
-        """
-        root = Path(__file__).resolve().parents[2]
-        files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, timeout=TEST_HANG_GUARD_SECS)
-        script_suffixes = {".py", ".sh", ".bash", ".zsh"}
-        bypasses: list[str] = []
-        for relative in filter(None, os.fsdecode(files).split("\0")):
-            path = root / relative
-            if (path.name.startswith("test_") or path.name.endswith("_test_support.py") or path.is_symlink()
-                    or not path.is_file() or (path.suffix not in script_suffixes
-                                              and (path.suffix or not path.stat().st_mode & 0o111))):
-                continue
-            with path.open("rb") as script:
-                header = script.readline()
-                if path.suffix not in script_suffixes and not re.match(rb"^#!.*\b(?:ba|da|z|k)?sh\b|^#!.*\bpython[0-9.]*\b", header):
-                    continue
-                source = header + script.read()
-            if source:
-                bypasses.extend(codex_launch_bypasses(relative, source.decode("utf-8")))
-        self.assertEqual(bypasses, [], "\n".join(bypasses))
-
     def test_guard_finds_commands_with_different_program_forms(self) -> None:
         examples = (
             ("launcher.py", 'command = ("codex", "resume", thread)', 1),
@@ -771,6 +780,24 @@ class CodexCommandTests(unittest.TestCase):
                 source = f"python3 - {operator}\n{indent}{command}\n{indent}{marker}\n"
                 self.assertEqual(codex_launch_bypasses("launcher.sh", source), [f"launcher.sh:2: {command}"])
 
+    def test_interactive_launch_adds_the_flag_once_and_preserves_subcommands(self) -> None:
+        for request in ([], ["resume", "thread"], ["fork", "thread"], ["--no-daemon"], ["-c", "a=b"]):
+            with self.subTest(request=request):
+                command = member_launch.codex_command(request, operation="interactive")
+                self.assertEqual(command.arguments.count("--no-daemon"), 1)
+        for request in (["exec", "task"], ["--model", "m", "mcp", "list"], ["--version"], ["app-server"]):
+            with self.subTest(request=request):
+                self.assertEqual(member_launch.codex_command(request, operation="interactive").arguments, request)
+
+    def test_noninteractive_codex_commands_keep_their_arguments(self) -> None:
+        for name in ("exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app",
+                     "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help",
+                     "plugin", "remote-control", "doctor", "queue", "archive", "delete", "migrate-rollouts",
+                     "migrate-nfs-db", "unarchive", "exec-server"):
+            with self.subTest(name=name):
+                command = member_launch.codex_command([name], operation="interactive")
+                self.assertEqual(command.argv, ["codex", name])
+
     def test_start_resume_and_fork_use_the_selected_home_and_settings(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "high", "fast")
         home = Path("/fixture/selected-home")
@@ -791,6 +818,13 @@ class CodexCommandTests(unittest.TestCase):
             self.assertIn("gpt-fixture", command.arguments)
             self.assertIn('model_reasoning_effort="high"', command.arguments)
             self.assertIn('service_tier="fast"', command.arguments)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId(settings.model), member_launch.Effort(""))
+        for command in (member_launch.codex_command(settings=configured),
+                        member_launch.codex_command(settings=settings._replace(effort=""), sandbox="read-only")):
+            with self.subTest(arguments=command.arguments):
+                self.assertIn("gpt-fixture", command.arguments)
+                self.assertFalse(any(option.startswith("model_reasoning_effort=") for option in command.arguments))
 
     def test_shell_exec_keeps_the_extra_arguments_and_reads_the_prompt_from_stdin(self) -> None:
         settings = models_registry.LaunchSettings("codex", "gpt-fixture", "", "flex")
@@ -822,7 +856,7 @@ class ShellCodexLaunchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((source / relative).read_bytes())
         _ = (self.scripts / "agents/models_config.sh").write_text("""
-models_launch_configuration() { return 0; }
+_agents_resolve_task_from_table() { agents_resolve "$2"; }
 models_agent_environment() { return 0; }
 agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
 agents_workers_home() { printf '%s\\n' "$HOME/workers"; }
@@ -890,6 +924,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         # Check the Bash 3.2 expansion when this test runs on a newer Bash.
         self.assertNotIn('"${agent_args[@]}"', script.read_text().replace('${agent_args[@]+"${agent_args[@]}"}', ""))
         self.assertTrue(self.record.is_file())
+        self.assertIn("--no-daemon", self.record.read_text())
 
     def test_a_shell_local_dry_run_prints_the_exported_preview(self) -> None:
         local = self.exec_script("AGENT_EXEC_DRY_RUN=1")
@@ -955,14 +990,66 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
+        row = replace(self.row, kind="test_unit")
+        record = staff.StaffSnapshot((row,))
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nunit.fixture=claude:opus:high\n")
+        configuration = models_registry.launch_snapshot()
+        with self.assertRaisesRegex(ValueError, "has no verified showrunner"):
+            _ = member_launch.staff_launch_settings(row, record, configuration)
+
+    def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
+        from scripts.lib import registry_rows
+
+        text = """\
+[roles]
+worker=claude:opus:high, codex:gpt-test:medium
+worker.test=codex:gpt-test:high, claude:opus:high
+worker.fixture-worker=codex:gpt-test:medium, claude:opus:high
+
+[service_tiers]
+worker=default
+worker.test=flex
+worker.fixture-worker=fast
+
+[compact_windows]
+worker=300000
+worker.test=310000
+worker.fixture-worker=320000
+
+[claude.agents]
+opus=high
+
+[codex.agents]
+gpt-test=medium,high
+"""
+        cli = models_registry.CliConfiguration(self.root / "cli.conf", "")
+        configuration = models_registry.LaunchModelConfiguration(
+            self.registry, text, registry_rows.configuration_rows(text), cli)
+        cases: tuple[tuple[str, staff.WorkerRole, str, str, str, str], ...] = (
+            ("fixture-worker", "test", "codex", "medium", "fast", "320000"),
+            ("fixture-test", "test", "codex", "high", "flex", "310000"),
+            ("fixture-fix", "fix", "claude", "high", "", "300000"),
+        )
+        with patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
+            for identity, kind, family, effort, tier, window in cases:
+                with self.subTest(identity=identity):
+                    row = staff.StaffRow(staff.StaffId(identity), "worker", "unused", staff.StaffRoot(),
+                                         current_session=staff.StaffId(identity), role=staff.KnownWorkerRole(kind))
+                    launch = member_launch.staff_launch_settings(row, staff.StaffSnapshot((row,)), configuration)
+                    self.assertEqual((launch.kind, launch.effort, launch.service_tier), (family, effort, tier))
+                    self.assertEqual(models_registry.compact_window_arguments(
+                        "worker", instance=identity, worker_kind=kind, configuration=configuration),
+                        ["--autocompact", window])
+
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.unit = self.root / "unit"
         self.unit.mkdir()
         self.registry = self.root / "models.conf"
-        _ = self.registry.write_text("[production.claude]\ndirector=opus:xhigh\nshowrunner=opus:xhigh\n"
-                                     + "[direct.claude]\nimpl=opus:xhigh\n[producer_defaults]\nmodel=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nshowrunner=claude:opus:xhigh\n"
+                                     + "worker=claude:opus:xhigh\nproducer=claude:opus:xhigh\n"
                                      + "[claude.agents]\nopus=xhigh\nfable=high\n")
         self.groups = self.root / "groups.json"
         _ = self.groups.write_text('{"units": "claude2"}')
@@ -1034,13 +1121,17 @@ class ConfiguredLaunchTests(unittest.TestCase):
             home = self.root / ".claude1" if label == "claude1" else self.home
             return accounts.PreparedAccount({"CLAUDE_CONFIG_DIR": str(home)}, frozenset())
 
-        with patch.object(os, "execvpe", side_effect=run_fixture):
+        with (patch.object(os, "execvpe", side_effect=run_fixture),
+              patch.object(herdr, "repository_trust_key", side_effect=Path),
+              patch.object(herdr, "repository_root", side_effect=Path)):
             for source in ("account command", "bare shim", "unit folder", "prepared resume",
                            "relaunch child", "prepared Herdr pane", "showrunner pane", "producer pane",
                            "worker pane", "background worker", "own-pane resume"):
                 directory = self.root if source.endswith("pane") or source == "background worker" else self.unit
                 with self.subTest(source=source), redirect_stderr(io.StringIO()) as errors, chdir(directory):
                     starts = len(readings)
+                    target = self.home / ".claude.json"
+                    target.unlink(missing_ok=True)
                     if source == "account command":
                         _ = accounts.exec_account("claude1", arguments)
                     elif source == "bare shim":
@@ -1059,6 +1150,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
                         allowed = worker_admission.WorkerStartAllowed(turn.name, self.row.id, turn.run,
                                                                       worker_admission.NewWorkerSlot())
                         with (patch.object(subprocess, "Popen", side_effect=run_accounts_child),
+                              staff.supplied_snapshot(staff.StaffSnapshot((self.row,))),
                               patch.object(worker_admission, "admit", return_value=allowed),
                               patch.object(worker_admission, "switch_worker", side_effect=start_worker),
                               patch.object(worker_admission, "assignment_id"),
@@ -1073,7 +1165,6 @@ class ConfiguredLaunchTests(unittest.TestCase):
                         requested_home = str(self.root / ".claude1")
                         with (patch.object(stop_resume, "_pane_environment",
                                            return_value=([], {"CLAUDE_CONFIG_DIR": requested_home}, staff.NoCodeMode())),
-                              patch.object(herdr, "trust_claude_launch"),
                               patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
                               patch.object(accounts, "prepare_claude_launch", side_effect=prepare_account),
                               self.assertRaises(SystemExit) as stopped):
@@ -1117,6 +1208,9 @@ class ConfiguredLaunchTests(unittest.TestCase):
                         _ = accounts.exec_prepared_agent("claude", str(self.program), resume,
                                                         {"CLAUDE_CONFIG_DIR": str(self.root / ".claude1")})
                     self.assertEqual(len(readings), starts + 1)
+                    if source != "background worker":
+                        self.assertIsInstance(herdr.claude_trust(Path.cwd(), target), herdr.Trusted)
+                        self.assertFalse((self.root / ".claude1/.claude.json").exists())
                     argv, home, key = readings[-1]
                     self.assertEqual(argv.count("--model"), 1)
                     self.assertEqual(argv.count("--effort"), 1)
@@ -1146,9 +1240,43 @@ class ConfiguredLaunchTests(unittest.TestCase):
                 self.assertEqual((argv[2:], home, key), (request, str(self.root / ".claude1"), "fixture-key"))
                 self.assertEqual(errors.getvalue(), "")
 
+    def test_document_job_in_a_unit_checkout_keeps_its_launch_profile(self) -> None:
+        folder = self.root / "document-job"
+        folder.mkdir()
+        home = self.root / ".claude1"
+        brief = astra_work.DocumentBrief(self.row.id, "review", "reviewer", "", str(self.unit), "Review.", (), ())
+        profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
+        job = astra_work.reserve_document_job(folder, brief, profile)
+        with (patch.object(accounts, "claude_account_dir", return_value=home),
+              patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(
+                  role_map.StoredGroupSelections(showrunners="claude1"), "codex1",
+                  test=role_map.TestAccounts(claude="claude9"))),
+              patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
+            environment, arguments = document_job.document_job_launch_options(job, folder, caller_kind=self.row.kind)
+
+        with self.subTest("member resolution"):
+            resolved = member_launch.launch_member("claude", arguments, environment, self.unit, "fixture-machine")
+            self.assertIsInstance(resolved, member_launch.LaunchWithoutStaff)
+        self.assertEqual(member_launch.launch_member("claude", [], {}, self.unit, "fixture-machine"), self.row)
+        self.assertEqual(member_launch.launch_member("claude", arguments, {**environment, "STAFF_ID": self.row.id},
+                                                     self.unit, "fixture-machine"), self.row)
+
+        with (chdir(self.unit), patch.object(moves, "member_pin", return_value=moves.FollowMemberGroup()),
+              patch.object(os, "execvpe") as execute, redirect_stderr(io.StringIO()) as errors):
+            _ = accounts.exec_prepared_agent("claude", str(self.program), arguments, environment)
+        execute.assert_called_once()
+        program, argv, launch_environment = cast(tuple[str, list[str], dict[str, str]], execute.call_args.args)
+        self.assertEqual(program, str(self.program))
+        self.assertEqual(argv[:2], [program, "--session-id"])
+        self.assertEqual(argv[3:], arguments)
+        self.assertEqual(argv[3:7], ["--model", "fable", "--effort", "high"])
+        self.assertEqual(launch_environment["CLAUDE_CONFIG_DIR"], str(home))
+        self.assertEqual(errors.getvalue(), "")
+
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
+        _ = self.registry.write_text("[roles]\nproducer=claude:opus:xhigh\n"
+                                     + f"producer.{row.name}=codex:gpt-6.2-sol:medium\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
@@ -1174,7 +1302,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
                                       "--model", "fable", "-c", "model_reasoning_effort=high"])
                     self.assertEqual(len(output), starts + 1)
                     self.assertEqual(json.loads(output[-1]), [
-                        ["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
+                        ["--no-daemon", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"', "resume", self.conversation],
                         str(home),
                     ])
                     self.assertIn("configured codex2, gpt-6.2-sol, medium", errors.getvalue())
@@ -1210,7 +1338,7 @@ class ConfiguredLaunchTests(unittest.TestCase):
 
     def test_clone_fork_hands_the_builders_arguments_and_source_home_to_herdr(self) -> None:
         environment = {"CODEX_HOME": str(self.root / ".codex2")}
-        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.conversation), "fixture", environment)
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(self.conversation), "fixture", environment)
         foreground = herdr.ForegroundLaunch(process, 42, str(self.unit), ["codex"])
         source = clone_session.CloneSource("fixture", "w1:p2", "codex", foreground, staff.NotAClone())
         client = Mock(spec=herdr.Herdr, session="fixture", foreground_launch=Mock(return_value=foreground))
@@ -1311,34 +1439,76 @@ class ConfiguredLaunchTests(unittest.TestCase):
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
 
-    def test_a_test_role_launch_reads_the_base_pin_on_an_old_authority(self) -> None:
-        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
-        base_read = ("member-pin-read", row.id, "units")
-        test_read = (*base_read, "test-role")
-        _ = self.groups.write_text(json.dumps({"units": "claude2", "member_pins": {row.id: {
-            "group": "units", "label": "claude3", "selection": "claude2",
-        }}}))
-        requests: list[tuple[str, ...]] = []
+    def test_unit_launch_intent_checks_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("claude", "opus", "high"),
+                                                  "unit.model", "opus", "revision", settings)
+        parent = staff.StaffId("parent")
+        routes = role_map.RoleMap({"units": "claude2"}, "")
+        intent = member_launch.UnitLaunchIntent("intent", parent, "unused", "", self.unit, "enrollment",
+            note_file.NumberedAccountLabel("claude", 2), self.home, profile, "unit@example.invalid")
+        cases: tuple[tuple[str, staff.Kind, staff.Kind | None, bool], ...] = (
+            ("i1716-live", "showrunner", "unit", False),
+            ("test-unit", "test_showrunner", "test_unit", True),
+            ("new-unit", "test_showrunner", None, True),
+            ("i1716-new", "showrunner", None, False),
+        )
+        for name, parent_kind, kind, test in cases:
+            owner = staff.StaffRow(parent, parent_kind, "parent", staff.STAFF_ROOT, current_session=parent)
+            members = () if kind is None else (
+                replace(self.row, kind=kind, name=name, parent=staff.ReportsTo(parent)),)
+            record = staff.StaffSnapshot((owner, *members))
+            with (self.subTest(name=name),
+                  patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+                  patch.object(accounts, "profile_preview_account", return_value=intent.account) as select,
+                  patch.object(accounts, "claude_account_dir", return_value=intent.home),
+                  patch.object(accounts, "check", return_value=[]),
+                  patch.object(accounts, "claude_login", return_value=intent.login)):
+                accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
+                select.assert_called_once_with(routes, "claude", "units", requested="claude2", test_role=test)
 
-        def old_authority(arguments: tuple[str, ...]) -> str:
-            requests.append(arguments)
-            if arguments == test_read:
-                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
-            self.assertEqual(arguments, base_read)
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
+    def test_named_producer_launch_uses_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        routes = role_map.RoleMap({"producers": "claude2"}, "", test=role_map.TestAccounts(claude="claude9"))
+        cases: tuple[tuple[staff.Kind, str, str], ...] = (
+            ("producer", "i1716-live-producer", "claude2"), ("test_producer", "test-producer", "claude9"))
+        for kind, name, expected in cases:
+            row = replace(self.row, kind=kind, name=name)
+            with (self.subTest(name=name),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(models_registry, "producer_launch_settings", return_value=settings),
+                  patch.object(role_map, "read_role_map", return_value=routes),
+                  patch.object(role_map, "read_authoritative_role_map", return_value=routes)):
+                self.assertEqual(member_launch.producer_launch(name).account.label, expected)
 
+    def test_a_test_role_launch_refuses_an_old_authority_without_a_test_route(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
               patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=old_authority)):
-            launch = member_launch.configured_launch(row.id)
-        self.assertEqual(launch.account.label, "claude3")
-        self.assertEqual(requests, [test_read, base_read])
+              patch.object(role_map, "ssh_role_map", return_value='{"groups":{"units":"claude2"},"workers":"codex2"}') as ssh,
+              self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "missing claude test account")):
+            _ = member_launch.configured_launch(row.id)
+        ssh.assert_called_once_with(("role-map-read",), record_timeout=False)
         read.assert_called_once_with()
 
-    def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
-        _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")
-        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "production.director: missing effort"):
+    def test_a_test_role_launch_uses_its_family_test_account(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-fixture-unit")
+        _ = self.groups.write_text(json.dumps({"units": "claude2", "test": {"claude": "claude9", "codex": "codex9"}}))
+        cases: tuple[tuple[member_launch.Family, str], ...] = (("claude", "claude9"), ("codex", "codex9"))
+        for family, label in cases:
+            with (self.subTest(family=family),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(member_launch, "staff_launch_settings",
+                               return_value=models_registry.LaunchSettings(family, "fixture-model", "high", ""))):
+                self.assertEqual(member_launch.configured_launch(row.id).account.label, label)
+
+    def test_document_job_launch_uses_the_test_account(self) -> None:
+        routes = role_map.RoleMap({}, "codex2", test=role_map.TestAccounts(codex="codex9"))
+        settings = models_registry.LaunchSettings("codex", "fixture-model", "high", "")
+        with patch.object(role_map, "read_authoritative_role_map", return_value=routes):
+            self.assertEqual(member_launch.document_job_account(settings).account.label, "codex9")
+
+    def test_an_invalid_staff_role_refuses_a_start(self) -> None:
+        _ = self.registry.write_text("[roles]\nunit=claude:opus\n[claude.agents]\nopus=xhigh\n")
+        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "expected <family>:<model>:<effort>"):
             _ = member_launch.configured_launch(self.row.id)

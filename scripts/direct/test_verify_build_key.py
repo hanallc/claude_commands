@@ -13,6 +13,7 @@ from io import StringIO
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.direct.verify_doc_test_support import use_private_lint_verify
 from scripts.direct import tree_watch, verify_lint_scope_test_support as support
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -112,6 +113,7 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
                 self.assertEqual(build, same_build)
 
     def test_gpu_test_selection_has_separate_saved_result_keys(self) -> None:
+        use_private_lint_verify(self)
         config = self.config.with_name("build_targets.conf")
         with config.open("a") as settings:
             _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")

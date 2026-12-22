@@ -45,6 +45,7 @@ import math
 import os
 import re
 import selectors
+import shutil
 import signal
 import socket
 import sys
@@ -55,7 +56,8 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Literal, NoReturn, TextIO, TypedDict, cast
+from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
+from scripts.production.development_roles import base_kind
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
@@ -116,8 +118,10 @@ SHARED_SHELL_CHECKS = (
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
 )
+TRANSCRIPT_GUARD = HookSpec("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10)
 PRE_TOOL_USE = (
     *SHARED_SHELL_CHECKS,
+    TRANSCRIPT_GUARD,
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (
@@ -140,6 +144,7 @@ CODEX_START = (
     HookSpec("showrunner-compaction.py", None, 10),
 )
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
+# Codex runs the transcript guard as its own handler for every account (codex_hooks.py), not through this event.
 CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", SHARED_SHELL_CHECKS)}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
@@ -560,38 +565,17 @@ def deny_tool(reason: str) -> NoReturn:
     raise SystemExit(0)
 
 
-def role_tool(family: Literal["claude", "codex"]) -> NoReturn:
-    try:
-        payload = cast(object, json.load(sys.stdin))
-        if not isinstance(payload, dict):
-            deny_tool("The role tool check received invalid input.")
-        native_role_tool_denial = cast(Callable[[dict[str, object], Literal["claude", "codex"]], str],
-                                      importlib.import_module("scripts.herdr.worker_panes").native_role_tool_denial)
-        reason = native_role_tool_denial(_mapping(cast(object, payload)), family)
-    except Exception as error:
-        deny_tool(f"The role tool check failed. {type(error).__name__}: {error}")
-    if reason:
-        deny_tool(reason)
-    raise SystemExit(0)
-
-
 def codex_shell_payload(fields: dict[str, object]) -> str:
-    import shlex
+    from scripts.hooks.transcript_guard import shell_command, working_folder
 
     inputs = _mapping(fields.get("tool_input"))
-    command = inputs.get("command")
-    if isinstance(command, list):
-        arguments = cast(list[object], command)
-        if all(isinstance(word, str) for word in arguments):
-            command = shlex.join(cast(list[str], arguments))
-    if not isinstance(command, str) or not command.strip():
+    command = shell_command(inputs.get("command"))
+    if not command.strip():
         deny_tool("The shell tool check requires a command.")
     if runs_git_stash(command):
         deny_tool("The Git policy denies git stash.")
-    workdir = inputs.get("workdir")
-    if isinstance(workdir, str) and workdir:
-        cwd = fields.get("cwd")
-        fields["cwd"] = os.path.join(cwd if isinstance(cwd, str) else os.getcwd(), workdir)
+    cwd = fields.get("cwd")
+    fields["cwd"] = str(working_folder(Path(cwd if isinstance(cwd, str) else os.getcwd()), inputs.get("workdir")))
     return json.dumps({**fields, "tool_input": {**inputs, "command": command}})
 
 
@@ -624,7 +608,13 @@ def codex_start(fields: dict[str, object]) -> DispatchResult:
     if (fields.get("hook_event_name") != "SessionStart" or not isinstance(session, str) or not session
             or fields.get("source") not in ("startup", "resume", "clear", "compact")):
         return DispatchResult(0, "", "")
-    return _run_hooks("session_start", CODEX_START, json.dumps({**fields, "native_family": "codex"}))
+    modules = ["scripts.production.staff", "scripts.agents.worker_lifecycle"]
+    if fields["source"] in ("compact", "resume"):
+        modules.extend(("scripts.message.sessions", "scripts.lib.unit_runs"))
+    payload = json.dumps({**fields, "native_family": "codex"})
+    # Keep the dispatcher as the parent for the pane hook's ancestry check.
+    _preload_shared_dependencies(modules)
+    return _run_hooks("session_start", CODEX_START, payload)
 
 
 def codex_role_prompt(fields: dict[str, object]) -> None:
@@ -636,7 +626,7 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
             or not isinstance(session, str) or not session or not isinstance(prompt, str)):
         return
     row = staff.local_by_current_session(session)
-    if row is None or row.kind not in ("unit", "showrunner"):
+    if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
         return
     if isinstance(row.paused, staff.Paused):
         reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)
@@ -664,15 +654,30 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
     print(json.dumps(result))
 
 
-def duplicate_codex_stop(session: str, turn: str, *, active: bool) -> bool:
-    import hashlib
-
+def codex_stop_receipts() -> Path:
     from scripts.hooks.hook_budget import pause_state_root
 
-    key = hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()
-    path = pause_state_root() / "codex-stops" / key
-    if active:
-        return path.is_file()
+    return pause_state_root() / "codex-stops"
+
+
+def codex_stop_key(session: str, turn: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([session, turn]).encode()).hexdigest()
+
+
+def codex_stop_directory(root: Path, session: str) -> Path:
+    import hashlib
+
+    return root / hashlib.sha256(session.encode()).hexdigest()
+
+
+def duplicate_codex_stop(session: str, turn: str) -> bool:
+    root = codex_stop_receipts()
+    key = codex_stop_key(session, turn)
+    if (root / key).is_file():
+        return True
+    path = codex_stop_directory(root, session) / key
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with path.open("x", encoding="utf-8") as receipt:
@@ -682,10 +687,47 @@ def duplicate_codex_stop(session: str, turn: str, *, active: bool) -> bool:
     return False
 
 
-def codex_stop(payload: str) -> DispatchResult:
+def hook_input_fields(payload: str) -> dict[str, object] | None:
     try:
-        fields = _mapping(cast(object, json.loads(payload)))
-    except ValueError:
+        fields = cast(object, json.loads(payload))
+    except ValueError as error:
+        print(f"hook dispatcher: invalid stdin JSON: {error}", file=sys.stderr)
+        return None
+    if not isinstance(fields, dict):
+        print("hook dispatcher: stdin JSON must be an object", file=sys.stderr)
+        return {}
+    return cast(dict[str, object], fields)
+
+
+def codex_session_end(fields: dict[str, object]) -> None:
+    session = fields.get("session_id")
+    if (fields.get("hook_event_name") != "SessionEnd" or "agent_id" in fields
+            or not isinstance(session, str) or not session):
+        return
+    root = codex_stop_receipts()
+    try:
+        shutil.rmtree(codex_stop_directory(root, session))
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Codex SessionEnd: {error}", file=sys.stderr)
+    # Match the session against receipts from the old flat layout.
+    for path in root.glob("*"):
+        if not re.fullmatch("[0-9a-f]{64}", path.name) or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            turn = path.read_text(encoding="utf-8").removesuffix("\n")
+            if path.name == codex_stop_key(session, turn):
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as error:
+            print(f"Codex SessionEnd: {error}", file=sys.stderr)
+
+
+def codex_stop(payload: str) -> DispatchResult:
+    fields = hook_input_fields(payload)
+    if fields is None:
         return DispatchResult(0, "", "")
     session = fields.get("session_id")
     if (fields.get("hook_event_name") != "Stop" or "agent_id" in fields
@@ -695,7 +737,7 @@ def codex_stop(payload: str) -> DispatchResult:
     pause_payload = payload
     active = bool(fields.get("stop_hook_active"))
     if isinstance(turn, str) and turn:
-        if duplicate_codex_stop(session, turn, active=active):
+        if duplicate_codex_stop(session, turn):
             pause_fields = {**fields, "stop_hook_active": True}
             _ = pause_fields.pop("session_crons", None)
             pause_payload = json.dumps(pause_fields)
@@ -717,9 +759,13 @@ def main() -> NoReturn:
             raise SystemExit(1) from error
         raise SystemExit(0)
     if sys.argv[1:] == ["codex_role_start"]:
-        emit_result(codex_start(_mapping(cast(object, json.load(sys.stdin)))))
+        fields = hook_input_fields(sys.stdin.read())
+        emit_result(codex_start(fields) if fields is not None else DispatchResult(1, "", ""))
     if sys.argv[1:] == ["codex_stop"]:
         emit_result(codex_stop(sys.stdin.read()))
+    if sys.argv[1:] == ["codex_session_end"]:
+        codex_session_end(hook_input_fields(sys.stdin.read()) or {})
+        raise SystemExit(0)
     if len(sys.argv) != 2 or (sys.argv[1] not in EVENTS and sys.argv[1] not in CODEX_EVENTS):
         print("usage: hook_dispatch.py <event>", file=sys.stderr)
         raise SystemExit(1)

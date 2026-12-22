@@ -8,7 +8,7 @@ names. PreCompact records the start of manual and automatic compaction.
 UserPromptSubmit clears compaction and adds director hold or producer goal context.
 PostCompact also clears the session's compaction marker.
 Stop sends worker completion to the shared handler.
-An explicit private account install adds role hooks.
+Private homes receive the role hooks. Design homes also receive the role tool check.
 Listing and trust use the event, matcher, command and timeout together,
 so two events can share one script without sharing a trust identity.
 """
@@ -115,6 +115,9 @@ HOOKS: tuple[CodexHook, ...] = (
     # Codex sends a shell command as tool `Bash`, as Claude Code does.
     CodexHook("scratch-guard", PythonHookScript("../copies/copy_guard.py"), "PreToolUse", matcher="Bash"),
     CodexHook("build-hold-guard", ShellHookFront("pre-tool-use-build-hold-guard.sh"), "PreToolUse", 10, "Bash"),
+    # List 922: no agent changes a conversation file, by shell command or by patch.
+    CodexHook("transcript-guard", PythonHookScript("pre-tool-use-transcript-guard.py"), "PreToolUse", 10, "Bash"),
+    CodexHook("transcript-guard-patch", PythonHookScript("pre-tool-use-transcript-guard.py"), "PreToolUse", 10),
     CodexHook("ste", PythonHookScript("session-start-ste.py"), "SessionStart", 10, "*"),
     CodexHook("ste-subagent", PythonHookScript("session-start-ste.py"), "SubagentStart", 10, "*"),
     CodexHook("queue-start", PythonHookScript("codex-queue-drain.py"), "SessionStart", matcher="*"),
@@ -126,23 +129,27 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("compaction-clear-end", PythonHookScript("compaction-marker-clear.py"),
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
+    # List 2818: check the files that a worker's shell command changed; cargo-berth's deadline is ten seconds.
+    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", 30, "Bash"),
 )
 
 PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (
     CodexHook("shell-checks", PythonHookScript("hook_dispatch.py", ("codex_pre_tool_use",)),
               "PreToolUse", 3060, "Bash"),
-    CodexHook("role-tool", PythonHookScript("codex_hooks.py", ("role-tool", "codex")),
-              "PreToolUse", matcher="*"),
     CodexHook("role-start", PythonHookScript("hook_dispatch.py", ("codex_role_start",)), "SessionStart", 50, "*"),
     CodexHook("role-prompt", PythonHookScript("hook_dispatch.py", ("codex_role_prompt",)),
               "UserPromptSubmit", 30, "*"),
     CodexHook("role-stop", PythonHookScript("hook_dispatch.py", ("codex_stop",)), "Stop", 30, "*"),
+    CodexHook("role-end", PythonHookScript("hook_dispatch.py", ("codex_session_end",)), "SessionEnd", 3, "*"),
 )
+CODEX_ROLE_TOOL = CodexHook("role-tool", PythonHookScript("codex_hooks.py", ("role-tool", "codex")),
+                            "PreToolUse", matcher="*")
+CONTINUING_HOOKS = HOOKS + PRIVATE_ROLE_HOOKS
 
+CLAUDE_ROLE_TOOL = PythonHookScript("codex_hooks.py", ("role-tool", "claude"))
 PRIVATE_CLAUDE_HOOKS = (
-    ("PreToolUse", "*", PythonHookScript("codex_hooks.py", ("role-tool", "claude"))),
     ("SessionStart", "startup|resume|clear|compact",
-     PythonHookScript("session-start-direct-resume.py", ("--restore-role",))),
+     PythonHookScript("session-start-pane-record.py", ("--restore-role",))),
     ("SessionStart", "compact|resume", PythonHookScript("showrunner-compaction.py", ("--restore-role",))),
 )
 
@@ -274,15 +281,18 @@ def _normalize_handler_timeouts(hooks: dict[str, object]) -> bool:
     return changed
 
 
-def _remove_retired_handlers(hooks: dict[str, object], path: str, *, report: bool = True) -> RetiredHandlerRemoval:
+def _remove_retired_handlers(hooks: dict[str, object], path: str, *, report: bool = True,
+                             continuing: bool = False) -> RetiredHandlerRemoval:
     changed = False
     moves: RegistryEntryMoves = {}
     needs_manual_removal = False
     for event, group_index, fields, handlers in _hook_groups(hooks):
         event_key = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+        role_checks = (_managed_handlers(fields, CODEX_ROLE_TOOL)
+                       if continuing and event == CODEX_ROLE_TOOL.event else [])
         kept: list[object] = []
         for index, handler in enumerate(handlers):
-            if _is_retired_handler(event, handler):
+            if _is_retired_handler(event, handler) or handler in role_checks:
                 changed = True
                 moves[f"{event_key}:{group_index}:{index}"] = RemovedRegistryEntry.REMOVED
                 continue
@@ -370,7 +380,7 @@ def _complete_install(
     homes: dict[str, RegistryTrustGroup], binary: str, *, pending: bool, selected: Sequence[CodexHook],
 ) -> None:
     hooks = _object(document.get("hooks"), f"{path} hooks")
-    repairs = _remove_retired_handlers(hooks, path)
+    repairs = _remove_retired_handlers(hooks, path, continuing=selected == CONTINUING_HOOKS)
     changed = repairs.changed
     for hook in selected:
         groups_value = hooks.setdefault(hook.event, [])
@@ -1294,27 +1304,6 @@ def _run_hooks(action: str, codex_home: str, binary: str, path: str, selected: S
     return 0 if success else 1
 
 
-def _check_private_workspace(binary: str, codex_home: str, path: str, cwd: Path) -> None:
-    from scripts.agents import member_launch
-
-    hook = next(hook for hook in PRIVATE_ROLE_HOOKS if hook.name == "role-tool")
-    command = member_launch.codex_command(program=binary, trust_folder=cwd)
-    with _hook_server(command.program, codex_home, arguments=command.arguments) as server:
-        result = server.call("hooks/list", {"cwds": [str(cwd)]})
-    workspaces = result.get("data")
-    if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
-        workspace = _object(cast(list[object], workspaces)[0], "Codex hook workspace")
-        entries = workspace.get("hooks")
-        if not workspace.get("errors") and isinstance(entries, list):
-            for entry in cast(list[object], entries):
-                fields = _object(entry, "Codex hook entry")
-                if (fields.get("sourcePath") == path and fields.get("eventName") == hook.listed_event()
-                        and fields.get("matcher") == hook.matcher and fields.get("command") == hook.command
-                        and fields.get("enabled") is True and fields.get("trustStatus") == "trusted"):
-                    return
-    raise HookError(f"{cwd}: the checkout has no trusted native role hook")
-
-
 def _install_claude_private(home: Path) -> None:
     from scripts.lib.atomic_file import write_text_atomic
 
@@ -1323,8 +1312,11 @@ def _install_claude_private(home: Path) -> None:
     source = path if path.exists() else baseline
     document = _object(cast(object, json.loads(source.read_text(encoding="utf-8"))), str(source))
     hooks = _object(document.setdefault("hooks", {}), f"{source} hooks")
-    replaced = tuple(PythonHookScript(name).command() for name in
-                     ("session-start-direct-resume.py", "showrunner-compaction.py"))
+    replaced = {
+        PythonHookScript("session-start-direct-resume.py").command(),
+        PythonHookScript("session-start-direct-resume.py", ("--restore-role",)).command(),
+        PythonHookScript("showrunner-compaction.py").command(),
+    }
     start = hooks.get("SessionStart", [])
     if not isinstance(start, list):
         raise HookError(f"{source}: invalid SessionStart groups")
@@ -1340,7 +1332,13 @@ def _install_claude_private(home: Path) -> None:
         else:
             retained.append(group)
     hooks["SessionStart"] = retained
-    for event, matcher, script in PRIVATE_CLAUDE_HOOKS:
+    private = PRIVATE_CLAUDE_HOOKS
+    # Remove the retired tool check from older private homes.
+    hook = CodexHook("role-tool", CLAUDE_ROLE_TOOL, "PreToolUse", matcher="*")
+    for event, _, group, handlers in _hook_groups(hooks):
+        if event == hook.event and (removed := _managed_handlers(group, hook)):
+            group["hooks"] = [handler for handler in handlers if handler not in removed]
+    for event, matcher, script in private:
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             raise HookError(f"{source}: invalid {event} groups")
@@ -1379,45 +1377,21 @@ def refuse_live_role_home(destination: Path) -> None:
                 parts = candidate.relative_to(base).parts
                 if parts and re.fullmatch(r"\.(claude|codex)[0-9]*", parts[0]):
                     raise HookError(f"{destination}: private role settings cannot use a live account home")
-    fixture_root = os.environ.get("HELD_DESIGN_TEST_ROOT")
-    root = Path(fixture_root).resolve() if fixture_root else home
-    fixture = root in home.parents and resolved.is_relative_to(root)
 
     live_homes = {home / ".claude", home / ".codex"}
-    if not fixture:
-        live_homes.update(path for path in (*home.glob(".claude[0-9]*"), *home.glob(".codex[0-9]*"))
-                          if re.fullmatch(r"\.(claude|codex)[0-9]+", path.name))
-        for candidate in (destination, resolved):
-            if candidate.parent.resolve() == home and re.fullmatch(r"\.(claude|codex)[0-9]+", candidate.name):
-                live_homes.add(candidate)
+    live_homes.update(path for path in (*home.glob(".claude[0-9]*"), *home.glob(".codex[0-9]*"))
+                      if re.fullmatch(r"\.(claude|codex)[0-9]+", path.name))
+    for candidate in (destination, resolved):
+        if candidate.parent.resolve() == home and re.fullmatch(r"\.(claude|codex)[0-9]+", candidate.name):
+            live_homes.add(candidate)
     for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
         if value := os.environ.get(name):
-            path = Path(value).absolute()
-            if not (fixture and path.parent.resolve() == home
-                    and re.fullmatch(r"\.(claude|codex)[0-9]+", path.name)
-                    and path.resolve().is_relative_to(root)):
-                live_homes.add(path)
+            live_homes.add(Path(value).absolute())
     if any(resolved.is_relative_to(path.resolve()) for path in live_homes):
         raise HookError(f"{destination}: private role settings cannot use a live account home")
 
 
-def _registered_private_role_tool(family: Literal["claude", "codex"]) -> bool:
-    if family == "codex":
-        path = Path(_codex_home()) / "hooks.json"
-    else:
-        home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(_home(), ".claude")
-        path = Path(home) / "settings.json"
-    hook = CodexHook("role-tool", PythonHookScript("codex_hooks.py", ("role-tool", family)),
-                     "PreToolUse", matcher="*")
-    try:
-        document = _object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
-        groups = _object(document.get("hooks"), f"{path} hooks").get(hook.event)
-    except (HookError, OSError, ValueError):
-        return False
-    return isinstance(groups, list) and any(_managed_handlers(group, hook) for group in cast(list[object], groups))
-
-
-def _run(action: str, private_home: Path | None = None, *, check_workspace: bool = False) -> int:
+def _run(action: str, private_home: Path | None = None) -> int:
     if private_home is not None:
         refuse_live_role_home(private_home)
         paths = ("settings.json",) if action == "install-claude" else ("hooks.json", "config.toml", "AGENTS.md")
@@ -1429,13 +1403,11 @@ def _run(action: str, private_home: Path | None = None, *, check_workspace: bool
             _install_claude_private(private_home)
             return 0
     codex_home = str(private_home) if private_home is not None else _codex_home()
-    selected = HOOKS if private_home is None else HOOKS + PRIVATE_ROLE_HOOKS
-    binary = _command_binary(prepared_path=check_workspace)
+    selected = HOOKS if private_home is None else CONTINUING_HOOKS
+    binary = _command_binary()
     path = Path(codex_home) / "hooks.json"
     if action == "check":
         result = _run_hooks(action, codex_home, binary, str(path), selected)
-        if result == 0 and check_workspace:
-            _check_private_workspace(binary, codex_home, str(path), Path.cwd())
         return result
     destination = path.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1449,15 +1421,71 @@ def _run(action: str, private_home: Path | None = None, *, check_workspace: bool
         return result
 
 
-def main() -> int:
-    if len(sys.argv) == 3 and sys.argv[1] == "role-tool":
-        family = sys.argv[2]
-        if family in ("claude", "codex"):
-            if "HELD_DESIGN_ROLE" not in os.environ and not _registered_private_role_tool(family):
-                return 0
-            from scripts.hooks.hook_dispatch import role_tool
+def document_job_hooks(folder: Path, account: Path, checkout: Path, family: Literal["claude", "codex"]) -> Path:
+    """Prepare Claude settings or check the selected Codex account's shared hooks."""
+    from scripts.agents import member_launch
+    from scripts.lib.atomic_file import write_text_atomic
 
-            role_tool(family)
+    if family == "codex":
+        selected = tuple(hook for hook in HOOKS if hook.name in ("berth", "turn-end"))
+        binary = _command_binary(prepared_path=True)
+        command = member_launch.codex_command(program=binary, trust_folder=checkout)
+        with _hook_server(binary, str(account), arguments=command.arguments) as server:
+            result = server.call("hooks/list", {"cwds": [str(checkout)]})
+        workspaces = result.get("data")
+        if isinstance(workspaces, list) and len(cast(list[object], workspaces)) == 1:
+            workspace = _object(cast(list[object], workspaces)[0], "document job hook workspace")
+            hooks = workspace.get("hooks")
+            if not workspace.get("errors") and isinstance(hooks, list):
+                listed = [_object(entry, "document job hook") for entry in cast(list[object], hooks)]
+                registered = _select_hooks(listed, selected)
+                if all(_active_hook(entry) for entry in registered.values()):
+                    return account / "hooks.json"
+        raise HookError("The Codex account does not prove the document job hooks.")
+
+    scripts = Path(__file__).resolve().parents[1]
+    launcher = str(scripts / "lib/py")
+    guard = CodexHook("document-job-tool",
+        shlex.join([launcher, str(Path(__file__).resolve()), "job-tool", family]),
+        "PreToolUse", matcher="*")
+    stop = CodexHook("document-job-stop", shlex.join([launcher, str(scripts / "herdr/turn_end.py")]),
+        "Stop", matcher="*")
+    path = folder / "job-settings.json"
+    managed = (Path("/Library/Application Support/ClaudeCode") if sys.platform == "darwin"
+               else Path("/etc/claude-code")) / "managed-settings.json"
+    try:
+        config = _object(cast(object, json.loads(managed.read_text(encoding="utf-8"))), str(managed))
+    except FileNotFoundError:
+        pass
+    else:
+        if config.get("disableAllHooks") or config.get("allowManagedHooksOnly") or config.get("env"):
+            raise HookError("Managed settings can change the document job's native policy.")
+    groups = {guard.event: [{"matcher": "*", "hooks": [guard.handler()]}],
+              stop.event: [{"matcher": "", "hooks": [{**stop.handler(), "async": True}]}]}
+    write_text_atomic(path, json.dumps({"hooks": groups}), new_file_mode=0o600)
+    return path
+
+
+def document_job_tool(family: Literal["claude", "codex"]) -> int:
+    from scripts.astra import astra_work
+    from scripts.hooks.hook_dispatch import deny_tool
+
+    try:
+        folder = astra_work.job_from_environment()
+        if folder is None:
+            deny_tool("The native document job has no receipt.")
+        fields = _object(cast(object, json.load(sys.stdin)), "document job tool")
+        reason = astra_work.document_job_tool_denial(folder, fields, family)
+    except Exception as error:
+        deny_tool(f"The native document job tool check failed. {type(error).__name__}.")
+    if reason:
+        deny_tool(reason)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "job-tool" and sys.argv[2] in ("claude", "codex"):
+        return document_job_tool(sys.argv[2])
     if sys.argv[1:] == ["session-start"]:
         from scripts.hooks import staff_start
 
@@ -1469,17 +1497,14 @@ def main() -> int:
         return 0
     args = sys.argv[1:]
     private_home = None
-    check_workspace = len(args) == 4 and args[0] == "check" and args[3] == "--check-workspace"
-    if ((len(args) == 3 or check_workspace) and args[0] in {"install", "check", "install-claude"}
-            and args[1] == "--private-role-home"):
+    if len(args) == 3 and args[0] in {"install", "check", "install-claude"} and args[1] == "--private-continuing-home":
         private_home = Path(args[2]).absolute()
     elif len(args) != 1 or args[0] not in {"install", "check"}:
         print("usage: codex_hooks.py <install|check>", file=sys.stderr)
-        print("       codex_hooks.py <install|check|install-claude> --private-role-home PATH", file=sys.stderr)
-        print("       codex_hooks.py check --private-role-home PATH --check-workspace", file=sys.stderr)
+        print("       codex_hooks.py <install|check|install-claude> --private-continuing-home PATH", file=sys.stderr)
         return 1
     try:
-        return _run(args[0], private_home, check_workspace=check_workspace)
+        return _run(args[0], private_home)
     except (HookError, OSError, RuntimeError, ValueError) as error:
         reason = " ".join(str(error).splitlines())
         print(f"codex hooks: {sys.argv[1]}: {reason}", file=sys.stderr)

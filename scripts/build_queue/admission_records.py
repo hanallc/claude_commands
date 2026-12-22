@@ -24,7 +24,8 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import placement
 from scripts.build_queue import remote_use as remote
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, HAND_MADE, VERIFY_VERBS as VERIFY_VERBS,
-    GateJobNotRecorded, NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
+    GateJobNotRecorded, ItemPayload as ItemPayload, ItemRecord as ItemRecord, ItemSource as ItemSource,
+    NotVerifyCall as NotVerifyCall, StepJob, VerifyCall as VerifyCall,
     VerifyStep as VerifyStep, VerifyVerb as VerifyVerb)
 from scripts.build_queue.snapshot_codec import parse_snapshot_value, row_what, select_queue_name, snapshot_value, wait_line_name
 from scripts.build_queue.scope_activity import (EmptyBuildScope, IdleService, LiveBuildRun, NoLiveBuildRun,
@@ -39,13 +40,15 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.production import staff
-from scripts.production.staff import StaffId
+from scripts.agents.staff_record import StaffId
+from scripts.production import hold_words
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
 
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
+
+    from scripts.production import staff
 
 GIB = 1 << 30
 DIRECT_CARGO = LocalRequired("a direct cargo command runs where it starts")
@@ -154,6 +157,7 @@ class SavedPlacementAssignment:
     guest_start: execution_identity.GuestExecution | GuestStartNotReported = GuestStartNotReported()
     guest_settlement_requested_by_coordinator: bool = False
     aws_refusal: Literal["none", "worker", "caller"] = "none"
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 # Historical multiplier for saved dev bases from the Phase 24 replay.
 DEV_HEADROOM = 4.2034275337646125
@@ -194,9 +198,9 @@ class PeakHold:
 @dataclass(frozen=True)
 class GpuTestSlots:
     """Limit the local test steps of GPU repositories that run at once on this host."""
-    slots: int | None
+    slots: int
     repositories: frozenset[str]
-    by_repository: Mapping[str, int | None] = field(default_factory=dict[str, int | None], kw_only=True)
+    by_repository: Mapping[str, int] = field(default_factory=dict[str, int], kw_only=True)
 
     def holds(self, repository: str, step: str) -> bool:
         return repository in self.repositories and step in TEST_BINARY_STEPS
@@ -204,7 +208,7 @@ class GpuTestSlots:
     def count_key(self, repository: str) -> str:
         return repository if self.by_repository else ""
 
-    def limit(self, repository: str) -> int | None:
+    def limit(self, repository: str) -> int:
         return self.by_repository.get(repository, self.slots)
 
 
@@ -232,7 +236,7 @@ class RepositoryRunLimit:
 @dataclass(frozen=True)
 class RepositoryRunLimits:
     """Limit concurrent local runs by machine and repository."""
-    by_machine_and_repository: Mapping[str, int | None] = field(default_factory=dict[str, int | None])
+    by_machine_and_repository: Mapping[str, int] = field(default_factory=dict[str, int])
     exempt_unit: str = ""
     configured: bool = field(default=False, kw_only=True)
     enabled: bool = field(default=True, kw_only=True)
@@ -252,6 +256,11 @@ class RepositoryRunLimits:
         return (self.configured and self._known_repository(repository)
                 and self.local_lane_key(repository) not in self.by_machine_and_repository)
 
+    def closed_local_lane(self, repository: str) -> bool:
+        """The configured local lane of the repository is 0. A switched-off limit is no closed lane."""
+        return (self.enabled and self.configured and self._known_repository(repository)
+                and self.by_machine_and_repository.get(self.local_lane_key(repository)) == 0)
+
     def for_step(self, machine: str, repository: str, step: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
         limit = self.for_repository(machine, repository)
         if step not in REPOSITORY_GATE_STEPS and (not isinstance(limit, RepositoryRunLimit) or limit.maximum != 0):
@@ -265,8 +274,9 @@ class RepositoryRunLimits:
             return NoRepositoryRunLimit()
         key = (self.local_lane_key(repository) if self.configured
                else f"{conf.host_key_name(machine)}.{repository}")
-        maximum = self.by_machine_and_repository.get(key, 0 if self.configured else None)
-        return NoRepositoryRunLimit() if maximum is None else RepositoryRunLimit(maximum)
+        if key in self.by_machine_and_repository:
+            return RepositoryRunLimit(self.by_machine_and_repository[key])
+        return RepositoryRunLimit(0) if self.configured else NoRepositoryRunLimit()
 
 
 @dataclass(frozen=True)
@@ -386,17 +396,20 @@ class BasisNotRecorded(_FieldlessTag):
     """The basis of the memory estimate was not recorded."""
 
 TestPhaseNeedForm = Literal["same_width", "wider_unscaled", "scaled_up"]
+# A new filter set uses the highest peak of the other filter sets of its package (L78).
+TestPhaseNeedHistoryFilters = Literal["same_filter_set", "any_filter_set"]
 
 
 @dataclass(frozen=True)
 class TestPhaseNeed:
-    """The test memory estimate holds its widths, sample count, scaling form, and margin."""
+    """The test memory estimate holds its widths, sample count, scaling form, filter history, and margin."""
     bytes: int
     runs: int
     width: int
     recorded_width: int
     form: TestPhaseNeedForm
     margin: float
+    history_filters: TestPhaseNeedHistoryFilters = field(default="same_filter_set", kw_only=True)
 
 FinalOutcomeName = Literal["completed", "failed", "killed", "owner_gone", "handed_off"]
 
@@ -480,6 +493,9 @@ class StepPlan:
             raise ValueError("the step number must be within the plan")
 
 
+MISSING_ITEM = ItemRecord("", "MISSING")
+
+
 class Reservation(TypedDict):
     pid: int
     start_time: str
@@ -512,6 +528,7 @@ class Reservation(TypedDict):
     step_plan: NotRequired[StepPlan]
     step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
+    item: NotRequired[ItemRecord]
 
 
 @dataclass(frozen=True)
@@ -816,8 +833,10 @@ class Waiter(TypedDict):
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
     gate_targets: NotRequired[placement.GateTargets]
+    run_kind: NotRequired[placement.RunKind]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
+    item: NotRequired[ItemRecord]
 
 
 @dataclass(frozen=True)
@@ -933,6 +952,7 @@ def entry_covers(entry: PriorityEntry, unit: str, run: LiveBuildRun | NoLiveBuil
 
 def actor_asker(actor: str, members: QueueStaff) -> Asker:
     """Name the actor by its staff row, as a plain shell, or by its session id."""
+    from scripts.production import staff
     if actor == PLAIN_SHELL_ACTOR:
         return PlainShellAsker()
     if isinstance(members, staff.StaffSnapshot) and (member := members.by_member_reference(actor)):
@@ -1004,6 +1024,7 @@ class EndedStepFacts:
     staff_id: StaffId | NoEndedStepStaff
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     caller_name: str | EndedStepFactNotRecorded = field(default_factory=EndedStepFactNotRecorded, kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 class HoldPredatesStepFacts(_FieldlessTag):
@@ -1239,9 +1260,14 @@ class GpuSlotFree(_FieldlessTag):
 
 @dataclass(frozen=True)
 class GpuSlotWait:
-    """A GPU test step waits until a running GPU test step ends."""
+    """A GPU test step waits until a running GPU test step ends.
+
+    holders names each step in the slots as session and step, so the wait explains itself live.
+    """
     used: int
     slots: int
+    # The names explain the wait; they are no part of its identity.
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 class RunLimitFree(_FieldlessTag):
@@ -1250,11 +1276,15 @@ class RunLimitFree(_FieldlessTag):
 
 @dataclass(frozen=True)
 class RunLimitWait:
-    """The step waits for room under its repository run limit."""
+    """The step waits for room under its repository run limit.
+
+    holders names each run that counts against the limit as session and step.
+    """
     used: int
     limit: int
     repository: str
     machine: str
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -1340,6 +1370,8 @@ class HomeHeld:
     """A step waits for the release of a natedev hold."""
     holder: str
     purpose: str
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
+
 
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
              | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | placement.CargoFolderWait)
@@ -1363,7 +1395,7 @@ class MachineChoiceWait(_FieldlessTag):
 
 
 # Only a queue row waits for a machine choice. An admission reply never carries it.
-WaitingStepReason = WaitReason | MachineChoiceWait
+WaitingStepReason = WaitReason | MachineChoiceWait | placement.AllTargetsExcluded
 
 
 def held_text(wait: HomeHeld) -> str:
@@ -1378,12 +1410,49 @@ def build_space_text(wait: BuildSpaceHold) -> str:
     return f"/build has {wait.free_gib} GiB free, below the {wait.floor_gib} GiB floor"
 
 
+def holders_text(holders: Sequence[str]) -> str:
+    return ": " + ", ".join(holders) if holders else ""
+
+
 def gpu_slot_text(wait: GpuSlotWait) -> str:
-    return f"waiting for the GPU test slot ({wait.used} of {wait.slots} in use)"
+    return f"waiting for the GPU test slot ({wait.used} of {wait.slots} in use{holders_text(wait.holders)})"
 
 
 def run_limit_text(wait: RunLimitWait) -> str:
-    return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}"
+    if wait.limit == 0:
+        return f"the {wait.repository} lane on {wait.machine} is 0"
+    held = f" ({', '.join(wait.holders)})" if wait.holders else ""
+    return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}{held}"
+
+
+def wait_subject(snapshot: AdmissionWaitSnapshot) -> str:
+    """Name what a waiting step waits for. The first words of its wait line use it.
+
+    A lane, GPU slot, disk, folder, hold, start time or estimate wait names that wait. The memory queue order and a memory need say memory.
+    """
+    decision = snapshot.decision
+    cause = snapshot.head_reason.cause if isinstance(snapshot.head_reason, HeadAdmissionStatus) else snapshot.head_reason
+    if isinstance(decision.run_limit, RunLimitWait):
+        cause = decision.run_limit
+    elif isinstance(decision.gpu, GpuSlotWait):
+        cause = decision.gpu
+    if isinstance(cause, RunLimitWait):
+        if cause.limit == 0:
+            return f"the {cause.repository} lane on {cause.machine} (0)"
+        return f"a {cause.repository} lane on {cause.machine}"
+    if isinstance(cause, GpuSlotWait):
+        return "the GPU test slot"
+    if isinstance(cause, (BuildSpaceLow, BuildSpaceUnreadable)):
+        return "/build space"
+    if isinstance(cause, placement.CargoFolderWait):
+        return "the cargo folder"
+    if isinstance(cause, HomeHeld):
+        return "the natedev hold"
+    if isinstance(cause, StartSpacingWait):
+        return "the next start time"
+    if isinstance(cause, EstimateExpired):
+        return "a new estimate"
+    return "memory"
 
 
 def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
@@ -1407,7 +1476,7 @@ def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
     if isinstance(cause, ReadyForAdmission):
         return "head: ready for admission"
     if isinstance(cause, placement.CargoFolderWait):
-        return "head: " + placement.CARGO_FOLDER_WAIT_REASON
+        return "head: " + placement.CARGO_FOLDER_WAIT_REASON + holders_text(cause.holders)
     return f"head: needs {reason.need / GIB:.1f} GiB; room {max(0, reason.decision.room.room) / GIB:.1f} GiB"
 
 
@@ -1515,6 +1584,7 @@ class WaitingStep:
     took_place: str = field(default="", kw_only=True)
     what: str = field(default="", kw_only=True)
     aws_gate_refusal: AwsGateRefusal = field(default=NoAwsGateRefusal(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 GUEST_MEMORY_INTERVAL_SECONDS = 5
@@ -1678,6 +1748,7 @@ class RunningStep:
         default_factory=placement.NoProviderClaim, kw_only=True)
     # The copies.py run that owns a remote step; the Builds page stops the run through it (List 1010).
     owner_run: LiveBuildRun | NoLiveBuildRun = field(default=NoLiveBuildRun(), kw_only=True)
+    item: ItemRecord | None = field(default=None, kw_only=True)
 
 
 def execution_host(step: RunningStep, local_host: str) -> str:
@@ -1885,6 +1956,8 @@ class QueueInputs:
     planned_hold_order: PlannedHoldOrder = field(default_factory=PlannedHoldOrder, kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
+    # The session and step of each admitted step, by Cargo folder path, so a folder wait names its holder (List 2862).
+    cargo_folder_holders: Mapping[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]], kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
     # Waiting rows whose queue client stopped asking (List 1188). They keep their place but hold no row behind them.
     stopped_clients: frozenset[str] = field(default=frozenset(), kw_only=True)
@@ -1906,7 +1979,8 @@ class QueueInputs:
 
 
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
-TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "verify-test"})
+# A pre-merge test is a test run: its mark changes the label, not the place.
+TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "pre-merge-test", "verify-test"})
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:
@@ -2304,8 +2378,17 @@ def read_memory_config(*, report: bool = True,
                 }
                 gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
                              target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
-                gpu_tests = GpuTestSlots(None, frozenset(gpu_lanes), by_repository=gpu_lanes)
-                exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+                gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
+                # A local import keeps land_runs out of the modules that a detached run start loads.
+                from scripts.production import land_runs
+
+                try:
+                    merge = land_runs.merge_unit(registry)
+                except target_config.ConfigError as error:
+                    # A bad value stops no build, gate or gate cleanup: the merge unit runs with no exemption.
+                    merge = None
+                    messages.append(f"warning: {error}")
+                exempt_unit = merge.name if merge is not None else ""
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:
@@ -2424,6 +2507,7 @@ type QueueStaff = staff.StaffSnapshot | staff.StaffUnreadable | StaffLookupSkipp
 
 
 def queue_staff() -> QueueStaff:
+    from scripts.production import staff
     try:
         return staff.local_snapshot()
     except staff.StaffUnreadable as error:
@@ -2433,6 +2517,7 @@ def queue_staff() -> QueueStaff:
 def queue_caller(session_id: str, staff_id: str, exported_name: str, session_folder: str,
                  *, members: QueueStaff = NO_STAFF_LOOKUP, unit: str = "") -> QueueCaller:
     """Resolve the caller name and its unit for queue priority."""
+    from scripts.production import staff
     reference = session_id or staff_id
     staff_name = ""
     if isinstance(members, staff.StaffSnapshot) and reference and (member := members.by_member_reference(reference)):
@@ -2539,6 +2624,7 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
     Otherwise a desktop app scope or a login session scope with no agent above it gives TERMINAL_OWNER.
     Every other family, such as an agent family with no session, does not say who started it.
     """
+    from scripts.production import staff
     family: list[FamilyProcess] = []
     under_agent = False
     current = pid
@@ -2591,6 +2677,7 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
 def request_owner(worktree: str) -> QueueCaller | OwnerNotGiven:
     """Find who started a request, in this order: a session, a staff reference, a session name,
     a state-root script or a terminal, and last the recorded owner of the worktree."""
+    from scripts.production import staff
     session = staff.caller_identity()
     reference = os.environ.get("BUILDLOG_OWNER_STAFF_ID", "")
     exported = os.environ.get("CLAUDE_SESSION_NAME", "")
@@ -2639,6 +2726,7 @@ def checked_owner(owner: str) -> str:
 
 def precheck_copy_owner(owner: str) -> None:
     """Check current copy ownership without taking the staff slot."""
+    from scripts.production import staff
     try:
         staff.precheck_copy_owner(owner)
     except (staff.StaffRefused, staff.StaffUnreadable) as error:
@@ -2648,6 +2736,7 @@ def precheck_copy_owner(owner: str) -> None:
 @contextmanager
 def copy_owner_admission(owner: str) -> Generator[None]:
     """Check ownership and keep any acquired staff slot through publication."""
+    from scripts.production import staff
     try:
         with staff.copy_owner_admission(owner):
             yield
@@ -2658,6 +2747,7 @@ def copy_owner_admission(owner: str) -> Generator[None]:
 def recorded_owner(source: Path, *,
                    intent: copy_record.RemovalIntentAccess = copy_record.RemovalIntentAccess.RECOVER) -> str:
     """Use the standing checkout owner, copy owner or staff owner; empty when none is recorded."""
+    from scripts.production import staff
     for active in reversed(ACTIVE_GATES.get()):
         if active.tree == source.resolve():
             return active.owner
@@ -2722,6 +2812,7 @@ def default_owner(reference: str) -> Generator[None]:
     The name goes in CLAUDE_SESSION_NAME, and a staff unit also goes in BUILDLOG_UNIT when it is not set.
     The owner never goes in BUILDLOG_OWNER_STAFF_ID: a hold sends its restart notice to that staff member,
     and this owner did not start the run."""
+    from scripts.production import staff
     if not reference or owner_given(os.environ):
         yield
         return
@@ -2827,7 +2918,8 @@ def behind_place(reason: BehindHead, waiting: Sequence[WaitingStep], *,
                 BlockerAbsentFromView())
 
 
-FREE_MEMORY_WAIT = "free memory"
+# List 2603: name the machine; "free memory" alone does not say what the step waits for.
+LOCAL_MEMORY_WAIT = "memory on natedev"
 
 
 def blocking_waiter_text(label: str, phrase: str = "") -> str:
@@ -2864,6 +2956,8 @@ def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingSte
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
     match reason:
+        case placement.AllTargetsExcluded():
+            return reason.text()
         case MachineChoiceWait():
             return "waits for a machine choice"
         case TokenWaitingWaiter():
@@ -2887,11 +2981,11 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: no room"
         case NeedsMemory():
-            return FREE_MEMORY_WAIT
+            return LOCAL_MEMORY_WAIT
         case placement.CargoFolderWait():
-            return placement.CARGO_FOLDER_WAIT_REASON
+            return placement.CARGO_FOLDER_WAIT_REASON + holders_text(reason.holders)
         case GpuSlotWait():
-            return "GPU test slot"
+            return "GPU test slot" + holders_text(reason.holders)
         case RunLimitWait():
             return run_limit_text(reason)
         case BehindHead():

@@ -428,8 +428,11 @@ class MacRunTests(unittest.TestCase):
         return call_main(mac_test.main, [MAC_TEST, *arguments], env=self.environment, cwd=self.root)
 
     def started_state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        from scripts.build_hold.build_hold_test_support import FIXTURE_HOLD_CLI, hold_cli_arguments
+
         return subprocess.run(
-            [str(SCRIPT.parents[1] / "lib/py"), str(MAC_TEST), *arguments],
+            [str(SCRIPT.parents[1] / "lib/py"), "-c", FIXTURE_HOLD_CLI, str(MAC_TEST),
+             *hold_cli_arguments(list(arguments))],
             cwd=self.root,
             env=self.environment,
             capture_output=True,

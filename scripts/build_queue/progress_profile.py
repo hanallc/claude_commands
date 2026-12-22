@@ -729,6 +729,15 @@ class MergedHistory:
     share_percent: int
 
 
+def _key_folders(root: Path) -> list[Path]:
+    """List the key folders by directory entry type, with no stat call for each folder."""
+    try:
+        with os.scandir(root) as entries:
+            return [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return []
+
+
 @dataclass
 class ProfileHistory:
     """The history holds active recorders and cached and merged profiles."""
@@ -736,6 +745,19 @@ class ProfileHistory:
     recorders: dict[tuple[str, str], PendingProfile] = field(default_factory=dict)
     cached: dict[Path, HistoryEntry | NoMatchingProfile] = field(default_factory=dict)
     merged: dict[str, MergedHistory] = field(default_factory=dict)
+    # The .active files from an earlier service, by episode; finish reads no folder (one read here at start).
+    leftover_active: dict[str, set[Path]] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.leftover_active = {}
+        for directory in _key_folders(self.root):
+            try:
+                with os.scandir(directory) as entries:
+                    names = [entry.name for entry in entries if entry.name.endswith(".active")]
+            except FileNotFoundError:
+                continue
+            for name in names:
+                self.leftover_active.setdefault(name.removesuffix(".active"), set()).add(directory / name)
 
     def _record(self, path: Path) -> HistoryEntry | NoMatchingProfile:
         if path not in self.cached:
@@ -767,14 +789,13 @@ class ProfileHistory:
         selected_rank = profile_rank(rank)
         selected_share = peak_share_percent(share_percent)
         deadline = time.monotonic() + sweep_seconds
-        for directory in self.root.glob("*"):
-            if directory.is_dir():
-                history = self.merged.get(directory.name)
-                if (history is None or history.oldest < cutoff or history.rank != selected_rank
-                        or history.share_percent != selected_share):
-                    _ = self._history(directory.name, cutoff, selected_rank, selected_share)
-                    if time.monotonic() >= deadline:
-                        return
+        for directory in _key_folders(self.root):
+            history = self.merged.get(directory.name)
+            if (history is None or history.oldest < cutoff or history.rank != selected_rank
+                    or history.share_percent != selected_share):
+                _ = self._history(directory.name, cutoff, selected_rank, selected_share)
+                if time.monotonic() >= deadline:
+                    return
 
     def matching(self, key: str, cutoff: float, *, rank: int | ConfiguredProfileRank = CONFIGURED_PROFILE_RANK,
                  share_percent: int | ConfiguredPeakShare = CONFIGURED_PEAK_SHARE
@@ -824,7 +845,7 @@ class ProfileHistory:
                 self.merged[key] = MergedHistory(history.profile, min(history.oldest, at), history.rank, history.share_percent)
 
     def finish(self, episode: str, at: float, cutoff: float) -> None:
-        paths = {path for path in self.root.glob(f"*/{episode}.active")}
+        paths = set(self.leftover_active.get(episode, ()))
         paths.update(pending.path for identity, pending in self.recorders.items() if identity[0] == episode)
         for active in sorted(paths):
             key = active.parent.name
@@ -842,3 +863,4 @@ class ProfileHistory:
             previous = self.merged.pop(key, None)
             if previous is not None:
                 _ = self._history(key, cutoff, previous.rank, previous.share_percent)
+        _ = self.leftover_active.pop(episode, None)

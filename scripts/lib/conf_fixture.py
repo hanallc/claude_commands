@@ -62,12 +62,12 @@ worker.test=codex:sol:high
 worker.fix=codex:sol:high
 worker.review=codex:sol:high
 designer=codex:astra:xhigh
-reviewer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
 """
 
 APPROVED_CLI_CHOICES = """
 # one of: claude, codex
-family=claude
+interactive.family=claude
 
 # one of: claude, codex
 merge_branch.family=codex
@@ -75,7 +75,7 @@ merge_branch.family=codex
 # agent: codex
 merge_branch.codex.model=gpt-test:medium
 
-# one of: default, fast, flex, pace
+# one of: default, fast, flex
 merge_branch.codex.service_tier=fast
 """
 
@@ -100,6 +100,7 @@ def write_session_retries_fixture(directory: Path) -> None:
 # Explicit fixture settings take precedence.
 TEST_CONFIG_DEFAULTS = {
     "accounts.conf": (
+        "# whole: 1..300\nmove.stop_margin_seconds=3\n"
         "usage_stale_minutes=10\n"
         "notes_directory=~/rust/hanadocs/agents\n"
         "quota_relay_timeout_seconds=30\n"
@@ -111,9 +112,8 @@ TEST_CONFIG_DEFAULTS = {
         "codex_update_timeout_seconds=30\n"
         "login_probe_timeout_seconds=30\n"
         "role_map_timeout_seconds=20\n"
-        "login_peer_read_timeout_seconds=30\n"
         "codex_credit_accounts=none\n"
-        "no_worker_mode_fyi=morty dwight\n"
+        "no_worker_mode_fyi=no-worker-mode-notices\n"
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         "login_probe_directory=/tmp\n"
@@ -124,7 +124,7 @@ TEST_CONFIG_DEFAULTS = {
         "login_sitting_first=2026-11-17T10:00:00-05:00\n"
     ),
     "adhoc_review.conf": (
-        "simplify_report_recipient=morty\n"
+        "simplify_report_recipient=simplify-reports\n"
     ),
     "aws_page.conf": (
         "output_folder=~/.local/share/review-links/x2tl3v\n"
@@ -132,6 +132,7 @@ TEST_CONFIG_DEFAULTS = {
     "aws_target.conf": (
         "gpu_size_trial_preflight_timeout_s=30\n"
         "notification_timeout_s=30\n"
+        "notification_settings_read_attempts=3\n"
         "aws_timeout_s=30\n"
         "snapshot_notification_timeout_s=30\n"
         "deployment_timeout_s=30\n"
@@ -139,11 +140,12 @@ TEST_CONFIG_DEFAULTS = {
         "box_setup_timeout_s=60\n"
         "limit_action=drain\n"
         "accounting_zone=UTC\n"
-        "cost_explorer_change_recipient=bob\n"
+        "cost_explorer_change_recipient=aws-cost-changes\n"
+        "cost_explorer_request_retries=1\n"
         "cost_explorer_tag_key=BuildTarget\n"
         "cost_explorer_tag_value=aws-build\n"
         "instance_type=m7a.4xlarge\n"
-        "notification_recipient=builds\n"
+        "notification_recipient=aws-notices\n"
         "region=us-east-2\n"
         "credentials_profile=build-scaler\n"
         "deployment_profile=build-admin\n"
@@ -189,6 +191,8 @@ TEST_CONFIG_DEFAULTS = {
         "roots.session=~/session\n"
         "prefixes.verify-hold=verify-hold.{owner}.\n"
         "roots.scratch=/tmp/claude/scratch\n"
+        "roots.archive=~/build/archive\n"
+        "roots.archive.natedev=/build/archive\n"
         "roots.temporary=${TMPDIR}/builds\n"
         "patterns.editable={repository}-{owner}/{purpose}\n"
         "prefixes.verify-copy=verify-copy.{owner}.\n"
@@ -292,7 +296,15 @@ TEST_CONFIG_DEFAULTS = {
         "about.build-step=Runs a build step\n"
     ),
     "build_targets.conf": (
-        "targets=mac,mac-linux,natedev\n"
+        "targets=cargo-aws,mac,mac-linux,natedev\n"
+        "kind.cargo-aws=ssh\n"
+        "platform.cargo-aws=linux\n"
+        "settings.cargo-aws=cloud_gate.conf\n"
+        "enabled.cargo-aws=off\n"
+        "lanes.cargo-aws.cargo-liner=4\n"
+        "# range: 0.01..10\n"
+        "cap.cargo-aws.cargo-liner=0.157\n"
+        "needs.cargo-aws.cargo-liner=cpu\n"
         "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
         "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
@@ -311,11 +323,11 @@ TEST_CONFIG_DEFAULTS = {
         "enabled.mac=on\n"
         "enabled.claude-aws=on\n"
         "enabled.hana-gpu=on\n"
-        "lanes.natedev.claude_commands=unlimited\n"
-        "lanes.natedev.hana=unlimited\n"
-        "lanes.natedev.cargo-liner=unlimited\n"
-        "lanes.natedev.fixture=unlimited\n"
-        "lanes.natedev.case=unlimited\n"
+        "lanes.natedev.claude_commands=99\n"
+        "lanes.natedev.hana=99\n"
+        "lanes.natedev.cargo-liner=99\n"
+        "lanes.natedev.fixture=99\n"
+        "lanes.natedev.case=99\n"
         "lanes.natedev.hana.gpu_tests=1\n"
         "lanes.claude-aws.claude_commands=9\n"
         "# range: 0.01..10\n"
@@ -337,9 +349,7 @@ TEST_CONFIG_DEFAULTS = {
         "lanes.mac.case=1\n"
         "lanes.mac.peer=1\n"
         "lanes.mac-linux.claude_commands=1\n"
-        "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
-        "notices.mac=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
         "sync.reach_timeout_s=30\n"
@@ -359,8 +369,13 @@ TEST_CONFIG_DEFAULTS = {
     "change_review.conf": (
         "review_links_directory=~/.local/share/review-links\n"
         "lists_directory=~/rust/hanadocs/change-review\n"
+        "# whole: 1..\n"
+        "git_step_timeout_seconds=300\n"
+        "change_record_count_since=\n"
+        "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
+        "cargo_test.debug_info=off\n"
         "execution_transport=hana-gpu\n"
         "gpu_setup_dry_run_retry_timeout_s=30\n"
         "gpu_setup_dry_run_retry_interval_s=5\n"
@@ -368,11 +383,15 @@ TEST_CONFIG_DEFAULTS = {
         "git_network_timeout_s=30\n"
         "api_timeout_s=30\n"
         "termination_timeout_s=30\n"
+        "fork_server_memory_max_mib=256\n"
+        "fork_server_restart_to=unit-anomalies\n"
         "expiry_timeout_s=30\n"
         "module_time_limit_s=60\n"
         "gpu_size_trial_result_poll_s=10\n"
         "result_poll_s=2\n"
         "result_margin_s=60\n"
+        "# range: 0..100\n"
+        "estimate_headroom_percent=25\n"
         "credential_file=~/.config/aws-build/credentials\n"
         "clone_url=https://github.com/natepiano/claude_commands.git\n"
         "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1\n"
@@ -401,6 +420,9 @@ TEST_CONFIG_DEFAULTS = {
         "timeout_seconds=5.0\n"
         "queue_timeout_seconds=30\n"
         "agents_slice=app-agents.slice\n"
+        "# range: 0.5..\nagent_memory.high_gib=6\n"
+        "# range: 0.5..\nagent_memory.max_gib=10\n"
+        "# range: 0..\nagent_memory.swap_max_gib=2\n"
     ),
     "console.conf": (
         "page.accounts.label=Accounts\n"
@@ -486,10 +508,6 @@ TEST_CONFIG_DEFAULTS = {
         "owner.style=style\n"
         "owner.verify=verify\n"
     ),
-    "design_roles.conf": (
-        "host=natedev\n"
-        "new_open=true\n"
-    ),
     "dev_shell.conf": (
         "timeout_s=30\n"
         "cache=.local/state/build-target/shells\n"
@@ -529,7 +547,7 @@ TEST_CONFIG_DEFAULTS = {
         "landing_branches=main builds natedev sdlc\n"
         "nightly_result_push=on\n"
         "type_checker_heap_mib=6144\n"
-        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config usage/test_collect_mac.py:scripts/usage aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py usage/test_collect_mac.py:scripts/lib/py\n"
+        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py\n"
         "live_state_checks=scripts.build_queue.admission_service\n"
     ),
     "hana_instances.conf": "stop_grace_seconds=5\n",
@@ -620,8 +638,9 @@ TEST_CONFIG_DEFAULTS = {
         "natedev.hosts=natedev\n"
         "mac.platform=darwin\n"
         "mac.hosts=Nates-MacBook-Pro-2023\n"
+        "peer.connect_seconds=5\n"
+        "peer.not_reached_seconds=60\n"
     ),
-    "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (
         "remote_memory_light=626a78\n"
         "output_folder=~/.local/share/review-links/h7uj5c\n"
@@ -634,27 +653,15 @@ TEST_CONFIG_DEFAULTS = {
         "machine_aws_dark=dbaa7d\n"
     ),
     "models.conf": (
-        "[assignments]\n"
-        "direct=codex\n"
-        "cli=codex\n"
-        "production=claude\n"
-        "design_roles=codex\n\n"
-        "[producer_defaults]\n"
-        "model=claude:fable:high\n\n"
+        "[roles]\n"
+        "producer=claude:fable:high\n"
+        "unit=claude:opus:xhigh\n"
+        "showrunner=claude:opus:high\n"
+        "designer=codex:astra:xhigh\n"
+        "design_reviewer=codex:astra:xhigh\n"
+        "worker=codex:sol:high\n\n"
         "[compact_windows]\n"
         "producer=300000\n\n"
-        "[production.claude]\n"
-        "director=opus:xhigh\n"
-        "showrunner=opus:high\n\n"
-        "[production.codex]\n\n"
-        "[design_roles.codex]\n"
-        "designer=astra:xhigh\n"
-        "reviewer=astra:xhigh\n\n"
-        "[direct.codex]\n"
-        "impl=sol:high\n"
-        "test=sol:high\n"
-        "fix=sol:high\n"
-        "review=sol:high\n\n"
         "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"
@@ -710,6 +717,8 @@ TEST_CONFIG_DEFAULTS = {
         "e46c8ba2-9fde-4b71-b1ee-c1d87ad1f850=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
     ),
     "production.conf": (
+        "document_job_idle_limit_minutes=30\n"
+        "review_part_bytes=524288\n"
         "retire_term_wait_seconds=10\n"
         "retire_command_timeout_seconds=30\n"
         "mac_run_example_seconds=20\n"
@@ -727,7 +736,7 @@ TEST_CONFIG_DEFAULTS = {
         "rename_command_timeout_seconds=30\n"
         "units_census_seconds=10\n"
         "units_table_width_read_milliseconds=50\n"
-        "unit_anomalies_to=sdlc\n"
+        "unit_anomalies_to=unit-anomalies\n"
         "mac_run_host=natemccoy@mac\n"
         "mac_run_log=/tmp/mac_run_hana.log\n"
         "mac_run_launch=/tmp/mac_run_hana.command\n"
@@ -742,7 +751,7 @@ TEST_CONFIG_DEFAULTS = {
         "page_request_timeout_seconds=15\n"
         "tailscale_timeout_seconds=10\n"
         "review_attachments_root=review-attachments\n"
-        "unrouted_alert_recipient=natedev\n"
+        "unrouted_alert_recipient=unrouted-alerts\n"
         "changes_first_root=natedev\n"
         "later_week_day=Monday\n"
         "operator_login=local-node-owner\n"
@@ -765,7 +774,7 @@ TEST_CONFIG_DEFAULTS = {
         "check_timeout=20\n"
         "caller_margin_seconds=15\n"
         "remote_transport_seconds=30\n"
-        "failed_lookup_owners=aws-spending-guard=builds\n"
+        "failed_lookup_owners=aws-spending-guard=aws-spending-guard-alerts\n"
         "producer_batch_minutes=15\n"
     ),
     "send_repeat_guard.conf": (
@@ -776,22 +785,21 @@ TEST_CONFIG_DEFAULTS = {
         "default_effort=high\n"
     ),
     "settings.conf": (
-        "local_key_notice_to=natedev\n"
+        "local_key_notice_to=settings-key-notices\n"
     ),
     "session_retries.conf": _SESSION_RETRIES_FIXTURE,
     "showrunners.conf": (
-        "faults_to=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "faults_to=showrunner-faults\n"
         "token_expiry.lead_days=30 7\n"
         "token_expiry.hana_linux_runners.ends=2027-11-22\n"
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
         "mac_token.account=claude2\n"
         "mac_token.gpg_recipient=7E1AAF076B73678BCD8FB72C633FE655092420F1\n"
-        "always=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "always=quota-notices\n"
     ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"
         "kill_grace_seconds=5\n"
-        "move_stop_margin_seconds=3\n"
         "start_seconds=20\n"
         "opening_prompt_seconds=30\n"
         "stay_seconds=10\n"
@@ -825,8 +833,6 @@ TEST_CONFIG_DEFAULTS = {
         "role.showrunner=#a379fd\n"
         "role.unit-director=#ffaf02\n"
         "role.producer=#90fe42\n"
-        "role.astra-designer=mauve\n"
-        "role.astra-reviewer=bright-green\n"
         "role.worker=#ff9898\n"
         "account.claude1=#53d5fd\n"
         "account.claude2=#d64fff\n"

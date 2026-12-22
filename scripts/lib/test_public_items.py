@@ -1,18 +1,26 @@
 """Check Hana promotions against private Git and Studio records."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import chdir
 from dataclasses import dataclass, field
 from enum import StrEnum
+from io import StringIO
 import os
 from pathlib import Path
+import runpy
+import subprocess
+import sys
 from time import perf_counter
 from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import public_items
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import record_store, staff, the_list
@@ -22,6 +30,28 @@ from scripts.review_links import go_ledger, list_page
 _HANA = "git@github.com:hanallc/hana.git"
 _CRATE = "crates/sample"
 _LIB = f"{_CRATE}/src/lib.rs"
+_INNER = f"{_CRATE}/src/inner.rs"
+
+
+def fork_approval_reader() -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Use a fresh copy of the imported modules for each promotion in the matrix."""
+    run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+    scripts = Path(__file__).resolve().parents[1]
+    reader = scripts / "review_links/public_item_approvals.py"
+    command = [str(scripts / "lib/py"), "-P", str(reader)]
+
+    def launch(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        if argv != command:
+            return run(argv, **options)
+
+        def main() -> None:
+            sys.stdin = StringIO(cast(str, options["input"]))
+            _ = runpy.run_path(str(reader), run_name="__main__")
+
+        return forked_main(main, [str(reader)], cast(dict[str, str], options["env"]), Path.cwd(),
+                           timeout=TEST_HANG_GUARD_SECS)
+
+    return launch
 
 
 class Approval(StrEnum):
@@ -43,6 +73,7 @@ class PromotionCase:
     package: str = "sample"
     source_file: str = _LIB
     autolib: bool = True
+    manifest_extra: str = ""
     approval: Approval = Approval.NO_ASK
     ask_words: str = ""
     stop_text: str = ""
@@ -93,7 +124,7 @@ class PublicItemsTests(ScriptRepositoryTestCase):
     def ask(self, mode: Approval, what: str) -> str:
         keeper = self.keeper.id
         item = the_list.add(keeper, "Approve a public name", owner=keeper, source="nate", changes={})
-        kind = the_list.AskKind.GO if mode is Approval.OTHER_ASK else the_list.AskKind.APPROVAL
+        kind = list_records.AskKind.GO if mode is Approval.OTHER_ASK else list_records.AskKind.APPROVAL
         ask = the_list.add_ask(keeper, item.id, kind=kind, target=keeper, what=what,
                                why="The library adds public names.", config=False, requester=keeper, source="morty")
         if mode is Approval.WITHDRAWN:
@@ -161,7 +192,34 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                           ask_words="Approve `other struct Remote` and `sample struct Local`."),
             PromotionCase("test builds", '#[cfg(test)]\npub fn test_only() {}\n' +
                           '#[cfg(any(test, feature = "test"))]\nmod test_code { pub type TestType = i32; }\n',
-                          ("sample fn test_only", "sample type TestType")),
+                          ("sample fn test_only",)),
+            PromotionCase("a public item in a private module with no pub use",
+                          "mod hidden { pub struct Secret; pub fn helper() {} struct Inner { pub size: i32 } }\n"),
+            PromotionCase("a public item in a private module file with no pub use", "pub fn helper() {}\n",
+                          before={_LIB: "mod inner;\n", _INNER: ""}, source_file=_INNER),
+            PromotionCase("a pub use still finds a new item of a private module",
+                          "pub struct Shown;\npub struct Unshown;\n",
+                          ("sample struct Shown",),
+                          before={_LIB: "mod inner;\npub use inner::Shown;\n", _INNER: ""},
+                          source_file=_INNER),
+            PromotionCase("a glob pub use exposes the private module", "pub struct Shown;\n",
+                          ("sample struct Shown",),
+                          before={_LIB: "mod inner;\npub use self::inner::*;\n", _INNER: ""},
+                          source_file=_INNER),
+            PromotionCase("a public module path stays reachable",
+                          "mod nested { pub fn unseen() {} }\npub fn seen() {}\n", ("sample fn seen",),
+                          before={_LIB: "pub mod inner;\n", _INNER: ""}, source_file=_INNER),
+            PromotionCase("an impl in a private module adds a method to a public type",
+                          "impl crate::Widget { pub fn grow(&self) {} pub const MAX: u8 = 1; }\n" +
+                          "impl Hidden { pub fn hide(&self) {} }\nstruct Hidden;\n",
+                          ("sample const MAX", "sample method Widget::grow"),
+                          before={_LIB: "pub struct Widget;\nmod inner;\n", _INNER: ""},
+                          source_file=_INNER),
+            PromotionCase("a cdylib with no Rust crate type has no public items",
+                          "pub mod api { pub fn call() {} }\npub fn entry() {}\n",
+                          manifest_extra='[lib]\ncrate-type = ["cdylib"]\n'),
+            PromotionCase("a cdylib that is also a Rust library keeps its public items", "pub fn entry() {}\n",
+                          ("sample fn entry",), manifest_extra='[lib]\ncrate-type = ["cdylib", "rlib"]\n'),
             PromotionCase("binary-only crate", "pub fn binary_helper() {}\nfn main() {}\n",
                           source_file=f"{_CRATE}/src/runner.rs", autolib=False),
             PromotionCase("move in the same crate", "pub struct Moved;\n",
@@ -194,16 +252,22 @@ class PublicItemsTests(ScriptRepositoryTestCase):
                                   "crates/other/src/lib.rs": "pub struct Across;\n"},
                           after={"crates/other/src/lib.rs": ""}),
         )
+        launch = fork_approval_reader()
         for case in cases:
             with self.subTest(case=case.title):
                 if case.approval is not Approval.NO_ASK:
                     _ = self.ask(case.approval, case.ask_words)
-                manifest = f'[package]\nname = "{case.package}"\n'
+                manifest = f'[package]\nname = "{case.package}"\n' + case.manifest_extra
                 if not case.autolib:
                     manifest += 'autolib = false\n[[bin]]\nname = "runner"\npath = "src/runner.rs"\n'
                 base = self.commit({f"{_CRATE}/Cargo.toml": manifest, _LIB: "", **case.before})
                 tip = self.commit({case.source_file: case.source, **case.after})
-                result = self.check(base, tip)
+                # The first case also checks the real shim and a cold interpreter.
+                if case is cases[0]:
+                    result = self.check(base, tip)
+                else:
+                    with patch.object(subprocess, "run", new=launch):
+                        result = self.check(base, tip)
                 if case.waiting:
                     self.assertIsInstance(result, public_items.WaitingPromotion)
                     assert isinstance(result, public_items.WaitingPromotion)
@@ -284,5 +348,5 @@ class PublicItemsTests(ScriptRepositoryTestCase):
         read_time = perf_counter() - start
         assert found is not None
         _, item, ask = found
-        self.assertIn(the_list.GoGiven(ask), [change.what for change in item.log])
+        self.assertIn(list_records.GoGiven(ask), [change.what for change in item.log])
         print(f"50-commit check took {check_time:.4f} s. Studio ledger and one answered List ask took {read_time:.4f} s.")

@@ -25,13 +25,18 @@ Name only the fix's files, including new files.
 The command takes their changes against HEAD and refuses paths outside the repo, empty patches, and conflicts with main.
 The command refuses changed paths that match `refused_paths` in `config/fast_track.conf`.
 
-That file alone sets `max_changed_lines`, `max_files`,
-`check_time_limit_seconds`, `max_push_attempts`, `fetch_lock_attempts`, and
-`fetch_lock_wait_seconds`. A missing or invalid key
-refuses the request. Use the normal phase path when a limit is exceeded.
+That file sets `max_changed_lines`, `max_files`, `check_time_limit_seconds`,
+`max_push_attempts`, `fetch_lock_attempts`, and `fetch_lock_wait_seconds`.
+The command refuses a request if a key is missing or invalid.
+Use the normal phase path when a limit is exceeded.
 
-The command applies the patch in a shared clone of origin/main.
-It runs the direct test modules and package imports for each changed Python file.
+The command applies and commits the patch in a shared clone of origin/main.
+It submits the matching test modules and changed Python imports in one `copies.py run` on that commit.
+The queue selects an eligible machine.
+The tests and imports share the `check_time_limit_seconds` limit for each attempt. The wait in the build line does not count.
+The wait in the build line has no limit, so run the command in the background.
+The AWS run uses the standard test time limits and cost records.
+A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.
 The command pushes main fast-forward only and installs that commit through the production's promotion targets. A moved
 main causes a new apply and check before another push attempt. A fetch of
@@ -62,5 +67,5 @@ with that pass. Findings use the normal ledger and repair path. The next merge
 gate takes main and tests the fix through the standard process. Neither
 follow-up is optional. The nightly full suite also tests it: on natedev,
 `claude-nightly.timer` runs `claude-nightly.service` on origin/main at
-03:00, and a red run messages the sdlc showrunner.
+03:00, and a red run messages the showrunner of the `~/.claude` repository.
 </FastTrack>

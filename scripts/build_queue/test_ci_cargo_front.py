@@ -27,6 +27,7 @@ from scripts.build_queue import ci_cargo_front, ci_job_start
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.lib import process_stat
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -644,6 +645,28 @@ class RunnerHomeTests(unittest.TestCase):
             self.assertNotIn(request.episode, fixture.server.reservations)
             failed, = fixture.history()
             self.assertEqual(failed["status"], 137)
+
+
+class CiJobItemTests(unittest.TestCase):
+    def test_cargo_sends_the_item_of_the_ci_change_before_admission(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            environment = fixture_git_environment(root)
+            _ = subprocess.run(["git", "init", "-q", str(root)], env=environment, check=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+            commit = commit_repository(root, "Feature\n\nChange-Review-Item: L2467", allow_empty=True,
+                                       env=environment)
+            _ = commit_repository(root, "Other work (List 2468)", allow_empty=True, env=environment)
+            held = mock.Mock(side_effect=queue_place.QueuePlaceRefused("stopped by the test"))
+            with (mock.patch.dict(os.environ, {"GITHUB_SHA": commit, "GITHUB_ACTIONS": "true",
+                                              admission_client.ITEM_ENV: "", admission_client.ITEM_SOURCE_ENV: ""}),
+                  mock.patch.object(os, "getcwd", return_value=folder),
+                  mock.patch.object(queue_place, "held_reservation", held),
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(ci_cargo_front.run_cargo("cargo", ["test"], "", root), 1)
+            held.assert_called_once()
+            request = cast(wire.ServiceEstimateRequest, held.call_args.args[0])
+            self.assertEqual(request.item, records.ItemRecord("L2467", "SUBMITTED"))
 
 
 class CiJobOrderTests(unittest.TestCase):

@@ -1,0 +1,369 @@
+"""Send a local Cargo tree to a CPU box and check its nextest result."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from threading import Lock
+import time
+import tomllib
+from typing import BinaryIO, cast
+
+from scripts.aws_target import gate_box, gate_source, ledger
+from scripts.aws_target.gpu_command_policy import nextest_name_filters
+from scripts.aws_target.gpu_trial_records import string_list
+from scripts.lib import conf, process_supervisor
+from scripts.production.gate import process_memory_mib
+
+
+CREDENTIAL = re.compile(r'\b(?:\w*_)?(?:SECRET|PASSWORD|TOKEN|CREDENTIALS|KEY)(?:_\w*)?\b', re.I)
+ASSIGNMENT = re.compile('(' + CREDENTIAL.pattern + r')=[^\r\n]*', re.I)
+SIGNED_LINK = re.compile(r'https?://[^\s?#]+\?[^\s#]+', re.IGNORECASE)
+GUEST_REPO = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Passed:
+    report: dict[str, object]
+
+
+@dataclass(frozen=True)
+class Failed:
+    report: dict[str, object]
+
+
+@dataclass(frozen=True)
+class NotRun:
+    reason: str
+
+
+@dataclass(frozen=True)
+class GuestError(NotRun):
+    report: dict[str, object]
+
+
+def version(output: str) -> str:
+    match = re.search(r'^cargo-nextest (\d+\.\d+\.\d+)(?:\s|$)', output, re.MULTILINE)
+    if not match:
+        raise ValueError('Cannot read the cargo-nextest version')
+    return match[1]
+
+
+def test_environment(value: object) -> dict[str, str]:
+    from scripts.aws_target.gpu_size_trial import read_test_environment
+    values = read_test_environment(value)
+    for name, entry in values.items():
+        if (CREDENTIAL.fullmatch(name)
+                or SIGNED_LINK.search(entry)):
+            raise ValueError(f'Refused credentials or a signed link in {name}')
+    return values
+
+
+def request(repo: Path, commit: str, folder: Path, arguments: Sequence[str], environment: Mapping[str, str],
+            *, guest: Path = GUEST_REPO) -> dict[str, object]:
+    _ = nextest_name_filters(arguments)
+    tests = test_environment(dict(environment))
+    release = version(subprocess.check_output(['cargo-nextest', 'nextest', '--version'], text=True))
+    head = gate_source.git(guest, 'rev-parse', '--verify', 'HEAD^{commit}')
+    tree = gate_source.git(guest, 'rev-parse', head + '^{tree}')
+    candidate = gate_source.git(repo, 'rev-parse', '--verify', '--end-of-options', commit + '^{commit}')
+    candidate_tree = gate_source.git(repo, 'rev-parse', candidate + '^{tree}')
+    source = folder / 'cargo'
+    source.mkdir()
+    try:
+        gate_source.archive(repo, source, (candidate,))
+        gate_source.archive(guest, folder, (head,))
+    except BaseException:
+        for pack in (source, folder):
+            (pack / gate_source.SOURCE_ARCHIVE).unlink(missing_ok=True)
+        raise
+    return {'task': 'cargo', 'attempt': folder.name, 'commit': head, 'tree': tree, 'head': head,
+            'origin_main': head, 'origin_main_tree': tree, 'origin': 'local', 'source_key': '',
+            'source_form': gate_source.SOURCE_FORM, 'modules': [], 'mode': 'test-affected', 'split': True,
+            'cargo_commit': candidate, 'cargo_tree': candidate_tree, 'nextest_version': release,
+            'arguments': list(arguments), 'test_environment': tests}
+
+
+def read_result(row: dict[str, object], task: dict[str, object]) -> Passed | Failed | NotRun:
+    if row.get('verdict') == 'error':
+        reason = ledger.text(row, 'error')
+        return GuestError(reason, row) if 'gate_s' in row else NotRun(reason)
+    gate_box.validate_cargo_result(row, task)
+    return Passed(row) if row['verdict'] == 'pass' else Failed(row)
+
+
+def outcome(folder: Path, task: dict[str, object], status: dict[str, object]) -> Passed | Failed | NotRun:
+    from scripts.aws_target.cloud_gate_run import outcome_result
+    if status.get('status') != 'complete':
+        return NotRun(str(status.get('reason') or 'The box returned no Cargo result'))
+    try:
+        return read_result(outcome_result(folder, status), task)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return NotRun(f'Cannot read the Cargo result. {error}')
+
+
+def run_guest(root: Path, task: dict[str, object], links: Mapping[str, object],
+              get: Callable[[str, Path], None]) -> dict[str, object]:
+    settings = conf.read(root / 'repo/config/cloud_gate.conf')
+    work = root / 'cargo'
+    work.mkdir()
+    commit, tree = ledger.text(task, 'cargo_commit'), ledger.text(task, 'cargo_tree')
+    source = gate_box.restore_current_files(work, {'commit': commit, 'tree': tree,
+        'source_sha256': str(links['cargo_sha256'])}, {'origin_main': commit, 'origin_main_tree': tree},
+        lambda _, path: get('cargo_source', path))
+    budget = float(str(links['expires'])) - time.time() - settings.number('result_margin_s')
+    return run(source, task, root / 'gate.log', debug=settings.value('cargo_test.debug_info', conf.on_off),
+               seconds=min(budget, float(str(links['module_time_limit_s']))),
+               memory_mib=settings.number('gate_box_module_memory_gib') * 1024)
+
+
+def compile_error(source: Path, diagnostics: list[dict[str, object]], stderr: str) -> bool:
+    failed: set[str] = set()
+    lines = iter(stderr.split('\n'))
+    for line in lines:
+        if not line.startswith(('error:', 'Caused by:')):
+            continue
+        summary = re.fullmatch(r"error: could not compile `([^`]+)`(?: \([^)]+\))?(?: due to .*)?", line)
+        if summary:
+            failed.add(summary[1])
+        elif not re.fullmatch(r'error: command .* exited with code 101', line):
+            if line == 'Caused by:':
+                line += ' ' + next(lines, '').strip()
+            raise ValueError(line)
+    errors: set[str] = set()
+    for event in diagnostics:
+        if event.get('reason') != 'compiler-message':
+            continue
+        message = ledger.mapping(event['message'])
+        level = message.get('level')
+        if level in ('warning', 'note', 'help', 'failure-note'):
+            continue
+        header = ledger.text(message, 'message')
+        code = message.get('code')
+        if (level != 'error' or not code or ledger.mapping(code).get('code') not in ('E0308', 'E0425')
+                or re.search(r'\(os error \d+\)', header)
+                or re.match(r'(?:(?:proc(?:edural)?[- ]|derive |attribute )?macro(?: derive)?|build script) panicked\b', header, re.I)):
+            raise ValueError(header)
+        manifest = Path(ledger.text(event, 'manifest_path')).resolve()
+        kinds = string_list(ledger.mapping(event['target'])['kind'])
+        if not manifest.is_relative_to(source) or not kinds or {'custom-build', 'proc-macro'}.intersection(kinds):
+            return False
+        for span in ledger.rows(message, 'spans'):
+            path = (source / ledger.text(span, 'file_name')).resolve()
+            if (span.get('is_primary') is True and not span.get('expansion') and path.suffix == '.rs'
+                    and path.is_relative_to(manifest.parent) and path.is_file()):
+                break
+        else:
+            return False
+        package = ledger.mapping(cast(object, tomllib.loads(manifest.read_text())['package']))
+        errors.add(ledger.text(package, 'name'))
+    return bool(failed) and failed == errors
+
+
+def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, seconds: float,
+        memory_mib: float) -> dict[str, object]:
+    from scripts.aws_target.gpu_size_trial import check_nextest_pass, nextest_options
+    root = source.parent
+    started = time.monotonic()
+    deadline = started + seconds
+    prepared: float | None = None
+    report = {key: task[key] for key in ('cargo_commit', 'cargo_tree', 'arguments', 'nextest_version')}
+    report.update(gate_started_at=time.time(), verdict='error', exit_code=-1, passed=0, failed=0, skipped=0,
+                  crates={}, preparation_s=0., build_s=0., test_s=0.)
+    sessions: set[int] = set()
+    sampling = Lock()
+    peak = 0.
+    next_sample = 0.
+    private = {name: str(root / name) for name in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR')}
+    env = {name: os.environ[name] for name in ('PATH', 'LANG', 'LC_ALL', 'LOCALE_ARCHIVE', 'USER', 'LOGNAME',
+           'XDG_RUNTIME_DIR', 'NIX_PATH', 'NIX_REMOTE', 'NIX_SSL_CERT_FILE', 'SSL_CERT_FILE', 'TZDIR') if name in os.environ}
+    env.update(private)
+    env['PATH'] = os.pathsep.join(path for path in env['PATH'].split(os.pathsep)
+                                  if path and Path(path).name != 'build-tool-tripwires')
+
+    writing = Lock()
+    secrets: list[str] = []
+
+    def redact(text: str) -> str:
+        text = SIGNED_LINK.sub('[redacted]', text)
+        for secret in secrets:
+            text = text.replace(secret, '[redacted]')
+        return ASSIGNMENT.sub(r'\1=[redacted]', text)
+
+    def write_log(text: str) -> None:
+        with writing, log.open('a') as stream:
+            print(redact(text).removesuffix('\n'), file=stream)
+
+    def log_records(file: BinaryIO) -> None:
+        _ = file.seek(0)
+        limit = 65536
+        while record := file.readline(limit):
+            if len(record) == limit and not record.endswith(b'\n'):
+                # Never expose a partial credential at a block boundary.
+                while record and not record.endswith(b'\n'):
+                    record = file.readline(limit)
+                write_log('[long record omitted]')
+            else:
+                write_log(record.decode(errors='replace'))
+
+    def raw(file: BinaryIO) -> str:
+        _ = file.seek(0)
+        return b''.join(iter(lambda: file.read(65536), b'')).decode(errors='replace')
+
+    def command(words: list[str], *, test: bool = False) -> tuple[str, str]:
+        nonlocal peak, next_sample
+        if time.monotonic() >= deadline:
+            raise TimeoutError('The Cargo box reached its time limit')
+        with tempfile.TemporaryFile(dir=root) as output, tempfile.TemporaryFile(dir=root) as errors:
+            try:
+                with process_supervisor.launch(words, cwd=source, env=env, stdout=output, stderr=errors) as child:
+                    with sampling:
+                        sessions.add(child.session_id)
+                        next_sample = 0.
+                    try:
+                        while True:
+                            with sampling:
+                                if time.monotonic() >= next_sample:
+                                    peak = max(peak, sum(process_memory_mib(sessions).values()))
+                                    next_sample = time.monotonic() + .1
+                            if peak > memory_mib:
+                                raise RuntimeError('The Cargo box reached its memory limit')
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError('The Cargo box reached its time limit')
+                            try:
+                                code = child.wait(timeout=min(remaining, .2))
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                    finally:
+                        with sampling:
+                            sessions.remove(child.session_id)
+            finally:
+                original = sys.exception()
+                try:
+                    if not test:
+                        log_records(output)
+                    log_records(errors)
+                except OSError:
+                    if original is None:
+                        raise
+            if test or code:
+                report['exit_code'] = code
+            if code and not test:
+                raise RuntimeError(f'{Path(words[0]).name} failed during Cargo preparation (exit {code})')
+            if test:
+                return raw(output), raw(errors)
+            return raw(output) if '--version' in words else '', ''
+
+    try:
+        entries = ledger.mapping(task['test_environment'])
+        secrets = sorted((v for k, v in entries.items() if CREDENTIAL.fullmatch(k) and isinstance(v, str) and v),
+                         key=len, reverse=True)
+        args = string_list(task['arguments'])
+        _ = nextest_name_filters(args)
+        release = ledger.text(task, 'nextest_version')
+        if not re.fullmatch(r'\d+\.\d+\.\d+', release):
+            raise ValueError('Invalid cargo-nextest version')
+        for folder in private.values():
+            Path(folder).mkdir(mode=0o700)
+        toolchain = ledger.mapping(cast(object, tomllib.loads((source / 'rust-toolchain.toml').read_text())['toolchain']))
+        install = ['rustup', 'toolchain', 'install', ledger.text(toolchain, 'channel'), '--profile', 'minimal', '--no-self-update']
+        for component in string_list(toolchain.get('components', [])):
+            install.extend(['--component', component])
+        tools = root / 'nextest'
+        tools.mkdir()
+        archive = str(root / 'nextest.tar.gz')
+
+        def download() -> None:
+            _ = command(['curl', '--fail', '--silent', '--show-error', '--location', '--output', archive,
+                         f'https://get.nexte.st/{release}/linux-musl'])
+            _ = command(['tar', '-xzf', archive, '-C', str(tools)])
+            if version(command([str(tools / 'cargo-nextest'), 'nextest', '--version'])[0]) != release:
+                raise ValueError('The cargo-nextest version differs from the request')
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            rust = pool.submit(command, install)
+            binary = pool.submit(download)
+            shell_file = root / 'shell.env'
+            _ = command(['nix', '--extra-experimental-features', 'nix-command flakes', 'develop', str(source),
+                '--command', 'bash', '-c', 'env -0 > "$1"', 'bash', str(shell_file)])
+            _ = rust.result()
+            binary.result()
+        shell = shell_file.read_text()
+        env.update(dict(item.split('=', 1) for item in shell.split('\0') if '=' in item))
+        for name in ('TMP', 'TEMP', 'TEMPDIR', 'NIX_BUILD_TOP'):
+            _ = env.pop(name, None)
+        env.update(test_environment(task['test_environment']))
+        _ = env.pop('CARGO_PROFILE_DEV_DEBUG', None)
+        env.update(private)
+        compiler = next((root / 'RUSTUP_HOME/toolchains').iterdir()) / 'bin'
+        cargo = str(compiler / 'cargo')
+        env.update(CARGO=cargo, RUSTC=str(compiler / 'rustc'), RUSTDOC=str(compiler / 'rustdoc'),
+                   CARGO_TERM_COLOR='never', NEXTEST_EXPERIMENTAL_LIBTEST_JSON='1')
+        env['PATH'] = os.pathsep.join([str(tools), str(compiler), *(path for path in env['PATH'].split(os.pathsep)
+                                      if path and Path(path).name != 'build-tool-tripwires')])
+        _ = command([cargo, 'fetch', '--locked'])
+        if not debug:
+            env['CARGO_PROFILE_DEV_DEBUG'] = '0'
+        prepared = time.monotonic()
+        report['preparation_s'] = prepared - started
+        locked, _, empty_policy = nextest_options(args)
+        stdout, stderr = command([cargo, 'nextest', 'run', *locked, *empty_policy, '--cargo-message-format', 'json',
+                          '--color', 'never', '--message-format', 'libtest-json',
+                          '--message-format-version', '0.1', *args], test=True)
+        elapsed = time.monotonic() - prepared
+        summary = re.search(r'Summary\s+\[\s*([\d.]+)s\]', stderr)
+        tests = min(elapsed, float(summary[1])) if summary else 0.
+        report.update(test_s=tests, build_s=elapsed - tests)
+        diagnostics: list[dict[str, object]] = []
+        crates: dict[str, dict[str, int]] = {}
+        for line in stdout.removesuffix('\n').split('\n') if stdout else ():
+            event = ledger.mapping(cast(object, json.loads(line)))
+            if event.get('reason') == 'compiler-message':
+                diagnostics.append(event)
+                rendered = ledger.mapping(event['message']).get('rendered')
+                if isinstance(rendered, str):
+                    write_log(rendered)
+            if event.get('type') != 'test':
+                continue
+            status = {'ok': 'passed', 'failed': 'failed', 'ignored': 'skipped'}.get(str(event.get('event')))
+            if status:
+                name = ledger.text(event, 'name')
+                crate = name.partition('$')[0].partition('::')[0]
+                counts = crates.setdefault(crate, dict(passed=0, failed=0, skipped=0))
+                counts[status] += 1
+                if status == 'failed':
+                    write_log(f"{name} {event.get('stdout', '')}")
+        report.update(crates=crates)
+        for key in ('passed', 'failed', 'skipped'):
+            report[key] = sum(counts[key] for counts in crates.values())
+        code = report['exit_code']
+        if code == 0:
+            check_nextest_pass(stdout, stderr, args)
+            report['verdict'] = 'pass'
+        elif (code == 100 and report['failed']) or (code == 101 and compile_error(source, diagnostics, stderr)):
+            report['verdict'] = 'fail'
+        else:
+            raise RuntimeError(f'Cargo nextest stopped without a test verdict (exit {code})')
+    except (OSError, ValueError, RuntimeError, KeyError, StopIteration, TypeError) as error:
+        if prepared is None:
+            report['preparation_s'] = time.monotonic() - started
+        elif not report['build_s'] and not report['test_s']:
+            report['build_s'] = time.monotonic() - prepared
+        reason = str(error) or 'The Rust toolchain is missing'
+        report['error'] = redact(reason)
+        try:
+            write_log(reason)
+        except OSError as log_error:
+            error.add_note(f'Cannot write the Cargo log. {log_error}')
+    report.update(gate_finished_at=time.time(), gate_s=time.monotonic() - started,
+                  memory_peak_bytes=int(peak * 1024**2))
+    return report

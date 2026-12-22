@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
-from scripts.direct.verify_doc_test_support import CARGO_STUB, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import CARGO_STUB, PrivateVerifyDocFixture
 from scripts.lib import build_folders
 
 
-class VerifyDocRecoveryTests(VerifyDocFixture):
+class VerifyDocRecoveryTests(PrivateVerifyDocFixture):
     def test_doc_replaces_a_checkout_with_a_missing_or_damaged_private_index(self) -> None:
         probe = '''
     index = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-path", "index"],

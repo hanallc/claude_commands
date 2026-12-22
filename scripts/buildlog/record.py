@@ -1357,7 +1357,9 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
                cause: Literal["budget take", "floor take", "abandoned session", "mirror removal",
-                             "finished worktree", "copy release"], at: float, *,
+                             "finished worktree", "copy release", "leftover part", "session clone target",
+                             "ended session folder"],
+               at: float, *,
                outcome: Literal["intent", "failed"] | None = None) -> None:
     host = store.host_name()
     store.append_line(store.host_file(host, at), {
@@ -1366,6 +1368,19 @@ def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"
         "folder": folder, "bytes_freed": bytes_freed, "extent": extent, "cause": cause,
         **({"outcome": outcome} if outcome is not None else {}),
     })
+
+
+def folder_check(reason: str, cwd: str, at: float) -> None:
+    """Record one Cargo call that folders.check=enforce would refuse. A failed write goes to the error log."""
+    host = store.host_name()
+    try:
+        store.append_line(store.host_file(host, at), {
+            "kind": "folder_check", "v": RECORD_VERSION,
+            "id": f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
+            "reason": reason, "cwd": cwd,
+        })
+    except OSError:
+        store.note_error("folder_check record")
 
 
 class HandMadeFile(TypedDict):

@@ -23,6 +23,7 @@ from unittest import mock
 
 from scripts.lib.process_supervisor import launch as launch_process
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.notify import push_texts  # noqa: E402
 from scripts.message import rca  # noqa: E402
@@ -87,6 +88,7 @@ class RcaTests(unittest.TestCase):
 
     root: Path = Path()
     log: Path = Path()
+    fallback_owner_id: staff.StaffId = staff.StaffId("")
     owner_processes: list[bool] = []
 
     @override
@@ -110,6 +112,8 @@ class RcaTests(unittest.TestCase):
             clear=True))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
+        self.fallback_owner_id = fixture_member("producer", name="message-owner").id
+        _ = staff.move_duty(staff.Duty.MESSAGE_OWNER_NOTICES, self.fallback_owner_id)
         timers = self.root / "notifiers"
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers))
         document = self.root / "cargo-production.md"
@@ -311,7 +315,7 @@ subprocess.run([sys.executable, '-c',
         self.assertEqual(self.case("261023-1")["alerts"], 2)
         self.assertEqual(self.case("261023-2")["alerts"], 2)
 
-    def test_the_owner_is_natedev_without_a_running_showrunner_and_the_mark_names_the_production(self) -> None:
+    def test_owner_uses_the_duty_without_a_running_showrunner(self) -> None:
         _ = rca.open_case(HANDLER._replace(production=""), OPENED)
         stopped_doc = self.root / "stopped-production.md"
         _ = stopped_doc.write_text("# Stopped production\n")
@@ -330,8 +334,26 @@ subprocess.run([sys.executable, '-c',
         with (mock.patch.dict(os.environ, {"SHOWRUNNER_" + "UNIT": "cargo-liner"}),
               mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", timers)):
             _ = rca.open_case(HANDLER._replace(session="marked", production=""), OPENED)
-        self.assertEqual([flags(argv)["--to"] for argv in self.sends()], ["natedev", "natedev", SHOWRUNNER])
+        fallback = f"staff:{self.fallback_owner_id}"
+        self.assertEqual([flags(argv)["--to"] for argv in self.sends()], [fallback, fallback, SHOWRUNNER])
         self.assertEqual(self.case("261023-3")["production"], "cargo-liner")
+
+    def test_owner_notice_stays_pending_until_the_duty_has_a_holder(self) -> None:
+        console = Path(os.environ["CONF_DIR"]) / "console.conf"
+        _ = write_config_fixture(console, f"owner.default={self.fallback_owner_id}\n")
+        record = staff.snapshot()
+        unassigned = replace(record, rows=tuple(replace(row, duties=()) for row in record.rows))
+        _ = rca.open_case(HANDLER._replace(production=""), OPENED, defer_owner=True)
+        with (mock.patch.object(staff, "snapshot", return_value=unassigned),
+              redirect_stderr(io.StringIO()) as errors):
+            rca.remind(OPENED)
+        self.assertFalse(self.case("261023-1").get("owner_told"))
+        self.assertIn("No staff row holds message-owner-notices", errors.getvalue())
+        self.assertEqual(self.sends(), [])
+
+        rca.remind(OPENED)
+        self.assertTrue(self.case("261023-1").get("owner_told"))
+        self.assertEqual([flags(argv)["--to"] for argv in self.sends()], [f"staff:{self.fallback_owner_id}"])
 
     def test_native_identity_uses_the_shared_member_resolver(self) -> None:
         from scripts.production import unit_lookup

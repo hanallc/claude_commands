@@ -14,15 +14,15 @@ from typing import cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / 'scripts/aws_target'
-# The Hana stack stays in AWS until nate deletes it; its policy still grants the Hana disk check.
-TEMPLATES = (ROOT / 'docs/plans/builds-aws/cloudformation.json', ROOT / 'docs/plans/builds-aws/hana-cloudformation.json')
+TEMPLATE = ROOT / 'docs/plans/builds-aws/cloudformation.json'
 CALL_METHODS = frozenset(('call', '_run', 'ec2_dry_run'))
 
 # Each AWS CLI operation of each module that runs with the scaler credentials (credentials_profile).
 SCALER_CALLS: dict[str, frozenset[tuple[str, str]]] = {
-    'aws_cli.py': frozenset({('ec2', 'describe-instances')}),
-    'aws_target.py': frozenset({('ce', 'get-cost-and-usage'), ('ec2', 'describe-spot-price-history'), ('ec2', 'describe-volumes'),
-                                ('ec2', 'get-spot-placement-scores'), ('service-quotas', 'get-service-quota')}),
+    'aws_cli.py': frozenset(),
+    'aws_target.py': frozenset({('ce', 'get-cost-and-usage'), ('ec2', 'describe-images'),
+                                ('ec2', 'describe-spot-price-history'), ('ec2', 'get-spot-placement-scores'),
+                                ('service-quotas', 'get-service-quota')}),
     'cloud_gate.py': frozenset({('configure', 'export-credentials'), ('ec2', 'describe-instances'),
                                 ('ec2', 'describe-spot-price-history'), ('ec2', 'run-instances'),
                                 ('ec2', 'terminate-instances'), ('s3api', 'get-object'),
@@ -96,19 +96,18 @@ def _statements(node: object) -> list[dict[str, object]]:
 
 
 def scaler_allowed_actions() -> frozenset[str]:
-    """Each action that an Allow statement of a scaler user policy names in the stack templates."""
+    """Return the actions that the stack template grants to the scaler."""
     allowed: set[str] = set()
-    for template in TEMPLATES:
-        resources = cast(dict[str, dict[str, object]], json.loads(template.read_text())['Resources'])
-        for resource in resources.values():
-            properties = cast(dict[str, object], resource.get('Properties', {}))
-            if resource.get('Type') != 'AWS::IAM::ManagedPolicy' or {'Ref': 'ScalerUser'} not in cast(list[object], properties.get('Users', [])):
+    resources = cast(dict[str, dict[str, object]], json.loads(TEMPLATE.read_text())['Resources'])
+    for resource in resources.values():
+        properties = cast(dict[str, object], resource.get('Properties', {}))
+        if resource.get('Type') != 'AWS::IAM::ManagedPolicy' or {'Ref': 'ScalerUser'} not in cast(list[object], properties.get('Users', [])):
+            continue
+        for statement in _statements(properties.get('PolicyDocument')):
+            if statement.get('Effect') != 'Allow':
                 continue
-            for statement in _statements(properties.get('PolicyDocument')):
-                if statement.get('Effect') != 'Allow':
-                    continue
-                actions = statement['Action']
-                allowed.update(cast(list[str], actions) if isinstance(actions, list) else (cast(str, actions),))
+            actions = statement['Action']
+            allowed.update(cast(list[str], actions) if isinstance(actions, list) else (cast(str, actions),))
     return frozenset(allowed)
 
 

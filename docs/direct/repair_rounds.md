@@ -64,13 +64,13 @@ a hand-written call forges a pass that never ran, and `findings.py gate` counts
 passes when it decides whether a phase is converging. The recorder rejects an
 unowned call.
 
-The one exception is a launcher the unit director killed — the <DualReview/>
-preemption. Close that slot's open pass with `finish-pass --status canceled
---orphaned-launcher`, which the recorder accepts only for `canceled` and only
+The exception is a launcher that the unit director killed (the <DualReview/>
+preemption) or that ended before its prompt arrived. Close that slot's open pass
+with `finish-pass --status canceled --orphaned-launcher`, which the recorder accepts only for `canceled` and only
 while a pass is open. The slot comes from `UNIT_TEAM_ROLE` on the call
 and never from the record — a launcher closes its own pass and nothing else, so
 the unit director standing in for one names the worker it is standing in for, once
-per killed launcher. A killed fix dispatch leaves its findings
+per such launcher. A killed fix dispatch leaves its findings
 `repair_in_flight` for the same reason, so `findings.py abandon` per
 <FindingsLedger/> belongs beside this call.
 

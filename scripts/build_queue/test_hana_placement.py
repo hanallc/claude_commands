@@ -6,6 +6,8 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+from scripts.aws_target import config as aws_config
+from scripts.aws_target import gpu_trial_records
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client, admission_protocol as wire, placement
 from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate, assignment_for
@@ -119,8 +121,8 @@ class HanaGpuQueueTests(unittest.TestCase):
                             launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
                     launch.before_service()
                     gpu_size_trial.confirm_assigned_gpu_service(launch.trial)
-                    folder = gpu_size_trial.trial_root() / launch.trial
-                    receipt = gpu_size_trial.cleanup_receipt(folder)
+                    folder = aws_config.gpu_trial_root() / launch.trial
+                    receipt = gpu_trial_records.cleanup_receipt(folder)
                     receipt.parent.mkdir(parents=True)
                     _ = receipt.write_text('{"trial":"' + launch.trial + '"}')
                     raise ValueError(reason)

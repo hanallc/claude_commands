@@ -84,8 +84,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("designer.md",),
-        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
+        "scripts/production/document_job.py", ("designer.md",),
+        "Read config/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
@@ -95,6 +95,11 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
         "scripts/lint/lint_config.sh", ("lint.conf",),
         "Read config/lint.conf without a subshell and preserve its rows during edits.",
+        ExceptionLifetime.PERMANENT,
+    ),
+    ReaderException(
+        "scripts/statusline/codex_footer.py", ("statusline.conf",),
+        "Read codex.render_timeout with the standard library: the Codex footer server loads no conf module.",
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
@@ -138,8 +143,8 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
-        "The detached runner returns this status when it reaches the live run limit.",
+        "scripts/production/fast_track.py", "CHECK_LIMIT_STATUS",
+        "The check-gate child and its fast-track parent share this exit status for the time limit.",
     ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
@@ -158,16 +163,28 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The uploader and cost calculation use the same fixed 128 MiB part size.",
     ),
     InternalLiteral(
+        "scripts/aws_target/gate_fork_server.py", "REQUEST_LIMIT_BYTES",
+        "Bound the size of one fork request from a waiter.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
         "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
     ),
     InternalLiteral(
-        "scripts/aws_target/ledger.py", "_GATE_JOURNAL_TAIL_BYTES",
-        "Use a fixed sample of the previous journal tail to check for an append.",
+        "scripts/aws_target/launch_watch.py", "ANCHOR_WINDOW_BYTES",
+        "The journal anchor uses a fixed hash window in the saved format.",
     ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_GATE_START_TARGET_BYTES",
+        "Use the fixed 32 KiB size target for the compact gate record.",
+    ),
+    InternalLiteral(
+        "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
+        "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
     ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",
@@ -184,6 +201,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
         "Linux limits one argv string to 128 KiB; 500 run lines keep one release notice under it.",
+    ),
+    InternalLiteral(
+        "scripts/buildlog/store.py", "_READ_BLOCK_BYTES",
+        "Read build log rows in 1 MiB blocks to bound the memory of one read.",
     ),
     InternalLiteral(
         "scripts/build_queue/admission_records.py", "FAMILY_LIMIT",
@@ -210,6 +231,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read a progress log in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/build_queue/scheduled_runs.py", "MAX_LOG_LINE",
+        "Cap each displayed service log line at a fixed length.",
+    ),
+    InternalLiteral(
         "scripts/buildlog/index.py", "MARK_BYTES",
         "Use a fixed sample to identify an unchanged log prefix.",
     ),
@@ -234,11 +259,11 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "A direct test run outside the queue runs one test function (List 286).",
     ),
     InternalLiteral(
-        "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
+        "scripts/lib/python_startup/runtime_test_proof.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
     InternalLiteral(
-        "scripts/lib/python_startup/sitecustomize.py", "_GATE_ENVIRONMENT_LIMIT",
+        "scripts/lib/python_startup/runtime_test_proof.py", "_GATE_ENVIRONMENT_LIMIT",
         "Bound environment reads during Python startup.",
     ),
     InternalLiteral(
@@ -256,6 +281,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/message/send.py", "CLAUDE_RELAY_MAX_BYTES",
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
+    ),
+    ExternalLiteral(
+        "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
+        "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
     ),
     ExternalLiteral(
         "scripts/notify/phone_footer.py", "MESSAGE_MAX",
@@ -278,6 +307,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
     InternalLiteral(
+        "scripts/production/merge_group_record.py", "_DONE_LIMIT",
+        "Keep the 300 most recent completed merge groups, as specified in the List 2467 plan.",
+    ),
+    InternalLiteral(
         "scripts/production/the_list.py", "LIST_POST_MAX_BYTES",
         "Bound a List page request; the CLI keeps each saved description editable within it.",
     ),
@@ -286,12 +319,12 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the request ID that identifies a submission.",
     ),
     InternalLiteral(
-        "scripts/review_links/reply_tokens.py", "KEY_BYTES",
-        "Reply tokens use a fixed 32-byte key.",
+        "scripts/review_links/record_table.py", "MAX_WINDOW_ROWS",
+        "The page and the server share the row limit for one Studio batch request.",
     ),
     InternalLiteral(
-        "scripts/review_links/studio_cache.py", "MAX_QUERY_SLOTS",
-        "Keep a fixed number of Studio query pages (morty, List 713: a fixed number in code).",
+        "scripts/review_links/reply_tokens.py", "KEY_BYTES",
+        "Reply tokens use a fixed 32-byte key.",
     ),
     InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",
@@ -352,21 +385,18 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "The registry omits cargo-aws until Nate enables the lane.", ExceptionLifetime.NO_REMOVAL_PHASE, (
+            "enabled.cargo-aws",
+            "kind.cargo-aws",
+            "platform.cargo-aws",
+            "settings.cargo-aws",
+        )),
         ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "cap.cargo-aws.cargo-liner",
+            "lanes.cargo-aws.cargo-liner",
             "lanes.mac.cargo-liner",
             "lanes.natedev.cargo-liner",
-            "lanes.natedev.cargo-liner-port",
-            "lanes.natedev.cargo-liner-tile",
-            "lanes.natedev.cargo-liner-tile-58h",
-            "lanes.natedev.hana_catalyst-assembly",
-            "lanes.natedev.hana_catalyst-cables",
-            "lanes.natedev.hana_catalyst-merge-gate",
-            "lanes.natedev.hana_catalyst-spacetime-praxis",
-            "lanes.natedev.tool-based-ui-frame-time",
-            "lanes.natedev.tool-based-ui-geometry-material",
-            "lanes.natedev.tool-based-ui-startup",
-            "lanes.natedev.tool-based-ui-trunk",
-            "lanes.natedev.widget-enhancements",
+            "needs.cargo-aws.cargo-liner",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
             "peak_hold_seconds.test-affected",
@@ -478,8 +508,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "model.claude-opus-5-5",
             "model.gpt-6.2-astra",
             "model.gpt-6.2-sol",
-            "role.astra-designer",
-            "role.astra-reviewer",
             "role.unit-director",
         )),
     )

@@ -6,6 +6,7 @@ import unittest
 import json
 from scripts.direct import assign
 from scripts.direct.assign_claude_native_test_support import ClaudeLauncherFixture
+from scripts.lib.test_models_registry import write_registry
 from typing import cast
 
 
@@ -21,8 +22,8 @@ class AssignClaudeLauncherWorkerTests(ClaudeLauncherFixture):
                 )
 
                 if not expected_effort:
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("direct.impl: missing effort", result.stderr)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("expected <family>:<model>:<effort>", result.stderr)
                     self.assertFalse(launch.exists())
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -35,6 +36,7 @@ class AssignClaudeLauncherWorkerTests(ClaudeLauncherFixture):
                 )
 
         with self.subTest(shell_options="errexit"):
+            _ = write_registry(self.root / "models.conf", {"roles": {"worker.implement": "claude:sonnet:"}}, update=True)
             environment = self.environment()
             environment["SHELLOPTS"] = "errexit"
             self.assertEqual(

@@ -703,6 +703,38 @@ class LocalCopyTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertFalse(made.folder.exists())
 
+    def test_current_run_removes_both_copy_names_after_reload(self) -> None:
+        for numbered in (False, True):
+            old_copy = self.stale_copy(os.getpid()) if numbered else None
+            name = f"{fix_return.COPY_NAME}-{os.getpid()}" if numbered else fix_return.COPY_NAME
+            for command in ("return-copy", "drop-copy"):
+                with self.subTest(name=name, command=command):
+                    made = self.copy()
+                    self.assertEqual(made.folder.name, name)
+                    _ = reload(fix_return)
+                    with patch.object(fix_return, "read_board", self.read), redirect_stderr(io.StringIO()) as report:
+                        status = fix_return.main([command, "--repo-root", str(self.worktree), "--folder", str(made.folder),
+                            "--allocation-id", made.allocation_id, "--copy-identity", made.directory_identity])
+                    self.assertEqual(status, 0, report.getvalue())
+                    self.assertFalse(made.folder.exists(), report.getvalue())
+            if old_copy is not None:
+                self.assertEqual((old_copy / "stale").read_text(), "left\n")
+
+    def test_copy_identity_refuses_a_replacement_with_the_same_allocation_id(self) -> None:
+        made = self.copy()
+        original = made.folder.rename(made.folder.with_name("original"))
+        made.folder.mkdir()
+        _ = (made.folder / fix_return.ALLOCATION_NAME).write_text(made.allocation_id)
+        _ = reload(fix_return)
+        for command in ("return-copy", "drop-copy"):
+            with self.subTest(command=command), redirect_stderr(io.StringIO()) as report:
+                status = fix_return.main([command, "--repo-root", str(self.worktree), "--folder", str(made.folder),
+                    "--allocation-id", made.allocation_id, "--copy-identity", made.directory_identity])
+                self.assertEqual(status, int(command == "return-copy"), report.getvalue())
+                self.assertIn("kept for a manual removal list:", report.getvalue())
+                self.assertTrue(made.folder.is_dir())
+        self.assertTrue(original.is_dir())
+
     def assert_return_after_reload_keeps_copy(self, *, with_allocation_id: bool,
                                               with_recorded_id: bool = True) -> None:
         made = self.copy()

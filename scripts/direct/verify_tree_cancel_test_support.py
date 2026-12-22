@@ -9,7 +9,9 @@ from scripts.build_queue.admission_test_support import (
 )
 from scripts.build_queue import placement
 from scripts.mac_test import claim_state
-from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
+from scripts.direct.verify_mac_offload_test_support import (
+    ASSIGNED_RUNNER_SETUP, start_berth_install_on_fake_mac_answer,
+)
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 import json
@@ -153,7 +155,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.workspace.mkdir()
         metadata = write_workspace(self.workspace)
         with (self.root / "build_targets.conf").open("a") as settings:
-            _ = settings.write("lanes.natedev.workspace=unlimited\n")
+            _ = settings.write("lanes.natedev.workspace=99\n")
         self.control = self.root / "control"
         self.control.mkdir()
         self.board = self.root / "board"
@@ -204,6 +206,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
 
         self.admission.server.host_probe = provider
         _ = caller_provider_controls(self, self.admission)
+        start_berth_install_on_fake_mac_answer(self.admission.server)
 
     def release_lint_rewrites(self, process: ManagedProcess[str]) -> None:
         # Formatting runs before clippy fix, then runs again without rewriting.
@@ -243,23 +246,38 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
                 "pid": 0, "director_dir": str(self.board), "done_message_file": "",
             }
             _ = record_path.write_text(json.dumps(record))
-            # Use the real supervisor. Keep result delivery inside this fixture.
+            # Use the real waiter. Keep delivery inside this fixture.
             supervisor = """
 import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
+from scripts.message import review_hold, send
+from scripts.agents.staff_record import StaffId
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.main(["deliver", str(path)])
+if sys.argv[1] == "launch-command":
+    with Path(sys.argv[2]).with_suffix(".log").open("ab", buffering=0) as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
 
-with (patch.object(detached_runs, "deliver", return_value="private fixture"),
-      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result),
+def queue(identity: StaffId, run_id: str, text: str, *, after_stop: bool = False,
+          result_details: str = "",
+          result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
+    del identity, run_id, result_details, result_pass
+    if after_stop:
+        raise AssertionError("This run started before cancellation.")
+    Path(sys.argv[2]).with_suffix(".result").write_text(text)
+
+with (patch.object(send, "queue_run_result", side_effect=queue),
+      patch.object(review_hold, "request_kept_delivery"),
       patch.object(detached_runs.staff, "local_snapshot", return_value=detached_runs.staff.StaffSnapshot(()))):
-    raise SystemExit(detached_runs.main(["supervise", sys.argv[1]]))
+    raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
-            arguments = [str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", supervisor, str(record_path)]
+            from scripts.agents.detached_wait_test_support import private_waiter
+
+            waiter = private_waiter(self.control / "waiter-tools", supervisor)
+            arguments = [str(waiter), str(record_path), "0.1"]
         process = self.enterContext(launch_process(arguments,
                                    cwd=self.workspace, env={**self.environment, **extra},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
@@ -342,8 +360,8 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         order = "natedev,mac" if local_first else "mac,natedev"
         _ = targets.write_text(f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\n"
                                + f"settings.mac={settings.name}\nenabled.mac=on\nkind.natedev=local\nplatform.natedev=linux\n"
-                               + "enabled.natedev=on\nlanes.mac.workspace=1\nlanes.natedev.workspace=unlimited\n"
-                               + "lanes.natedev.fixture=unlimited\n"
+                               + "enabled.natedev=on\nlanes.mac.workspace=1\nlanes.natedev.workspace=99\n"
+                               + "lanes.natedev.fixture=99\n"
                                + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
         self.environment.update({"MAC_TEST_STATE_DIR": str(state), "CONF_DIR": str(settings.parent),

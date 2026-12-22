@@ -29,6 +29,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.testing_folders import run_environment
 
 
+from scripts.copies import copy_guard
 from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_cases, shell_policy_cases, unresolved_policy_cases
 
 HOOKS = Path(__file__).resolve().parent
@@ -47,6 +48,7 @@ LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("pre-tool-use-change-review-gate.py", "Bash", 600),
         ("pre-tool-use-checkpoint-doc-gate.py", "Bash", 600),
         ("pre-tool-use-git-guard.py", "Bash", 10),
+        ("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10),
         ("pre-tool-use-scratch-guard.py", "Bash|Write|NotebookEdit", 10),
     ),
     "post_tool_use": (
@@ -711,7 +713,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         registrations = object_fields(settings["hooks"])
         # PostToolUse and Stop keep the budget of one retired hook.
         for event, settings_event, registered_timeout, retired_allowance in (
-            ("pre_tool_use", "PreToolUse", 3050, 0),
+            ("pre_tool_use", "PreToolUse", 3060, 0),
             ("post_tool_use", "PostToolUse", 2430, 600),
             ("stop", "Stop", 1850, 600),
         ):
@@ -754,7 +756,7 @@ class SettingsRegistrationTests(IsolatedHookTests):
         settings = object_fields(cast(object, json.loads((ROOT / "settings.json").read_text(encoding="utf-8"))))
         registrations = object_fields(settings["hooks"])
         for event, settings_event, matcher in (
-            ("pre_tool_use", "PreToolUse", "Bash|Write|NotebookEdit"),
+            ("pre_tool_use", "PreToolUse", "Bash|Write|Edit|MultiEdit|NotebookEdit"),
             ("post_tool_use", "PostToolUse", ""),
             ("stop", "Stop", ""),
         ):
@@ -823,6 +825,71 @@ class SettingsRegistrationTests(IsolatedHookTests):
 
 
 class DispatcherRepairTests(IsolatedHookTests):
+    def test_active_first_codex_stop_saves_receipt_and_filters_replay(self) -> None:
+        session = fixture_runtime_id("first-active-stop")
+        payload = {"hook_event_name": "Stop", "session_id": session, "turn_id": "first",
+                   "stop_hook_active": True, "session_crons": [{"id": "scheduled"}]}
+        called: list[str] = []
+
+        def record_hook(path: Path, data: str, _timeout: float) -> hook_dispatch.HookResult:
+            called.append(data)
+            return hook_dispatch.HookResult(path.name, 0, "", "")
+
+        with mock.patch.object(hook_dispatch, "run_hook", record_hook):
+            first = call_main(hook_dispatch.main, [DISPATCH, "codex_stop"], env=self.environment, cwd=self.root,
+                              input=json.dumps(payload))
+            second = call_main(hook_dispatch.main, [DISPATCH, "codex_stop"], env=self.environment, cwd=self.root,
+                               input=json.dumps(payload))
+        self.assertEqual((first.returncode, second.returncode), (0, 0))
+        receipts = self.root / "pause/codex-stops"
+        folder = hook_dispatch.codex_stop_directory(receipts, session)
+        self.assertEqual([path.read_text() for path in folder.iterdir()], ["first\n"])
+        self.assertEqual(len(called), 4)
+        self.assertEqual(json.loads(called[0]), payload)
+        replay = object_fields(cast(object, json.loads(called[2])))
+        self.assertNotIn("session_crons", replay)
+        self.assertIs(replay["stop_hook_active"], True)
+
+    def test_codex_session_end_removes_only_its_turn_receipts(self) -> None:
+        ending = fixture_runtime_id("ending-session")
+        other = fixture_runtime_id("other-session")
+        receipts = self.root / "pause/codex-stops"
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            self.assertFalse(hook_dispatch.duplicate_codex_stop(ending, "shared"))
+            self.assertFalse(hook_dispatch.duplicate_codex_stop(ending, "last"))
+            self.assertFalse(hook_dispatch.duplicate_codex_stop(other, "shared"))
+            old = receipts / hook_dispatch.codex_stop_key(ending, "old")
+            _ = old.write_text("old\n")
+            self.assertTrue(hook_dispatch.duplicate_codex_stop(ending, "old"))
+        (hook_dispatch.codex_stop_directory(receipts, ending) / "incomplete").touch()
+        (receipts / "unrelated").touch()
+        for _ in range(2):
+            result = call_main(hook_dispatch.main, [DISPATCH, "codex_session_end"], env=self.environment,
+                               cwd=self.root, input=json.dumps({"hook_event_name": "SessionEnd", "session_id": ending}))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        remaining = hook_dispatch.codex_stop_directory(receipts, other)
+        self.assertEqual(set(receipts.iterdir()), {remaining, receipts / "unrelated"})
+        self.assertEqual((remaining / hook_dispatch.codex_stop_key(other, "shared")).read_text(), "shared\n")
+
+    def test_bad_stdin_reports_the_error_and_preserves_the_exit_code(self) -> None:
+        called: list[str] = []
+
+        def refuse(_event: str, _hooks: Sequence[hook_dispatch.HookRegistration], payload: str) -> hook_dispatch.DispatchResult:
+            called.append(payload)
+            return hook_dispatch.DispatchResult(2, "", "Hook refusal")
+
+        with (mock.patch.dict(hook_dispatch.EVENTS, {"stop": ()}),
+              mock.patch.object(hook_dispatch, "_run_hooks", refuse)):
+            for payload in ("{", "[]"):
+                main = call_main(hook_dispatch.main, [DISPATCH, "stop"], env=self.environment, cwd=self.root, input=payload)
+                self.assertEqual((main.returncode, main.stdout, main.stderr), (2, "", "Hook refusal\n"))
+        self.assertEqual(called, ["{", "[]"])
+        for event, code in (("codex_role_start", 1), ("codex_stop", 0)):
+            with self.subTest(event=event):
+                native = call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root, input="{")
+                self.assertEqual((native.returncode, native.stdout), (code, ""))
+                self.assertIn("invalid stdin JSON", native.stderr)
+
     def run_repair_fakes(self, event: str, hooks: Sequence[FakeHook]) -> EventOutcome:
         specs: list[hook_dispatch.HookSpec] = []
         for index, hook in enumerate(hooks):
@@ -975,7 +1042,32 @@ class CopyGuardDispatchTests(IsolatedHookTests):
         result = self.run_python(["-c", driver], {})
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "inherited entry point\n", ""))
 
-    def dispatch_cases(self, commands: Sequence[str | list[str]], cwd: str) -> list[subprocess.CompletedProcess[str]]:
+    def direct_policy(self, payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        path = hook_dispatch.COPY_POLICY_PATH
+        result = call_main(copy_guard.main, [path], env=self.environment, cwd=self.root, input=json.dumps(payload))
+        hook = hook_dispatch.HookResult(path.name, result.returncode, result.stdout, result.stderr)
+        merged = hook_dispatch.combine_results("pre_tool_use", [hook])
+        # emit_result prints each nonempty stream with a final newline.
+        return subprocess.CompletedProcess([str(DISPATCH), "pre_tool_use"], merged.exit_code,
+                                           merged.stdout + "\n" if merged.stdout else "",
+                                           merged.stderr + "\n" if merged.stderr else "")
+
+    def policy_cases(self, commands: Sequence[str | list[str]], cwd: str,
+                     dispatch: Sequence[str | list[str]]) -> list[subprocess.CompletedProcess[str]]:
+        for command in dispatch:
+            self.assertIn(command, commands)
+        payloads: list[dict[str, object]] = [
+            {"session_id": "dispatcher-test", "tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}
+            for command in commands
+        ]
+        real = [payload for command, payload in zip(commands, payloads, strict=True) if command in dispatch]
+        results = self.dispatch_cases(real)
+        self.assertEqual(len(results), len(real))
+        dispatched = iter(results)
+        return [next(dispatched) if command in dispatch else self.direct_policy(payload)
+                for command, payload in zip(commands, payloads, strict=True)]
+
+    def dispatch_cases(self, payloads: list[dict[str, object]]) -> list[subprocess.CompletedProcess[str]]:
         """Run each real dispatcher entry in one isolated main-thread driver."""
         driver = (
             "import json, os, sys\n"
@@ -995,8 +1087,6 @@ class CopyGuardDispatchTests(IsolatedHookTests):
             + "    results.append((result.returncode, result.stdout, result.stderr))\n"
             + "print(json.dumps(results))\n"
         )
-        payloads = [{"session_id": "dispatcher-test", "tool_name": "Bash",
-                     "tool_input": {"command": command}, "cwd": cwd} for command in commands]
         result = self.run_python(["-c", driver], {"payloads": payloads})
         self.assertEqual(result.returncode, 0, result.stderr)
         outcomes = cast(list[tuple[int, str, str]], json.loads(result.stdout))
@@ -1055,7 +1145,7 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
     def test_registered_dispatch_distinguishes_literal_and_executable_substitutions(self) -> None:
         cases = shell_policy_cases()
-        results = self.dispatch_cases([case.command for case in cases], "/")
+        results = self.policy_cases([case.command for case in cases], "/", ["echo '$(git clone a b)'", 'echo "$(git clone a b)"'])
         for case, result in zip(cases, results, strict=True):
             with self.subTest(command=case.command):
                 self.assertEqual(result.returncode, 2 if case.operation else 0, result.stderr)
@@ -1076,23 +1166,30 @@ class CopyGuardDispatchTests(IsolatedHookTests):
 
     def test_interpreter_vectors_and_unresolved_programs_reach_the_dispatcher_policy(self) -> None:
         vectors = argv_policy_cases()
-        results = self.dispatch_cases([case[0] for case in vectors], str(self.root))
+        results = self.policy_cases([case[0] for case in vectors], str(self.root),
+                                    [["bash", "-c", "git clone a b"], ["bash", "--", "script.sh"]])
         for (command, operation), result in zip(vectors, results, strict=True):
             with self.subTest(command=command):
                 self.assertEqual(result.returncode, 2 if operation else 0, result.stderr)
                 self.assertEqual(result.stderr.split(":", 1)[0] if result.stderr else "", operation)
         unresolved = unresolved_policy_cases()
-        results = [self.run_python([str(DISPATCH), "pre_tool_use"], {
-            "tool_name": "Bash", "tool_input": {"command": unresolved[0][0]}, "cwd": str(self.root)})]
-        results.extend(self.dispatch_cases([case[0] for case in unresolved[1:]], str(self.root)))
-        for (command, reason), result in zip(unresolved, results, strict=True):
+        self.assertIn("bash -s", [command for command, _ in unresolved])
+        for command, reason in unresolved:
             with self.subTest(command=command):
+                payload: dict[str, object] = {"session_id": "dispatcher-test", "tool_name": "Bash",
+                                              "tool_input": {"command": command}, "cwd": str(self.root)}
+                result = (self.run_python([str(DISPATCH), "pre_tool_use"], payload) if command == "bash -s"
+                          else self.direct_policy(payload))
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertTrue(result.stderr.startswith("unresolved relevant operation: " + reason + ":"), result.stderr)
 
     def test_recorded_commands_and_interpreter_descriptor_context_matrix(self) -> None:
         cases = repair_policy_cases()
-        results = self.dispatch_cases([case.command for case in cases], str(self.root))
+        dispatch = {"python-version-long", "typecheck-vector", "python-warning-operand", "expanded-executable",
+                    "completed-harmless-prefix", "recovery-before-budget-limit"}
+        self.assertCountEqual([case.name for case in cases if case.name in dispatch], dispatch)
+        results = self.policy_cases([case.command for case in cases], str(self.root),
+                                    [case.command for case in cases if case.name in dispatch])
         for case, result in zip(cases, results, strict=True):
             with self.subTest(case=case.name, provenance=case.provenance):
                 self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)

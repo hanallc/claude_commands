@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -156,7 +157,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.list(), before)
 
     def test_cli_keeps_a_service_key_when_a_staff_name_matches(self) -> None:
-        service_key = "aws-unit"
+        service_key = action.PRICE_READ_REQUESTER
         member = replace(self.requester, name=service_key)
         service = self.add(service_key)
         with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
@@ -176,7 +177,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.get(staff_key).status, "open")
 
     def test_cli_withdraws_an_exact_key_without_reading_staff(self) -> None:
-        for requester in ("aws-unit", self.requester.id):
+        for requester in (action.PRICE_READ_REQUESTER, self.requester.id):
             with self.subTest(requester=requester):
                 existing = self.add(requester)
                 errors = io.StringIO()
@@ -416,6 +417,20 @@ class ActionTests(unittest.TestCase):
         with self.assertRaisesRegex(action.ActionStoreError, "filename"):
             _ = self.store.list()
 
+    def test_display_read_accepts_only_the_damaged_creation_field(self) -> None:
+        first = self.add()
+        path = self.folder / (action.action_id(first.key) + ".json")
+        damaged = {**first.record_fields(), "created_at": "bad time"}
+        _ = path.write_text(json.dumps(damaged), encoding="utf-8")
+        read, = self.store.list(allow_invalid_created_at=True)
+        self.assertEqual((read.key, read.created_at, read.updated_at), (first.key, "", first.updated_at))
+        with self.assertRaises(action.ActionStoreError):
+            _ = self.store.mark_done(first.key, evidence="Confirmed.")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), damaged)
+        _ = path.write_text(json.dumps({**damaged, "updated_at": "bad time"}), encoding="utf-8")
+        with self.assertRaises(action.ActionStoreError):
+            _ = self.store.list(allow_invalid_created_at=True)
+
     def test_empty_evidence_reason_and_path_traversal_are_refused(self) -> None:
         first = self.add()
         with self.assertRaises(action.ActionStoreError):
@@ -546,33 +561,63 @@ class ActionTests(unittest.TestCase):
                  "why": "The word arrived.", "what you approve": APPROVES, "what happens after go": AFTER_GO,
                  "what happens if you do nothing": IF_NOTHING}
 
-        def documented(operation: str) -> list[str]:
-            found = re.search(rf"`~/\.claude/scripts/lib/py -m scripts\.for_you\.action ({operation} [^`]*)`",
-                              PRODUCE.read_text(encoding="utf-8"))
+        root = self.folder.parent
+        home = root / "home"
+        installed = home / ".claude"
+        shim = installed / "scripts/lib/py"
+        checkout = PRODUCE.parents[2]
+        shim.parent.mkdir(parents=True)
+        _ = shim.write_text(
+            f"#!{sys.executable} -IB\n"
+            + "from pathlib import Path\nimport sys\n"
+            + "assert Path.cwd() == Path(__file__).resolve().parents[2]\n"
+            + "assert sys.argv[1:3] == ['-m', 'scripts.for_you.action']\n"
+            + f"sys.argv[0] = {str(checkout / 'scripts/for_you/action.py')!r}\n"
+            + f"sys.path.insert(0, {str(checkout)!r})\n"
+            + "from scripts.console_text.test_support import accepting_console_text\n"
+            + "from scripts.for_you import action\n"
+            + "with accepting_console_text():\n"
+            + "    raise SystemExit(action.main(sys.argv[3:]))\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+        staff_file = root / "staff.json"
+        parent = self.requester.parent
+        assert isinstance(parent, staff.ReportsTo)
+        showrunner = staff.StaffRow(parent.id, "showrunner", "release", staff.STAFF_ROOT, current_session=parent.id)
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [showrunner.to_json(), self.requester.to_json()]}),
+                                  encoding="utf-8")
+        environment = {**os.environ, "HOME": str(home), "STAFF_FILE": str(staff_file),
+                       "REVIEW_LINKS_HOST": "fixture.invalid", "REVIEW_LINKS_ROOT": str(root / "reviews")}
+        document = PRODUCE.read_text(encoding="utf-8")
+
+        def run_documented(operation: str) -> str:
+            found = re.search(r"`(env -C ~/\.claude ~/\.claude/scripts/lib/py -m scripts\.for_you\.action "
+                              + rf"{operation} [^`]*)`", document)
             assert found is not None, operation
-            return shlex.split(re.sub(r"<([^<>]+)>", lambda part: words.get(part[1], part[0]), found[1]))
+            arguments = shlex.split(re.sub(r"<([^<>]+)>", lambda part: words[part[1]], found[1]))
+            arguments = [str(home / argument[2:]) if argument.startswith("~/") else argument
+                         for argument in arguments]
+            result = subprocess.run(arguments, cwd=root, env=environment, capture_output=True,
+                                    text=True, check=False, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
 
-        with staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))), \
-                patch.object(action, "card_url", return_value="http://fixture/review"):
-            result, output = self.cli(*documented("add"))
-            self.assertEqual(result, 0)
-            key, _ = output.splitlines()
-            record = self.store.get(key)
-            self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
-            self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
-            arguments = documented("withdraw")
-            self.assertIn("<key>", arguments)
-            result, _ = self.cli(*(key if argument == "<key>" else argument for argument in arguments))
-            self.assertEqual(result, 0)
-            self.assertEqual(self.store.get(key).status, "withdrawn")
+        key, _ = run_documented("add").splitlines()
+        record = self.store.get(key)
+        self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
+        self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
+        words["key"] = key
+        self.assertEqual(run_documented("withdraw").strip(), key)
+        self.assertEqual(self.store.get(key).status, "withdrawn")
 
-    def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
+    def test_card_url_uses_existing_origin_and_opens_needs_me(self) -> None:
         from scripts.review_links import review_link
 
         with patch.object(review_link, "review_root", return_value=self.folder), \
                 patch.dict(os.environ, {"REVIEW_LINKS_HOST": "fixture.invalid"}):
             url = action.card_url()
-        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=for-you$")
+        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=studio&at\.studio=%2Fconsole%2Fstudio\.html%23show%3Dneeds-me$")
         self.assertFalse(self.folder.exists())
 
 

@@ -15,7 +15,6 @@ from datetime import datetime, timezone
 import fcntl
 import os
 import errno
-import pwd
 import re
 import shlex
 import signal
@@ -25,7 +24,6 @@ import struct
 import subprocess
 from enum import Enum, auto
 from functools import cache
-from hashlib import sha256
 from importlib import import_module
 import json
 from pathlib import Path
@@ -33,7 +31,6 @@ import sys
 from threading import Lock, Thread, current_thread
 import time
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, overload, override
-from unicodedata import normalize
 from uuid import UUID
 
 from scripts.buildlog.repository import (
@@ -49,21 +46,61 @@ from scripts.buildlog.repository import (
     repository_git_timeout as repository_git_timeout,
     word_from_checkout,
 )
-from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start
+from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, folder_publication, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
+from scripts.lib.folder_publication import (
+    ARCHIVE_ROOT_KEY as ARCHIVE_ROOT_KEY,
+    archive_path as archive_path,
+    archive_root as archive_root,
+    BuildCopy as BuildCopy,
+    CiOutput as CiOutput,
+    EmptyPublicationHold as EmptyPublicationHold,
+    FIXTURE_PUBLICATION_DIR as FIXTURE_PUBLICATION_DIR,
+    FolderForm as FolderForm,
+    GATE_MODULE_FOLDER_ENV as GATE_MODULE_FOLDER_ENV,
+    GATE_MODULE_TEMP_DIR as GATE_MODULE_TEMP_DIR,
+    GATE_TEST_RUNS_NAME as GATE_TEST_RUNS_NAME,
+    GuestRemovalRoot as GuestRemovalRoot,
+    HostGateRoot as HostGateRoot,
+    InvalidFolderComponents as InvalidFolderComponents,
+    LinuxMount as LinuxMount,
+    LiveBuildRootInTest as LiveBuildRootInTest,
+    LockedPublicationHold as LockedPublicationHold,
+    MainOutput as MainOutput,
+    NoGuestRemovalRoot as NoGuestRemovalRoot,
+    OutsideFolderLayout as OutsideFolderLayout,
+    ParsedFolder as ParsedFolder,
+    PublicationHold as PublicationHold,
+    PublicationKey as PublicationKey,
+    PublicationName as PublicationName,
+    PublicationNameHeld as PublicationNameHeld,
+    RemovalTreeChanged as RemovalTreeChanged,
+    TEST_LIVE_BUILD_ROOT_ENV as TEST_LIVE_BUILD_ROOT_ENV,
+    TEST_RUNS_NAME as TEST_RUNS_NAME,
+    UnverifiedFolderPath as UnverifiedFolderPath,
+    VerifiedPublicationName as VerifiedPublicationName,
+    WorktreeOutput as WorktreeOutput,
+    gate_root_for as gate_root_for,
+    linux_mounts as linux_mounts,
+    live_build_root as live_build_root,
+    parse_resolved_form as parse_resolved_form,
+    publication_case_sensitive as publication_case_sensitive,
+    started_test_run_folder as started_test_run_folder,
+    use_gate_publication_root as use_gate_publication_root,
+    use_guest_removal_root as use_guest_removal_root,
+)
 from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR
 from scripts.lib.path_within import path_within
+from scripts.lib.testing_marker import (
+    TEST_RUN_FOLDER_ENV as TEST_RUN_FOLDER_ENV,
+    active_test_run_folder as active_test_run_folder,
+    mark_test_run_folder as mark_test_run_folder,
+)
 
 if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
-TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
-TEST_LIVE_BUILD_ROOT_ENV = "DEVTOOLS_TEST_LIVE_BUILD_ROOT"
-# The runner consumes the lease before the module starts. The temporary folder stays in the environment.
-GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
-GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
-FIXTURE_PUBLICATION_DIR = ".build-publication"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -271,15 +308,15 @@ class FolderPrefixes(Mapping[str, str]):
 
     @override
     def __getitem__(self, key: str) -> str:
-        return _settings().text(f"prefixes.{key}")
+        return folder_publication.folder_settings().text(f"prefixes.{key}")
 
     @override
     def __iter__(self) -> Iterator[str]:
-        return iter(key.removeprefix("prefixes.") for key in _settings().values() if key.startswith("prefixes."))
+        return iter(key.removeprefix("prefixes.") for key in folder_publication.folder_settings().values() if key.startswith("prefixes."))
 
     @override
     def __len__(self) -> int:
-        return len([key for key in _settings().values() if key.startswith("prefixes.")])
+        return len([key for key in folder_publication.folder_settings().values() if key.startswith("prefixes.")])
 
 
 FOLDER_PREFIXES: Mapping[str, str] = FolderPrefixes()
@@ -303,7 +340,7 @@ class SystemTemporaryParent:
 
 @dataclass(frozen=True)
 class UnitRunParent:
-    """Use the director's session run root, else the unit root (unit_runs.new_run_root)."""
+    """Use the run root in the director's session folder."""
 
 
 BuildFolderParent = InheritedTemporaryParent | ExplicitBuildParent | SystemTemporaryParent | UnitRunParent
@@ -426,37 +463,14 @@ def inherited_temporary_parent() -> Path:
 
 def configured_gate_root() -> Path:
     """Return the configured root for gate temporary folders."""
-    return Path(_settings().text("roots.gate"))
-
-
-_gate_publication_root: ContextVar[Path | None] = ContextVar("gate_publication_root", default=None)
-
-
-@contextmanager
-def use_gate_publication_root(root: Path) -> Generator[None]:
-    """Use the selected gate boundary for all operations below it."""
-    token = _gate_publication_root.set(root)
-    try:
-        yield
-    finally:
-        _gate_publication_root.reset(token)
-
-
-def gate_root_for(path: Path) -> Path | None:
-    root = _gate_publication_root.get()
-    if root is None or path == root or not path.is_relative_to(root):
-        return None
-    module = os.environ.get(GATE_MODULE_TEMP_DIR)
-    if module and Path(module).is_relative_to(root) and path != Path(module) and path.is_relative_to(module):
-        return None
-    return root
+    return Path(folder_publication.folder_settings().text("roots.gate"))
 
 
 def configured_target_gate_root(target: str, *, settings: ConfigRead | None = None) -> Path:
     """Read the gate root for the build target by its exact key."""
     from scripts.lib import conf
 
-    return (settings or _settings()).value(
+    return (settings or folder_publication.folder_settings()).value(
         f"roots.gate.{target}", Path, recover_invalid=False, host_override=conf.HostOverride.IGNORED)
 
 
@@ -465,7 +479,7 @@ def _mac_gate_test_runs_root(path: Path) -> Path | None:
     if TEST_RUNS_NAME not in path.parts or path.is_relative_to(build_root().resolve()):
         return None
     with suppress(Unusable):
-        settings = _settings()
+        settings = folder_publication.folder_settings()
         if "roots.gate.mac-linux" not in settings.keys():
             return None
         root = configured_target_gate_root("mac-linux", settings=settings).resolve()
@@ -485,7 +499,7 @@ def _parent(parent: BuildFolderParent) -> Path:
     if isinstance(parent, InheritedTemporaryParent):
         return inherited_temporary_parent()
     if isinstance(parent, SystemTemporaryParent):
-        return Path(_settings().text("roots.system"))
+        return Path(folder_publication.folder_settings().text("roots.system"))
     if isinstance(parent, UnitRunParent):
         from scripts.lib import unit_runs
 
@@ -533,92 +547,9 @@ class BuildFolderSpec:
     machine: str = ""
 
 
-_host_folder_settings: ContextVar[tuple[ConfigRead, str | None] | None] = ContextVar(
-    "host_folder_settings", default=None)
-
-
-def _settings() -> ConfigRead:
-    from scripts.lib import conf
-
-    host = _host_folder_settings.get()
-    return host[0] if host is not None else conf.read_or_repository("build_folders")
-
-
-@contextmanager
-def keep_host_folder_settings() -> Generator[None]:
-    """Keep the host folder policy while the queue reads command settings."""
-    token = _host_folder_settings.set((_settings(), os.environ.get("CONF_DIR")))
-    try:
-        yield
-    finally:
-        _host_folder_settings.reset(token)
-
-
-@final
-@dataclass(frozen=True)
-class WorktreeOutput:
-    """The build output of a named worktree."""
-
-    repo: str
-    unit: str
-    short_name: str
-
-
-@final
-@dataclass(frozen=True)
-class BuildCopy:
-    """A numbered test checkout and its build output."""
-
-    repo: str
-    unit: str
-    number: int
-
-
-@final
-@dataclass(frozen=True)
-class MainOutput:
-    """The build output of a main checkout."""
-
-    repo: str
-
-
-@final
-@dataclass(frozen=True)
-class CiOutput:
-    """The folder of a numbered CI runner."""
-
-    repo: str
-    number: int
-
-
-FolderForm = WorktreeOutput | BuildCopy | MainOutput | CiOutput
 BuildFolderRequest = UniqueBuildFolder | StableOwnerFolder | EditableRepositoryRequest | MainOutput
 
 
-@final
-@dataclass(frozen=True)
-class OutsideFolderLayout:
-    """The resolved path is outside the build root."""
-
-
-@final
-@dataclass(frozen=True)
-class InvalidFolderComponents:
-    """The path has no valid form in the build layout."""
-
-    reason: str
-
-
-@final
-@dataclass(frozen=True)
-class UnverifiedFolderPath:
-    """The operating system could not verify the path."""
-
-    error: OSError
-
-
-ParsedFolder = FolderForm | OutsideFolderLayout | InvalidFolderComponents | UnverifiedFolderPath
-_DECIMAL_NAME = re.compile(r"[0-9]+")
 _HIDDEN_REMOVAL = re.compile(r"\.removing-[0-9]+-[0-9a-f]{16}")
 _RENAME_NOREPLACE = 1
 _RENAME_EXCL = 4
@@ -627,16 +558,43 @@ _unit_lock_claims_guard = Lock()
 _shared_folder_claims: ContextVar[Mapping[Path, int]] = ContextVar("shared_folder_claims", default={})
 
 
-def _unit_name(unit: str) -> str:
-    if unit in ("main", "ci"):
-        raise InvalidFolderForm(f"{unit!r} is a reserved unit name")
-    return _form_name(unit)
+@dataclass(frozen=True)
+class FolderRelease:
+    """The folder and lock that the same process must release after exec."""
+
+    path: Path
+    root: Path
+    descriptor: int
+    device: int
+    inode: int
+    stage: Path | None = None
+    gate: Path | None = None
+    repository: str = ""
+    machine: str = ""
+    commit: str = ""
 
 
-def _short_name(name: str) -> str:
-    if _DECIMAL_NAME.fullmatch(name):
-        raise InvalidFolderForm("a short name must contain a character other than a digit")
-    return _form_name(name)
+_folder_releases: ContextVar[dict[Path, FolderRelease] | None] = ContextVar("folder_releases", default=None)
+
+
+@contextmanager
+def capture_folder_releases() -> Generator[dict[Path, FolderRelease]]:
+    """Capture the release data for tool folders and numbered copies."""
+    releases: dict[Path, FolderRelease] = {}
+    token = _folder_releases.set(releases)
+    try:
+        yield releases
+    finally:
+        _folder_releases.reset(token)
+
+
+def _capture_folder_release(scope: ExitStack, path: Path, spec: BuildFolderSpec, descriptor: int,
+                            allocated: os.stat_result, *, stage: Path | None = None, gate: Path | None = None) -> None:
+    if (releases := _folder_releases.get()) is not None:
+        commit = spec.copy_checkout.commit if isinstance(spec.copy_checkout, CopyCheckout) else ""
+        releases[path] = FolderRelease(path, spec.parent, descriptor, allocated.st_dev, allocated.st_ino,
+                                       stage, gate, spec.repository, spec.machine, commit)
+        _ = scope.callback(releases.pop, path, None)
 
 
 def _folder_number(number: int) -> str:
@@ -648,75 +606,19 @@ def _folder_number(number: int) -> str:
         raise InvalidFolderForm("the folder number is too large") from error
 
 
-def _parse_number(name: str) -> int:
-    if not _DECIMAL_NAME.fullmatch(name) or name.startswith("0"):
-        raise InvalidFolderForm("a folder number must use decimal digits without a leading zero")
-    return int(name)
-
-
-_selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
-    "selected_build_root", default=UseConfiguredValue.CURRENT)
-# The private folder of the test run in this process. A test can clear the environment, so the process keeps it too.
-_test_run_folder: Path | None = None
-# Gate fixtures can replace the environment after the module starts.
-_publication_inherited_run = os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_RUN_FOLDER_ENV)
-
-
-class LiveBuildRootInTest(AssertionError):
-    """A test fixture configuration gives the live build root."""
-
-
-def _template_build_root() -> str:
-    """Read the repository build root for this host."""
-    from scripts.lib import conf
-
-    return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
-
-
-def live_build_root() -> Path:
-    """Use the parent run's live build root or resolve it from the repository configuration."""
-    if inherited := os.environ.get(TEST_LIVE_BUILD_ROOT_ENV):
-        return Path(inherited).resolve()
-    try:
-        configured = _template_build_root()
-    except Unusable as error:
-        raise LiveBuildRootInTest(f"Cannot determine the host build root for the test run: {error}") from error
-    if configured == "~" or configured.startswith("~/"):
-        configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
-    return Path(configured).expanduser().resolve()
-
-
-@contextmanager
-def mark_test_run_folder(folder: Path) -> Generator[None]:
-    """Name the private folder of the test run in this process."""
-    global _test_run_folder
-    previous = _test_run_folder
-    _test_run_folder = folder.resolve()
-    try:
-        yield
-    finally:
-        _test_run_folder = previous
-
-
-def active_test_run_folder() -> Path | None:
-    """The private folder of the test run in this process or its parent; None outside a test run."""
-    if _test_run_folder is not None:
-        return _test_run_folder
-    inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
-    return Path(inherited) if inherited else None
-
-
-def started_test_run_folder() -> Path | None:
-    """The test run folder that this process got at its start; a test that clears its environment keeps it."""
-    return Path(_publication_inherited_run) if _publication_inherited_run else None
-
-
 def _private_test_folders(root: Path) -> list[Path]:
     """The folders in the root that only this test run uses: its run folders and its gate module folder."""
     run = active_test_run_folder()
     module = os.environ.get(GATE_MODULE_TEMP_DIR)
     folders = [run, Path(module) if module else None, started_test_run_folder()]
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
+
+
+def inherited_test_run_folder(folder: Path) -> bool:
+    """Require a live ancestor to own the test folder lease."""
+    starts = process_start.running_ancestor_starts()
+    _ = starts.pop(os.getpid(), None)
+    return _owns_test_run_folder(folder, folder.parent, lambda: starts)
 
 
 def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[], dict[int, str]]) -> bool:
@@ -743,11 +645,11 @@ def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[],
 @contextmanager
 def use_build_root(root: Path) -> Generator[None]:
     """Use the same build root for the allocation and its consumer."""
-    token = _selected_build_root.set(root)
+    token = folder_publication.selected_build_root.set(root)
     try:
         yield
     finally:
-        _selected_build_root.reset(token)
+        folder_publication.selected_build_root.reset(token)
 
 
 _held_build_root: ContextVar[tuple[Path, int] | None] = ContextVar("held_build_root", default=None)
@@ -795,65 +697,13 @@ def _entry_exists(path: Path) -> bool:
     return True
 
 
-def _fixed_path_is_within(path: Path, parent: Path) -> bool:
-    """Compare canonical paths using the parent volume's case rule."""
-    if path.is_relative_to(parent):
-        return True
-    if sys.platform != "darwin":
-        return False
-    folded_path = Path(normalize("NFC", str(path)).casefold())
-    folded_parent = Path(normalize("NFC", str(parent)).casefold())
-    if not folded_path.is_relative_to(folded_parent):
-        return False
-    for ancestor in (parent, *parent.parents):
-        try:
-            # Darwin defines _PC_CASE_SENSITIVE as 11.
-            return os.pathconf(ancestor, os.pathconf_names.get("PC_CASE_SENSITIVE", 11)) == 0
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-    return False
-
-
-@dataclass(frozen=True, order=True)
-class PublicationName:
-    """A name below a configured root on this host."""
-
-    root: Path
-    path: Path
-
-
-@dataclass(frozen=True, order=True)
-class PublicationKey:
-    root: Path
-    components: tuple[str, ...]
-
-    def contains(self, other: PublicationKey) -> bool:
-        return self.root == other.root and other.components[:len(self.components)] == self.components
-
-
-@dataclass(frozen=True)
-class VerifiedPublicationName:
-    key: PublicationKey
-    root_device: int
-    root_inode: int
-    mount: str
-    ancestor: Path
-    device: int
-    inode: int
-
-
 def publication_keys(names: Iterable[PublicationName]) -> frozenset[PublicationKey]:
     """Return keys with the volume's naming rules."""
-    return frozenset(_publication_name(name).key for name in names)
+    return frozenset(folder_publication.verify_publication_name(name).key for name in names)
 
 
 def _publication_workspace() -> Path:
-    return Path(_settings().text("roots.workspace")).expanduser().resolve()
-
-
-def _cleanup_workspace() -> Path | None:
-    workspace = _settings().value("roots.workspace", str, default="")
-    return Path(workspace).expanduser().resolve() if workspace else None
+    return Path(folder_publication.folder_settings().text("roots.workspace")).expanduser().resolve()
 
 
 def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
@@ -863,18 +713,19 @@ def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue
     output_root = (build_root() if isinstance(build, UseConfiguredValue) else build).resolve()
     source_root = _publication_workspace() if isinstance(workspace, UseConfiguredValue) else workspace
     roots = (output_root,) if source_root is None else (output_root, source_root.resolve())
-    run = _publication_test_run()
+    run = folder_publication.publication_test_run()
     names: dict[PublicationName, None] = {}
     for path in paths:
         absolute = path.absolute()
         resolved = absolute.resolve()
+        inside_run = run if run is not None and path_within(absolute, run) else None
         for root in roots:
-            if run is not None and absolute.is_relative_to(run) and run.is_relative_to(root):
+            if inside_run is not None and path_within(inside_run, root):
                 # A live root above the test run is not a root of the test.
                 continue
-            if absolute.is_relative_to(root) and absolute != root:
+            if path_within(absolute, root) and absolute != root:
                 names[PublicationName(root, absolute)] = None
-            if resolved.is_relative_to(root) and resolved != root:
+            if path_within(resolved, root) and resolved != root:
                 names[PublicationName(root, resolved)] = None
     return tuple(names)
 
@@ -891,7 +742,7 @@ def checkout_publication_names(checkout: Path, *outputs: Path,
     if path != source:
         names.extend(protection.recorded_output_names(source, verify_assignments=verify_assignments))
     for location in dict.fromkeys((path, source)):
-        if location.is_relative_to(workspace) and location != workspace:
+        if path_within(location, workspace) and location != workspace:
             names.append(build / location.relative_to(workspace))
     return publication_names(names, build=build, workspace=workspace)
 
@@ -917,124 +768,18 @@ def hold_path_changes(paths: Iterable[Path], *,
 def path_change_names(paths: Iterable[Path], *, build: Path | None = None,
                       gate: Path | None = None) -> tuple[PublicationName, ...]:
     """Select the prefix for each changed name without following its leaf."""
-    absolute = (path.absolute() for path in paths)
-    candidates = (candidate for path in absolute for candidate in (path, path.parent.resolve() / path.name))
-    return _path_change_names(candidates, build=build, gate=gate)
-
-
-def _path_change_names(paths: Iterable[Path], *, build: Path | None,
-                       gate: Path | None) -> tuple[PublicationName, ...]:
     checked_build = build_root().resolve() if build is None else build
-    configured = _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT)).resolve()
-    if checked_build.is_relative_to(configured):
-        checked_build = configured
-    managed = tuple(root for root in dict.fromkeys((
-        checked_build, _cleanup_workspace(),
-    )) if root is not None)
-    extra = _configured_change_roots()
-    run = _publication_test_run()
-    names: dict[PublicationName, None] = {}
-    for path in paths:
-        gate_root = gate_root_for(path) or gate
-        if gate_root is not None and _gate_publication_home.get() is not None and path.is_relative_to(gate_root):
-            matches = [gate_root] if path != gate_root else []
-        else:
-            matches = [root for root in managed if path != root and path.is_relative_to(root)]
-        if run is not None and path.is_relative_to(run):
-            # A live root above the test run is not a root of the test.
-            matches = [root for root in matches if not run.is_relative_to(root)]
-        if not matches:
-            roots = extra if gate_root is None else (gate_root, *extra)
-            if path not in (*managed, *roots):
-                matches = [root for root in roots if path.is_relative_to(root)][:1]
-            if run is not None and path.is_relative_to(run):
-                matches = [root for root in matches if not run.is_relative_to(root)]
-        names.update((PublicationName(root, path), None) for root in matches)
-    return tuple(names)
-
-
-def publication_case_sensitive(directory: int) -> bool:
-    kernel = os.uname().sysname
-    if kernel == "Linux":
-        return True
-    if kernel == "Darwin":
-        result = os.fpathconf(directory, os.pathconf_names.get("PC_CASE_SENSITIVE", 11))
-        if result in (0, 1):
-            return result == 1
-    raise ValueError("cannot verify the publication volume's naming rules")
-
-
-def _publication_name(name: PublicationName, *, allow_leaf_mount: bool = False) -> VerifiedPublicationName:
-    root, path = name.root, name.path
-    if (not root.is_absolute() or path == root or not path.is_relative_to(root)
-            or ".." in path.parts or root.resolve() != root):
-        raise ValueError(f"{path}: the publication path does not identify a name under {root}")
-    with ExitStack() as opened:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        existing_root = root
-        while not existing_root.exists():
-            existing_root = existing_root.parent
-        directory = os.open(existing_root, flags)
-        _ = opened.callback(os.close, directory)
-        root_info = os.fstat(directory)
-        device = root_info.st_dev
-        mount = _removal_mount(directory)
-        guest = _guest_removal_root.get()
-        if not os.path.samestat(existing_root.stat(), root_info):
-            raise ValueError(f"{root}: the publication root changed")
-        relative = path.relative_to(root).parts
-        ancestor = existing_root
-        info = root_info
-        for index, component in enumerate(relative, start=1):
-            if existing_root != root:
-                break
-            try:
-                child = os.open(component, flags, dir_fd=directory)
-            except FileNotFoundError:
-                break
-            except NotADirectoryError:
-                if index != len(relative):
-                    raise
-                # Hold the name of an occupied leaf without following it.
-                info = os.stat(component, dir_fd=directory, follow_symlinks=False)
-                ancestor /= component
-                break
-            _ = opened.callback(os.close, child)
-            info = os.fstat(child)
-            child_mount = _removal_mount(child)
-            if isinstance(guest, GuestRemovalRoot) and ancestor / component == guest.path:
-                if (info.st_dev, info.st_ino) != guest.identity or child_mount != guest.mount:
-                    raise RemovalTreeChanged(f"{guest.path}: the guest gate parent changed")
-                device, mount = info.st_dev, child_mount
-            elif allow_leaf_mount and index == len(relative):
-                mount = child_mount
-            elif info.st_dev != device or child_mount != mount:
-                raise ValueError(f"{path}: the publication path crosses a mount")
-            directory = child
-            ancestor /= component
-        components = relative if publication_case_sensitive(directory) else tuple(
-            normalize("NFC", component).casefold() for component in relative)
-        root_identity = (root_info.st_dev, root_info.st_ino if existing_root == root else 0)
-        if isinstance(guest, GuestRemovalRoot) and existing_root == root:
-            root_identity = guest.publication_root_identity(root, root_info)
-        return VerifiedPublicationName(PublicationKey(root, components), *root_identity,
-                                       mount, ancestor, info.st_dev, info.st_ino)
-
-
-_host_publication_state: ContextVar[bool] = ContextVar("host_publication_state", default=False)
-_fixture_publication_root: ContextVar[Path | None] = ContextVar("fixture_publication_root", default=None)
-_gate_publication_home: ContextVar[Path | None] = ContextVar("gate_publication_home", default=None)
-_box_publication_home: ContextVar[Path | None] = ContextVar("box_publication_home", default=None)
+    return folder_publication.path_change_names(paths, build=checked_build, gate=gate)
 
 
 @contextmanager
 def use_box_publication_home(home: Path) -> Generator[None]:
     """Keep a gate box's host record in the box account home."""
-    token = _box_publication_home.set(home.resolve())
+    token = folder_publication.box_publication_home.set(home.resolve())
     try:
         yield
     finally:
-        _box_publication_home.reset(token)
+        folder_publication.box_publication_home.reset(token)
 
 _MAC_LINUX_HOST_HOME = "MAC_LINUX_GUEST_HOME"
 
@@ -1045,12 +790,12 @@ def use_guest_publication_home(home: Path) -> Generator[None]:
     from scripts.lib import conf
 
     home = home.resolve()
-    guest = _guest_removal_root.get()
+    guest = folder_publication.guest_removal_root.get()
     if not isinstance(guest, GuestRemovalRoot):
         yield
         return
     configuration = home / ".claude/config/build_folders.conf"
-    settings = conf.read(configuration) if configuration.is_file() else _settings()
+    settings = conf.read(configuration) if configuration.is_file() else folder_publication.folder_settings()
     root = configured_target_gate_root("mac-linux", settings=settings)
     build_text = settings.text("roots.build")
     build = home / build_text.removeprefix("~/") if build_text.startswith("~/") else Path(build_text)
@@ -1060,14 +805,14 @@ def use_guest_publication_home(home: Path) -> Generator[None]:
         root = build
     if not guest.path.is_relative_to(root):
         raise RemovalTreeChanged(f"{guest.path}: the guest gate is outside the host gate root")
-    token = _gate_publication_home.set(home)
+    token = folder_publication.gate_publication_home.set(home)
     previous = os.environ.get(_MAC_LINUX_HOST_HOME)
     os.environ[_MAC_LINUX_HOST_HOME] = str(home)
     try:
         with use_gate_publication_root(root):
             yield
     finally:
-        _gate_publication_home.reset(token)
+        folder_publication.gate_publication_home.reset(token)
         if previous is None:
             _ = os.environ.pop(_MAC_LINUX_HOST_HOME, None)
         else:
@@ -1080,35 +825,41 @@ def inherited_guest_publication_home() -> AbstractContextManager[None]:
     return use_guest_publication_home(Path(home)) if home else nullcontext()
 
 
+_GUEST_RUNNER_VARIABLES = (_MAC_LINUX_HOST_HOME, "GUEST_REMOVAL_ROOT", "GUEST_REMOVAL_IDENTITY", "GUEST_REMOVAL_HOST_ROOT")
+
+
 @contextmanager
-def without_guest_publication_home() -> Generator[None]:
-    """Keep the guest runner's host home from test code and the gates that a test starts."""
-    token = _gate_publication_home.set(None)
-    previous = os.environ.pop(_MAC_LINUX_HOST_HOME, None)
+def without_guest_runner_state() -> Generator[None]:
+    """Keep the guest runner's host home, gate root and removal root from test code and the gates that a test starts."""
+    tokens = (folder_publication.gate_publication_home.set(None), folder_publication.gate_publication_root.set(None),
+              folder_publication.guest_removal_root.set(NoGuestRemovalRoot.UNSET))
+    previous = {name: os.environ.pop(name) for name in _GUEST_RUNNER_VARIABLES if name in os.environ}
     try:
         yield
     finally:
-        _gate_publication_home.reset(token)
-        if previous is not None:
-            os.environ[_MAC_LINUX_HOST_HOME] = previous
+        home, root, guest = tokens
+        folder_publication.guest_removal_root.reset(guest)
+        folder_publication.gate_publication_root.reset(root)
+        folder_publication.gate_publication_home.reset(home)
+        os.environ.update(previous)
 
 
 @contextmanager
 def host_publications() -> Generator[None]:
     """Use the host namespace for gate folders that host cleanup can move."""
-    token = _host_publication_state.set(True)
+    token = folder_publication.host_publication_state.set(True)
     try:
         yield
     finally:
-        _host_publication_state.reset(token)
+        folder_publication.host_publication_state.reset(token)
 
 
 def test_run_publications(parent: Path, active: Path | None) -> AbstractContextManager[None]:
     """Use the host namespace for a first test run folder on a live root, so host movers see its holds."""
-    run = _publication_test_run()
+    run = folder_publication.publication_test_run()
     # A folder inside the test run belongs to the test, not to the host.
     inside_run = run is not None and parent.resolve().is_relative_to(run)
-    if active is not None or inside_run or _private_publication_tree(parent) is not None:
+    if active is not None or inside_run or folder_publication.private_publication_tree(parent) is not None:
         return nullcontext()
     return host_publications()
 
@@ -1116,344 +867,44 @@ def test_run_publications(parent: Path, active: Path | None) -> AbstractContextM
 @contextmanager
 def fixture_publications(root: Path) -> Generator[None]:
     """Keep the roots of a private fixture in its test namespace."""
-    token = _fixture_publication_root.set(root)
+    token = folder_publication.fixture_publication_root.set(root)
     try:
         yield
     finally:
-        _fixture_publication_root.reset(token)
-
-
-def _private_publication_tree(fixture: Path) -> Path | None:
-    """Find the outer private directory of a temporary fixture."""
-    temporary = {Path(path).resolve() for path in ("/tmp", "/var/tmp")}
-    temporary.update(parent for parent in fixture.parents if parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME))
-    # Read the host kernel: a test that mocks sys.platform still runs on this host.
-    kernel = os.uname().sysname
-    points: tuple[Path, ...] = ()
-    if kernel == "Linux":
-        with suppress(OSError, ValueError):
-            points = _linux_mount_points()
-    if kernel == "Linux" and temporary.isdisjoint(fixture.parents):
-        with suppress(OSError, ValueError):
-            temporary.update(mount.point for mount in linux_mounts() if mount.filesystem == b"tmpfs")
-    tree = None
-    for parent in (fixture, *fixture.parents):
-        if not any(base in parent.parents for base in temporary):
-            break
-        with suppress(FileNotFoundError):
-            info = parent.stat()
-            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077:
-                tree = parent
-        if parent in points:
-            # A private tree ends at its mount, so its names never cross one.
-            break
-    return tree
-
-
-def _tree_anchor(tree: Path) -> Path:
-    """Check a private tree from its parent, or from the tree when a sandbox mounts it."""
-    if os.uname().sysname == "Linux":
-        with suppress(OSError, ValueError):
-            if tree in _linux_mount_points():
-                return tree
-    return tree.parent
-
-
-def _publication_root_in_fixture(root: Path, tree: Path, run: Path | None) -> bool:
-    if root.is_relative_to(tree):
-        if root != tree:
-            # A sandbox can bind a fixture folder at its own path; a bind of another tree is refused.
-            _ = _publication_name(PublicationName(tree, root), allow_leaf_mount=_bound_at_own_path(root))
-            if os.uname().sysname == "Darwin" and any(point != tree and _fixed_path_is_within(point, tree)
-                                               and _fixed_path_is_within(root, point) for point in _mac_mount_points()):
-                raise ValueError(f"{root}: the publication root crosses a fixture mount")
-        return True
-    if os.uname().sysname != "Linux" or run != tree or root == Path("/"):
-        return False
-    # The removal sandbox mounts fixture directories at absolute system paths.
-    projected = tree / root.relative_to("/")
-    try:
-        name = _publication_name(PublicationName(tree, projected))
-        identity = root.stat()
-    except (OSError, ValueError):
-        return False
-    return name.ancestor == projected and (name.device, name.inode) == (identity.st_dev, identity.st_ino)
-
-
-def _bound_at_own_path(path: Path) -> bool:
-    """Tell if the mount at a Linux path shows the same folder of its parent mount."""
-    if os.uname().sysname != "Linux":
-        return False
-    try:
-        mounts = linux_mounts()
-    except (OSError, ValueError):
-        return False
-    leaf = next((mount for mount in reversed(mounts) if mount.point == path), None)
-    parent = max((mount for mount in mounts if mount.point != path and path.is_relative_to(mount.point)),
-                 key=lambda mount: (len(mount.point.parts), mount.mount_id), default=None)
-    if leaf is None or parent is None:
-        return False
-    return leaf.device == parent.device and leaf.root == parent.root / path.relative_to(parent.point)
-
-
-def _publication_test_run() -> Path | None:
-    marker = os.environ.get(GATE_MODULE_TEMP_DIR)
-    run = Path(marker) if marker else active_test_run_folder()
-    run = run or (Path(_publication_inherited_run) if _publication_inherited_run else None)
-    return run.resolve() if run is not None else None
+        folder_publication.fixture_publication_root.reset(token)
 
 
 def _key_paths(keys: Iterable[PublicationKey]) -> tuple[Path, ...]:
     return tuple(key.root.joinpath(*key.components) for key in keys)
 
 
-def _in_live_test_runs(paths: Collection[Path]) -> bool:
-    """Tell if every name is a test-runs folder below the live build root, or a direct child of one."""
-    if not paths:
-        return False
-    live = live_build_root()
-
-    def run_level(path: Path) -> bool:
-        if not path.is_relative_to(live):
-            return False
-        parts = path.relative_to(live).parts
-        marks = [index for index, part in enumerate(parts) if part in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)]
-        # Only the folder, a run folder or a removal stage; a fixture inside a run keeps the strict rule.
-        return bool(marks) and len(parts) - marks[-1] <= 2
-
-    return all(run_level(path) for path in paths)
-
-
-def _publication_state(roots: Collection[Path], *, paths: Collection[Path] = ()) -> Path:
-    """Select the lock namespace for the roots.
-
-    Names in the shared test-runs folders use the account state, as the sweep that removes them does.
-    """
-    host = _publication_digest((socket.gethostname(),))
-    if _host_publication_state.get():
-        # Gate folders that host cleanup can move share the host namespace.
-        host_home = _gate_publication_home.get() or _box_publication_home.get()
-        if host_home is None:
-            host_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-        return host_home / ".local/state/build-publication" / host
-    run = _publication_test_run()
-    if (fixture_root := _fixture_publication_root.get()) is not None:
-        if run is None or not fixture_root.is_relative_to(run):
-            raise ValueError(f"{fixture_root}: the fixture is outside the test run")
-        return run / "build-publication" / host / _publication_digest(("fixture", str(fixture_root)))
-    config = os.environ.get("CONF_DIR")
-    fixture = Path(config).resolve() if config else None
-    config_tree = _private_publication_tree(fixture) if fixture is not None and fixture.is_dir() else None
-    run_tree = _private_publication_tree(run) if run is not None else None
-    if config_tree is None and run_tree is None:
-        return _account_publication_state(host, roots, test_runs=_in_live_test_runs(paths))
-    distinct_roots = set(roots)
-    if config_tree is not None and fixture is not None and all(
-            _publication_root_in_fixture(root, config_tree, run) for root in distinct_roots):
-        _ = _publication_root_in_fixture(fixture, _tree_anchor(config_tree), None)
-        # Use the same case state when a child loses its run marker.
-        identity = fixture.stat()
-        scope = _publication_digest((str(fixture), str(identity.st_dev), str(identity.st_ino)))
-        return fixture / FIXTURE_PUBLICATION_DIR / host / scope
-    # Roots outside the case but inside the run use the run state.
-    if run is not None and run_tree is not None and all(
-            _publication_root_in_fixture(root, run_tree, run) for root in distinct_roots):
-        if any(root.is_relative_to(run_tree) for root in distinct_roots):
-            _ = _publication_root_in_fixture(run, _tree_anchor(run_tree), None)
-        scope = fixture if fixture is not None else Path.home().resolve()
-        return run / FIXTURE_PUBLICATION_DIR / host / _publication_digest((str(scope),))
-    trees = [tree for tree in (config_tree, run_tree) if tree is not None]
-    if any(_publication_root_in_fixture(root, tree, run) for root in distinct_roots for tree in trees):
-        raise LiveBuildRootInTest("publication cannot mix private fixture roots and account roots")
-    return _account_publication_state(host, roots, test_runs=_in_live_test_runs(paths))
-
-
-def _account_publication_state(host: str, roots: Collection[Path] = (), *, test_runs: bool = False) -> Path:
-    """Refuse the account state in a test, except for names in the shared test-runs folders."""
-    from scripts.lib.python_startup.sitecustomize import within_test_limit
-
-    if test_runs:
-        # The sweep that removes these names uses the account state, whatever HOME a fixture sets.
-        return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/build-publication" / host
-    home = os.environ.get("HOME")
-    if not home or (active_test_run_folder() is not None or _publication_inherited_run
-            or os.environ.get(GATE_MODULE_TEMP_DIR) or os.environ.get(TEST_LIVE_BUILD_ROOT_ENV)
-            or os.environ.get(GATE_MODULE_FOLDER_ENV)
-            or within_test_limit()):
-        named = ", ".join(sorted({str(root) for root in roots}))
-        raise LiveBuildRootInTest(f"publication requires a private test run or fixture configuration: {named}")
-    account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-    if Path(home).resolve() != account_home:
-        raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
-    return account_home / ".local/state/build-publication" / host
-
-
-def _publication_digest(parts: Sequence[str]) -> str:
-    return sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
-
-
-@final
-class PublicationNameHeld(BlockingIOError):
-    def __init__(self, key: PublicationKey) -> None:
-        super().__init__(f"{key.root.joinpath(*key.components)}: the staff publication name is held")
-        self.key = key
-
-
-@contextmanager
-def _publication_lock(state: Path, path: Path, *, exclusive: bool, wait: bool,
-                      busy: BlockingIOError) -> Generator[int]:
-    with build_folder_lock.open_folder_parent(path, state, create=True) as directory:
-        descriptor = build_folder_lock.open_lock(path, directory, create=True)
-        try:
-            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            timing = _probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
-            if not build_folder_lock.take_lock(descriptor, mode, timing):
-                raise busy
-            current = os.stat(path.name + ".lock", dir_fd=directory, follow_symlinks=False)
-            if not os.path.samestat(os.fstat(descriptor), current):
-                raise ValueError("a staff publication lock changed")
-            yield descriptor
-        finally:
-            os.close(descriptor)
-
-
-type _RootRecord = list[int | str]
-
-
-def _recorded_root_exists(root: Path, fields: Mapping[str, _RootRecord]) -> bool:
-    """A removed root, or one whose inode another folder now uses, no longer holds its record."""
-    try:
-        info = os.stat(root, follow_symlinks=False)
-    except OSError:
-        return False
-    return [info.st_dev, info.st_ino] == fields[str(root)][:2] and not _record_from_an_earlier_boot(fields[str(root)])
-
-
-def _memory_root_boot(root: Path) -> str | None:
-    """The boot identity for a root on a Linux tmpfs, which the next boot makes new."""
-    if sys.platform != "linux":
-        return None
-    with suppress(OSError, ValueError):
-        mount = max((item for item in linux_mounts() if root.is_relative_to(item.point)),
-                    key=lambda item: (len(item.point.parts), item.mount_id), default=None)
-        if mount is not None and mount.filesystem == b"tmpfs":
-            return _current_boot()
-    return None
-
-
-@cache
-def _current_boot() -> str:
-    return boot_identity()
-
-
-def _record_from_an_earlier_boot(recorded: _RootRecord) -> bool:
-    """A tmpfs root record names its boot. After a restart, no holder or name of that root remains."""
-    return len(recorded) == 3 and recorded[2] != _current_boot()
-
-
-def _check_publication_roots(state: Path, names: Collection[VerifiedPublicationName], *, bind: bool) -> None:
-    roots = {name.key.root: (name.root_device, name.root_inode) for name in names}
-    path = state / "roots.json"
-    lock = (_publication_lock(state, state / "roots", exclusive=True, wait=True,
-                             busy=BlockingIOError("the staff publication root record is held"))
-            if bind else nullcontext())
-    with lock:
-        try:
-            fields = cast(dict[str, _RootRecord], json.loads(path.read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            fields = {}
-        changed = False
-        for root, identity in roots.items():
-            recorded = fields.get(str(root))
-            if recorded is not None and _record_from_an_earlier_boot(recorded):
-                recorded = None
-                if bind:
-                    del fields[str(root)]
-                    changed = True
-            if recorded is not None and recorded[:2] == list(identity):
-                if bind and len(recorded) == 2 and (boot := _memory_root_boot(root)) is not None:
-                    # Name the boot in a tmpfs root record that an earlier version wrote.
-                    fields[str(root)] = [*recorded, boot]
-                    changed = True
-                continue
-            if recorded is not None:
-                raise ValueError(
-                    f"{root}: the publication root identity changed. Restore the original root. "
-                    + "For a planned replacement, stop publication and removal. "
-                    + "Drain holders and settle pending publications. "
-                    + f"Verify the replacement before updating {path}.",
-                )
-            if not bind:
-                if identity[1]:
-                    raise ValueError(f"{root}: the publication root identity is unrecorded")
-                continue
-            conflict = next((other for other in map(Path, fields)
-                             if (root.is_relative_to(other) or other.is_relative_to(root)
-                                 or list(identity) == fields[str(other)][:2]) and _recorded_root_exists(other, fields)),
-                            None)
-            if conflict is not None:
-                raise ValueError(f"{root}: the publication root overlaps a recorded root {conflict}")
-            if identity[1]:
-                boot = _memory_root_boot(root)
-                fields[str(root)] = [*identity] if boot is None else [*identity, boot]
-                changed = True
-        if changed:
-            atomic_file.write_locked_atomic(path, json.dumps(fields, sort_keys=True), mode=0o600)
-
-
-@dataclass(frozen=True)
-class EmptyPublicationHold:
-    """A publication request without protected names."""
-
-    @property
-    def keys(self) -> frozenset[PublicationKey]:
-        return frozenset()
-
-    @property
-    def descriptors(self) -> tuple[int, ...]:
-        return ()
-
-    def covers(self, key: PublicationKey) -> bool:
-        del key
-        return False
-
-
-@dataclass(frozen=True)
-class LockedPublicationHold:
-    keys: frozenset[PublicationKey]
-    state: Path
-    descriptors: tuple[int, ...] = ()
-
-    def __post_init__(self) -> None:
-        # A hold of shared names only keeps their lock descriptors.
-        if not self.keys and not self.descriptors:
-            raise ValueError("a publication lock requires protected names")
-
-    def covers(self, key: PublicationKey) -> bool:
-        return any(parent.contains(key) for parent in self.keys)
-
-
-type PublicationHold = EmptyPublicationHold | LockedPublicationHold
-
-
-_publication_hold: ContextVar[PublicationHold | None] = ContextVar("publication_hold", default=None)
-
-
 def held_publication_descriptors() -> tuple[int, ...]:
     """Return the prefix descriptors for a child that changes a held name."""
-    hold = _publication_hold.get()
+    hold = folder_publication.publication_hold.get()
     return () if hold is None else hold.descriptors
+
+
+_GIT_READ_COMMANDS = frozenset({
+    "cat-file", "check-ref-format", "for-each-ref", "log", "ls-files", "ls-remote", "ls-tree", "merge-base", "rev-parse",
+    "show",
+})
+_GIT_CONFIG_READS = frozenset({"--get", "--get-all", "--get-regexp", "--list", "-l"})
 
 
 def git_read_only(arguments: tuple[str, ...]) -> bool:
     """Recognize commands that only read Git state."""
-    if arguments[:2] == ("worktree", "list"):
+    if arguments[:2] in {("worktree", "list"), ("remote", "get-url")}:
         return True
     if arguments[:1] == ("--git-dir",):
         arguments = arguments[2:]
-    return bool(arguments) and (arguments[0] in {
-        "check-ref-format", "for-each-ref", "log", "ls-files", "ls-tree", "merge-base", "rev-parse",
-    } or arguments[0] == "config" and "--get" in arguments)
+    if not arguments:
+        return False
+    command, options = arguments[0], arguments[1:]
+    if command == "config":
+        return not _GIT_CONFIG_READS.isdisjoint(options)
+    if command == "hash-object":
+        return "-w" not in options
+    return command in _GIT_READ_COMMANDS
 
 
 def _joined_publication_hold(outer: PublicationHold, inner: PublicationHold) -> PublicationHold:
@@ -1470,13 +921,13 @@ def borrow_publication_hold(hold: PublicationHold | None) -> Generator[None]:
     if hold is None:
         yield
         return
-    outer = _publication_hold.get()
+    outer = folder_publication.publication_hold.get()
     combined = hold if outer is None else _joined_publication_hold(outer, hold)
-    token = _publication_hold.set(combined)
+    token = folder_publication.publication_hold.set(combined)
     try:
         yield
     finally:
-        _publication_hold.reset(token)
+        folder_publication.publication_hold.reset(token)
 
 
 @contextmanager
@@ -1484,8 +935,8 @@ def child_publication_descriptors(paths: Iterable[Path], descriptors: Iterable[i
                                   repository: Path | None = None,
                                   retained: PublicationHold | None = None,
                                   git_changes: Iterable[Path] | None = None,
-                                  read_git: bool = False) -> Generator[tuple[int, ...]]:
-    """Hold the names until the child exits. Pass the holds to the child."""
+                                  read_git: bool = False, wait: bool = False) -> Generator[tuple[int, ...]]:
+    """Hold the names until the child exits. Pass the holds to the child; wait lets a short hold end first."""
     def git_checkout() -> git_files.Checkout | None:
         if repository is not None:
             with suppress(git_files.NotACheckout):
@@ -1498,7 +949,7 @@ def child_publication_descriptors(paths: Iterable[Path], descriptors: Iterable[i
     reads = path_change_names(stores) if read_git else ()
     names = path_change_names(changes) if changes else ()
     with (borrow_publication_hold(retained),
-          hold_publication_names(names, shared=reads, extend=True) if names or reads else nullcontext()):
+          hold_publication_names(names, shared=reads, extend=True, wait=wait) if names or reads else nullcontext()):
         current = git_checkout()
         if (checkout != current or checkout is not None and current is not None
                 and (not os.path.samestat(checkout.git_dir_status, current.git_dir_status)
@@ -1511,16 +962,17 @@ def child_publication_descriptors(paths: Iterable[Path], descriptors: Iterable[i
 def checked_git_child(repository: Path, paths: Iterable[Path], descriptors: Iterable[int] = (), *,
                       retained: PublicationHold | None = None,
                       git_changes: Iterable[Path] | None = None,
-                      read_git: bool = False) -> Generator[tuple[git_files.GitChildPaths | None, tuple[int, ...]]]:
+                      read_git: bool = False, wait: bool = False
+                      ) -> Generator[tuple[git_files.GitChildPaths | None, tuple[int, ...]]]:
     """Open the Git directories that the child will use."""
     try:
         checkout = git_files.locate(repository)
     except git_files.NotACheckout:
-        with child_publication_descriptors(paths, descriptors, retained=retained) as held:
+        with child_publication_descriptors(paths, descriptors, retained=retained, wait=wait) as held:
             yield None, held
         return
     with (child_publication_descriptors(paths, descriptors, repository=repository, retained=retained,
-                                        git_changes=git_changes, read_git=read_git) as held,
+                                        git_changes=git_changes, read_git=read_git, wait=wait) as held,
           git_files.hold_checkout(checkout.toplevel) as opened):
         if (not os.path.samestat(checkout.git_dir_status, os.fstat(opened.registration))
                 or not os.path.samestat(checkout.common_dir_status, os.fstat(opened.common))):
@@ -1533,38 +985,51 @@ def checked_git_child(repository: Path, paths: Iterable[Path], descriptors: Iter
 @contextmanager
 def independent_publications() -> Generator[None]:
     """Keep the current descriptors while a caller takes separate holds."""
-    token = _publication_hold.set(None)
+    token = folder_publication.publication_hold.set(None)
     try:
         yield
     finally:
-        _publication_hold.reset(token)
+        folder_publication.publication_hold.reset(token)
 
 
-def _publication_lock_path(state: Path, key: PublicationKey) -> Path:
-    return state / "prefixes" / _publication_digest((str(key.root), *key.components))
-
-
-def _exclusive_publication_lock(descriptor: int) -> bool:
+def inherited_flock_held(descriptor: int, *, exclusive: bool = False) -> bool:
+    """Check the inherited open file's flock mode."""
     if sys.platform == "linux":
+        modes = {"WRITE"} if exclusive else {"READ", "WRITE"}
         for line in Path(f"/proc/self/fdinfo/{descriptor}").read_text().splitlines():
-            if line.startswith("lock:") and line.split()[2:5] == ["FLOCK", "ADVISORY", "WRITE"]:
+            fields = line.split()
+            if fields[:1] == ["lock:"] and fields[2:4] == ["FLOCK", "ADVISORY"] and fields[4] in modes:
                 return True
         return False
     if sys.platform == "darwin":
-        # The publication code releases its flock only by closing the descriptor.
+        # These callers release their flock by closing the descriptor.
         was_locked = 0x4000  # Darwin FWASLOCKED
         if not fcntl.fcntl(descriptor, fcntl.F_GETFL) & was_locked:
             return False
         layout = struct.Struct("=qqihh")  # Darwin struct flock
-        query = layout.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
-        result = fcntl.fcntl(descriptor, fcntl.F_GETLK, query)
-        return layout.unpack(result) == (0, 0, -1, fcntl.F_WRLCK, os.SEEK_SET)
+        mode = fcntl.F_RDLCK if exclusive else fcntl.F_WRLCK
+        query = layout.pack(0, 0, 0, mode, os.SEEK_SET)
+        result = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_GETLK, query))
+        modes = (fcntl.F_WRLCK,) if exclusive else (fcntl.F_WRLCK, fcntl.F_RDLCK)
+        return result[:3] == (0, 0, -1) and result[3] in modes and result[4] == os.SEEK_SET
     return False
+
+
+def inherited_flock_matches(descriptor: int, identity: os.stat_result, *, exclusive: bool = False) -> bool:
+    """Match the held file and the required flock mode."""
+    with suppress(OSError, OverflowError):
+        return os.path.samestat(os.fstat(descriptor), identity) and inherited_flock_held(
+            descriptor, exclusive=exclusive)
+    return False
+
+
+def _exclusive_publication_lock(descriptor: int) -> bool:
+    return inherited_flock_held(descriptor, exclusive=True)
 
 
 def _inherited_publication_lock(state: Path, key: PublicationKey,
                                 descriptors: Mapping[tuple[int, int], list[int]]) -> int | None:
-    lock = _publication_lock_path(state, key)
+    lock = folder_publication.publication_lock_path(state, key)
     try:
         with build_folder_lock.open_folder_parent(lock, state, create=False) as directory:
             info = os.stat(lock.name + ".lock", dir_fd=directory, follow_symlinks=False)
@@ -1604,12 +1069,12 @@ def _checked_inherited_publication_hold(paths: tuple[Path, ...], descriptors: It
             candidates.setdefault((info.st_dev, info.st_ino), []).append(descriptor)
         elif stat.S_ISDIR(info.st_mode):
             directories.append(info)
-    names = {name: _publication_name(name) for name in path_change_names(paths)}
-    state = _publication_state(tuple(name.root for name in names), paths=tuple(name.path for name in names)) if names else None
+    names = {name: folder_publication.verify_publication_name(name) for name in path_change_names(paths)}
+    state = folder_publication.publication_state(tuple(name.root for name in names), paths=tuple(name.path for name in names)) if names else None
     if state is not None:
         if state.resolve(strict=True) != state:
             raise CommandPublicationRefused(f"{state}: the publication state must identify a private directory")
-        _check_publication_roots(state, names.values(), bind=False)
+        folder_publication.check_publication_roots(state, names.values(), bind=False)
     if directories or names:
         checkout_info = checkout.stat(follow_symlinks=False)
         if not any(os.path.samestat(checkout_info, info) for info in directories):
@@ -1626,16 +1091,10 @@ def _checked_inherited_publication_hold(paths: tuple[Path, ...], descriptors: It
             if descriptor is not None:
                 held[parent] = descriptor
                 break
-    _recheck_publication_names(names)
+    folder_publication.recheck_publication_names(names)
     if not held:
         return EmptyPublicationHold()
     return LockedPublicationHold(frozenset(held), state, tuple(dict.fromkeys(held.values())))
-
-
-def _recheck_publication_names(names: Mapping[PublicationName, VerifiedPublicationName]) -> None:
-    for name, previous in names.items():
-        if _publication_name(name) != previous:
-            raise ValueError(f"{name.path}: the publication name changed during lock acquisition")
 
 
 @contextmanager
@@ -1645,12 +1104,12 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
         try:
             descriptor = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             _ = opened.callback(os.close, descriptor)
-            names = {name: _publication_name(name) for name in path_change_names((checkout, *outputs))}
+            names = {name: folder_publication.verify_publication_name(name) for name in path_change_names((checkout, *outputs))}
             if names:
-                _check_publication_roots(_publication_state(tuple(name.root for name in names),
+                folder_publication.check_publication_roots(folder_publication.publication_state(tuple(name.root for name in names),
                                                             paths=tuple(name.path for name in names)), names.values(),
                                          bind=True)
-                _recheck_publication_names(names)
+                folder_publication.recheck_publication_names(names)
             if not os.path.samestat(checkout.stat(follow_symlinks=False), os.fstat(descriptor)):
                 raise ValueError(f"{checkout}: the publication checkout changed")
         except (OSError, ValueError) as error:
@@ -1661,58 +1120,88 @@ def pin_publication_checkout(checkout: Path, *outputs: Path) -> Generator[int]:
 @contextmanager
 def hold_publication_names(names: Collection[PublicationName], *, wait: bool = False,
                            borrow: bool = True, extend: bool = False,
-                           shared: Collection[PublicationName] = ()) -> Generator[PublicationHold]:
-    """Hold changed names exclusively. Hold shared names and ancestors shared."""
+                           shared: Collection[PublicationName] = (), check_only: bool = False
+                           ) -> Generator[PublicationHold]:
+    """Hold changed names exclusively. Check mode creates no locks or records."""
+    if not check_only:
+        with folder_publication.hold_publication_names(names, wait=wait, borrow=borrow, extend=extend,
+                                                       shared=shared) as hold:
+            yield hold
+        return
     requested = (*names, *shared)
-    state = (_publication_state(tuple(name.root for name in requested), paths=tuple(name.path for name in requested))
-             if requested else None)
-    if state is not None:
-        # Create the namespace before checking ancestors it can create.
-        state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if state.resolve(strict=True) != state:
-            raise ValueError(f"{state}: the publication state must identify a private directory")
-    verified = {name: _publication_name(name) for name in requested}
+    if not requested:
+        yield EmptyPublicationHold()
+        return
+    state = folder_publication.publication_state(tuple(name.root for name in requested),
+                                                 paths=tuple(name.path for name in requested))
+    if state.resolve() != state:
+        raise ValueError(f"{state}: the publication state must identify a private directory")
+    verified = {name: folder_publication.verify_publication_name(name) for name in requested}
     keys = frozenset(name.key for name in verified.values())
     exclusive = frozenset(verified[name].key for name in names)
-    outer = _publication_hold.get()
-    if borrow and outer is not None:
-        missing = keys.difference(key for key in keys if outer.covers(key))
-        if missing and not extend:
-            raise ValueError("the publication needs names outside its outer hold")
-        if not missing:
-            yield outer
-            return
-        # Never wait for another name while a caller holds a prefix.
-        wait = False
-        verified = {name: proof for name, proof in verified.items() if proof.key in missing}
-        keys = missing
-    if not keys:
-        hold = EmptyPublicationHold()
-        token = _publication_hold.set(hold)
-        try:
-            yield hold
-        finally:
-            _publication_hold.reset(token)
-        return
-    assert state is not None
-    retained = outer if borrow and isinstance(outer, LockedPublicationHold) else None
-    _check_publication_roots(state, verified.values(), bind=True)
-    prefixes = {PublicationKey(key.root, key.components[:length]) for key in keys
-                for length in range(1, len(key.components) + 1)}
+    _probe_publication_roots(state, verified.values())
+    prefixes = {prefix for key in keys for prefix in _publication_ancestors(key)}
+    timing = folder_publication.probe_timing(wait=True) if wait else build_folder_lock.NO_WAIT
     with ExitStack() as held:
-        descriptors = list(retained.descriptors) if retained is not None else []
         for key in sorted(prefixes, key=lambda prefix: (prefix.root, len(prefix.components), prefix.components)):
-            lock = _publication_lock_path(state, key)
-            descriptors.append(held.enter_context(_publication_lock(
-                state, lock, exclusive=key in exclusive, wait=wait, busy=PublicationNameHeld(key))))
-        _recheck_publication_names(verified)
-        held_keys = exclusive | retained.keys if retained is not None else exclusive
-        locked = LockedPublicationHold(held_keys, state, tuple(descriptors))
-        token = _publication_hold.set(locked)
+            mode = fcntl.LOCK_EX if key in exclusive else fcntl.LOCK_SH
+            lock = folder_publication.publication_lock_path(state, key)
+            _ = held.enter_context(build_folder_lock.hold_named_lock(
+                lock, state, mode=mode, create=False, timing=timing, busy=PublicationNameHeld(key),
+                changed=ValueError("a staff publication lock changed")))
+        folder_publication.recheck_publication_names(verified)
+        yield EmptyPublicationHold()
+
+
+type _PublicationRootRecord = list[int | str]
+
+
+def _publication_root_from_earlier_boot(record: _PublicationRootRecord) -> bool:
+    return len(record) == 3 and record[2] != boot_identity()
+
+
+def _recorded_publication_root_exists(root: Path, record: _PublicationRootRecord) -> bool:
+    try:
+        info = root.lstat()
+    except OSError:
+        return False
+    return [info.st_dev, info.st_ino] == record[:2] and not _publication_root_from_earlier_boot(record)
+
+
+def _probe_publication_roots(state: Path, names: Collection[VerifiedPublicationName]) -> None:
+    """Check root identities and overlaps without changing the root record."""
+    roots = {name.key.root: [name.root_device, name.root_inode] for name in names}
+    path = state / "roots.json"
+    with build_folder_lock.hold_named_lock(
+            state / "roots", state, mode=fcntl.LOCK_EX, create=False,
+            busy=BlockingIOError("the staff publication root record is held"),
+            changed=ValueError("a staff publication lock changed")):
         try:
-            yield locked
-        finally:
-            _publication_hold.reset(token)
+            fields = cast(dict[str, _PublicationRootRecord], json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            fields = {}
+        for root, identity in roots.items():
+            recorded = fields.get(str(root))
+            if recorded is not None and _publication_root_from_earlier_boot(recorded):
+                del fields[str(root)]
+                recorded = None
+            if recorded is not None:
+                if recorded[:2] == identity:
+                    continue
+                raise ValueError(
+                    f"{root}: the publication root identity changed. Restore the original root. "
+                    + "For a planned replacement, stop publication and removal. "
+                    + "Drain holders and settle pending publications. "
+                    + f"Verify the replacement before updating {path}.",
+                )
+            conflict = next((other for other in map(Path, fields)
+                             if (root.is_relative_to(other) or other.is_relative_to(root)
+                                 or identity == fields[str(other)][:2])
+                             and _recorded_publication_root_exists(other, fields[str(other)])), None)
+            if conflict is not None:
+                raise ValueError(f"{root}: the publication root overlaps a recorded root {conflict}")
+            if identity[1]:
+                fields[str(root)] = [*identity]
 
 
 @dataclass(frozen=True)
@@ -1841,9 +1330,9 @@ def publication_proof(operation: UUID, purpose: str, destination: PublicationNam
                       names: Collection[PublicationName], *,
                       destination_is_managed: bool = True) -> PublicationReservation:
     """Verify the destination and find its outstanding journal on this host."""
-    current = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
-    keys = {_publication_name(name).key for name in names}
-    state = _publication_state(tuple(key.root for key in keys), paths=_key_paths(keys))
+    current = folder_publication.verify_publication_name(destination, allow_leaf_mount=not destination_is_managed)
+    keys = {folder_publication.verify_publication_name(name).key for name in names}
+    state = folder_publication.publication_state(tuple(key.root for key in keys), paths=_key_paths(keys))
     path = _publication_journal(state, operation)
     with _open_pending_directory(path.parent) as directory:
         pending = _read_publication_reservation(path, directory)
@@ -1962,15 +1451,15 @@ def _publication_index(state: Path) -> PendingPublicationIndex:
 def pending_publication(purpose: str, names: Collection[PublicationName], *,
                         operation: UUID | None = None) -> PublicationReservation | None:
     """Find a journal by operation when the caller knows it."""
-    roots = {_publication_name(name).key.root for name in names}
-    hold = _publication_hold.get()
+    roots = {folder_publication.verify_publication_name(name).key.root for name in names}
+    hold = folder_publication.publication_hold.get()
     if not roots and isinstance(hold, LockedPublicationHold):
         roots.update(key.root for key in hold.keys)
-    state = _publication_state(roots)
+    state = folder_publication.publication_state(roots)
     states = [state]
     if operation is not None and not roots:
         with suppress(LiveBuildRootInTest):
-            account = _account_publication_state(_publication_digest((socket.gethostname(),)))
+            account = folder_publication.account_publication_state(folder_publication.publication_digest((socket.gethostname(),)))
             if account != state:
                 states.append(account)
     pending = None
@@ -2000,7 +1489,7 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
             if pending is not None:
                 raise ValueError("several staff publication journals match this operation")
             state, pending = candidate, journal
-        if pending is not None and _publication_state(tuple(key.root for key in pending.names),
+        if pending is not None and folder_publication.publication_state(tuple(key.root for key in pending.names),
                                                       paths=_key_paths(pending.names)) != state:
             raise ValueError("the staff publication journal uses the wrong publication state")
         for folder, directory in directories:
@@ -2010,18 +1499,18 @@ def pending_publication(purpose: str, names: Collection[PublicationName], *,
 
 def publication_removal_use(names: Collection[PublicationName]) -> str:
     """Check the indexed journals again after obtaining the removal leases."""
-    keys = tuple(_publication_name(name).key for name in names)
+    keys = tuple(folder_publication.verify_publication_name(name).key for name in names)
     if not keys:
         return ""
-    hold = _publication_hold.get()
+    hold = folder_publication.publication_hold.get()
     state = (hold.state if isinstance(hold, LockedPublicationHold) and all(map(hold.covers, keys))
-             else _publication_state(tuple(key.root for key in keys), paths=_key_paths(keys)))
+             else folder_publication.publication_state(tuple(key.root for key in keys), paths=_key_paths(keys)))
     index = _publication_index(state)
     for key in keys:
         if (operation := index.overlaps(key)) is not None:
             return f"staff publication {operation} remains unresolved"
     for pending in _output_folder_protection().managed_move_names():
-        affected = _publication_name(pending).key
+        affected = folder_publication.verify_publication_name(pending).key
         if any(key.contains(affected) or affected.contains(key) for key in keys):
             return f"worktree move for {pending.path} remains unresolved"
     return ""
@@ -2033,7 +1522,7 @@ _parent_publication: ContextVar[frozenset[UUID]] = ContextVar("parent_publicatio
 @contextmanager
 def resume_publication(reservation: PublicationReservation) -> Generator[None]:
     """Allow a nested staff write under the existing durable reservation."""
-    hold = _publication_hold.get()
+    hold = folder_publication.publication_hold.get()
     if not isinstance(hold, LockedPublicationHold) or not all(map(hold.covers, reservation.names)):
         raise ValueError("resuming staff publication requires a hold for every affected name")
     token = _parent_publication.set(_parent_publication.get() | {reservation.operation})
@@ -2086,9 +1575,9 @@ def _create_publication_journal(path: Path, directory: int, text: str) -> None:
 def reserve_publication(operation: UUID, purpose: str, names: Collection[PublicationName],
                         destination: PublicationName, *, destination_is_managed: bool = True) -> PublicationReservation:
     """Save intent while the caller holds each affected name."""
-    verified = _publication_name(destination, allow_leaf_mount=not destination_is_managed)
-    keys = tuple(sorted({_publication_name(name).key for name in names}))
-    hold = _publication_hold.get()
+    verified = folder_publication.verify_publication_name(destination, allow_leaf_mount=not destination_is_managed)
+    keys = tuple(sorted({folder_publication.verify_publication_name(name).key for name in names}))
+    hold = folder_publication.publication_hold.get()
     if (not isinstance(hold, LockedPublicationHold) or not keys or (destination_is_managed and verified.key not in keys)
             or not all(map(hold.covers, keys))):
         raise ValueError("staff publication requires a hold for every affected name")
@@ -2117,7 +1606,7 @@ def reserve_publication(operation: UUID, purpose: str, names: Collection[Publica
 
 def settle_publication(reservation: PublicationReservation) -> None:
     """Clear the journal only after the caller confirms the publication outcome."""
-    hold = _publication_hold.get()
+    hold = folder_publication.publication_hold.get()
     if not isinstance(hold, LockedPublicationHold) or not all(map(hold.covers, reservation.names)):
         raise ValueError("settling staff publication requires a hold for every affected name")
     path = _publication_journal(hold.state, reservation.operation)
@@ -2350,12 +1839,12 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
                           if key == "build-dir" else (output.base / output.value).resolve())
             except cargo_target_config.NoCargoManifest:
                 continue
-            if (_fixed_path_is_within(canonical, target)
-                    and not (private_root is not None and _fixed_path_is_within(private_root.parent, target))):
+            if (folder_publication.fixed_path_is_within(canonical, target)
+                    and not (private_root is not None and folder_publication.fixed_path_is_within(private_root.parent, target))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Cargo target directory ({target})")
         for ancestor in (canonical, *canonical.parents):
             check_ancestor = private_root is None or ancestor.is_relative_to(private_root)
-            if check_ancestor and (_fixed_path_is_within(ancestor, ancestor.parent / "target")
+            if check_ancestor and (folder_publication.fixed_path_is_within(ancestor, ancestor.parent / "target")
                                    or _entry_exists(ancestor / ".rustc_info.json")):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a Cargo target directory ({ancestor})")
             if (check_ancestor and _entry_exists(ancestor / ".git")
@@ -2375,55 +1864,33 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
                     value.replace("${TMPDIR}", str(inherited_temporary_parent())))))
         for location in (*_fixed_placement_scratch_paths(), *configured_roots):
             scratch = location.expanduser().resolve()
-            if (_fixed_path_is_within(canonical, scratch)
-                    and not (private_root is not None and _fixed_path_is_within(private_root.parent, scratch))):
+            if (folder_publication.fixed_path_is_within(canonical, scratch)
+                    and not (private_root is not None and folder_publication.fixed_path_is_within(private_root.parent, scratch))):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root is inside a scratch root ({scratch})")
         for location in configured_roots:
             scratch = location.expanduser().resolve()
-            if _fixed_path_is_within(scratch, canonical):
+            if folder_publication.fixed_path_is_within(scratch, canonical):
                 raise InvalidFixedBuildRoot(f"{root}: the fixed build root contains a scratch root ({scratch})")
     except (OSError, RuntimeError) as error:
         raise InvalidFixedBuildRoot(f"{root}: cannot verify the fixed build root: {error}") from error
     return canonical
 
 
-def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> Path:
-    """Read the build root before test isolation."""
-    if isinstance(settings, UseConfiguredValue):
-        root = _selected_build_root.get()
-        if isinstance(root, Path):
-            return root
-        settings = _settings()
-    return Path(settings.text("roots.build")).expanduser()
-
-
-def _build_root_for_run(configured_root: Path) -> Path:
-    """Use the private build root when the test configuration resolves to the live root."""
-    if ("CONF_DIR" in os.environ and (run := active_test_run_folder()) is not None
-            and configured_root.resolve() == (live := live_build_root())):
-        private = run / "build"
-        resolved = private.resolve()
-        if resolved == live or not path_within(resolved, run):
-            raise LiveBuildRootInTest(f"{private}: cannot use {resolved} as the private build root")
-        return private
-    return configured_root
-
-
 def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
                form: PerUnitBuildFolders | FixedRepositoryBuildFolders = _PER_UNIT_BUILD_FOLDERS) -> Path:
     """Read the build root. Check placement for the fixed layout."""
     if isinstance(form, PerUnitBuildFolders):
-        return _build_root_for_run(_configured_build_root(settings))
+        return folder_publication.build_root_for_run(folder_publication.configured_build_root(settings))
     if isinstance(settings, UseConfiguredValue):
-        root = _selected_build_root.get()
+        root = folder_publication.selected_build_root.get()
         if isinstance(root, Path):
-            return _check_fixed_build_root(_build_root_for_run(root), _settings())
-        settings = _settings()
+            return _check_fixed_build_root(folder_publication.build_root_for_run(root), folder_publication.folder_settings())
+        settings = folder_publication.folder_settings()
     try:
         configured = settings.text("roots.build", recover_invalid=False)
     except (RuntimeError, Unusable) as error:
         raise InvalidFixedBuildRoot(f"roots.build: {error}") from error
-    root = _build_root_for_run(Path(configured).expanduser())
+    root = folder_publication.build_root_for_run(Path(configured).expanduser())
     return _check_fixed_build_root(root, settings)
 
 
@@ -2432,7 +1899,7 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
     """Read the build folder form for the named machine."""
     _ = _form_name(machine)
     if isinstance(settings, UseConfiguredValue):
-        settings = _settings()
+        settings = folder_publication.folder_settings()
     key = f"forms.build.{machine}"
     try:
         value = settings.value(key, str, default="", recover_invalid=False, host_override=HostOverride.IGNORED)
@@ -2457,7 +1924,7 @@ def _guard_live_root_in_test() -> bool:
 def _root_for_paths(*paths: Path) -> Path:
     """Check the paths against the live root and return the effective root for claims."""
     if _guard_live_root_in_test():
-        live = live_build_root()
+        live = folder_publication.live_build_root()
         private = _private_test_folders(live)
         # Read the live ancestry once per check. A process can lose an ancestor between calls.
         running_starts = cache(process_start.running_ancestor_starts)
@@ -2474,7 +1941,7 @@ def _root_for_paths(*paths: Path) -> Path:
                                 if folder != live and folder.is_relative_to(live))):
                 raise LiveBuildRootInTest(f"{path}: the test uses the live build root {live}. "
                                           + "Give the fixture a private build root.")
-    return _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT)).resolve()
+    return folder_publication.build_root_for_run(folder_publication.configured_build_root(UseConfiguredValue.CURRENT)).resolve()
 
 
 def repo_word(repository: Path) -> str:
@@ -2494,7 +1961,7 @@ def _rust_checkouts(rust: Path) -> list[Path]:
 def verified_main_checkouts() -> dict[str, Path]:
     """Read the repo words and registered main checkouts on this host."""
     prefix = "main_checkout."
-    settings = _settings()
+    settings = folder_publication.folder_settings()
     keys: set[str] = set()
     for key in settings.keys():
         if not key.startswith(prefix):
@@ -2536,13 +2003,13 @@ def verified_main_checkouts() -> dict[str, Path]:
 
 def worktree_path(repo: str, unit: str, short_name: str) -> Path:
     """Return the source path for a named worktree."""
-    root = Path(_settings().text("roots.workspace")).expanduser()
-    return root / _form_name(repo) / _unit_name(unit) / _short_name(short_name)
+    root = Path(folder_publication.folder_settings().text("roots.workspace")).expanduser()
+    return root / _form_name(repo) / folder_publication.unit_component(unit) / folder_publication.short_component(short_name)
 
 
 def output_path(repo: str, unit: str, short_name: str) -> Path:
     """Return the build output path for a named worktree."""
-    return unit_folder(repo, unit) / _short_name(short_name)
+    return unit_folder(repo, unit) / folder_publication.short_component(short_name)
 
 
 def main_output_path(repo: str) -> Path:
@@ -2577,7 +2044,7 @@ def copy_path(repo: str, unit: str, number: int) -> Path:
 def unit_folder(repo: str, unit: str, *, root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
     """Return the parent of the unit's build outputs and copies."""
     base = root if isinstance(root, Path) else build_root()
-    return base / _form_name(repo) / _unit_name(unit)
+    return base / _form_name(repo) / folder_publication.unit_component(unit)
 
 
 @contextmanager
@@ -2627,7 +2094,7 @@ def _parent_lease_lock(path: Path, root: Path, *, publish: bool, create: bool) -
         mode=fcntl.LOCK_EX if publish else fcntl.LOCK_SH, create=create,
         busy=BuildFolderClaimHeld(path, "the nested build folder claim lock is held"),
         changed=BuildFolderClaimHeld(path, "the nested build folder claim lock changed"),
-        timing=_probe_timing(wait=True) if publish else build_folder_lock.NO_WAIT)
+        timing=folder_publication.probe_timing(wait=True) if publish else build_folder_lock.NO_WAIT)
 
 
 @contextmanager
@@ -2692,6 +2159,17 @@ def _claim_locations(path: Path, root: Path) -> set[Path]:
             if location.is_relative_to(root) and location != root}
 
 
+def _numbered_copy_containing(location: Path, root: Path) -> Path | None:
+    """Get the numbered copy that contains this path."""
+    if not location.is_relative_to(root):
+        return None
+    parts = location.relative_to(root).parts
+    if len(parts) < 3:
+        return None
+    candidate = root.joinpath(*parts[:3])
+    return candidate if isinstance(parse_resolved_form(candidate, root), BuildCopy) else None
+
+
 @contextmanager
 def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
     """Take shared claim locks for numbered copies and temporary folders that contain the paths."""
@@ -2703,10 +2181,8 @@ def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
             for depth in (1, 2):
                 if len(parts) >= depth and _TEMPORARY_BUILD_NAME.fullmatch(parts[depth - 1]):
                     folders.add(root.joinpath(*parts[:depth]))
-            if len(parts) >= 3:
-                numbered = root.joinpath(*parts[:3])
-                if isinstance(parse_resolved_form(numbered, root), BuildCopy):
-                    folders.add(numbered)
+            if (numbered := _numbered_copy_containing(location, root)) is not None:
+                folders.add(numbered)
     with _shared_claims(folders, root) as claims:
         yield claims
 
@@ -2778,26 +2254,18 @@ def parse_form(path: Path) -> ParsedFolder:
     return parse_resolved_form(resolved, base)
 
 
-def parse_resolved_form(path: Path, build_root: Path) -> ParsedFolder:
-    """Read the folder form from a resolved path and build root."""
-    if not path.is_relative_to(build_root):
-        return OutsideFolderLayout()
-    try:
-        match path.relative_to(build_root).parts:
-            case (repo, "main"):
-                return MainOutput(_form_name(repo))
-            case (repo, "ci", number):
-                return CiOutput(_form_name(repo), _parse_number(number))
-            case (repo, unit, name):
-                _ = _form_name(repo)
-                _ = _unit_name(unit)
-                if _DECIMAL_NAME.fullmatch(name):
-                    return BuildCopy(repo, unit, _parse_number(name))
-                return WorktreeOutput(repo, unit, _short_name(name))
-            case _:
-                return InvalidFolderComponents("the path has the wrong number of components")
-    except ValueError as error:
-        return InvalidFolderComponents(str(error))
+def _refuse_numbered_copy_removal(path: Path) -> None:
+    """Send numbered copy removal to the copies command."""
+    configured = folder_publication.configured_build_root(UseConfiguredValue.CURRENT).absolute()
+    effective = folder_publication.build_root_for_run(configured)
+    locations = (Path(os.path.abspath(path)), _resolve_form_path(path))
+    for root in (effective, effective.resolve(), configured, configured.resolve()):
+        for location in locations:
+            copy = _numbered_copy_containing(location, root)
+            if copy is not None:
+                raise InvalidFolderForm(
+                    f"{path}: Use copies.py remove --copy {shlex.quote(str(copy))} for a numbered build copy."
+                )
 
 
 def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
@@ -2807,11 +2275,6 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     repository = workspace / form.repo
     return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
             and not os.path.lexists(repository / form.unit / form.short_name))
-
-
-# The parents that hold test runs, as folder names.
-TEST_RUNS_NAME = "test-runs"
-GATE_TEST_RUNS_NAME = "gate-test-runs"
 
 
 class TestRunPlacement(Enum):
@@ -2935,7 +2398,7 @@ def repository_key_for(name: str, identity: str) -> str:
     """Append the configured identity hash to a readable repository name."""
     from hashlib import sha256
 
-    return f"{name}-{sha256(os.fsencode(identity)).hexdigest()[:_settings().whole('names.repository_key_length')]}"
+    return f"{name}-{sha256(os.fsencode(identity)).hexdigest()[:folder_publication.folder_settings().whole('names.repository_key_length')]}"
 
 
 def repository_key(repository: Path) -> str:
@@ -2961,7 +2424,7 @@ def build_folder_path(spec: BuildFolderSpec) -> Path:
         return spec.parent / _form_name(spec.repository) / "main"
     if spec.kind == "fixed-repository":
         return spec.parent / _form_name(spec.repository) / _form_name(spec.machine)
-    settings = _settings()
+    settings = folder_publication.folder_settings()
     if spec.kind == "copy":
         return copy_path(spec.repository, spec.unit, spec.number)
     for component in (spec.repository, spec.owner, spec.purpose, spec.suffix, spec.showrunner, spec.unit, spec.work):
@@ -3001,14 +2464,9 @@ _locks: dict[int, Path] = {}
 _lock_owners: dict[int, Thread] = {}
 _inherited_build_locks: ContextVar[tuple[int, ...]] = ContextVar('inherited_build_locks', default=())
 
-def _probe_timing(*, wait: bool = True, settings: ConfigRead | None = None) -> build_folder_lock.ProbeTiming:
-    settings = _settings() if settings is None else settings
-    return build_folder_lock.ProbeTiming(settings.number("locks.probe_wait_seconds") if wait else 0.0,
-                                        settings.number("locks.probe_retry_seconds"))
-
 
 def _take_lock(descriptor: int, mode: int, *, wait: bool = True) -> bool:
-    return build_folder_lock.take_lock(descriptor, mode, _probe_timing(wait=wait))
+    return build_folder_lock.take_lock(descriptor, mode, folder_publication.probe_timing(wait=wait))
 
 
 COPY_KEEP_ENV = "COPIES_KEEP_FILE"
@@ -3034,7 +2492,7 @@ def _folder_is_kept(path: Path, directory: int | None = None, *,
                     layout: FixedFolderRemovalLayout | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
     if not _copy_is_kept(path, directory):
         return False
-    if _DECIMAL_NAME.fullmatch(path.name) is not None:
+    if folder_publication.DECIMAL_FOLDER_NAME.fullmatch(path.name) is not None:
         form = (parse_form(path) if isinstance(layout, UseConfiguredValue)
                 else parse_resolved_form(layout.source, layout.rules.build))
         return isinstance(form, BuildCopy)
@@ -3050,7 +2508,7 @@ BuildFolderState = Literal["held", "free", "kept"]
 
 def build_folder_state(path: Path) -> BuildFolderState:
     """Check the lock and the folder's keep file."""
-    state = build_folder_lock.probe(path, path.parent, _probe_timing)
+    state = build_folder_lock.probe(path, path.parent, folder_publication.probe_timing)
     if state == "free" and _folder_is_kept(path):
         return "kept"
     return state
@@ -3117,12 +2575,15 @@ def _mac_floor_lease_path(mirror: Path, kind: MacFloorLeaseFile) -> Path:
 
 @contextmanager
 def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile, *,
-                          parent: AuthorizedRemovalParent | None = None) -> Generator[int]:
-    """Open the existing repository lease or its waiter file."""
+                          parent: AuthorizedRemovalParent | None = None, create: bool = True) -> Generator[int]:
+    """Open the repository lease or its waiter file."""
     path = _mac_floor_lease_path(mirror, kind)
-    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
     if parent is None:
-        mirror.parent.mkdir(parents=True, exist_ok=True)
+        if create:
+            mirror.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(path, flags, 0o600)
     else:
         if mirror.parent != parent.path:
@@ -3132,7 +2593,8 @@ def _mac_floor_lease_file(mirror: Path, kind: MacFloorLeaseFile, *,
         info = os.fstat(descriptor)
         current = path.lstat() if parent is None else parent.check_entry(path.name)
         if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, current):
-            raise OSError(f"the Mac floor lease changed: {path}")
+            error = OSError if create else BlockingIOError
+            raise error(f"the Mac floor lease changed: {path}")
         yield descriptor
     finally:
         os.close(descriptor)
@@ -3154,9 +2616,8 @@ def _inherited_mac_floor_lease(mirror: Path, *, parent: AuthorizedRemovalParent 
         return NoInheritedMacFloorLease.MISSING
     if stat.S_ISREG(identity.st_mode):
         for descriptor in floor_claims.inherited_mirror_descriptors():
-            with suppress(OSError, OverflowError):
-                if os.path.samestat(os.fstat(descriptor), identity):
-                    return descriptor
+            if inherited_flock_matches(descriptor, identity):
+                return descriptor
     return NoInheritedMacFloorLease.MISSING
 
 
@@ -3172,6 +2633,29 @@ def _mac_floor_removal_lease(mirror: Path, *, parent: AuthorizedRemovalParent | 
             if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
                 raise RemovalTreeChanged(f"{mirror}: the floor lease changed")
         yield group
+
+
+class MacFloorRemovalProbe(Enum):
+    CLEAR = "no existing Mac floor lease blocks removal"
+
+
+@contextmanager
+def _probe_mac_floor_removal(mirror: Path, check_stop: Callable[[], None], *,
+                             parent: AuthorizedRemovalParent | None) -> Generator[MacFloorRemovalProbe]:
+    """Hold the existing floor lease and waiter locks without creating files."""
+    with ExitStack() as locks:
+        for kind in MacFloorLeaseFile:
+            check_stop()
+            try:
+                descriptor = locks.enter_context(_mac_floor_lease_file(mirror, kind, parent=parent, create=False))
+            except FileNotFoundError:
+                continue
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = _mac_floor_lease_path(mirror, kind)
+            current = path.lstat() if parent is None else parent.check_entry(path.name)
+            if not os.path.samestat(os.fstat(descriptor), current):
+                raise BlockingIOError(f"the Mac floor lease changed: {path}")
+        yield MacFloorRemovalProbe.CLEAR
 
 
 @contextmanager
@@ -3212,14 +2696,16 @@ def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseCo
                 deadline = MacFloorWaitDeadline(time.monotonic() + conf.read("mac_test").number("floor_sweep_timeout_s"))
             if deadline.monotonic_seconds <= time.monotonic():
                 raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
-            print("mac_test: waiting for the Mac floor sweep to finish one removal group",
-                  file=sys.stderr, flush=True)
-            retry = _probe_timing().retry_seconds
+            retry = folder_publication.probe_timing().retry_seconds
             with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
-                for descriptor in (waiters, group):
-                    timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
-                    if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing):
-                        raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
+                timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
+                if not build_folder_lock.take_lock(waiters, fcntl.LOCK_SH, timing):
+                    raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
+                print("mac_test: waiting for the Mac floor sweep to finish one removal group",
+                      file=sys.stderr, flush=True)
+                timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
+                if not build_folder_lock.take_lock(group, fcntl.LOCK_SH, timing):
+                    raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
         if parent is not None:
             name = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).name
             if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
@@ -3233,6 +2719,7 @@ class MacMirrorHold(Enum):
     SHARED = "use the mirror"
     EXCLUSIVE = "remove from the mirror"
     UPGRADE = "remove from the mirror under the shared hold of the caller"
+    CHECK_REMOVAL = "check the mirror for removal without creating files"
 
 
 class CallerSharedHold(Enum):
@@ -3265,9 +2752,17 @@ def mac_mirror_folder(path: Path, *, root: Path | UseConfiguredValue = UseConfig
             if path.is_relative_to(root) and not target.is_relative_to(resolved):
                 raise RemovalTreeChanged(f"{path}: the Mac mirror root changed")
             root = resolved
-    if target == root or not target.is_relative_to(root):
-        return NotInMacMirror(path)
-    return root / target.relative_to(root).parts[0]
+    if target != root and target.is_relative_to(root):
+        return root / target.relative_to(root).parts[0]
+    if mac_build_host():
+        build = build_root().resolve()
+        if target.is_relative_to(build):
+            pieces = target.relative_to(build).parts
+            if len(pieces) >= 2:
+                checkout = build.joinpath(*pieces[:2])
+                if _is_configured_fixed_build_folder(checkout, build):
+                    return root / checkout.parent.name
+    return NotInMacMirror(path)
 
 
 def has_mac_mirror_mark(checkout: Path | int) -> bool:
@@ -3283,32 +2778,72 @@ def has_mac_mirror_mark(checkout: Path | int) -> bool:
         return False
 
 
+@overload
+@contextmanager
+def mac_mirror_hold(
+    path: Path, hold: Literal[MacMirrorHold.SHARED, MacMirrorHold.EXCLUSIVE, MacMirrorHold.UPGRADE], *,
+    deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
+    removal_parent: AuthorizedRemovalParent | None = None,
+) -> Generator[int | NotInMacMirror]: ...
+
+
+@overload
 @contextmanager
 def mac_mirror_hold(
     path: Path, hold: MacMirrorHold, *, deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
     root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
     shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
     removal_parent: AuthorizedRemovalParent | None = None,
-) -> Generator[int | NotInMacMirror]:
+    check_stop: Callable[[], None] = ...,
+) -> Generator[int | NotInMacMirror | MacFloorRemovalProbe]: ...
+
+
+@contextmanager
+def mac_mirror_hold(
+    path: Path, hold: MacMirrorHold, *, deadline: MacFloorWaitDeadline | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    shared: int | CallerSharedHold = CallerSharedHold.INHERITED,
+    removal_parent: AuthorizedRemovalParent | None = None,
+    check_stop: Callable[[], None] = lambda: None,
+) -> Generator[int | NotInMacMirror | MacFloorRemovalProbe]:
     """Hold the lease for the mirror that contains the path."""
     mirror = mac_mirror_folder(path, root=root, removal_parent=removal_parent)
     if isinstance(mirror, NotInMacMirror):
         yield mirror
         return
-    if removal_parent is not None:
-        with ExitStack() as opened:
+    with ExitStack() as opened:
+        if (removal_parent is not None and mirror.parent.is_relative_to(removal_parent.root)
+                and removal_parent.path.is_relative_to(mirror.parent)):
             while removal_parent.path != mirror.parent:
+                check_stop()
                 removal_parent = opened.enter_context(removal_parent.enclosing_parent())
-            yield opened.enter_context(_hold_mac_floor_lease(mirror, hold, deadline, shared, parent=removal_parent))
-        return
-    with _hold_mac_floor_lease(mirror, hold, deadline, shared) as group:
-        yield group
+        else:
+            create = hold in (MacMirrorHold.SHARED, MacMirrorHold.EXCLUSIVE)
+            try:
+                removal_parent = opened.enter_context(
+                    authorized_removal_parent(mirror, root=mirror.parent, create=create))
+            except FileNotFoundError:
+                if hold is not MacMirrorHold.CHECK_REMOVAL:
+                    raise
+                yield MacFloorRemovalProbe.CLEAR
+                return
+            if removal_parent.path != mirror.parent:
+                raise RemovalTreeChanged(f"{mirror}: the floor lease parent changed")
+        removal_parent.recheck(mirror)
+        yield opened.enter_context(
+            _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop, parent=removal_parent))
 
 
 @contextmanager
 def _hold_mac_floor_lease(mirror: Path, hold: MacMirrorHold, deadline: MacFloorWaitDeadline | UseConfiguredValue,
-                          shared: int | CallerSharedHold, *, parent: AuthorizedRemovalParent | None = None
-                          ) -> Generator[int]:
+                          shared: int | CallerSharedHold, check_stop: Callable[[], None], *,
+                          parent: AuthorizedRemovalParent | None = None) -> Generator[int | MacFloorRemovalProbe]:
+    if hold is MacMirrorHold.CHECK_REMOVAL:
+        with _probe_mac_floor_removal(mirror, check_stop, parent=parent) as result:
+            yield result
+        return
     if hold is MacMirrorHold.EXCLUSIVE:
         with _mac_floor_removal_lease(mirror, parent=parent) as group:
             yield group
@@ -3352,99 +2887,6 @@ def mac_numbered_copy_lease(repository: str) -> Generator[tuple[int, ...]]:
 COPY_USE_STAMP = ".lint-sweep-used"
 
 
-def _mac_mount_points() -> tuple[Path, ...]:
-    import ctypes
-
-    @final
-    class _MacMount(ctypes.Structure):
-        """The 64-bit macOS statfs structure."""
-
-        _fields_ = [
-            ("block_size", ctypes.c_uint32),
-            ("io_size", ctypes.c_int32),
-            ("blocks", ctypes.c_uint64),
-            ("blocks_free", ctypes.c_uint64),
-            ("blocks_available", ctypes.c_uint64),
-            ("files", ctypes.c_uint64),
-            ("files_free", ctypes.c_uint64),
-            ("filesystem_id", ctypes.c_int32 * 2),
-            ("owner", ctypes.c_uint32),
-            ("filesystem_type", ctypes.c_uint32),
-            ("flags", ctypes.c_uint32),
-            ("subtype", ctypes.c_uint32),
-            ("type_name", ctypes.c_char * 16),
-            ("mount_point", ctypes.c_char * 1024),
-            ("source", ctypes.c_char * 1024),
-            ("reserved", ctypes.c_uint32 * 8),
-        ]
-
-    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-    symbol = "getmntinfo_r_np$INODE64" if os.uname().machine == "x86_64" else "getmntinfo_r_np"
-    try:
-        read = system[symbol]
-    except AttributeError as error:
-        raise OSError("the macOS mount table reader is unavailable") from error
-    mounts = ctypes.POINTER(_MacMount)()
-    read.argtypes = [ctypes.POINTER(type(mounts)), ctypes.c_int]
-    read.restype = ctypes.c_int
-    count = cast(int, read(ctypes.byref(mounts), 2))  # MNT_NOWAIT
-    if count <= 0:
-        raise OSError(ctypes.get_errno(), "cannot read the macOS mount table")
-    free = system["free"]
-    free.argtypes = [ctypes.c_void_p]
-    free.restype = None
-    try:
-        return tuple(Path(os.fsdecode(cast(bytes, mounts[index].mount_point))) for index in range(count))
-    finally:
-        _ = cast(None, free(mounts))
-
-
-@dataclass(frozen=True)
-class LinuxMount:
-    mount_id: int
-    device: bytes
-    root: Path
-    point: Path
-    filesystem: bytes
-
-
-def _decode_mount_path(value: bytes) -> Path:
-    # The kernel writes each special byte as a backslash and three octal digits.
-    if b"\\" not in value:
-        return Path(os.fsdecode(value))
-    return Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), value)))
-
-
-# The last mount table text and its parse. A removal reads the table three times, and the text rarely changes.
-_last_mount_table: tuple[bytes, tuple[LinuxMount, ...]] = (b"", ())
-
-
-def linux_mounts() -> tuple[LinuxMount, ...]:
-    global _last_mount_table
-    table = Path("/proc/self/mountinfo").read_bytes()
-    if table and table == _last_mount_table[0]:
-        return _last_mount_table[1]
-    parsed = _parse_linux_mounts(table)
-    _last_mount_table = (table, parsed)
-    return parsed
-
-
-def _parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
-    mounts: list[LinuxMount] = []
-    for line in table.splitlines():
-        fields = line.split()
-        if len(fields) < 10 or b"-" not in fields[6:]:
-            raise ValueError("invalid Linux mount table entry")
-        separator = fields.index(b"-", 6)
-        if separator + 1 == len(fields):
-            raise ValueError("invalid Linux mount table entry")
-        root, point = map(_decode_mount_path, fields[3:5])
-        if not root.is_absolute() or not point.is_absolute():
-            raise ValueError("invalid Linux mount path")
-        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, fields[separator + 1]))
-    return tuple(mounts)
-
-
 def gate_module_mount(path: Path) -> Path | None:
     """Select the Linux shared memory mount that contains the gate module."""
     if sys.platform != "linux":
@@ -3456,17 +2898,16 @@ def gate_module_mount(path: Path) -> Path | None:
     return None
 
 
-def _linux_mount_points() -> tuple[Path, ...]:
-    return tuple(mount.point for mount in linux_mounts())
-
-
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
-    if _guard_live_root_in_test() and path_within(live_build_root(), physical):
+    if _guard_live_root_in_test() and path_within(folder_publication.live_build_root(), physical):
         return False
     root = _root_for_paths(physical)
     if path_within(root, physical):
+        return False
+    archive = archive_root()
+    if archive_path(path.absolute(), root, archive) or archive_path(physical, root, archive):
         return False
     if (physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
@@ -3483,9 +2924,9 @@ def may_remove_folder_tree(*paths: Path) -> bool:
     """Check that the mount table has no mount at or below a removal path."""
     try:
         if sys.platform == "darwin":
-            mounts = _mac_mount_points()
+            mounts = folder_publication.mac_mount_points()
         elif sys.platform == "linux":
-            mounts = _linux_mount_points()
+            mounts = folder_publication.linux_mount_points()
         else:
             return False
         if Path("/") not in mounts or any(not point.is_absolute() for point in mounts):
@@ -3612,8 +3053,14 @@ def is_fixed_build_folder(path: Path, *, parent: AuthorizedRemovalParent | None 
 class FixedBuildFolderRemovalRefused(PermissionError):
     """The removal tree contains a fixed repository build folder."""
 
-    def __init__(self, folder: Path) -> None:
-        super().__init__(f"{folder}: cannot remove a fixed build folder")
+    def __init__(self, folder: Path, *, lease: Path | None = None) -> None:
+        if lease is None:
+            reason = "the build folder rules configure it"
+        else:
+            # _has_fixed_build_lease checks both names against the original folder.
+            reason = f"lease {lease} holds machine {folder.name}, repository {folder.parent.name}"
+        message = f"{folder}: cannot remove a fixed build folder: {reason}"
+        super().__init__(" ".join(message.splitlines()))
 
 
 def _open_directory_path(descriptor: int, requested: Path) -> Path:
@@ -3675,13 +3122,13 @@ class FixedFolderRemovalRules:
     ) -> FixedFolderRemovalRules:
         """Read the rules and verify the root with an open directory."""
         if not isinstance(effective_root, Path):
-            effective_root = _build_root_for_run(_configured_build_root(UseConfiguredValue.CURRENT))
+            effective_root = folder_publication.build_root_for_run(folder_publication.configured_build_root(UseConfiguredValue.CURRENT))
         return cls.read_for_root(_build_root_path(effective_root))
 
     @classmethod
     def read_for_root(cls, build: Path) -> FixedFolderRemovalRules:
         """Read the rules for a root the caller has checked."""
-        settings = _settings()
+        settings = folder_publication.folder_settings()
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
         fixed_machines: set[str] = set()
@@ -3693,7 +3140,7 @@ class FixedFolderRemovalRules:
             with suppress(InvalidFolderForm):
                 if isinstance(build_folder_form(machine, settings=settings), FixedRepositoryBuildFolders):
                     fixed_machines.add(machine)
-        return cls(build, frozenset(fixed_machines), _probe_timing(settings=settings))
+        return cls(build, frozenset(fixed_machines), folder_publication.probe_timing(settings=settings))
 
     def configured(self, path: Path) -> bool:
         return path.parent.parent == self.build and path.name in self.fixed_machines
@@ -3722,12 +3169,12 @@ class FixedFolderRemovalLayout:
                 source = folder / name.removesuffix(".lease.json")
                 layout = original / source.name
                 if _has_fixed_build_lease(source, parent, layout=layout, configured=self.rules.configured(layout)):
-                    raise FixedBuildFolderRemovalRefused(layout)
+                    raise FixedBuildFolderRemovalRefused(layout, lease=lease_path(source))
 
     def check_root(self, tree: Path, parent: int, *, legacy_stage: bool) -> None:
-        if self.rules.configured(self.source) or _has_fixed_build_lease(
+        if (configured := self.rules.configured(self.source)) or _has_fixed_build_lease(
                 self.source, parent, layout=self.source, configured=False):
-            raise FixedBuildFolderRemovalRefused(self.source)
+            raise FixedBuildFolderRemovalRefused(self.source, lease=None if configured else lease_path(self.source))
         if legacy_stage and _HIDDEN_REMOVAL.fullmatch(tree.name) is not None:
             self.check_leases(tree.parent, parent, os.listdir(parent), original=self.source.parent)
 
@@ -3783,7 +3230,7 @@ def _require_no_fixed_build_folders_at(tree: Path, parent: int, layout: FixedFol
         if not stat.S_ISDIR(info.st_mode):
             return
         if check_form and layout.rules.configured(original):
-            raise FixedBuildFolderRemovalRefused(original)
+            raise FixedBuildFolderRemovalRefused(original, lease=None)
         with ExitStack() as opened:
             directory = _open_removal_directory(folder, parent, info, opened, repair_access=repair_access, mounts=mounts)
             with os.scandir(directory) as entries:
@@ -4522,33 +3969,72 @@ def _copy_owner_record(path: Path, form: BuildCopy, fields: dict[str, object]) -
 
 
 USER_REMOVAL_ROOTS = build_folder_lock.USER_REMOVAL_ROOTS
-BUILD_ROOT_EXCEPTIONS = USER_REMOVAL_ROOTS | frozenset({
+BUILD_ROOT_EXCEPTIONS = build_folder_lock.ProtectedBuildNames(USER_REMOVAL_ROOTS | frozenset({
     _UNIT_LOCKS, _CLAIM_LOCKS, "sccache", "session", "lost+found", "old-cargo", "old-paths", "old-claude",
-})
+}))
+
+
+def copy_exclusions() -> Callable[[str], bool]:
+    """Select the exclusions for one copy inventory."""
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+    return lambda name: excluded(name) or name.startswith("old-") or name in ("cargo", "paths", "hana-ci")
 
 
 def excluded_build_root_child(name: str) -> bool:
     """Identify root entries that the copy inventories must skip."""
-    return name in BUILD_ROOT_EXCEPTIONS or name.startswith("old-") or name in ("cargo", "paths", "hana-ci")
+    return copy_exclusions()(name)
 
 
-def copy_numbers(parent: Path) -> dict[int, bool]:
-    """List copy numbers and whether each has a directory."""
+def _has_copy_layout(path: Path) -> bool:
+    """Check for copy metadata without requiring readable contents."""
+    for marker in (path.with_suffix(".lock"), lease_path(path), copy_keep_file(path), path / ".git"):
+        try:
+            _ = marker.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def copy_numbers(parent: Path, *, require_layout: bool = False) -> dict[int, bool]:
+    """List numbered entries and whether each has a directory."""
     numbers: dict[int, bool] = {}
+    sidecars: set[int] = set()
     with os.scandir(parent) as entries:
         for entry in entries:
             name = metadata_folder_name(entry.name)
             try:
-                number = _parse_number(name)
+                number = folder_publication.parse_folder_number(name)
             except ValueError:
                 continue
+            if require_layout and name != entry.name:
+                sidecars.add(number)
             numbers[number] = numbers.get(number, False) or (name == entry.name and entry.is_dir(follow_symlinks=False))
+    if require_layout:
+        return {number: exists for number, exists in numbers.items()
+                if number in sidecars or (exists and _has_copy_layout(parent / str(number)))}
     return numbers
+
+
+def _copy_lock_free(path: Path, directory: int, descriptor: int, timing: build_folder_lock.ProbeTiming) -> bool:
+    # Numbered owners take exclusive locks. Readers can share the probe.
+    free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing)
+    if not build_folder_lock.lock_current(path, directory, descriptor):
+        raise ValueError("lock changed during the read")
+    try:
+        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return free
+    if not stat.S_ISDIR(entry.st_mode):
+        raise ValueError("copy is not a directory")
+    return free
 
 
 def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.ProbeTiming) -> Iterator[HeldFolderLease]:
     try:
-        numbers = copy_numbers(unit)
+        numbers = copy_numbers(unit, require_layout=True)
     except OSError as error:
         yield UnknownFolderLease(unit, str(error))
         return
@@ -4558,20 +4044,15 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
             with build_folder_lock.folder_parent(path, root, create=False) as directory:
                 descriptor = build_folder_lock.open_lock(path, directory, create=False)
                 try:
-                    free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing)
-                    if not build_folder_lock.lock_current(path, directory, descriptor):
-                        raise ValueError("lock changed during the read")
-                    try:
-                        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        if not stat.S_ISDIR(entry.st_mode):
-                            raise ValueError("copy is not a directory")
-                    if free:
+                    if _copy_lock_free(path, directory, descriptor, build_folder_lock.NO_WAIT):
                         continue
                     form = BuildCopy(unit.parent.name, unit.name, number)
                     fields = _read_folder_lease(path, directory)
+                    if fields.get("released") is True:
+                        # A writer can hold the lock before it publishes the next owner or closes the descriptor.
+                        if _copy_lock_free(path, directory, descriptor, timing):
+                            continue
+                        fields = _read_folder_lease(path, directory)
                     owner = _copy_owner_record(path, form, fields)
                 finally:
                     os.close(descriptor)
@@ -4581,9 +4062,9 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
 
 
 def copy_unit_folders(root: Path, *,
-                      exclude_root_child: Callable[[str], bool] = BUILD_ROOT_EXCEPTIONS.__contains__
+                      exclude_root_child: Callable[[str], bool] | UseConfiguredValue = UseConfiguredValue.CURRENT
                       ) -> Iterator[Path | UnknownFolderLease]:
-    """List unit directories or report the directory whose state is unreadable."""
+    """List possible unit directories, including empty units and unreadable paths."""
     try:
         repositories = list(root.iterdir())
     except FileNotFoundError:
@@ -4591,6 +4072,8 @@ def copy_unit_folders(root: Path, *,
     except OSError as error:
         yield UnknownFolderLease(root, str(error))
         return
+    if isinstance(exclude_root_child, UseConfiguredValue):
+        exclude_root_child = BUILD_ROOT_EXCEPTIONS.for_scan()
     for repo in repositories:
         if exclude_root_child(repo.name) or is_temporary_build_folder(repo):
             continue
@@ -4613,12 +4096,17 @@ def copy_unit_folders(root: Path, *,
                 yield unit
 
 
-def held_folder_leases() -> Iterator[HeldFolderLease]:
-    """List held copies and paths whose lease state is unknown."""
-    settings = _settings()
+def held_folder_leases(*, repositories: Collection[str] = ()) -> Iterator[HeldFolderLease]:
+    """List held and unknown leases. An empty selection scans all repositories."""
+    settings = folder_publication.folder_settings()
     root = Path(settings.text("roots.build")).expanduser()
-    timing = _probe_timing(wait=False, settings=settings)
-    for unit in copy_unit_folders(root):
+    timing = folder_publication.probe_timing(wait=True, settings=settings)
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+
+    def skip(name: str) -> bool:
+        return (bool(repositories) and name not in repositories) or excluded(name)
+
+    for unit in copy_unit_folders(root, exclude_root_child=skip):
         if isinstance(unit, UnknownFolderLease):
             yield unit
         else:
@@ -4631,7 +4119,7 @@ def copy_folders(root: Path) -> Iterator[tuple[Path, BuildCopy]]:
         if isinstance(unit, UnknownFolderLease):
             continue
         try:
-            numbers = copy_numbers(unit)
+            numbers = copy_numbers(unit, require_layout=True)
         except OSError:
             continue
         for number, exists in numbers.items():
@@ -4723,7 +4211,7 @@ def _kept_copies_in_unit(unit: Path, directory: int) -> Iterator[KeptCopy]:
                 continue
             name = entry.name.removesuffix(".keep")
             with suppress(OSError, ValueError, OverflowError):
-                path = unit / _folder_number(_parse_number(name))
+                path = unit / _folder_number(folder_publication.parse_folder_number(name))
                 if stat.S_ISDIR(os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_mode):
                     yield _read_kept_copy(path, directory, list_unreadable=True)
 
@@ -4731,8 +4219,9 @@ def _kept_copies_in_unit(unit: Path, directory: int) -> Iterator[KeptCopy]:
 def _kept_copy_directories(parent: Path, directory: int, *, repositories: bool = False) -> Iterator[str]:
     with os.scandir(directory) as entries:
         children = {entry.name: entry for entry in entries}
+        excluded = copy_exclusions() if repositories else None
         for name, entry in children.items():
-            if repositories and excluded_build_root_child(name):
+            if excluded and excluded(name):
                 continue
             if is_temporary_build_folder(parent / name, directory_entries=children):
                 continue
@@ -4827,7 +4316,7 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
             yield UnreadableNumberedCopySource(unit.path, unit.reason)
             continue
         try:
-            numbers = copy_numbers(unit)
+            numbers = copy_numbers(unit, require_layout=True)
         except OSError as error:
             yield UnreadableNumberedCopySource(unit, str(error))
             continue
@@ -4912,6 +4401,7 @@ class _TemporaryFolderRequest:
     request: UniqueBuildFolder | BuildFolderSpec
     cleanup: ExitStack
     keep_on_exit: Callable[[], bool] | Literal["remove"]
+    delete: StageHandOff | None = None
 
 
 @dataclass(frozen=True)
@@ -4952,7 +4442,7 @@ def _request_spec(request: _AllocationRequest) -> BuildFolderSpec:
         if stable and not name:
             raise ValueError("a stable build folder needs an owner name")
         spec = BuildFolderSpec(kind="legacy-stable" if stable else "legacy-unique", parent=_parent(request.parent),
-                               purpose=name, suffix_length=_settings().whole("names.suffix_length"))
+                               purpose=name, suffix_length=folder_publication.folder_settings().whole("names.suffix_length"))
         return spec
 
 
@@ -4990,7 +4480,14 @@ class AllocateCommandFolder:
     """Keep the folder's publication hold through command execution."""
 
 
-CommandFolderUse = AllocateFolderOnly | AllocateCommandFolder
+@dataclass(frozen=True)
+class AllocatePreparedFolder:
+    """Keep the folder's publication hold until the caller closes the scope, so no run takes the name before it is ready."""
+
+    scope: ExitStack = field(compare=False)
+
+
+CommandFolderUse = AllocateFolderOnly | AllocateCommandFolder | AllocatePreparedFolder
 ALLOCATE_FOLDER_ONLY = AllocateFolderOnly()
 
 
@@ -5039,7 +4536,7 @@ def _create_build_folder(request: _AllocationRequest,
             allocation: BuildFolderSpec = spec
             while True:
                 if not retry_parent:
-                    allocation = (replace(spec, work=_new_suffix(spec.suffix_length, _settings()))
+                    allocation = (replace(spec, work=_new_suffix(spec.suffix_length, folder_publication.folder_settings()))
                                   if spec.kind != "copy" and (spec.showrunner or spec.unit)
                                   and not spec.work else spec)
                 path = (original.path.expanduser().absolute()
@@ -5237,13 +4734,19 @@ def _create_build_folder(request: _AllocationRequest,
                             release_hold = request.cleanup.enter_context(prefix.pop_all())
                         elif isinstance(command_use, AllocateCommandFolder):
                             _ = request.cleanup.enter_context(prefix.pop_all())
+                        elif isinstance(command_use, AllocatePreparedFolder):
+                            _ = command_use.scope.enter_context(prefix.pop_all())
                         retains_prefix = keep_release_prefix or isinstance(command_use, AllocateCommandFolder)
+                        if spec.kind == "tool" and request.keep_on_exit == "remove":
+                            _capture_folder_release(request.cleanup, path, allocation, descriptor, allocated,
+                                                    stage=cleanup_stage if retains_prefix else None, gate=gate)
                         _ = request.cleanup.callback(_finish_temporary, path, parent, allocated,
                                                      descriptor=descriptor, temporary=not stable,
                                                      test_run_owner=test_run_owner,
                                                      release_hold=release_hold,
                                                      release_stage=cleanup_stage if retains_prefix else None,
-                                                     keep_on_exit=request.keep_on_exit, gate=gate)
+                                                     keep_on_exit=request.keep_on_exit, gate=gate,
+                                                     delete=request.delete)
                     return path
                 except BaseException:
                     _forget_build_lock(descriptor)
@@ -5292,10 +4795,6 @@ def _remove_failed_allocation(path: Path, parent: AuthorizedRemovalParent, alloc
         print(f"kept for a manual removal list: {path} (build_folders, {error})", file=sys.stderr)
 
 
-class RemovalTreeChanged(OSError):
-    """The removal name no longer identifies the checked folder."""
-
-
 @dataclass(frozen=True)
 class AuthorizedRemovalParent:
     """Hold the root and the parent reached through it without crossing a mount."""
@@ -5338,6 +4837,7 @@ class AuthorizedRemovalParent:
         """Verify the path and mount of the held parent."""
         with authorized_removal_parent(path, root=self.root) as current:
             if (current.path != self.path or current.mount != self.mount
+                    or not os.path.samestat(os.fstat(current.root_descriptor), os.fstat(self.root_descriptor))
                     or not os.path.samestat(os.fstat(current.directory), os.fstat(self.directory))):
                 raise RemovalTreeChanged(f"{path}: the removal parent changed")
 
@@ -5347,7 +4847,7 @@ class AuthorizedRemovalParent:
         descriptor = os.open(self.path.name, flags, dir_fd=enclosing.directory)
         try:
             if (not os.path.samestat(os.fstat(self.directory), os.fstat(descriptor))
-                    or self.mount != _removal_mount(descriptor)):
+                    or self.mount != folder_publication.removal_mount(descriptor)):
                 raise RemovalTreeChanged(f"{self.path}: the mirror parent changed before the lease")
         finally:
             os.close(descriptor)
@@ -5427,15 +4927,6 @@ class AuthorizedRemovalParent:
             os.unlink(name, dir_fd=self.directory)
 
 
-def _removal_mount(descriptor: int) -> str:
-    from scripts.lib.removal_guard import Refused, mount_id
-
-    try:
-        return mount_id(descriptor)
-    except (OSError, Refused) as error:
-        raise RemovalTreeChanged("cannot verify the removal mount") from error
-
-
 @dataclass(frozen=True)
 class RemovalMountSnapshot:
     probe_regular_entries: bool
@@ -5446,7 +4937,7 @@ class RemovalMountSnapshot:
 def _check_removal_mount(path: Path, descriptor: int, mount: str,
                          snapshot: RemovalMountSnapshot | None = None) -> None:
     if sys.platform == "linux":
-        if _removal_mount(descriptor) != mount:
+        if folder_publication.removal_mount(descriptor) != mount:
             raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
     elif sys.platform == "darwin":
         info = os.fstat(descriptor)
@@ -5459,7 +4950,7 @@ def _check_removal_mount(path: Path, descriptor: int, mount: str,
 
 def _removal_mount_points() -> frozenset[tuple[int, int]]:
     try:
-        points = _mac_mount_points()
+        points = folder_publication.mac_mount_points()
         if Path("/") not in points or any(not point.is_absolute() for point in points):
             raise ValueError("invalid mount table")
         return frozenset((info.st_dev, info.st_ino) for info in (point.stat() for point in points))
@@ -5487,72 +4978,6 @@ def _removal_entry(path: Path, directory: int, mount: str, snapshot: RemovalMoun
     return info
 
 
-@dataclass(frozen=True)
-class HostGateRoot:
-    """The host gate root above the guest bind, with the identity that the host process saw."""
-
-    path: Path
-    identity: tuple[int, int]
-
-    def text(self) -> str:
-        device, inode = self.identity
-        return f"{device}:{inode}:{self.path}"
-
-    @classmethod
-    def parse(cls, text: str) -> HostGateRoot:
-        device, inode, path = text.split(":", 2)
-        return cls(Path(path), (int(device), int(inode)))
-
-
-@dataclass(frozen=True)
-class GuestRemovalRoot:
-    path: Path
-    identity: tuple[int, int]
-    mount: str
-    host_root: HostGateRoot | None = None
-
-    def environment(self) -> dict[str, str]:
-        device, inode = self.identity
-        fields = {"GUEST_REMOVAL_ROOT": str(self.path), "GUEST_REMOVAL_IDENTITY": f"{device}:{inode}:{self.mount}"}
-        if self.host_root is not None:
-            fields["GUEST_REMOVAL_HOST_ROOT"] = self.host_root.text()
-        return fields
-
-    @classmethod
-    def from_environment(cls) -> GuestRemovalRoot | NoGuestRemovalRoot:
-        path = os.environ.get("GUEST_REMOVAL_ROOT")
-        if path is None:
-            return NoGuestRemovalRoot.UNSET
-        device, inode, mount = os.environ["GUEST_REMOVAL_IDENTITY"].split(":")
-        host = os.environ.get("GUEST_REMOVAL_HOST_ROOT")
-        return cls(Path(path), (int(device), int(inode)), mount, HostGateRoot.parse(host) if host else None)
-
-    def publication_root_identity(self, root: Path, seen: os.stat_result) -> tuple[int, int]:
-        """The suite sandbox can mount its own file system at the host gate root; use the host identity there."""
-        host = self.host_root
-        if host is not None and root == host.path and self.path.is_relative_to(root) and seen.st_dev != self.identity[0]:
-            return host.identity
-        return seen.st_dev, seen.st_ino
-
-
-class NoGuestRemovalRoot(Enum):
-    UNSET = auto()
-
-
-_guest_removal_root: ContextVar[GuestRemovalRoot | NoGuestRemovalRoot] = ContextVar(
-    "guest_removal_root", default=NoGuestRemovalRoot.UNSET)
-
-
-@contextmanager
-def use_guest_removal_root(root: GuestRemovalRoot) -> Generator[None]:
-    """Allow the gate parent whose identity the guest launcher saved."""
-    token = _guest_removal_root.set(root)
-    try:
-        yield
-    finally:
-        _guest_removal_root.reset(token)
-
-
 @contextmanager
 def verified_guest_removal_root(path: Path, identity: tuple[int, int], *,
                                 host_root: HostGateRoot | None = None) -> Generator[None]:
@@ -5563,7 +4988,7 @@ def verified_guest_removal_root(path: Path, identity: tuple[int, int], *,
         info = os.fstat(descriptor)
         if (info.st_dev, info.st_ino) != identity:
             raise RemovalTreeChanged(f"{path}: the guest gate parent changed")
-        root = GuestRemovalRoot(path, identity, _removal_mount(descriptor), host_root)
+        root = GuestRemovalRoot(path, identity, folder_publication.removal_mount(descriptor), host_root)
         fields = root.environment()
         previous = {name: os.environ[name] for name in fields if name in os.environ}
         os.environ.update(fields)
@@ -5580,7 +5005,7 @@ def verified_guest_removal_root(path: Path, identity: tuple[int, int], *,
 
 def gate_module_boundary(path: Path, *, configured: bool = True) -> Path | None:
     """Select the shared boundary for a gate operation."""
-    if path == _gate_publication_root.get():
+    if path == folder_publication.gate_publication_root.get():
         return path
     if (root := gate_root_for(path)) is not None:
         return root
@@ -5590,7 +5015,7 @@ def gate_module_boundary(path: Path, *, configured: bool = True) -> Path | None:
                     if folder is not None and path.is_relative_to(folder))
     if configured and not path.is_relative_to(build_root().resolve()):
         with suppress(Unusable):
-            if "roots.gate" in _settings().keys():
+            if "roots.gate" in folder_publication.folder_settings().keys():
                 root = configured_gate_root().resolve()
                 if path.is_relative_to(root) and not any(folder.is_relative_to(root) for folder in private):
                     return root
@@ -5610,20 +5035,6 @@ def _shared_gate_mount(path: Path) -> Path | None:
     return root
 
 
-def _configured_removal_roots(*keys: str) -> tuple[Path, ...]:
-    settings = _settings()
-    values = (settings.value(f"roots.{key}", str, default="") for key in keys)
-    return tuple(Path(value).expanduser().absolute() for value in values if value)
-
-
-def _configured_change_roots() -> tuple[Path, ...]:
-    configured = {root.resolve() for root in _configured_removal_roots("scratch", "session", "copies")}
-    overrides = {Path(value).expanduser().resolve()
-                 for key in ("SCRATCH_ROOT", "SESSION_TEMP_ROOT", "SCRATCH_COPIES_ROOT")
-                 if (value := os.environ.get(key))}
-    return tuple(sorted(configured | overrides, key=lambda root: (root not in configured, -len(root.parts), root)))
-
-
 class _CopyRecordRoot(Protocol):
     def root(self) -> Path: ...
 
@@ -5639,8 +5050,8 @@ def _is_configured_scratch_root(path: Path) -> bool:
 
 def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Path, Path, Path]:
     """Choose a root from the path spelling before walking any target component."""
-    configured = _configured_build_root(UseConfiguredValue.CURRENT).absolute()
-    effective = _build_root_for_run(configured)
+    configured = folder_publication.configured_build_root(UseConfiguredValue.CURRENT).absolute()
+    effective = folder_publication.build_root_for_run(configured)
     pinned = _held_build_root.get()
     if pinned is not None and path.is_relative_to(pinned[0]):
         return pinned[0], pinned[0], pinned[0]
@@ -5650,7 +5061,7 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
                    (configured_root, configured_root))
     selected = max((pair for pair in build_roots if path.is_relative_to(pair[0])),
                    key=lambda pair: len(pair[0].parts), default=None)
-    guest = _guest_removal_root.get()
+    guest = folder_publication.guest_removal_root.get()
     if isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path):
         if selected is None or guest.path not in selected[0].parents:
             if isinstance(requested, Path):
@@ -5670,7 +5081,7 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
         root = requested.absolute()
         return root, root.resolve(), build
     roots = (inherited_temporary_parent(), Path.home(),
-             *_configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
+             *folder_publication.configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
     for alias in sorted(set(roots), key=lambda root: -len(root.parts)):
         alias = alias.absolute()
         if path.is_relative_to(alias) and path != alias:
@@ -5775,12 +5186,14 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     if ".." in path.parts:
         raise RemovalTreeChanged(f"{path}: a removal path cannot contain '..'")
     alias, real, build = _removal_roots(path, root)
+    if not path.is_relative_to(alias):
+        raise RemovalTreeChanged(f"{path}: the removal path is outside {alias}")
     canonical = real / path.relative_to(alias)
     in_lock_tree = any(canonical.is_relative_to(build / name) for name in (_UNIT_LOCKS, _CLAIM_LOCKS))
-    if (canonical in (real, build, Path("/build")) or not canonical.name
+    if (archive_path(canonical, build) or canonical in (real, build, Path("/build")) or not canonical.name
             or in_lock_tree != (area is RemovalArea.UNIT_LOCKS)):
         raise RemovalTreeChanged(f"{path}: the removal path is protected")
-    guest = _guest_removal_root.get()
+    guest = folder_publication.guest_removal_root.get()
     if (isinstance(guest, GuestRemovalRoot) and path.is_relative_to(guest.path)
             and not real.is_relative_to(guest.path)):
         raise RemovalTreeChanged(f"{path}: the removal alias leaves the guest root")
@@ -5789,7 +5202,7 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
     device = -1
     try:
         if sys.platform == "linux":
-            points = _linux_mount_points()
+            points = folder_publication.linux_mount_points()
             if Path("/") not in points:
                 raise ValueError("invalid mount table")
             snapshot = RemovalMountSnapshot(
@@ -5803,7 +5216,7 @@ def authorized_removal_parent(path: Path, *, root: Path | UseConfiguredValue = U
         nonlocal mount, device
         info = os.fstat(child)
         if location == start:
-            mount = _removal_mount(child)
+            mount = folder_publication.removal_mount(child)
             if (isinstance(guest, GuestRemovalRoot) and start == guest.path
                     and ((info.st_dev, info.st_ino) != guest.identity or mount != guest.mount)):
                 raise RemovalTreeChanged(f"{start}: the guest gate parent changed")
@@ -5875,7 +5288,7 @@ def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result,
             _ = opened.callback(os.fchmod, descriptor, permissions)
             os.fchmod(descriptor, permissions | 0o300)
         entries = os.listdir(descriptor)
-        mount = _removal_mount(descriptor)
+        mount = folder_publication.removal_mount(descriptor)
         if metadata_last:
             entries.sort(key=lambda name: name in metadata_last)
         for name in entries:
@@ -5962,7 +5375,6 @@ def _copy_checked_move(source: Path, origin: AuthorizedRemovalParent, target: Pa
     finally:
         CheckedRemovalTree(destination.canonical(stage), destination, stage_status).remove(repair_access=True)
     CheckedRemovalTree(origin.canonical(source), origin, expected).remove(repair_access=True)
-
 
 
 def _restore_removal(path: Path, hidden: Path, directory: int) -> None:
@@ -6078,6 +5490,48 @@ class StagedRemoval:
                                      check_absent=check_absent)
 
 
+class RemovalHandedOff(Exception):
+    """The delete action keeps the stage for a removal service."""
+
+
+@dataclass
+class StageHandOff:
+    """Keep the staged tree, and remove it in its own user service after the caller lets go (List 2858).
+
+    A stop of the caller's run slice then cannot end the delete. Off Linux and in a test run the delete runs
+    in this process, as before.
+    """
+
+    source: Path | None = None
+    staged: StagedRemoval | None = None
+
+    def __call__(self, tree: CheckedRemovalTree) -> None:
+        if sys.platform != "linux" or active_test_run_folder() is not None or not isinstance(tree.source, Path):
+            tree.remove(repair_access=True)
+            return
+        self.source, self.staged = tree.source, StagedRemoval.from_tree(tree)
+        raise RemovalHandedOff(str(tree.path))
+
+    def start(self) -> None:
+        """Start remove-stage for the kept stage. If the service does not start, remove the stage here."""
+        if self.source is None or self.staged is None:
+            return
+        source, staged = self.source, self.staged
+        stage = source.with_name(staged.name)
+        command = [sys.executable, "-u", str(Path(__file__).resolve()), "remove-stage", str(source), staged.name,
+                   str(staged.device), str(staged.inode)]
+        try:
+            _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
+                               check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=repository_git_timeout())
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            detail = " ".join(str(error).splitlines())
+            print(f"build folders: the removal service for {stage} did not start ({detail}); removing it here",
+                  file=sys.stderr)
+        if not recover_staged_folder(source, staged.name, staged.device, staged.inode, wait=True):
+            print(f"build folders: kept {stage}", file=sys.stderr)
+
+
 def _staging_identity(info: os.stat_result) -> dict[str, object]:
     return {"device": info.st_dev, "inode": info.st_ino}
 
@@ -6088,14 +5542,14 @@ def removal_publication_names(parent: AuthorizedRemovalParent, *paths: Path,
     if gate is None:
         location = parent.canonical(paths[0]) if paths else parent.path
         gate = gate_root_for(location) or _standalone_gate_root(location)
-        guest = _guest_removal_root.get()
+        guest = folder_publication.guest_removal_root.get()
         if (gate is None and isinstance(guest, GuestRemovalRoot) and parent.root == guest.path
                 and not any(location.is_relative_to(root) or root.is_relative_to(guest.path)
-                            for root in _configured_change_roots())):
+                            for root in folder_publication.configured_change_roots())):
             gate = guest.path
         if gate is None and parent.root == gate_module_boundary(parent.path, configured=False):
             gate = parent.root
-    return _path_change_names(map(parent.canonical, paths), build=parent.build_root, gate=gate)
+    return folder_publication.canonical_path_change_names(map(parent.canonical, paths), build=parent.build_root, gate=gate)
 
 @contextmanager
 def hold_removal_names(path: Path, parent: AuthorizedRemovalParent, *stages: Path,
@@ -6157,6 +5611,7 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
             return _removal_lease_refusal(stage)
         moved = False
         removed = False
+        handed_off = False
         keep_staging_record = False
         stage_sidecars: dict[str, SidecarIdentity] = {}
         try:
@@ -6197,6 +5652,9 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
                     tree.remove(repair_access=repair_access)
                 else:
                     delete(replace(tree, child_lease_fds=(*child_locks, *child_lease_fds)))
+            except RemovalHandedOff:
+                handed_off = keep_staging_record = True
+                return FolderRemovalResult.HANDED_OFF
             except OSError:
                 keep_staging_record = True
                 raise
@@ -6206,7 +5664,7 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
             if stage.removal_metadata(parent) != stage_sidecars:
                 return FolderRemovalResult.CLEANUP_KEPT
         finally:
-            if moved and not removed and _same_removal_tree(hidden, directory, allocated):
+            if moved and not removed and not handed_off and _same_removal_tree(hidden, directory, allocated):
                 _restore_removal(path, hidden, directory)
                 keep_staging_record = False
             if not keep_staging_record and not _folder_exists(hidden, directory):
@@ -6259,6 +5717,11 @@ def _parent_has_symlink(parent: Path) -> bool:
 @dataclass(frozen=True)
 class RefusedRemovalLease:
     """A lock or keep file prevents removal."""
+
+
+@dataclass(frozen=True)
+class FixedFolderRemovalLeaseRefused(RefusedRemovalLease):
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -6543,7 +6006,7 @@ def _check_removal_directory(path: Path, parent: int, directory: int, expected: 
         raise RemovalTreeChanged(f"{path}: the removal folder changed before open")
     if expected.st_dev != os.fstat(parent).st_dev:
         raise RemovalTreeChanged(f"{path}: the removal crosses a mount")
-    _check_removal_mount(path, directory, _removal_mount(parent), mounts)
+    _check_removal_mount(path, directory, folder_publication.removal_mount(parent), mounts)
 
 
 def _open_removal_directory(path: Path, parent: int, expected: os.stat_result, opened: ExitStack, *,
@@ -6560,7 +6023,7 @@ def _open_removal_directory(path: Path, parent: int, expected: os.stat_result, o
             _ = opened.callback(entry.chmod, permissions)
             entry.chmod(permissions | 0o500)
         else:
-            current = _removal_entry(path, parent, _removal_mount(parent), mounts)
+            current = _removal_entry(path, parent, folder_publication.removal_mount(parent), mounts)
             if not os.path.samestat(expected, current):
                 raise RemovalTreeChanged(f"{path}: cannot check the removal folder before access repair")
 
@@ -6615,7 +6078,7 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
         if not stat.S_ISDIR(expected.st_mode):
             return None
         if check_form and layout.rules.configured(original):
-            raise FixedBuildFolderRemovalRefused(original)
+            raise FixedBuildFolderRemovalRefused(original, lease=None)
         with ExitStack() as opened:
             try:
                 directory = _open_removal_directory(
@@ -6788,6 +6251,8 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
                         lease = refusal if refusal is not None else replace(lease, child_locks=tuple(child_locks))
                     if probe_fds is not None:
                         probe_fds.extend(child_locks)
+        except FixedBuildFolderRemovalRefused as error:
+            lease = FixedFolderRemovalLeaseRefused(str(error))
         except BuildFolderParentChanged:
             lease = RefusedRemovalLease()
         except FileNotFoundError:
@@ -6845,7 +6310,7 @@ def check_fixed_repository_placement(
     repo: str, *, machine: str, checkout_source: FixedCheckoutSource | Literal["folder-only"] = "folder-only",
 ) -> Path:
     """Check the configured location of a fixed repository folder."""
-    settings = _settings()
+    settings = folder_publication.folder_settings()
     form = build_folder_form(machine, settings=settings)
     if not isinstance(form, FixedRepositoryBuildFolders):
         raise InvalidFolderForm(f"forms.build.{machine}: the build folder form must be per-repository")
@@ -6876,7 +6341,7 @@ def fixed_repository_build_folder(
     """Hold the fixed repository folder on the machine that runs the build."""
     checkout = check_fixed_repository_placement(repo, machine=machine, checkout_source=checkout_source)
     request = _FixedRepositoryFolder(FixedRepositoryBuildFolders(machine), checkout.parent.parent,
-                                     checkout.parent.name, _unit_name(unit), checkout_source)
+                                     checkout.parent.name, folder_publication.unit_component(unit), checkout_source)
     changes: tuple[Path, ...] = ()
     if isinstance(checkout_source, FixedCheckoutSource):
         common = git_files.at(checkout_source.repository.resolve(strict=True)).common_dir
@@ -7147,19 +6612,58 @@ def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedF
 def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
     """Keep the checkout locked and record its last use before release."""
     path = create_build_folder(spec)
-    try:
-        yield path
-    finally:
+    with ExitStack() as release:
         try:
-            if spec.kind == "copy":
-                mark_folder_use(path)
-            with build_folder_lock.folder_parent(path, spec.parent, create=False) as directory:
-                if spec.kind == "copy" and not _copy_is_kept(path, directory):
-                    with suppress(FileNotFoundError):
-                        os.unlink(copy_keep_file(path).name, dir_fd=directory)
-                _write_lease(path, directory, spec, request=spec, released=True)
+            if _folder_releases.get() is not None and spec.kind == "copy":
+                _capture_folder_release(release, path, spec, build_folder_lock_fd(path),
+                                        path.stat(follow_symlinks=False))
+            yield path
         finally:
-            _release_build_folder(path)
+            _finish_copy_build_folder(path, spec)
+
+
+def _finish_copy_build_folder(path: Path, spec: BuildFolderSpec) -> None:
+    try:
+        if spec.kind == "copy":
+            mark_folder_use(path)
+        with build_folder_lock.folder_parent(path, spec.parent, create=False) as directory:
+            if spec.kind == "copy" and not _copy_is_kept(path, directory):
+                with suppress(FileNotFoundError):
+                    os.unlink(copy_keep_file(path).name, dir_fd=directory)
+            _write_lease(path, directory, spec, request=spec, released=True)
+    finally:
+        _release_build_folder(path)
+
+
+def finish_folder_release(release: FolderRelease) -> None:
+    """Release a tool folder or numbered copy through its inherited lock."""
+    path, descriptor = release.path, release.descriptor
+    registered = False
+    try:
+        if descriptor < 3:
+            raise ValueError(f"{path}: invalid folder release")
+        with authorized_removal_parent(path, root=release.gate or release.root) as parent:
+            allocated = parent.check_entry(path.name)
+            if ((allocated.st_dev, allocated.st_ino) != (release.device, release.inode)
+                    or not build_folder_lock.lock_current(path, parent.directory, descriptor)
+                    or not _exclusive_publication_lock(descriptor)):
+                raise RemovalTreeChanged(f"{path}: the folder or its inherited lock changed before release")
+            fields = _read_folder_lease(path, parent.directory, authorized=parent)
+            if fields.get("pid") != os.getpid():
+                raise RemovalTreeChanged(f"{path}: the folder owner changed before release")
+            _register_build_lock(descriptor, path)
+            registered = True
+            if release.commit:
+                spec = BuildFolderSpec(kind="copy", parent=release.root, suffix_length=0, repository=release.repository,
+                                       machine=release.machine, copy_checkout=CopyCheckout(path, release.commit))
+                _finish_copy_build_folder(path, spec)
+            else:
+                _finish_temporary(path, parent, allocated, descriptor=descriptor, temporary=True,
+                                  test_run_owner="not-test-run", release_stage=release.stage, gate=release.gate)
+    finally:
+        if not registered and descriptor >= 3:
+            with suppress(OSError):
+                os.close(descriptor)
 
 
 def _unlink_transient_lock(lease: HeldFolderRemovalLease, *, require_current_parent: bool = False) -> None:
@@ -7186,6 +6690,7 @@ class FolderRemovalResult(Enum):
     REVIEW_ONLY = "the folder requires review"
     CLEANUP_KEPT = "the cleanup kept the folder"
     FOLDER_PRESENT = "the folder still exists after cleanup"
+    HANDED_OFF = "a removal service removes the stage"
 
 
 _removal_metadata: ContextVar[dict[tuple[int, str], tuple[HeldFolderRemovalLease, dict[str, SidecarIdentity]]]] = (
@@ -7316,7 +6821,7 @@ def _remove_build_folder(path: Path, *, temporary: bool = True, parent: Authoriz
             result = _remove_folder(path, parent, allocated, wait=wait, repair_access=repair_access,
                                     child_locks=child_locks, delete=delete, before_stage=before_stage,
                                     review_temporary=review_temporary, reserved_stage=hidden)
-            if result is not FolderRemovalResult.REMOVED:
+            if result not in (FolderRemovalResult.REMOVED, FolderRemovalResult.HANDED_OFF):
                 return result if detailed_refusal else FolderRemovalResult.CLEANUP_KEPT
         except TemporaryFolderReview:
             return FolderRemovalResult.REVIEW_ONLY
@@ -7347,8 +6852,11 @@ def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, 
 
     Skip the root exceptions, the protected names, old-* folders and links. Report an unverified path.
     """
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+    if isinstance(protected, build_folder_lock.ProtectedBuildNames):
+        protected = protected.fixed
     for repo in sorted(_form_children(root)):
-        if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
+        if excluded(repo.name) or repo.name in protected or repo.name.startswith("old-"):
             continue
         yield from repository_folder_forms(repo)
 
@@ -7373,7 +6881,8 @@ def expired_folder(path: Path, *, cutoff: float, parent: AuthorizedRemovalParent
             return False
     location = path if parent is None else parent.canonical(path)
     root = build_root().resolve() if parent is None else parent.build_root
-    return bool(_output_folder_protection().unprotected_output_folders((location,), root))
+    managed = isinstance(parse_resolved_form(location.resolve(), root), (BuildCopy, WorktreeOutput, MainOutput, CiOutput))
+    return bool(_output_folder_protection().unprotected_output_folders((location,), root, ignore_unreadable=managed))
 
 
 def staff_home_output_use(path: Path, root: Path) -> str:
@@ -7388,7 +6897,8 @@ def copy_removal_use(paths: tuple[Path, ...], root: Path, held: ExitStack, ignor
 class _OutputFolderProtection(Protocol):
     def recorded_output_names(self, checkout: Path, /, *, verify_assignments: bool = False) -> tuple[Path, ...]: ...
     def managed_move_names(self) -> Iterator[PublicationName]: ...
-    def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /) -> tuple[Path, ...]: ...
+    def unprotected_output_folders(self, paths: tuple[Path, ...], root: Path, /, *,
+                                   ignore_unreadable: bool = False) -> tuple[Path, ...]: ...
     def staff_home_output_use(self, path: Path, root: Path, /) -> str: ...
     def copy_removal_use(self, paths: tuple[Path, ...], root: Path, held: ExitStack,
                          ignored_fds: frozenset[int], /) -> str: ...
@@ -7605,10 +7115,10 @@ def leftover_pair(path: Path) -> LeftoverPair | GateTestRunsParent | BuildUnitPa
                     return DirectTestRunPair(absolute, output.unit)
             form = parse_resolved_form(absolute, build)
             return NamedFolderPair(absolute, form.unit) if isinstance(form, WorktreeOutput) else None
-        workspace = Path(_settings().text("roots.workspace")).expanduser().resolve()
+        workspace = Path(folder_publication.folder_settings().text("roots.workspace")).expanduser().resolve()
         if absolute.is_relative_to(workspace) and len(parts := absolute.relative_to(workspace).parts) == 3:
-            _ = _form_name(parts[0]), _short_name(parts[2])
-            return NamedFolderPair(absolute, _unit_name(parts[1]))
+            _ = _form_name(parts[0]), folder_publication.short_component(parts[2])
+            return NamedFolderPair(absolute, folder_publication.unit_component(parts[1]))
     except (OSError, ValueError, RuntimeError):
         return None
     return None
@@ -7900,7 +7410,7 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
                       release_hold: ExitStack | None = None,
                       release_stage: Path | None = None,
                       keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove",
-                      gate: Path | None = None) -> None:
+                      gate: Path | None = None, delete: StageHandOff | None = None) -> None:
     if _locks.get(descriptor) != path:
         return
     retry_release: os.stat_result | None = None
@@ -7959,26 +7469,27 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
             return not scratch.build_folder_has_borrowers(canonical)
 
         _ = _remove_build_folder(path, temporary=temporary, parent=parent, expected=allocated,
-                                 repair_access=True, prepare=prepare, owner_finished=True, reserved_stage=stage)
+                                 repair_access=True, prepare=prepare, owner_finished=True, reserved_stage=stage,
+                                 delete=delete)
 
 
 def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
                           parent: AuthorizedRemovalParent | None = None,
                           delete: RemovalTreeAction | None = None,
-                          check_absent: Callable[[], None] | None = None) -> bool:
-    """Resolve the staging folder recorded in the source removal intent."""
+                          check_absent: Callable[[], None] | None = None, wait: bool = False) -> bool:
+    """Resolve the staging folder recorded in the source removal intent. With wait, wait the lock probe time."""
     if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
         return False
     path = source.with_name(name)
     if parent is not None:
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
+        return _recover_staged_folder(path, parent, wait=wait, identity=(device, inode), source=source, delete=delete,
                                       check_absent=check_absent)
     with ExitStack() as parents:
         try:
             parent = parents.enter_context(authorized_removal_parent(path))
         except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
             return False
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete,
+        return _recover_staged_folder(path, parent, wait=wait, identity=(device, inode), source=source, delete=delete,
                                       check_absent=check_absent)
 
 
@@ -7993,7 +7504,7 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
         original: os.stat_result | None = None
         child_lease_fds: list[int] = []
         try:
-            _ = leases.enter_context(hold_removal_names(source or path, parent, *((path,) if source else ())))
+            _ = leases.enter_context(hold_removal_names(source or path, parent, *((path,) if source else ()), wait=wait))
             parent.recheck(source or path)
             _check_removal_sidecars(path, parent)
             stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
@@ -8061,12 +7572,12 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
             return False
 
 
-def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
+def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
+                                  root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> None:
     """Remove free allocations in a parent reserved for temporary maker folders.
     With wait False, a held folder costs one lock try, not the probe wait."""
     try:
-        root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT
-        if parent.name == TEST_RUNS_NAME:
+        if root is UseConfiguredValue.CURRENT and parent.name == TEST_RUNS_NAME:
             inherited = inherited_temporary_parent().resolve()
             test_root = _test_run_temporary_root(inherited)
             if test_root != inherited and parent.absolute() == test_root / TEST_RUNS_NAME:
@@ -8095,14 +7606,25 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
 @contextmanager
 def temporary_build_folder(request: UniqueBuildFolder | BuildFolderSpec, *,
                            keep_on_exit: Callable[[], bool] | Literal["remove"] = "remove",
-                           command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
-    """Remove private work on exit unless the caller keeps it for the next sweep."""
+                           command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY,
+                           detached_removal: bool = False) -> Generator[Path]:
+    """Remove private work on exit unless the caller keeps it for the next sweep.
+
+    With detached_removal, a removal service deletes the renamed folder after every hold of this call ends.
+    """
     with ExitStack() as cleanup:
-        allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit)
-        if isinstance(command_use, AllocateCommandFolder):
-            yield create_build_folder(allocation, command_use=command_use)
+        hand_off = StageHandOff() if detached_removal else None
+        if hand_off is not None:
+            # The first callback runs last, after the folder lock and the publication names are free.
+            _ = cleanup.callback(hand_off.start)
+        allocation = _TemporaryFolderRequest(request, cleanup, keep_on_exit, hand_off)
+        if not isinstance(command_use, AllocateFolderOnly):
+            path = create_build_folder(allocation, command_use=command_use)
         else:
-            yield create_build_folder(allocation)
+            path = create_build_folder(allocation)
+        if isinstance(request, GateSuiteFolder):
+            _ = cleanup.enter_context(folder_publication.use_gate_suite_publications(path))
+        yield path
 
 
 def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[BuildFolderSpec], Path], *,
@@ -8124,7 +7646,7 @@ def _claim_tool_folder(tool: str, parent: Path | None, allocate: Callable[[Build
         except PublicationNameHeld as error:
             path = build_folder_path(spec)
             names = path_change_names((path, removal_stage_path(path)))
-            if not any(_publication_name(name).key.contains(error.key) for name in names):
+            if not any(folder_publication.verify_publication_name(name).key.contains(error.key) for name in names):
                 raise
             number += 1
         except BlockingIOError:
@@ -8168,14 +7690,15 @@ def _lease_owner_state(path: Path, directory: int, *, allow_released: bool = Fal
 
 @contextmanager
 def tool_folder(tool: str, parent: Path | None = None, *,
-                command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY) -> Generator[Path]:
+                command_use: CommandFolderUse = ALLOCATE_FOLDER_ONLY,
+                detached_removal: bool = False) -> Generator[Path]:
     """Give one tool run its own folder in the session folder, and remove it when the run ends.
 
     The parent is the caller's temporary parent unless the caller names one.
     """
     with ExitStack() as cleanup:
         yield _claim_tool_folder(tool, parent, lambda spec: cleanup.enter_context(
-            temporary_build_folder(spec, command_use=command_use)))
+            temporary_build_folder(spec, command_use=command_use, detached_removal=detached_removal)))
 
 
 def explicit_target_directory(command: Sequence[str]) -> str:
@@ -8217,8 +7740,8 @@ ACQUIRE_COMMAND_PUBLICATION = AcquireCommandPublication()
 
 def command_publication_hold(paths: Iterable[Path]) -> PublicationHold:
     """Return the active exclusive hold for the changed names."""
-    hold = _publication_hold.get() or EmptyPublicationHold()
-    if any(not hold.covers(_publication_name(name).key) for name in path_change_names(paths)):
+    hold = folder_publication.publication_hold.get() or EmptyPublicationHold()
+    if any(not hold.covers(folder_publication.verify_publication_name(name).key) for name in path_change_names(paths)):
         raise CommandPublicationRefused("the command publication hold does not cover every changed name")
     return hold
 
@@ -8307,7 +7830,7 @@ def run_build(owner: str, name: str, command: Sequence[str], *, showrunner: str 
 
     from scripts.lib.removal_guard import OWNER_MARKER
 
-    settings = _settings()
+    settings = folder_publication.folder_settings()
     root = Path(os.path.expandvars(settings.text("roots.temporary").replace("${TMPDIR}", str(inherited_temporary_parent())))).expanduser().resolve()
     spec = BuildFolderSpec(kind="temporary", parent=root, repository=repository_key(Path.cwd()),
                            owner=owner, purpose=name, suffix_length=settings.whole("names.suffix_length"),
@@ -8329,9 +7852,37 @@ def run_build(owner: str, name: str, command: Sequence[str], *, showrunner: str 
                                  publication=command_publication_hold((path,)))
 
 
+def _is_checked_hash_bytecode(path: str) -> bool:
+    with open(path, "rb") as compiled:
+        return compiled.read(8)[4:] == b"\x03\x00\x00\x00"
+
+
+def _link_verify_bytecode(repository: Path, directory: int) -> None:
+    """Reuse the gate cache. Only a source hash proves that a compiled file matches the copied source."""
+    suffix = f".{sys.implementation.cache_tag}.pyc"
+    root = repository.absolute()
+    with suppress(OSError):
+        if not _is_checked_hash_bytecode(f"{root}/scripts/lib/__pycache__/build_folders{suffix}"):
+            return
+        for folder, _, files, parent in os.fwalk("scripts", dir_fd=directory):
+            sources = set(files)
+            with suppress(OSError), os.scandir(root / folder / "__pycache__") as entries, ExitStack() as opened:
+                cache = None
+                for entry in entries:
+                    if not entry.name.endswith(suffix) or entry.name.removesuffix(suffix) + ".py" not in sources:
+                        continue
+                    if cache is None:
+                        os.mkdir("__pycache__", mode=0o700, dir_fd=parent)
+                        cache = os.open("__pycache__", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                        _ = opened.callback(os.close, cache)
+                    with suppress(OSError):
+                        if _is_checked_hash_bytecode(entry.path):
+                            os.symlink(entry.path, entry.name, dir_fd=cache)
+
+
 def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: str) -> tuple[str, str] | None:
     """Create and fill the script copy under a checked hold."""
-    path = parent_path / f"verify-scripts.{_new_suffix(8, _settings())}"
+    path = parent_path / f"verify-scripts.{_new_suffix(8, folder_publication.folder_settings())}"
     with authorized_removal_parent(path, root=parent_path) as parent, hold_removal_names(path, parent):
         os.mkdir(path.name, mode=0o700, dir_fd=parent.directory)
         info = parent.check_entry(path.name)
@@ -8359,6 +7910,7 @@ def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: s
                                    0o600, dir_fd=pin.directory)
                     with os.fdopen(mark, "wb") as output:
                         _ = output.write(contents)
+                _link_verify_bytecode(repository, pin.directory)
                 parent.check_current(path)
                 pin.check_linked_parent(parent)
                 return path.name, f"{info.st_dev}:{info.st_ino}"
@@ -8465,6 +8017,35 @@ def main(argv: Sequence[str]) -> int:
                 _release_build_folder(path, descriptor=descriptor)
 
 
+def _prune_roots(*, apply: bool) -> int:
+    """Print each missing root record and drop it with --apply (List 2635)."""
+    host = folder_publication.publication_digest((socket.gethostname(),))
+    state = folder_publication.account_publication_state(host)
+    verdicts = folder_publication.prune_missing_roots(state, apply=apply)
+    present = sum(verdict.reason == "present" for verdict in verdicts)
+    print(f"{state / 'roots.json'}: {len(verdicts)} roots, {present} present")
+    for verdict in verdicts:
+        if verdict.reason != "present":
+            print(f"{'drop' if verdict.dropped else 'keep'} {verdict.root}: {verdict.reason}")
+    dropped = sum(verdict.dropped for verdict in verdicts)
+    print(f"dropped {dropped}" if apply else f"dry run: {dropped} to drop; nothing written")
+    return 0
+
+
+def _remove_stage(source: Path, name: str, device: int, inode: int) -> int:
+    """Remove the one stage with this name, device and inode beside source (List 2858). Take no list and no pattern."""
+    stage = source.with_name(name)
+    if not source.is_absolute():
+        print(f"kept {stage}: the source path must be absolute", file=sys.stderr)
+        return 1
+    if recover_staged_folder(source, name, device, inode, wait=True):
+        print(f"removed {stage}")
+        return 0
+    print(f"kept {stage}: the stage, its identity, its lock or its root did not pass the removal checks",
+          file=sys.stderr)
+    return 1
+
+
 def _command(argv: Sequence[str]) -> int:
     import argparse
 
@@ -8516,8 +8097,13 @@ def _command(argv: Sequence[str]) -> int:
     _ = pin.add_argument("--phase", choices=("attached", "setup", "sweep"), default="attached")
     run_temp = commands.add_parser("run-temp-path")
     _ = run_temp.add_argument("run", type=Path)
+    prune_roots = commands.add_parser("prune-roots", help="drop the root records of missing roots with no held name")
+    _ = prune_roots.add_argument("--apply", action="store_true", help="write the change; without it, a dry run")
     per_unit = commands.add_parser("require-per-unit")
     _ = per_unit.add_argument("machine")
+    prune_locks = commands.add_parser("prune-locks", help="count the unheld publication lock files; --apply removes them")
+    _ = prune_locks.add_argument("--apply", action="store_true")
+    _ = prune_locks.add_argument("--limit", type=int, help="stop after this many unheld files in each state")
     run = commands.add_parser("run")
     _ = run.add_argument("--owner", default="")
     _ = run.add_argument("--showrunner", default="")
@@ -8525,10 +8111,18 @@ def _command(argv: Sequence[str]) -> int:
     _ = run.add_argument("--work", default="")
     _ = run.add_argument("--name", required=True)
     _ = run.add_argument("argv", nargs=argparse.REMAINDER)
+    remove_stage = commands.add_parser("remove-stage", help="remove one stage that a removal hand-off kept")
+    _ = remove_stage.add_argument("source", type=Path)
+    _ = remove_stage.add_argument("stage")
+    _ = remove_stage.add_argument("device", type=int)
+    _ = remove_stage.add_argument("inode", type=int)
     args = parser.parse_args(argv)
     request: BuildFolderRequest
     command = cast(str, args.command)
     try:
+        if command == "remove-stage":
+            return _remove_stage(cast(Path, args.source), cast(str, args.stage), cast(int, args.device),
+                                 cast(int, args.inode))
         if command == "create-verify-pin":
             created = create_verify_pin(cast(Path, args.parent), cast(int, args.owner),
                                         cast(Path, args.repository), cast(str, args.commit))
@@ -8587,6 +8181,7 @@ def _command(argv: Sequence[str]) -> int:
         if command == "remove":
             path = cast(Path, args.path)
             root = cast(Path | None, args.root)
+            _refuse_numbered_copy_removal(path)
             _release_build_folder(path)
             if root is None:
                 removal = _remove_build_folder(path)
@@ -8596,6 +8191,14 @@ def _command(argv: Sequence[str]) -> int:
             if removal is not FolderRemovalResult.REMOVED:
                 print(f"build folders: {path}: {removal.value}", file=sys.stderr)
                 return 1
+            return 0
+        if command == "prune-roots":
+            return _prune_roots(apply=cast(bool, args.apply))
+        if command == "prune-locks":
+            for pruned in folder_publication.prune_account_locks(apply=cast(bool, args.apply),
+                                                                  limit=cast(int | None, args.limit)):
+                verb = "removed" if cast(bool, args.apply) else "unheld"
+                print(f"{pruned.state}: {verb} {pruned.unheld}, held {pruned.held}")
             return 0
         if command == "run-temp-path":
             from scripts.lib import unit_runs

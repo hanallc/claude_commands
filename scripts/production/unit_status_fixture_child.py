@@ -96,7 +96,7 @@ def run_fixture_python() -> None:
         _ = mock.patch.object(process_table, "snapshot", return_value=processes).start()
 
     def patch_herdr(_module: ModuleType) -> None:
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         def socket_reply(client: herdr.Herdr, method: str, **params: object) -> dict[str, object]:
             if method != "pane.process_info":
@@ -104,10 +104,10 @@ def run_fixture_python() -> None:
             responses = cast("dict[str, CommandResponse]",
                              json.loads(Path(os.environ["FAKE_HERDR_RESPONSES"]).read_text()))
             response = responses[f"--session {client.session} pane process-info --pane {params['pane_id']}"]
-            return herdr.json_object(herdr.decode_object(response["stdout"], "fixture response")["result"],
+            return pane_reader.json_object(pane_reader.decode_object(response["stdout"], "fixture response")["result"],
                                      "fixture result")
 
-        _ = mock.patch.object(herdr.Herdr, "socket_request", new=socket_reply).start()
+        _ = mock.patch.object(pane_reader.HerdrReader, "socket_request", new=socket_reply).start()
 
     sys.meta_path.insert(0, PatchOnImport({
         "scripts.message.process_identity": patched(process_start=mock.Mock(side_effect=starts.get)),

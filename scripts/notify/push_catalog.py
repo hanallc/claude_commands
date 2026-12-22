@@ -7,8 +7,8 @@ from typing import cast
 
 from scripts.lib.display_text import display_field
 from scripts.notify.gpu_xid import XID_MEANINGS
-from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
-                                       TemplateValues, decision_values, display_values)
+from scripts.notify.push_texts import (SAMPLE_AGENT, ActionTemplate, NoActionNeeded, PushExample, PushText,
+                                       SessionTemplate, TemplateValues, decision_values, display_values)
 from scripts.production import nightly_schedule
 
 # Codex usage destination: https://learn.chatgpt.com/docs/pricing (read 2026-10-14).
@@ -283,22 +283,6 @@ def nightly_not_run_values(given: dict[str, str]) -> TemplateValues:
                            "next_run": nightly_schedule.nightly_next_run()}, dict(given))
 
 
-AUTO_MODE_REFUSED_TITLE = "{session}: {count} {noun} refused"
-
-
-def auto_mode_refused_values(given: dict[str, str]) -> TemplateValues:
-    """Add the waits clause when it fits in the title."""
-    values = hide_sender_values(given, hidden=tuple(field for field in ("waits", "rule") if field in given))
-    waits = given.get("waits", "")
-    clause = ""
-    if waits and {"session", "count", "noun"} <= values.displayed.keys():
-        suffix = f"; {waits}"
-        title = AUTO_MODE_REFUSED_TITLE.format(**values.displayed)
-        if len(title + suffix) <= 44:
-            clause = suffix
-    return TemplateValues(values.displayed | {"waits_clause": clause}, values.supplied)
-
-
 def silence_auto_off_values(given: dict[str, str]) -> TemplateValues:
     """Shorten the held-push sentence for the title."""
     if "held" not in given:
@@ -321,14 +305,15 @@ NEEDS_GO_TEXT = "session.needs_go"
 NEEDS_GO_ASK = ('~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask "L{item}"'
                 + ' --kind go --target "<staff id>" --what "<change>" --why "<reason>"')
 ENTRIES = (
-    PushText("accounts.login_sitting", "accounts", "note", "Claude logins will expire", NoActionNeeded(),
-        "You asked for early login reminders.\nWithout renewal, Claude work stops at these login end dates:\n{accounts}\nFor each account:\n"
+    PushText("accounts.login_sitting", "accounts", "note", "Your Claude work stops if logins expire", NoActionNeeded(),
+        "You asked for early login reminders. Renew these logins to keep your Claude work running on natedev.\n\n"
+        + "Claude login end dates in your time zone\n{accounts}\n\n"
+        + "For each account, use the browser that opens the login link for steps 1 and 2.\n"
         + "1. Sign out of claude.ai in the browser.\n2. Sign in as that account.\n"
-        + "3. On each named machine, run /login in a Claude session on that account.",
-        (PushExample("weekly", {"accounts": "claude1: Mac Sat 11-28, natedev Fri 12-11\n"
-            + "claude2: Mac Sun 11-29, natedev Sat 12-12\nclaude3: Mac Mon 11-30, natedev Sun 12-13\n"
-            + "claude4: Mac Tue 12-01, natedev Mon 12-14\nclaude5: Mac Wed 12-02, natedev Tue 12-15"}),
-         PushExample("safety", {"accounts": "claude4: Mac Sat 11-28"})),
+        + "3. On natedev, run /login in a Claude session on that account.",
+        (PushExample("weekly", {"accounts": "claude1: Fri 12-25\nclaude2: Sat 12-26\nclaude3: Sun 12-27\n"
+            + "claude4: Mon 12-28\nclaude5: Tue 12-29"}),
+         PushExample("safety", {"accounts": "claude4: Fri 12-18"})),
         purpose="The weekly sitting or safety margin requires a preventive Claude login.", header=False),
     PushText("aws.snapshot_failed", "buildlog", "note", "AWS refused {read_summary}",
         ActionTemplate("Do the step under For you on the console."),
@@ -342,16 +327,13 @@ ENTRIES = (
             "for_you_url": "http://console.example:8765/console/?page=for-you"})),
         purpose="AWS denied a regional read that the gate deployment can repair.",
         expand_values=snapshot_failure_values),
-    PushText("nightly.assigned", "sdlc", "note", "Nightly check {outcome}", NoActionNeeded(),
-        "Fix assigned to: {unit}.",
-        (PushExample("tests_failed", {"branch": "main", "time": "03:00 EST", "outcome": "failed",
-            "types": "passed", "tests": "failed in production/test_staff.py", "received": "03:00 EST",
-            "unit": "staff", "assigned": "03:05 EST"}),
-         PushExample("types_failed", {"branch": "main", "time": "03:00 EST", "outcome": "failed",
-            "types": "failed with 3 errors, 0 warnings, 0 notes", "tests": "passed", "received": "03:00 EST",
-            "unit": "types", "assigned": "03:05 EST"})),
-        purpose="sdlc assigned the failed nightly check to a unit director.", header=False,
-        expand_values=partial(hide_sender_values, hidden=("branch", "time", "types", "tests", "received", "assigned"))),
+    PushText("nightly.unassigned", "nightly", "note", "Nightly check failed: no fix assigned", NoActionNeeded(),
+        "No unit took the fix in {minutes} minutes.\nType check: {types}.\nTests: {tests}.",
+        (PushExample("types_failed", {"minutes": "30", "types": "failed with 3 errors, 0 warnings, 0 notes",
+                                      "tests": "passed"}),
+         PushExample("tests_failed", {"minutes": "30", "types": "passed", "tests": "failed in production/test_staff.py"})),
+        purpose="A failed nightly check has no assigned fix after the window.", header=False),
+    # Silence uses this template to deliver pushes saved before the upgrade.
     PushText("nightly.result", "nightly", "note", "Nightly check {outcome}", NoActionNeeded(),
         "",
         (PushExample("passed", {"branch": "main", "time": "03:53 EST", "outcome": "passed",
@@ -383,7 +365,7 @@ ENTRIES = (
         "Situation: {situation}\n\nChoices:\n{choices}\n\n"
         + "Recommendation: {recommended_choice}. {recommendation_reason}",
         (PushExample("hana", {
-            "sender": "hana", "title": "Assembly opening stalls on cable routes", "session": "hana", "machine": "natedev",
+            "sender": SAMPLE_AGENT, "title": "Assembly opening stalls on cable routes", "session": SAMPLE_AGENT, "machine": "natedev",
             "situation": "Opening an Assembly stalls for several seconds because each animation frame recalculates all 26 cable routes.",
             "choices": '[{"label":"Fix now","effect":"cables-unit makes this small fix, then returns to its hold. Assemblies open without this stall."},{"label":"Wait","effect":"cables-unit remains on hold. The stall remains until its cable work resumes."}]',
             "recommended_choice": "Fix now",
@@ -393,7 +375,7 @@ ENTRIES = (
     PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Mac lock blocks a Hana app screenshot",
         ActionTemplate("Unlock the Mac or log in. This clears the alert."),
         "This session needs a screenshot of the Hana app to continue its work.",
-        (PushExample("typical", {"owner": "phases"}),),
+        (PushExample("typical", {"owner": SAMPLE_AGENT}),),
         purpose="A locked Mac blocks a session's Hana app screenshot.",
         session=SessionTemplate("{owner}"), expand_values=mac_lock_values),
     PushText("mac_idle.unreachable", "Mac idle watch", "blocked", "Mac does not answer; {tests}",
@@ -414,18 +396,30 @@ ENTRIES = (
     PushText("stall_watch.permission_prompt", "stall-watch", "blocked", "{title}",
         ActionTemplate("On {machine}, open the {unit} herdr tab and answer its prompt"),
         "It asks to {request}.",
-        (PushExample("typical", {"unit": "handler", "machine": "natedev", "since": "09:01 AST",
+        (PushExample("typical", {"unit": SAMPLE_AGENT, "machine": "natedev", "since": "09:01 AST",
             "request": "run cargo build -p cargo-handler"}),
-         PushExample("edit", {"unit": "messaging", "machine": "natedev", "since": "06:05 AST",
+         PushExample("edit", {"unit": SAMPLE_AGENT, "machine": "natedev", "since": "06:05 AST",
             "request": "edit send.py"})),
         purpose="A session waits for you to answer its permission prompt.",
         session=SessionTemplate("{unit}"), expand_values=permission_prompt_values),
+    PushText("stall_watch.top_priority_refused", "stall-watch", "note", "{agent}: top priority change refused",
+        NoActionNeeded(),
+        "{agent} tried to change its top priority item while you were away. The change was refused. "
+        + "{agent} is not stuck at the permission prompt. It continues to work.",
+        (PushExample("typical", {"agent": SAMPLE_AGENT}),),
+        purpose="An unattended permission prompt refused a top priority change."),
+    PushText("stall_watch.delegate_refused", "stall-watch", "note", "Delegate refused",
+        NoActionNeeded(),
+        "{producer} tried to type your words to {agent} while you were away. The prompt was refused. "
+        + "{producer} is not stuck at the permission prompt. It continues to work.",
+        (PushExample("typical", {"producer": SAMPLE_AGENT, "agent": SAMPLE_AGENT}),),
+        purpose="An unattended permission prompt refused a delegate call."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
         "",
-        (PushExample("typical", {"session": "trunk", "identity": "019b3a40-4250-7000-8000-000000000101",
+        (PushExample("typical", {"session": SAMPLE_AGENT, "identity": "019b3a40-4250-7000-8000-000000000101",
              "account": "claude4"}),
-         PushExample("one_long_name", {"session": "account-migration-verification", "identity": "019b3a40-4250-7000-8000-000000000102",
+         PushExample("one_long_name", {"session": f"{SAMPLE_AGENT}-account-migration-verification", "identity": "019b3a40-4250-7000-8000-000000000102",
              "account": "claude3"}),
          PushExample("unnamed", {"session": "", "identity": "019b3a40-4250-7000-8000-000000000103",
              "account": "codex2"})),
@@ -451,11 +445,6 @@ ENTRIES = (
         "",
         (PushExample("expiry", {"token": "hana-macos-runner-query", "date": "2027-11-22"}),),
         purpose="A token is near its end date."),
-    PushText("quota.mac_token_login", "quota_alert", "note", "Mac token login failed {time}",
-        ActionTemplate("Read the Accounts page."),
-        "",
-        (PushExample("refused", {"time": "Sat 11-21 10:07 EST"}),),
-        purpose="A Mac relay reports that Claude rejected its fallback token."),
     PushText("quota.codex_next_move", "quota_alert", "note", "{account} has {remaining} left; {outcome_title}",
         NoActionNeeded(),
         "",
@@ -475,9 +464,9 @@ ENTRIES = (
     PushText("quota.codex_workers_stay", "quota_alert", "note", "{account} is empty; {outcome}",
         NoActionNeeded(),
         "",
-        (PushExample("no_room", {"account": "codex1", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("failed_move", {"account": "codex2", "outcome": "we're in self-actualize mode; worker work moves to claude3"}),
-         PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"})),
+        (PushExample("queued", {"account": "codex1", "outcome": "workers wait for their queued move"}),
+         PushExample("waiting", {"account": "codex1", "outcome": "workers wait for Codex capacity"}),
+         PushExample("manual_no_workers", {"account": "codex1", "outcome": "Codex workers are paused."})),
         purpose="A Codex account ran out; its workers wait or their work moves.", one_line=True),
     PushText("quota.codex_credits_forecast", "quota_alert", "note", "{account} is running on paid credits",
         NoActionNeeded(),
@@ -500,9 +489,9 @@ ENTRIES = (
             "forecast": "No credit balance; the run-out time is unknown.",
             "destination": "When credits run out, workers move to codex2 (97% weekly usage left).",
             "horizon": "run-out unknown"}),
-         PushExample("unknown_use", {"account": "codex2",
+         PushExample("waiting", {"account": "codex2",
             "forecast": "2,114 credits left; the run-out time is unknown.",
-            "destination": "When they run out, Codex work moves to Claude, the other coding assistant, until Tue 2026-10-20 00:58 AST.",
+            "destination": "When credits run out, workers wait for Codex capacity.",
             "horizon": "run-out unknown"}),
          PushExample("queued", {"account": "codex1",
             "forecast": "6,370 credits left; they run out about Fri 13:05.",
@@ -513,11 +502,10 @@ ENTRIES = (
     PushText("quota.codex_refused", "quota_alert", "decision", "Codex work stopped for lack of usage",
         ActionTemplate("At chatgpt.com/codex/settings/usage, add credits for account {account}."),
         "Codex hit its usage limit on account {account} and stopped accepting coding jobs. "
-        + "Moving those jobs to Claude, the other coding assistant, also failed, so the work is paused. "
-        + "Adding credits lets Codex accept jobs again.",
-        (PushExample("typical", {"account": "codex1"}),
-         PushExample("long_account", {"account": "codex999"})),
-        purpose="Codex stopped work for lack of usage, and Claude could not take it."),
+        + "{outcome} Adding credits lets Codex accept jobs again.",
+        (PushExample("waiting", {"account": "codex1", "outcome": "The affected work is waiting."}),
+         PushExample("manual_no_workers", {"account": "codex2", "outcome": "Codex workers are paused."})),
+        purpose="Reports a Codex quota refusal and the state of the affected work."),
     PushText("rust.passed", "rust_release", "decision", "{result}",
         ActionTemplate("In the hana session, reply upgrade (recommended) or wait."),
         "",
@@ -621,27 +609,27 @@ ENTRIES = (
     PushText("mac.locked", "{sender}", "blocked", "Mac locked: GPU shots stopped",
         ActionTemplate('Unlock the Mac and keep its display awake, then type "Mac unlocked" in the {sender} tab on natedev'),
         "Every Mac screenshot is black. {waiting}. Code and test work goes on.",
-        (PushExample("typical", {"sender": "hana", "waiting": "One unit's phase waits for 2 shots"}),),
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "waiting": "One unit's phase waits for 2 shots"}),),
         purpose="The Mac is locked and screenshots wait for you to unlock it."),
     PushText("github.keys_cold", "{sender}", "blocked", "GitHub keys locked on {machine}",
         ActionTemplate("Run github-warmup in a terminal on {machine}"), "",
-        (PushExample("typical", {"sender": "hana", "machine": "natedev"}),),
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "machine": "natedev"}),),
         purpose="GitHub keys are cold. Unlock them once for every session."),
     PushText("build_hold.blocking", "{sender}", "blocked", "{machine} build hold is blocking all work",
         ActionTemplate("Say 'release' in the {holder} tab"),
         "{holder} holds {machine} for: {reason}. That work finished at {finished}, but the hold still pauses every other build.",
-        (PushExample("typical", {"sender": "hana", "machine": "natedev", "holder": "builds",
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "machine": "natedev", "holder": SAMPLE_AGENT,
                                  "reason": "a compiler check", "finished": "09:10 EST"}),),
         purpose="Finished work left a build hold that you must release."),
     # Agent-written fields: short and to the point; live review selects a fixed text when one fits.
     PushText("alert.blocked", "{sender}", "blocked", "{title}", ActionTemplate("{action}"), "{body}",
-        (PushExample("typical", {"sender": "hana", "title": "Hana crashes at start on the Mac",
-            "action": "On the Mac, tell the hana tab to roll back or keep the Bevy update",
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "title": "Hana crashes at start on the Mac",
+            "action": f"On the Mac, tell the {SAMPLE_AGENT} tab to roll back or keep the Bevy update",
             "body": "Hana stops at start with a shader error since the Bevy update at 09:10. Mac screenshots wait until it starts again."}),),
         purpose="Work stopped. Write title, action and body short and to the point.", agent_written=True),
     PushText("alert.decision", "{sender}", "decision", "{title}", ActionTemplate("{action}"), "{body}",
-        (PushExample("typical", {"sender": "builds", "title": "Keep the old build cache?",
-            "action": "Say keep or delete in the builds tab",
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "title": "Keep the old build cache?",
+            "action": f"Say keep or delete in the {SAMPLE_AGENT} tab",
             "body": "The old build cache uses 120 GiB. Deleting it frees the space; the next build of each repo takes about 10 minutes longer."}),),
         purpose="A choice for you. Write title, action and body short and to the point.", agent_written=True),
     # /nate adhoc: an agent writes the values at send time; review them like free text (user, 2026-10-28).
@@ -652,23 +640,11 @@ ENTRIES = (
         (PushExample("typical", {"sender": "natedev", "title": "the /nate skill is ready",
                                  "description": "You asked to be told when the /nate skill is ready. It is ready now: "
                                  + "/nate adhoc <instructions> sends you an update like this one."}),
-         PushExample("long_sender", {"sender": "cargo-liner-style", "title": "renames are done",
+         PushExample("long_sender", {"sender": f"{SAMPLE_AGENT}-style", "title": "renames are done",
                                      "description": "You asked to be told when the tile and handler renames finish. "
                                      + "Both are done, and both units run under their new names."})),
         purpose="An update that an agent writes for you with /nate adhoc.",
         header=False, agent_written=True),
-    # send.py counts the refused commands and reviews the waits clause.
-    PushText("auto_mode.refused", "{sender}", "decision", AUTO_MODE_REFUSED_TITLE + "{waits_clause}",
-        ActionTemplate("On {machine}, in the {session} pane, type: Go: run the refused {noun}"),
-        "",
-        (PushExample("typical", {"sender": "cargo-liner-style", "session": "modules", "machine": "natedev",
-            "count": "2", "noun": "commands", "waits": "its build waits"}),
-         PushExample("one_with_rule", {"sender": "build-followups", "session": "messaging", "machine": "natedev",
-            "count": "1", "noun": "command", "waits": "its work waits", "rule": "Bash(git push:*)"}),
-         PushExample("file_change_no_waits", {"sender": "hana", "session": "demo", "machine": "natedev",
-            "count": "1", "noun": "command"})),
-        purpose="Auto mode refused a session's commands. The commands wait for you.",
-        session=SessionTemplate("{session}"), expand_values=auto_mode_refused_values),
     # send.py fills the sender from the session or the script name.
     PushText("quota.paid_credits", "{sender}", "decision", "{title}",
         ActionTemplate(PAID_CREDIT_ACTION_PREFIX + "{credit_accounts}"),
@@ -691,9 +667,9 @@ ENTRIES = (
     # The user approved this layout on 2026-11-24. send.py supplies the sender for the footer.
     PushText(NEEDS_GO_TEXT, "{sender}", "decision", "{session} waits for your go",
         ActionTemplate("Press Go on List item {item}: {what}"), "",
-        (PushExample("typical", {"sender": "natedev", "session": "trunk", "item": "412",
+        (PushExample("typical", {"sender": "natedev", "session": SAMPLE_AGENT, "item": "412",
             "what": "remove arrange_jacks/ from phases/130/files; 140 owns it"}),
-         PushExample("delete_worktree", {"sender": "build-followups", "session": "herdr", "item": "413",
+         PushExample("delete_worktree", {"sender": SAMPLE_AGENT, "session": SAMPLE_AGENT, "item": "413",
             "what": "delete the herdr-panes worktree and its branch"})),
         purpose="A session waits for your Go on a List item.",
         session=SessionTemplate("{session}")),

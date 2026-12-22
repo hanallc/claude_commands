@@ -91,10 +91,13 @@ from threading import Thread, get_ident
 from typing import Literal, Protocol, TypedDict, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
+from scripts.production.development_roles import base_kind
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, removal_guard, session_folder, time_limit  # noqa: E402
-from scripts.direct import recorder_state  # noqa: E402
+from scripts.lib import recorder_snapshot  # noqa: E402
+from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
+from scripts.lib.session_folder import in_session_folder as in_session_folder
 
 from scripts.lib.build_folders import (  # noqa: E402
     BuildFolderSpec, FolderRemovalLease, HeldFolderRemovalLease, build_folder_path, collector_lease,
@@ -147,10 +150,7 @@ class _HeldRemovalLock:
 
 _REMOVAL_LOCKS: ContextVar[tuple[_HeldRemovalLock, ...]] = ContextVar("scratch_removal_locks", default=())
 USE_STAMP = ".lint-sweep-used"
-CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
-CARGO_TAG_LINE = "# This file is a cache directory tag created by cargo."
-STYLE_TARGET_NAME = "style-sync-target"
 STYLE_LOCK_NAME = "sync.lock"
 
 
@@ -989,7 +989,7 @@ def checked_task(task: str) -> re.Match[str]:
 def registered_plan(unit: str) -> Path:
     """Resolve the plan from the unit's staff parent and production record."""
     from scripts.direct import phase_table
-    from scripts.production import proposals_table, staff, unit_lookup
+    from scripts.production import staff, unit_lookup
     from scripts.production.production_doc import Refusal
 
     try:
@@ -1000,13 +1000,13 @@ def registered_plan(unit: str) -> Path:
     if not isinstance(value, dict):
         raise ScratchError(f"{unit}: production plan records are not an object")
     records = cast(dict[str, object], value)
-    plans = proposals_table.unit_plan_paths(records)
-    if unit not in plans:
-        record = records.get(unit)
-        cause = cast(dict[str, object], record).get("unavailable") if isinstance(record, dict) else None
-        raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
-                           + (str(cause) if cause else "no staff row or plan"))
-    return plans[unit]
+    record = records.get(unit)
+    fields: dict[str, object] = cast(dict[str, object], record) if isinstance(record, dict) else {}
+    if isinstance(plan := fields.get("plan"), str):
+        return Path(plan)
+    cause = fields.get("unavailable")
+    raise ScratchError(f"{unit}: no registered plan in production {parent.doc}: "
+                       + (str(cause) if cause else "no staff row or plan"))
 
 
 def validate_phase_task(match: re.Match[str]) -> None:
@@ -1031,40 +1031,46 @@ def validate_phase_task(match: re.Match[str]) -> None:
         raise ScratchError(f"{match[0]!r}: phase {phase!r} is not in registered plan {plan}; {hint}")
 
 
+def task_slug(task: str, word: str) -> str:
+    match = checked_task(task)
+    validate_phase_task(match)
+    if word and not WORD.fullmatch(word):
+        raise ScratchError(f"{word!r}: a name is letters, digits, - and _")
+    # The record keeps an until: task's time, so its folder name holds only the word.
+    return "" if match["kind"] == "until" else f"{match['kind']}-{match['name'].replace('/', '-')}"
+
+
+def task_spec(parent: Path, slug: str, word: str, settings: conf.ConfigRead, *,
+              prefix: str = "", owner: str = "") -> BuildFolderSpec:
+    suffix = random_suffix(settings)
+    purpose = "-".join(part for part in (slug, word) if part) or "scratch"
+    return BuildFolderSpec(kind="scratch", parent=parent, suffix_length=len(suffix),
+                           purpose=prefix + purpose, suffix=suffix, owner=owner)
+
+
 def target(task: str, word: str, *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
     """The new folder's path for the task; never one that exists."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    match = checked_task(task)
-    validate_phase_task(match)
-    if word and not WORD.fullmatch(word):
-        raise ScratchError(f"{word!r}: a name is letters, digits, - and _")
-    # The record keeps an until: task's time, so its folder name holds only the word.
-    slug = "" if match["kind"] == "until" else f"{match['kind']}-{match['name'].replace('/', '-')}"
+    slug = task_slug(task, word)
     folder = session_folder.caller_folder()
     if folder is not None:
         return free_name(folder, word or slug or "scratch")
-    suffix = random_suffix(scratch_settings)
-    purpose = "-".join(part for part in (slug, word) if part) or "scratch"
-    return build_folder_path(BuildFolderSpec(kind="scratch", parent=copy_record.root(), suffix_length=len(suffix),
-                                            purpose=purpose, suffix=suffix))
+    return build_folder_path(task_spec(copy_record.root(), slug, word, scratch_settings))
 
 
 def free_name(folder: Path, name: str) -> Path:
-    """The first of `name`, `name-2`, `name-3` ... that is free in the session folder; `run` is never free."""
+    """The first of `name`, `name-2`, `name-3` ... that is free in the session folder.
+
+    The run folder names `run` and `unit` are never free."""
     number = 1
     while True:
         path = folder / (name if number == 1 else f"{name}-{number}")
-        if path.name != session_folder.RUN and not os.path.lexists(path):
+        if path.name not in (session_folder.RUN, session_folder.UNIT) and not os.path.lexists(path):
             return path
         number += 1
-
-
-def in_session_folder(path: Path) -> bool:
-    root = session_folder.session_root()
-    return root is not None and path.parent.parent == root
 
 
 def held_in_session(path: Path, task: str) -> bool:
@@ -1162,10 +1168,10 @@ def new_worker(word: str = "", *,
         scratch_settings = conf.read("scratch")
     record = staff.snapshot()
     worker = record.by_current_session(staff.runtime_id())
-    if worker is None or worker.kind != "worker" or not isinstance(worker.parent, staff.ReportsTo):
+    if worker is None or base_kind(worker.kind) != "worker" or not isinstance(worker.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the caller's worker staff row")
     unit = record.by_id(worker.parent.id)
-    if unit is None or unit.kind != "unit" or not isinstance(unit.parent, staff.ReportsTo):
+    if unit is None or base_kind(unit.kind) != "unit" or not isinstance(unit.parent, staff.ReportsTo):
         raise ScratchError("--worker requires the worker's unit staff row")
     showrunner = record.by_id(unit.parent.id)
     if showrunner is None or showrunner.kind != "showrunner":
@@ -1337,7 +1343,16 @@ def is_throwaway(path: Path, *, intent: RemovalIntentAccess = RemovalIntentAcces
     return isinstance(record, copy_record.Registered) and record.fields.get("throwaway") is True
 
 
-def protected_build_path(path: Path) -> bool:
+def pending_build_clone(path: Path) -> bool:
+    """Check the external task record after a removal moves the clone."""
+    pending = checked_removal(path)
+    return (isinstance(pending, copy_record.Registered)
+            and pending.fields.get("removal_version") == REMOVAL_VERSION
+            and copy_record.is_build_clone(path, removal=pending))
+
+
+def protected_build_path(path: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, *,
+                         recover_removal: bool = False) -> bool:
     """Keep managed build and source paths outside legacy scratch removal."""
     try:
         locations = (path.parent.resolve() / path.name, path.resolve())
@@ -1345,12 +1360,19 @@ def protected_build_path(path: Path) -> bool:
         return True
     build = copy_record.build_root()
     workspace = copy_record.worktree_root()
+    if isinstance(archive, UseConfiguredValue):
+        archive = build_folders.archive_root()
     for location in locations:
+        if build_folders.archive_path(location, build, archive):
+            return True
         if location.is_relative_to(build):
             scratch_root = copy_record.root().resolve()
             if not (scratch_root != build and location.is_relative_to(scratch_root)
-                    or location.is_relative_to(build / "session")):
-                return True
+                    or location.is_relative_to(build / "session") or copy_record.is_build_clone(location)):
+                if not recover_removal or location.parent != build:
+                    return True
+                if not pending_build_clone(location):
+                    return True
         if location.is_relative_to(workspace):
             parts = location.relative_to(workspace).parts
             if len(parts) < 2 or copy_record.copy_folder(workspace.joinpath(*parts[:2])) is None:
@@ -1844,9 +1866,9 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
         run, phase = record.fields.get("run_dir"), record.fields.get("phase_id")
         if not isinstance(run, str) or not run or not isinstance(phase, str) or not phase:
             return Unknown(f"repair record {path / copy_record.RECORD}: phase needs run_dir and phase_id")
-        progress = Path(run) / recorder_state.STATE_FILENAME
+        progress = Path(run) / recorder_snapshot.STATE_FILENAME
         try:
-            state = recorder_state.read_state(progress)
+            state = recorder_snapshot.read_state(progress)
             current = state.get("phase")
             opened = state.get("open_phases", [])
             if (current is not None and not isinstance(current, dict)) or not isinstance(opened, list):
@@ -1865,7 +1887,7 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
             if record.task == ending_task or task_has_end_evidence(record):
                 return Ended(f"task {record.task} ended; phase is no longer open in {progress}") if isinstance(protection, Ended) else protection
             raise ValueError(f"phase {phase} has no end record")
-        except recorder_state.OldRecorderState as error:
+        except recorder_snapshot.OldRecorderState as error:
             return Unknown(str(error))
         except (OSError, ValueError, UnicodeError) as error:
             return Unknown(f"repair progress file {progress}: {error}")
@@ -1932,7 +1954,7 @@ def folders(*, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfi
     candidates.update(dict.fromkeys(sorted(listed)))
     candidates.update(dict.fromkeys((*copy_paths(), *pending_copy_paths(copy_record.copies_root()))))
     candidates.update(dict.fromkeys(Path(path) for path, held in holds(scratch_settings=scratch_settings).items()
-                                    if held["task"].startswith("gate:worker-")))
+                                    if held["task"].startswith("gate:worker-") or copy_record.is_build_clone(Path(path))))
     found: list[Folder] = []
     for path in candidates:
         record = task_of(path, scratch_settings=scratch_settings) if not path.is_symlink() else copy_record.NotRegistered()
@@ -2891,7 +2913,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 or isinstance(request, (SelectedCopyRemoval, ExpiredFolderRemoval))):
             return KeptFolder(path, "the numbered copy owner handles removal")
         return remove_numbered_folder(numbered, dry_run=dry_run)
-    if removal_parent is None and protected_build_path(path):
+    if removal_parent is None and protected_build_path(path, recover_removal=True):
         return KeptFolder(path, "the build folder owner handles removal")
     scope = BusyMarkScope()
     lock = (judgment_lock(path, scope=scope) if dry_run else
@@ -2939,6 +2961,8 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             if checked_source is not None and directory_source and parent is not None and held is not None:
                 held.source = descendants.enter_context(parent.open_child(path.name, checked_source))
                 _ = descendants.callback(setattr, held, "source", None)
+            if removal_parent is None and protected_build_path(path, recover_removal=True):
+                return KeptFolder(path, "the build folder owner handles removal")
             if isinstance(request, FinishAbsentRemoval) and present:
                 return KeptFolder(path, "source exists again")
             pending = pending_removal(path, scratch_settings=scratch_settings)
@@ -3058,6 +3082,11 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 return recovery
             if dry_run:
                 return RemovedCopy()
+            if isinstance(git, GitDirectory) and git.checkout.git_dir.parent == git.checkout.common_dir / "worktrees":
+                try:
+                    _release_worktree(path)
+                except ScratchError as error:
+                    return KeptFolder(path, str(error))
             if isinstance(record, copy_record.Registered):
                 trust_folder = record.fields.get("claude_trust_folder")
                 if isinstance(trust_folder, str):
@@ -3191,6 +3220,21 @@ def remove_with_cargo_output(path: Path, *, prepare_staged: Callable[[], None] |
     remove_marked(path, prepare_staged=prepare_staged)
 
 
+def _release_worktree(path: Path) -> None:
+    """Berth needs the original checkout before staging or deletion."""
+    from scripts.direct import phase_reservation
+    from scripts.production import staff
+
+    try:
+        try:
+            snapshot = staff.snapshot()
+        except staff.StaffAbsent:
+            snapshot = staff.StaffSnapshot(())
+        _ = phase_reservation.release_before_removal(path, path, snapshot)
+    except phase_reservation.StateRefused as error:
+        raise ScratchError(str(error)) from error
+
+
 def _remove_worktree_registration(path: Path, checkout: git_files.Checkout) -> None:
     with build_folders.child_publication_descriptors((path, checkout.git_dir)) as descriptors:
         _ = subprocess.run(["git", "--git-dir", str(checkout.common_dir), "worktree", "remove",
@@ -3222,6 +3266,8 @@ def remove(source: Path) -> None:
             if not directory:
                 os.unlink(source.name, dir_fd=parent.directory)
                 return
+            if isinstance(git, GitDirectory):
+                _release_worktree(source)
             build_folders.CheckedRemovalTree(source, parent, info).remove(metadata_last=(copy_record.RECORD,))
             if isinstance(git, GitDirectory) and not os.path.lexists(source):
                 _remove_worktree_registration(source, git.checkout)
@@ -3938,6 +3984,42 @@ def remove_task_copy_locked(path: Path, task: str, now: float, *, require_task: 
     if not idle:
         return KeptFolder(path, BUSY_REASON)
     return remove_task_copy(path, task, now, require_task=require_task, scratch_settings=scratch_settings)
+
+
+RUN_VERIFY_CACHE = "verify_cache"
+# A folder holding any of these is a checkout or a cargo target.
+RUN_COPY_MARKERS = (".git", ".rustc_info.json", "CACHEDIR.TAG")
+
+
+def is_run_copy(folder: str) -> bool:
+    return any(os.path.lexists(os.path.join(folder, marker)) for marker in RUN_COPY_MARKERS)
+
+
+def run_scratch_folders(run: Path, protected: Collection[Path]) -> list[Path]:
+    """verify_cache/ and each outermost checkout or cargo target under run, never run itself or a protected folder."""
+    if run.is_symlink() or not run.is_dir():
+        return []
+    found: list[Path] = []
+    frontier = [str(run)]
+    while frontier:
+        current = frontier.pop()
+        try:
+            with os.scandir(current) as entries:
+                listed = list(entries)
+                folders = {entry.path for entry in listed if entry.is_dir(follow_symlinks=False)}
+        except OSError:
+            continue
+        for folder in sorted(folders):
+            candidate = Path(folder).resolve()
+            if candidate in protected:
+                continue
+            if ((current == str(run) and os.path.basename(folder) == RUN_VERIFY_CACHE)
+                    or is_run_copy(folder) or removal_mark(Path(folder)).exists()):
+                if not any(candidate in cwd.parents for cwd in protected):
+                    found.append(Path(folder))
+            else:
+                frontier.append(folder)
+    return found
 
 
 def chosen_task(arguments: argparse.Namespace) -> str:

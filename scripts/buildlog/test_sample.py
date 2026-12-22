@@ -232,21 +232,19 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(row["zram"], {"state": "absent"})
         self.assertEqual(row["mem_used_bytes"], 12 * 1024)
 
-    def test_default_filesystem_uses_resolved_intermediate_root(self) -> None:
+    def test_default_filesystem_is_the_build_root_and_runs_no_cargo(self) -> None:
         from scripts.buildlog import filesystem
-        from scripts.lib.cargo_output import CargoOutputRoots
+        from scripts.lib import build_folders
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            output = root / "intermediates"
-            output.mkdir()
-            roots = CargoOutputRoots(root, root / "target", output)
             with patch.dict(os.environ, {}, clear=True), \
-                 patch.object(sample, "read_cargo_output_roots", return_value=roots), \
+                 patch.object(build_folders, "build_root", return_value=root), \
+                 patch.object(subprocess, "run", side_effect=AssertionError("a sample pass runs no cargo")), \
                  patch.object(filesystem, "filesystem_usage", return_value=filesystem.FilesystemUsage(20, 80, 100, "2:1")) as usage:
                 result = sample.filesystem_reading()
             self.assertEqual(result["state"], "measured")
-            usage.assert_called_once_with(str(output))
+            usage.assert_called_once_with(str(root))
 
     def test_filesystem_reading_does_not_import_disk_or_sweep(self) -> None:
         command = (
@@ -267,12 +265,12 @@ class SampleTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_failed_output_mapping_reports_unavailable(self) -> None:
+    def test_an_unreadable_build_root_reports_unavailable(self) -> None:
         from scripts.buildlog import filesystem
-        from scripts.lib.cargo_output import CargoOutputUnavailable
+        from scripts.lib import build_folders
 
         with patch.dict(os.environ, {}, clear=True), \
-             patch.object(sample, "read_cargo_output_roots", return_value=CargoOutputUnavailable("no metadata")), \
+             patch.object(build_folders, "build_root", side_effect=ValueError("roots.build: fixture")), \
              patch.object(filesystem, "filesystem_usage") as usage:
             self.assertEqual(sample.filesystem_reading(), {"state": "unavailable"})
         usage.assert_not_called()
@@ -314,6 +312,8 @@ class SampleTests(unittest.TestCase):
             row = self.power_profile_sample(self.root / "missing.ini")
         slices = cast(dict[str, Record], row["slices"])
         self.assertEqual(slices["builds"]["current_bytes"], "unavailable")
+        self.assertEqual(slices["builds"]["io_stall_some_us"], "unavailable")
+        self.assertEqual(slices["builds"]["io_stall_full_us"], "unavailable")
         self.assertEqual(slices["builds"]["cpu"], CPU)
         self.assertEqual(slices["builds"]["io"], {"state": "unavailable"})
         self.assertEqual(slices["ci"]["current_bytes"], 12 * GIB)
@@ -337,8 +337,11 @@ class SampleTests(unittest.TestCase):
              patch.object(cgroup_capture, "ci_path", return_value=ci), patch.object(Path, "read_text", read):
             row = self.power_profile_sample(self.root / "missing.ini", via_cli=True)
         self.assertEqual(cast(dict[str, Record], row["slices"])["builds"]["current_bytes"], 12 * GIB)
-        for scope in (builds, ci):
-            for name in ("memory.current", "memory.stat", "cpu.stat", "io.stat"):
+        for group, scope in (("builds", builds), ("ci", ci)):
+            reading = cast(dict[str, Record], row["slices"])[group]
+            self.assertEqual(reading["io_stall_some_us"], 750_000)
+            self.assertEqual(reading["io_stall_full_us"], 125_000)
+            for name in ("memory.current", "memory.stat", "cpu.stat", "io.stat", "io.pressure"):
                 self.assertEqual(reads.get(scope / name), 1, str(scope / name))
 
     def test_cpu_ticks_uses_aggregate_and_excludes_guest_fields(self) -> None:
@@ -357,9 +360,9 @@ class SampleTests(unittest.TestCase):
         reads: dict[Path, int] = {}
         original_read = Path.read_text
 
-        def read_text(path: Path) -> str:
+        def read_text(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
             reads[path] = reads.get(path, 0) + 1
-            return original_read(path)
+            return original_read(path, encoding, errors)
 
         with patch.object(Path, "read_text", read_text):
             record = self.power_profile_sample(self.root / "missing.ini")

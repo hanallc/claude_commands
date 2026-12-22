@@ -66,6 +66,18 @@ class CleanupTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(base / "missing-proc")))
         _ = self.enterContext(mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
 
+    def test_archive_has_a_mask_and_cleanup_cannot_enter_it(self) -> None:
+        archive = self.build / "archive"
+        (archive / "x").mkdir(parents=True)
+        with (self.configuration.parent / "build_folders.conf").open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={archive}\n")
+        self.assertEqual(cleanup_old_folders.protected_mounts(self.home, self.build), (archive,))
+        bounds = cleanup_old_folders.CleanupBounds(self.home, self.build, frozenset())
+        for path in (archive, archive / "x", archive / "x/file"):
+            self.assertTrue(bounds.forbids_walk(path))
+            self.assertTrue(bounds.protects(path))
+        self.assertFalse(bounds.protects(self.build / "other"))
+
     def write_settings(self, dead: str) -> None:
         _ = self.configuration.write_text(
             f"[cleanup]\ncleanup.dead.natedev={dead}\ncleanup.dead.mac={dead}\n"
@@ -1080,6 +1092,31 @@ assert not loaded, sorted(loaded)
             self.assertIn(f"removed {str(path)!r}", output)
             lsof.assert_not_called()
         self.assertFalse(path.exists())
+
+    def test_a_process_with_more_capabilities_than_the_caller_does_not_keep_a_folder(self) -> None:
+        # The kernel hides the paths of such a process, as of systemd and kwin. The sweep does not count it.
+        path = self.candidate()
+        self.write_settings(str(path))
+        proc, pid = self.proc_fixture()
+        uid = os.geteuid()
+        _ = (pid / "status").write_text(
+            f"Uid: {uid} {uid} {uid} {uid}\nState: S\nThreads: 1\nCapPrm: 0000000800000000\n")
+        _ = (pid / "comm").write_text("fixture-capable\n")
+        (pid / "cwd").symlink_to(self.home, target_is_directory=True)
+        readlink = os.readlink
+
+        def read_cwd(path: bytes | str | Path) -> bytes | str:
+            name = os.fsdecode(path)
+            if name == str(pid / "cwd"):
+                raise PermissionError(errno.EACCES, "denied", path)
+            return readlink(path) if isinstance(path, bytes) else readlink(name)
+
+        with (mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)),
+              mock.patch.object(os, "readlink", side_effect=read_cwd)):
+            status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertNotIn("open file scan is incomplete", output)
+        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
 
     def test_missing_environ_keeps_the_row_until_the_process_exits(self) -> None:
         path = self.candidate()
@@ -2623,6 +2660,14 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         self.assertRegex(output, rf"{str(fixture)!r}\t[0-9]+\twould remove")
         self.assertIn(f"{str(hana)!r}\tunknown\tcontains a model folder: {hana / 'main'}", output)
+
+    def test_disk_cleanup_excludes_a_managed_numbered_copy(self) -> None:
+        copy = self.candidate("hana/unit/1", home=self.build)
+        self.write_settings(f"{copy}, {copy.parent}")
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertNotIn(f"{str(copy)!r}\t", output)
+        self.assertIn(f"{str(copy.parent)!r}\tunknown\tcontains a model folder: {copy}", output)
 
     def git(self, path: Path, *arguments: str) -> str:
         return subprocess.run(("git", "-C", str(path), *arguments), check=True,

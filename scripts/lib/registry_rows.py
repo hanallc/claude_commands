@@ -9,18 +9,36 @@ from typing import Literal, NamedTuple, cast, get_args
 from urllib.parse import unquote_to_bytes
 
 
-RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer"]
+RoleKind = Literal["producer", "showrunner", "unit", "worker", "designer", "reviewer", "message_review"]
 _ROLE_KINDS = cast(tuple[RoleKind, ...], get_args(RoleKind))
+RoleSettingName = Literal["model", "service_tier", "compact_window"]
+ROLE_SETTINGS = cast(tuple[RoleSettingName, ...], get_args(RoleSettingName))
+CompactRole = Literal["producer", "showrunner", "unit", "worker"]
+COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
+ROLE_SECTIONS: Mapping[RoleSettingName, str] = {
+    "model": "roles", "service_tier": "service_tiers", "compact_window": "compact_windows",
+}
 
 
 class RoleKey(NamedTuple):
     role: RoleKind
     components: tuple[str, ...]
+    setting: RoleSettingName
 
     def encoded(self) -> str:
-        if not self.components:
-            return self.role
-        return self.role + "." + "/".join(encode_component(name) for name in self.components)
+        address = (self.role, "/".join(encode_component(name) for name in self.components), self.setting)
+        return ".".join(part for part in address if part)
+
+    def settings(self) -> tuple[str, ...]:
+        """Give the setting keys at this role address."""
+        return tuple(self._replace(setting=setting).encoded() for setting in ROLE_SETTINGS
+                     if _supports_role(self.role, self.components))
+
+
+def _supports_role(role: RoleKind, components: tuple[str, ...]) -> bool:
+    if role == "message_review" and components != ("reviewer",):
+        return False
+    return True
 
 
 def encode_component(name: str) -> str:
@@ -40,13 +58,15 @@ def decode_component(encoded: str) -> str:
 
 
 def parse_role_key(key: str) -> RoleKey:
-    prefix, separator, suffix = key.partition(".")
-    if prefix not in _ROLE_KINDS:
-        raise ValueError(f"unknown role key {key!r}")
-    components = tuple(decode_component(part) for part in suffix.split("/")) if separator else ()
-    if len(components) > (2 if prefix == "unit" else 1):
+    parts = key.split(".")
+    if len(parts) not in (2, 3) or parts[0] not in _ROLE_KINDS or parts[-1] not in ROLE_SETTINGS:
         raise ValueError(f"invalid role key {key!r}")
-    return RoleKey(prefix, components)
+    role = parts[0]
+    setting = parts[-1]
+    components = tuple(decode_component(part) for part in parts[1].split("/")) if len(parts) == 3 else ()
+    if len(components) > (2 if role == "unit" else 1) or not _supports_role(role, components):
+        raise ValueError(f"invalid role key {key!r}")
+    return RoleKey(role, components, setting)
 
 
 def registry_path(environment: Mapping[str, str] | None = None) -> Path:
@@ -91,16 +111,81 @@ def records(text: str) -> list[RegistryRow]:
     return [row for _, row in _indexed_records(text.splitlines())]
 
 
+def parse_role_address(key: str, setting: RoleSettingName = "model") -> RoleKey:
+    """Parse a key from an approved settings section."""
+    base, dot, name = key.partition(".")
+    if base == "design_reviewer":
+        base = "reviewer"
+    return parse_role_key(f"{base}{dot}{name}.{setting}")
+
+
+def role_row_key(row: RegistryRow) -> RoleKey | None:
+    """Map a stored settings row to its role and setting."""
+    for setting, section in ROLE_SECTIONS.items():
+        if row.section == section:
+            return parse_role_address(row.key, setting)
+    return None
+
+
+class ObsoleteRoleSection(ValueError):
+    def __init__(self, section: str) -> None:
+        super().__init__(f"models.conf: obsolete section [{section}]. Use [roles]")
+
+
+def _has_approved_role_addresses(parsed: list[RegistryRow]) -> bool:
+    """Check the format markers that distinguish named profiles from Dec 8 keys."""
+    if any(row.section == "service_tiers" for row in parsed):
+        return True
+    roles = {row.key: row.value for row in parsed if row.section == "roles" and row.key}
+    for key, value in roles.items():
+        suffix = key.split(".")[-1]
+        if suffix not in (*ROLE_SETTINGS, "code_mode") or (suffix != "model" and value.startswith(("claude:", "codex:"))):
+            return True
+    return False
+
+
 def configuration_rows(text: str) -> tuple[RegistryRow, ...]:
-    """Validate every profile and role tier key."""
-    section_rows = tuple(records(text))
-    for row in section_rows:
-        if row.section not in ("roles", "role_service_tiers") or row.line.lstrip().startswith("[") and not row.key:
+    """Index each setting by its role and setting name."""
+    other: list[RegistryRow] = []
+    role_rows: dict[str, RegistryRow] = {}
+    parsed = records(text)
+    for row in parsed:
+        if not row.key:
+            if (row.section.partition(".")[0] in ("production", "direct", "director", "design_roles", "producer_defaults")
+                    or row.section in ("assignments", "role_service_tiers")):
+                raise ObsoleteRoleSection(row.section)
+            other.append(row)
             continue
-        _ = parse_role_key(row.key)
+        address, dot, suffix = row.key.rpartition(".")
+        if row.section == "roles" and dot and suffix in ROLE_SETTINGS:
+            if "." in address or row.key == "producer.model":
+                raise ObsoleteRoleSection(row.section)
+            if suffix == "model":
+                if not _has_approved_role_addresses(parsed):
+                    raise ObsoleteRoleSection(row.section)
+            elif not row.value.startswith(("claude:", "codex:")):
+                raise ObsoleteRoleSection(row.section)
+        if row.section == "compact_windows":
+            try:
+                key = role_row_key(row)
+            except ValueError:
+                other.append(row)
+                continue
+        else:
+            key = role_row_key(row)
+        if key is None:
+            other.append(row)
+            continue
         if "=" not in row.line.partition("#")[0]:
             raise ValueError(f"missing value separator for role key {row.key!r}")
-    return section_rows
+        encoded = key.encoded()
+        role_rows[encoded] = RegistryRow("roles", encoded, row.value, row.line)
+    return (*other, *role_rows.values())
+
+
+def role_values(text: str) -> dict[tuple[str, str], str]:
+    """Read role settings at their internal addresses alongside other rows."""
+    return {(row.section, row.key): row.value for row in configuration_rows(text) if row.key}
 
 
 def parse_registry(text: str) -> dict[str, dict[str, str]]:
@@ -111,6 +196,14 @@ def parse_registry(text: str) -> dict[str, dict[str, str]]:
         if row.key:
             section[row.key] = row.value
     return sections
+
+
+def role_write_address(key: RoleKey) -> tuple[str, str]:
+    """Give the section and key to write for a role setting."""
+    name = key.encoded().removesuffix(f".{key.setting}")
+    if key.role == "reviewer":
+        name = "design_reviewer" + name.removeprefix("reviewer")
+    return ROLE_SECTIONS[key.setting], name
 
 
 def rows(text: str) -> dict[tuple[str, str], RegistryRow]:
@@ -137,19 +230,20 @@ def values(text: str) -> dict[tuple[str, str], str]:
 
 
 def move_role_rows(text: str, old: RoleKey, new: RoleKey) -> list[RowChange]:
-    """Move a profile and its tier to the selected address."""
-    source, destination = old.encoded(), new.encoded()
-    if source == destination:
+    """Move the named settings to the selected address."""
+    if old == new:
         return []
-    current = values(text)
+    current = role_values(text)
     edits: list[RowChange] = []
-    for section in ("roles", "role_service_tiers"):
-        if (section, source) not in current:
+    for source, destination in zip(old.settings(), new.settings(), strict=True):
+        if ("roles", source) not in current:
             continue
-        value = current[section, source]
-        if current.get((section, destination), value) != value:
-            raise ValueError(f"cannot move {source}: {destination} already has a different [{section}] row")
-        edits.extend((RowChange(section, source, ""), RowChange(section, destination, f"{destination}={value}")))
+        value = current["roles", source]
+        if current.get(("roles", destination), value) != value:
+            raise ValueError(f"cannot move {source}: {destination} already has a different [roles] row")
+        old_address = role_write_address(parse_role_key(source))
+        new_address = role_write_address(parse_role_key(destination))
+        edits.extend((RowChange(*old_address, ""), RowChange(*new_address, f"{new_address[1]}={value}")))
     return edits
 
 

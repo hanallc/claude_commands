@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal, cast
 from collections.abc import Callable
+from scripts.production.development_roles import base_kind
 from scripts.herdr.place import HerdrPlace
 from importlib import import_module
 from pathlib import Path
@@ -13,8 +14,8 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.agents.stop_results import SessionWithoutStaffRow, SESSION_WITHOUT_STAFF_ROW
 from scripts.whoami import agent_accounts
 from scripts.whoami import account
-from scripts.whoami.note_file import NumberedAccountLabel
-from scripts.herdr import pane_launch, herdr_types
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
+from scripts.herdr import pane_launch, herdr_types, pane_reader
 
 from scripts.production import development_roles, staff
 
@@ -32,35 +33,31 @@ def producer_account(kind: Literal["claude", "codex"], *, to: str = "") -> accou
 def resume_account(kind: Literal["claude", "codex"], row: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW,
                    *, to: str | accounts.AccountSelection = "") -> accounts.AccountSelection:
     """Select the requested, saved, pinned or group account for a resume."""
+    if not isinstance(row, SessionWithoutStaffRow) and development_roles.is_test_kind(row.kind):
+        group = role_map.member_account_role(moves.member_group(row), kind)
+        requested = to if isinstance(to, str) else to.label
+        selected = moves.member_pin(row.id, group, test_pin=True)
+        if not isinstance(selected, NumberedAccountLabel):
+            raise role_map.RoleAccountUnavailable(f"missing {kind} test account")
+        if requested and parse_account_label(requested) != selected:
+            raise role_map.RoleAccountUnavailable(f"{requested}: the {kind} test account is {selected.label}")
+        if kind == "codex":
+            return accounts.CodexWorkersAccount(selected.label, agent_accounts.codex_account_home(selected.label).home)
+        return accounts.NamedAccount(selected.label, accounts.claude_account_dir(selected.label))
     if isinstance(to, (accounts.NamedAccount, accounts.CodexWorkersAccount)):
         return to
     if to:
         return (accounts.CodexWorkersAccount(to, agent_accounts.codex_account_home(to).home)
                 if kind == "codex" else accounts.NamedAccount(to, accounts.account_dir(to)))
-    if not isinstance(row, SessionWithoutStaffRow):
-        test_role = development_roles.is_test_role(row.name)
-        if row.kind == "session" or (test_role and isinstance(row.design_claim, staff.DesignWorkerClaim)):
-            if isinstance(row.home, staff.SessionHome):
-                return (accounts.CodexWorkersAccount(agent_accounts.codex_home_role_label(row.home.path), row.home.path)
-                        if kind == "codex"
-                        else accounts.NamedAccount(accounts.claude_config_label(row.home.path), row.home.path))
-        elif test_role:
-            role = role_map.member_account_role(moves.member_group(row), kind)
-            pin: NumberedAccountLabel | moves.FollowMemberGroup = moves.FollowMemberGroup()
-            try:
-                pin = moves.member_pin(row.id, role, test_pin=True)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                if role_map.is_role_map_host():
-                    raise
-            if isinstance(pin, NumberedAccountLabel):
-                if pin.tool == "codex":
-                    return accounts.CodexWorkersAccount(pin.label, agent_accounts.codex_account_home(pin.label).home)
-                return accounts.NamedAccount(pin.label, accounts.claude_account_dir(pin.label))
+    if not isinstance(row, SessionWithoutStaffRow) and row.kind == "session" and isinstance(row.home, staff.SessionHome):
+        return (accounts.CodexWorkersAccount(agent_accounts.codex_home_role_label(row.home.path), row.home.path)
+                if kind == "codex"
+                else accounts.NamedAccount(accounts.claude_config_label(row.home.path), row.home.path))
     if kind == "codex":
         return accounts.role_account("workers")
-    if not isinstance(row, SessionWithoutStaffRow) and row.kind == "producer":
+    if not isinstance(row, SessionWithoutStaffRow) and base_kind(row.kind) == "producer":
         return accounts.role_account("producer")
-    if not isinstance(row, SessionWithoutStaffRow) and row.kind in ("unit", "showrunner"):
+    if not isinstance(row, SessionWithoutStaffRow) and base_kind(row.kind) in ("unit", "showrunner"):
         return accounts.role_account(row.kind)
     return accounts.role_account("unit")
 
@@ -68,7 +65,8 @@ def resume_account(kind: Literal["claude", "codex"], row: StaffRow | SessionWith
 def implicit_claude_resume(row: StaffRow | SessionWithoutStaffRow, entry: pane_launch.NativePaneLaunch,
                            target: str | accounts.AccountSelection) -> pane_launch.ImplicitClaudeHome | pane_launch.SelectedClaudeAccount:
     """Reuse the implicit account when a standalone Claude resumes on its saved home."""
-    if not target and isinstance(row, staff.StaffRow) and row.kind == "session" and pane_launch.saved_kind(entry) == "claude":
+    if (not target and isinstance(row, staff.StaffRow) and row.kind == "session"
+            and not development_roles.is_test_kind(row.kind) and pane_launch.saved_kind(entry) == "claude"):
         implicit = pane_launch.implicit_claude_home(entry)
         if isinstance(implicit, pane_launch.ImplicitClaudeHome) and row.home == staff.SessionHome(implicit.config_dir):
             return implicit
@@ -78,8 +76,7 @@ def implicit_claude_resume(row: StaffRow | SessionWithoutStaffRow, entry: pane_l
 def repair_home(row: StaffRow, kind: str, pid: int) -> None:
     """Repair the member's home from its unchanged current process."""
     try:
-        reader = cast(pane_launch.NativeProcessReader, cast(object, import_module("scripts.herdr.herdr")))
-        observed = reader.native_process(pid, kind)
+        observed = pane_reader.native_process(pid, kind)
         if observed.current_identity != row.current_session:
             return
         if kind == "codex":
@@ -92,10 +89,10 @@ def repair_home(row: StaffRow, kind: str, pid: int) -> None:
             if not isinstance(claude, account.ConfiguredClaudeFolder):
                 return
             folder = claude.path
-        place = cast(Callable[[int], object], import_module("scripts.herdr.herdr").herdr_place_of)(pid)
+        place = pane_reader.herdr_place_of(pid)
         if isinstance(place, HerdrPlace):
             cast(Callable[[str, str], None], import_module("scripts.herdr.herdr").forget_pane_evidence)(place.session, place.pane)
-        current = reader.native_process(pid, kind)
+        current = pane_reader.native_process(pid, kind)
         if current.current_identity != observed.current_identity or current.started != observed.started:
             return
         home = staff.SessionHome(folder.absolute())

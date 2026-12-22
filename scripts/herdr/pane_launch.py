@@ -5,13 +5,13 @@ import fcntl
 import json
 import os
 import sys
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, cast, overload
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, overload
 from enum import Enum
 from importlib import import_module
 from uuid import uuid4
@@ -19,9 +19,10 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from scripts.production.session_labels import StaffLabels
 
+from scripts.production.development_roles import base_kind
 from scripts.message import sessions
 from scripts.herdr.place import HerdrPlace
-from scripts.herdr import herdr_types
+from scripts.herdr import herdr_types, pane_reader
 from scripts.herdr.launch_records import (
     LaunchPublication as LaunchPublication,
     NativePaneLaunch as NativePaneLaunch,
@@ -36,14 +37,15 @@ from scripts.herdr.launch_records import (
     saved_kind as saved_kind,
     validate_pane_launch,
 )
+from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib import atomic_file, legacy_identity, models_registry
 from scripts.lib.claude_flags import LaunchArguments, parse_claude_arguments
-from scripts.production import staff
+from scripts.herdr.pane_env import BERTH_SESSION_ENV as BERTH_SESSION_ENV, CODE_MODE_ENV as CODE_MODE_ENV
+from scripts.production import development_roles, staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
-BERTH_SESSION_ENV = "CARGO_BERTH_SESSION_ID"
-CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"
+BERTH_BOUND_ENV = BOUND_PHASE_ENVIRONMENT
 KEPT_NAMES = frozenset({"ENABLE_TOOL_SEARCH", BERTH_SESSION_ENV, PROBE_ENV, CODE_MODE_ENV})
 # Claude flags whose value the resume repeats; every other argument stays out of the record.
 NAME_FLAGS = frozenset({"-n", "--name"})
@@ -73,7 +75,7 @@ class ImplicitClaudeHome:
         return self.home / ".claude.json"
 
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
-        environment = {**base, "HOME": str(self.home)}
+        environment = {**base, "HOME": str(self.home), "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
         _ = environment.pop("CLAUDE_CONFIG_DIR", None)
         return environment
 
@@ -96,17 +98,31 @@ def retain_implicit_claude_home(entry: CurrentLaunch, environment: Mapping[str, 
         entry["config_dir"] = str(ImplicitClaudeHome(home).config_dir)
 
 
-class CurrentProcessEvidence(Protocol):
-    """The current conversation, process generation, and environment for a producer publication."""
+class NativeProfileReader(Protocol):
+    def process_arguments(self, pid: int) -> list[str]: ...
+    def verify_native_profile(self, settings: models_registry.LaunchSettings, arguments: Sequence[str],
+                              environment: Mapping[str, str], home: Path) -> None: ...
 
-    @property
-    def current_identity(self) -> str: ...
+
+@dataclass(frozen=True)
+class ProducerForkReceipt:
+    source_member: staff.StaffId
+    source_session: staff.StaffId
+    clone_member: staff.StaffId
+    clone_session: staff.StaffId
+    pid: int
     started: str
-    environment: dict[str, str]
+    pane: str
 
 
-class NativeProcessReader(Protocol):
-    def native_process(self, pid: int, kind: str) -> CurrentProcessEvidence: ...
+class ProducerOwnerFromStaff(Enum):
+    CURRENT = "the start uses the current staff binding"
+
+
+class ProducerProfileCheck(Enum):
+    LAUNCH_ARGUMENTS = "launch_arguments"
+    LIVE_TRANSFER = "live_transfer"
+    LIVE_ADOPTION = "live_adoption"
 
 
 @dataclass(frozen=True)
@@ -118,16 +134,32 @@ class ProducerLaunchRequest:
     kind: Literal["claude", "codex"]
     folder: Path
     home: Path
+    settings: models_registry.LaunchSettings | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
+    revision: str = ""
+    fork: ProducerForkReceipt | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
+    owner_generation: int | ProducerOwnerFromStaff = ProducerOwnerFromStaff.CURRENT
+    profile_check: ProducerProfileCheck = ProducerProfileCheck.LAUNCH_ARGUMENTS
 
     @property
     def environment_key(self) -> str:
-        return PRODUCER_LAUNCH_REQUEST_ENV + self.member.encode().hex()
+        return producer_launch_request_key(self.member)
 
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
         """Give the child process the selected launch request."""
-        return {**base, self.environment_key: json.dumps({
+        fields: dict[str, object] = {
             "member": self.member, "session": self.session, "kind": self.kind,
-            "folder": str(self.folder), "home": str(self.home)})}
+            "folder": str(self.folder), "home": str(self.home)}
+        if self.revision:
+            fields["revision"] = self.revision
+        if isinstance(self.settings, models_registry.LaunchSettings):
+            fields["settings"] = self.settings
+        if isinstance(self.fork, ProducerForkReceipt):
+            fields["fork"] = vars(self.fork)
+        if isinstance(self.owner_generation, int):
+            fields["owner_generation"] = self.owner_generation
+        if self.profile_check is not ProducerProfileCheck.LAUNCH_ARGUMENTS:
+            fields["profile_check"] = self.profile_check.value
+        return {**base, self.environment_key: json.dumps(fields)}
 
     def expected_launch(self, entry: NativePaneLaunch) -> CurrentLaunch:
         expected = cast(CurrentLaunch, entry.copy())
@@ -141,12 +173,45 @@ class ProducerLaunchFromStaff(Enum):
 
 def process_producer_launch_request(member: staff.StaffId) -> ProducerLaunchRequest | ProducerLaunchFromStaff:
     """Read the launch request from the publisher's process environment."""
-    encoded = os.environ.get(PRODUCER_LAUNCH_REQUEST_ENV + member.encode().hex())
+    encoded = os.environ.get(producer_launch_request_key(member))
     if encoded is None:
         return ProducerLaunchFromStaff.CURRENT
-    request = cast(dict[str, str], json.loads(encoded))
-    return ProducerLaunchRequest(staff.StaffId(request["member"]), staff.StaffId(request["session"]),
-        cast(Literal["claude", "codex"], request["kind"]), Path(request["folder"]), Path(request["home"]))
+    request = cast(ProducerLaunchRequestFields, json.loads(encoded))
+    settings = request.get("settings")
+    fork = request.get("fork")
+    return ProducerLaunchRequest(request["member"], request["session"], request["kind"],
+        Path(request["folder"]), Path(request["home"]),
+        settings=models_registry.LaunchSettings(*settings) if settings is not None else ProducerOwnerFromStaff.CURRENT,
+        revision=request.get("revision", ""), fork=ProducerForkReceipt(**fork) if fork is not None else ProducerOwnerFromStaff.CURRENT,
+        owner_generation=request.get("owner_generation", ProducerOwnerFromStaff.CURRENT),
+        profile_check=ProducerProfileCheck(request.get("profile_check", ProducerProfileCheck.LAUNCH_ARGUMENTS.value)))
+
+
+def producer_launch_request_key(member: staff.StaffId) -> str:
+    return PRODUCER_LAUNCH_REQUEST_ENV + member.encode().hex()
+
+
+class ProducerForkFields(TypedDict):
+    source_member: staff.StaffId
+    source_session: staff.StaffId
+    clone_member: staff.StaffId
+    clone_session: staff.StaffId
+    pid: int
+    started: str
+    pane: str
+
+
+class ProducerLaunchRequestFields(TypedDict):
+    member: staff.StaffId
+    session: staff.StaffId
+    kind: Literal["claude", "codex"]
+    folder: str
+    home: str
+    settings: NotRequired[tuple[Literal["claude", "codex"], str, str, str]]
+    revision: NotRequired[str]
+    fork: NotRequired[ProducerForkFields]
+    owner_generation: NotRequired[int]
+    profile_check: NotRequired[str]
 
 
 @contextmanager
@@ -205,16 +270,65 @@ def launch_reference(entry: Mapping[str, object], record: staff.StaffSnapshot) -
     return StaffLaunchReference(owner.id) if owner is not None else NativeLaunchReference(str(entry.get("session_id", "")))
 
 
+def _native_reference_names(record: staff.StaffSnapshot, entries: Mapping[str, PaneLaunch]
+                            ) -> Iterator[tuple[str, NativeLaunchReference]]:
+    for entry in entries.values():
+        native = launch_reference(entry, record)
+        if isinstance(native, NativeLaunchReference):
+            yield native.session, native
+            if isinstance(name := entry.get("name"), str):
+                yield name, native
+
+
 def named_references(name: str, record: staff.StaffSnapshot,
                      entries: Mapping[str, PaneLaunch]) -> set[StaffLaunchReference | NativeLaunchReference]:
     """Resolve a staff name or a retained native name without reading display labels."""
     references: set[StaffLaunchReference | NativeLaunchReference] = {
         StaffLaunchReference(row.id) for row in record.rows
         if name in (row.name, row.id, row.current_session)}
-    references.update(reference for entry in entries.values()
-        if isinstance(reference := launch_reference(entry, record), NativeLaunchReference)
-        and name in (reference.session, entry.get("name")))
+    references.update(reference for alias, reference in _native_reference_names(record, entries) if alias == name)
     return references
+
+
+def index_reference_names(record: staff.StaffSnapshot, entries: Mapping[str, PaneLaunch]
+                          ) -> dict[str, set[StaffLaunchReference | NativeLaunchReference]]:
+    """Index the names and IDs used to resolve panes."""
+    references: dict[str, set[StaffLaunchReference | NativeLaunchReference]] = {}
+    for row in record.rows:
+        staffed = StaffLaunchReference(row.id)
+        for name in (row.name, row.id, row.current_session):
+            references.setdefault(name, set()).add(staffed)
+    for name, native in _native_reference_names(record, entries):
+        references.setdefault(name, set()).add(native)
+    return references
+
+
+@dataclass(frozen=True)
+class LaunchPublications:
+    entries: Mapping[Path, dict[str, PaneLaunch]]
+    by_reference: Mapping[str, tuple[int, LaunchPublication]]
+
+    @classmethod
+    def read(cls, directory: Path) -> LaunchPublications:
+        """Read and validate the launch files within one publication lock."""
+        if not directory.exists():
+            return cls({}, {})
+        with pane_publication_lock(directory):
+            entries = {path: read_strict(path) for path in sorted(directory.glob("*.json"))}
+        by_reference: dict[str, tuple[int, LaunchPublication]] = {}
+        publications = (LaunchPublication(path, entry) for path, panes in entries.items() for entry in panes.values())
+        for position, publication in enumerate(publications):
+            identity = reference_id(publication.entry)
+            previous = by_reference.get(identity)
+            if previous is None or publication.entry["written_at"] > previous[1].entry["written_at"]:
+                by_reference[identity] = (position, publication)
+        return cls(entries, by_reference)
+
+    def newest(self, references: Sequence[str]) -> LaunchPublication | None:
+        """Use file and entry order to break ties between matching launches."""
+        matches = (match for identity in references if (match := self.by_reference.get(identity)) is not None)
+        newest = max(matches, key=lambda match: (match[1].entry["written_at"], -match[0]), default=None)
+        return newest[1] if newest is not None else None
 
 
 class UnknownNativePane(Protocol):
@@ -287,7 +401,7 @@ def reference_panes(reference: StaffLaunchReference | NativeLaunchReference,
     occupied = {str(pane["pane_id"]) for matches in found.values() for pane in matches}
     candidates = [pane for pane in panes
                   if str(pane["pane_id"]) in retained and str(pane["pane_id"]) not in occupied
-                  and (owner is None or owner.kind != "worker" or str(pane["pane_id"]) not in unknown)]
+                  and (owner is None or base_kind(owner.kind) != "worker" or str(pane["pane_id"]) not in unknown)]
     retained_matches: list[dict[str, object]] = []
     for pane in candidates:
         identity = str(pane["pane_id"])
@@ -324,7 +438,26 @@ class NativePaneReader(Protocol):
     ) -> ProvedPaneConversation | NoForegroundConversation: ...
     def shared_session(self) -> str: ...
     def Herdr(self, session: str) -> NativePaneServer: ...
-    def codex_resume_thread(self, pid: int) -> str: ...
+
+
+class NativeKindPanes(Protocol):
+    def reported_panes(self, identity: str) -> Sequence[Mapping[str, object]]: ...
+    def process_info(self, pane: str) -> object: ...
+    def session_liveness(self, identity: str
+                         ) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown: ...
+
+
+_native_kind_panes: ContextVar[NativeKindPanes | None] = ContextVar("native_kind_panes", default=None)
+
+
+@contextmanager
+def observed_kind_panes(panes: NativeKindPanes) -> Generator[None]:
+    """Use the move's pane reports for backend detection."""
+    token = _native_kind_panes.set(panes)
+    try:
+        yield
+    finally:
+        _native_kind_panes.reset(token)
 
 
 def native_sessions(client: NativePaneServer, pane: Mapping[str, object]) -> set[str]:
@@ -409,23 +542,34 @@ def retained_launch(entry: PaneLaunch, record: staff.StaffSnapshot) -> PaneLaunc
 def native_kind(row: staff.StaffRow) -> str:
     """Read the current backend from its proved pane owner or process registry."""
     reader = cast(NativePaneReader, cast(object, import_module("scripts.herdr.herdr")))
+    observed = _native_kind_panes.get()
     try:
-        client = reader.Herdr(reader.shared_session())
-        for pane in client.panes():
+        if observed is None:
+            client = reader.Herdr(reader.shared_session())
+            panes = client.panes()
+
+            def process_info(pane: str) -> object:
+                return client.result("pane", "process-info", "--pane", pane).get("process_info")
+
+            read_process = process_info
+        else:
+            panes = observed.reported_panes(row.current_session)
+            read_process = observed.process_info
+        for pane in panes:
             report = pane.get("agent_session")
             identity = pane.get("session_id", cast(dict[str, object], report).get("value") if isinstance(report, dict) else "")
             if identity != row.current_session:
                 continue
-            reply = client.result("pane", "process-info", "--pane", str(pane["pane_id"]))
-            conversation = reader.foreground_pane_conversation(reply.get("process_info"), pane)
+            conversation = reader.foreground_pane_conversation(read_process(str(pane["pane_id"])), pane)
             if isinstance(conversation, ProvedPaneConversation) and conversation.identity == row.current_session:
                 return conversation.kind
     except (OSError, ValueError, herdr_types.HerdrFailure):
         pass
-    observed = sessions.session_liveness(row.current_session)
-    if isinstance(observed, sessions.LiveSessionProcess):
+    live = (sessions.session_liveness(row.current_session) if observed is None
+            else observed.session_liveness(row.current_session))
+    if isinstance(live, sessions.LiveSessionProcess):
         try:
-            if reader.codex_resume_thread(observed.pid) == row.current_session:
+            if pane_reader.codex_resume_thread(live.pid) == row.current_session:
                 return "codex"
         except (OSError, ValueError):
             pass
@@ -689,11 +833,13 @@ def write(path: Path, launch: PaneLaunch, *, sources: Sequence[Path] = ()) -> No
         membership = staff.StaffSnapshot(())
         owner = None
     with locked(path):
-        if owner is not None and owner.kind == "producer":
+        if owner is not None and base_kind(owner.kind) == "producer":
             if _stop_publication_capture.get() is not None and _stop_publication_edit.get() is not None:
                 return
             request = process_producer_launch_request(owner.id)
             if isinstance(request, ProducerLaunchRequest) and request.session != native_session:
+                if development_roles.is_test_kind(owner.kind) and isinstance(request.settings, models_registry.LaunchSettings):
+                    raise ValueError("producer start expectation names another conversation")
                 request = ProducerLaunchFromStaff.CURRENT
             _publish_producer(path, launch, owner, membership, sources, request)
             return
@@ -721,8 +867,11 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
             return
         if (newest["pane_id"] != launch["pane_id"] and launch["written_at"] == newest["written_at"]):
             raise ValueError("producer publication is older than its current binding")
+    test_role = development_roles.is_test_kind(owner.kind)
     pid, generation = launch.get("pid"), launch.get("proc_start", "")
     if not isinstance(pid, int) or isinstance(pid, bool) or not generation:
+        if test_role and isinstance(request, ProducerLaunchRequest) and isinstance(request.settings, models_registry.LaunchSettings):
+            raise ValueError("producer publication has no native process evidence")
         if previous:
             current = records[path.absolute()].get(launch["pane_id"])
             if current is None or current.get("producer_binding", False):
@@ -732,18 +881,19 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         records[path.absolute()][launch["pane_id"]] = launch
         save(path, records[path.absolute()], record=membership)
         return
-    process_reader = cast(NativeProcessReader, cast(object, import_module("scripts.herdr.herdr")))
     observed_launch = (current_launch(launch, membership) if "session_id" not in launch
                        else cast(CurrentLaunch, launch))
-    observed = process_reader.native_process(pid, saved_kind(observed_launch))
+    observed = pane_reader.native_process(pid, saved_kind(observed_launch))
     if (observed.current_identity != owner.current_session or observed.started != generation
             or observed.environment.get("HERDR_PANE_ID") != launch["pane_id"]
             or observed.environment.get("HERDR_SESSION", "default") != path.stem):
         raise ValueError("producer publication does not match the current process")
     expected = observed_launch.copy()
     expected["session_id"] = owner.id
-    expected["kind"] = models_registry.producer_launch_settings(
-        configuration=_producer_publication_configuration.get()).kind
+    expected["kind"] = (request.kind if test_role and isinstance(request, ProducerLaunchRequest) else
+                        models_registry.producer_launch_settings(
+                            name=owner.name, staff_id=owner.id, kind=owner.kind,
+                            configuration=_producer_publication_configuration.get()).kind)
     if isinstance(request, ProducerLaunchRequest):
         if request.member != owner.id or request.session != owner.current_session:
             raise ValueError("producer start expectation names another conversation")
@@ -754,20 +904,44 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         process_home = Path(observed.environment.get(variable) or Path.home() / (".codex" if saved_kind(observed_launch) == "codex" else ".claude"))
         if process_home.resolve() != request.home.resolve():
             raise ValueError("producer publication uses another account")
+        if test_role and isinstance(request.settings, models_registry.LaunchSettings):
+            if not request.revision or request.settings.kind != request.kind:
+                raise ValueError("producer publication has no bound profile revision")
+            if request.profile_check is ProducerProfileCheck.LIVE_ADOPTION:
+                client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
+                verify_adoption = cast(Callable[[NativePaneServer, CurrentLaunch, models_registry.LaunchSettings, Path], None],
+                                       import_module("scripts.agents.stop_resume").verify_producer_conversation)
+                verify_adoption(client, observed_launch, request.settings, request.home)
+            elif request.profile_check is ProducerProfileCheck.LIVE_TRANSFER:
+                client = cast(Callable[[str], NativePaneServer], import_module("scripts.herdr.herdr").Herdr)(path.stem)
+                verify = cast(Callable[[NativePaneServer, str, str, models_registry.LaunchSettings], None],
+                              import_module("scripts.agents.set_model").verify_live_pane_profile)
+                verify(client, launch["pane_id"], owner.current_session, request.settings)
+            else:
+                reader = cast(NativeProfileReader, cast(object, import_module("scripts.agents.pane_record")))
+                reader.verify_native_profile(request.settings, reader.process_arguments(pid),
+                                             observed.environment, request.home)
+        if test_role and isinstance(request.fork, ProducerForkReceipt):
+            fork = request.fork
+            if ((fork.clone_member, fork.clone_session, fork.pid, fork.started, fork.pane)
+                    != (owner.id, owner.current_session, pid, generation, launch["pane_id"])):
+                raise ValueError("producer publication does not match the fork receipt")
     elif isinstance(owner.worktree, staff.PresentWorktree):
         expected["cwd"] = str(owner.worktree.path)
     elif newest is not None:
         expected["cwd"] = current_launch(newest, membership)["cwd"]
     _usable_replacement(path, ResumeAttempt(launch["pane_id"], launch), observed_launch,
                         VerifiedResume(expected, frozenset({owner.id, owner.current_session}), membership), same_pane=False)
-    place = cast(Callable[[int], object], import_module("scripts.herdr.herdr").herdr_place_of)(pid)
+    place = pane_reader.herdr_place_of(pid)
     if isinstance(place, HerdrPlace):
         cast(Callable[[str, str], None], import_module("scripts.herdr.herdr").forget_pane_evidence)(place.session, place.pane)
-    current = process_reader.native_process(pid, saved_kind(observed_launch))
+    current = pane_reader.native_process(pid, saved_kind(observed_launch))
     if current.current_identity != observed.current_identity or current.started != generation:
         raise ValueError("producer process changed before publication")
     committed = retained_launch(launch, membership)
     committed["producer_binding"] = True
+    if test_role and isinstance(request, ProducerLaunchRequest) and request.revision:
+        committed["profile_revision"] = request.revision
     updates = {source: entries.copy() for source, entries in records.items()}
     for source, entries in records.items():
         prior = {pane for pane, entry in entries.items()
@@ -794,6 +968,24 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         for pane in dropped:
             del updates[source][pane]
     updates[path.absolute()][launch["pane_id"]] = committed
+    if test_role and isinstance(request, ProducerLaunchRequest) and isinstance(request.settings, models_registry.LaunchSettings):
+        latest = staff.authority_snapshot()
+        current_owner = latest.by_id(request.member)
+        if (current_owner is None or current_owner.current_session != request.session
+                or current_owner.ownership != owner.ownership
+                or (isinstance(request.owner_generation, int) and
+                    (not isinstance(current_owner.ownership, staff.RecordedOwnership)
+                     or current_owner.ownership.generation != request.owner_generation))):
+            raise ValueError("producer owner changed before publication")
+        if isinstance(request.fork, ProducerForkReceipt):
+            source = latest.by_id(request.fork.source_member)
+            if (source is None or source.id == current_owner.id or source.current_session != request.fork.source_session
+                    or current_owner.clone_of != staff.ProducerClone(source.id)):
+                raise ValueError("producer fork source changed before publication")
+        current = pane_reader.native_process(pid, saved_kind(observed_launch))
+        if (current.current_identity != observed.current_identity or current.started != generation
+                or current.environment != observed.environment):
+            raise ValueError("producer process changed before publication")
     changed = {source: entries for source, entries in updates.items() if entries != records[source]}
     if len(changed) > 1:
         journal = path.parent / ".producer-publication"
@@ -1022,6 +1214,8 @@ def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, st
         "ended": False,
         "written_at": datetime.now(timezone.utc).isoformat(),
     }
+    if environment.get(BERTH_BOUND_ENV) == "1" and environment.get("UNIT_RUN_DIR"):
+        entry["environment"].update({BERTH_BOUND_ENV: "1", "UNIT_RUN_DIR": environment["UNIT_RUN_DIR"]})
     if kind == "codex":
         policy: list[str] = []
         options = iter(arguments[1:])

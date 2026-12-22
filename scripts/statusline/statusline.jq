@@ -112,7 +112,9 @@ def usage($config; $label; $window; $fmt):
       (.for_you | test("\\A(unavailable|[0-9]+)\\z") | not))
   then error("Invalid session fields") else . end
 | ($ARGS.named.colors // "" | color_config) as $colors
-| (if ($ARGS.named.legacy_home // "") == "1" then
+| (if ($render.codex_account // "" | type) == "string" and ($render.codex_account // "") != "" then
+     $render.codex_account
+   elif ($ARGS.named.legacy_home // "") == "1" then
      ($ARGS.named.home_config // "" | try (fromjson | .oauthAccount.emailAddress // "") catch "") as $login
      | if ($login | type) == "string" and $login != "" then ($ARGS.named.account // "") else "" end
    else ($ARGS.named.account // "") end) as $account

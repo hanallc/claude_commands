@@ -9,7 +9,7 @@ from typing import cast
 from scripts.aws_target import ledger
 
 
-# The removed Hana machine saved its image here; remove-images --workload hana keeps that image.
+# The AWS image table reads this record for the saved Hana image ID.
 RECORD = Path('hana/image.json')
 # The qemu-img input format for each image file suffix that the NixOS Amazon builder writes.
 SOURCE_FORMATS = {'.vhd': 'vpc', '.raw': 'raw', '.img': 'raw', '.qcow2': 'qcow2'}

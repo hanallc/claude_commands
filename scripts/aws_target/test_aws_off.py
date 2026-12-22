@@ -8,7 +8,7 @@ import subprocess
 from typing import override
 from unittest import mock
 
-from scripts.aws_target import aws_target, cloud_gate, hana_placement_adapter, ledger
+from scripts.aws_target import aws_target, cloud_gate, cloud_gate_run, hana_placement_adapter, ledger
 from scripts.aws_target.hana_placement import HanaStepRefused
 from scripts.aws_target.ledger_test_support import CostFixture, git_only
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
@@ -53,7 +53,7 @@ class AwsOffTests(CostFixture):
             aws_target.AccountRefresh(self.settings, self.state, execute=self.refuse_aws).tick()
             self.assertEqual(aws_target.controller_tick(self.settings, self.state), 0)
             _ = aws_target.hourly(self.settings, self.state)
-            outcome = cloud_gate.run(self.root, mode=gate.SuiteMode.GATE, full=False,
+            outcome = cloud_gate_run.run(self.root, mode=gate.SuiteMode.GATE, full=False,
                                      module_time_limit_s=1800, service=service)
         self.assertEqual(outcome, cloud_gate.CloudDeclined(CLOUD_GATES_OFF, 'aws_closed'))
         service.assert_not_called()

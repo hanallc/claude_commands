@@ -5,7 +5,6 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import json
-import os
 import sqlite3
 from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
@@ -18,10 +17,11 @@ from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style.ledger_test_support import LedgerTestCase
+from scripts.style.style_reader_test_support import fixed_reader
 
 
 class WithdrawalReader(style_reader.ReaderClient):
-    """Record source requests sent to the reader oracle."""
+    """Record source requests sent to the fixture reader."""
 
     def __init__(self, binary: Path, requests: list[dict[str, object]]) -> None:
         super().__init__(binary)
@@ -163,7 +163,7 @@ class HeldCellCorrectionTests(LedgerTestCase):
         tip = self.commit("Change only a comment")
         ledger.set_tip(tip)
         requests: list[dict[str, object]] = []
-        reader = WithdrawalReader(Path(os.environ["STYLE_READER_BINARY"]), requests)
+        reader = WithdrawalReader(fixed_reader(self.root, "withdrawal"), requests)
         with (patch.object(style_config, "refill_reader", lambda: style_config.ReaderSource.RUST),
               style_reader.use_client(reader)):
             with self.ledger() as eager:

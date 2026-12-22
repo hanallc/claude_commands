@@ -2,28 +2,37 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import time
 import unittest
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO, cast, final, override
-from unittest.mock import patch
+from unittest.mock import ANY, call, patch
+from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production import list_destination
+from scripts.production import list_records
+from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import file_lock, transcripts
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import rca
-from scripts.production import investigation, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.notify import review
+from scripts.production import issues, record_store, refused_actions, staff, stall_watch, the_list, update_registration
+from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import fixture_runtime_id
-from scripts.review_links import answer_sources, review_events, review_items
+from scripts.review_links import answer_sources, change_browser, for_you_page, review_events, review_items
 
 NOW = datetime(2026, 12, 5, 14, tzinfo=timezone.utc).timestamp()
 MINUTE = 60
@@ -42,6 +51,7 @@ class RefusedActionFixture(unittest.TestCase):
     projects: Path = Path()
     folder: Path = Path()
     alerts: list[list[str]] = []
+    reminders: list[list[str]] = []
     alert_status: int = 0
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
     queue_decode: Callable[[Path, str, Path, float], None] = staticmethod(
@@ -56,8 +66,7 @@ class RefusedActionFixture(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "stall_watch.conf").write_text(
-            "# range: 0.001..\nrefusal_scan_seconds=10\n")
+        self.write_scan_config()
         _ = (config / "rca.conf").write_text("# range: 0.001..\nsend_seconds=10\n")
         _ = (config / "console.conf").write_text(f"owner.default={OWNER.id}\npage.list.owner={PRODUCER.id}\n")
         self.enterContext(patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config),
@@ -72,10 +81,19 @@ class RefusedActionFixture(unittest.TestCase):
             "schema": 2, "rows": [row.to_json() for row in self.members.rows],
         }))
         self.alerts = []
+        self.reminders = []
         _ = self.enterContext(patch.object(refused_actions, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(refused_actions, "subprocess", SimpleNamespace(
             run=self.send, SubprocessError=subprocess.SubprocessError, CalledProcessError=subprocess.CalledProcessError)))
         _ = self.enterContext(patch.object(refused_actions, "_queue_decode", side_effect=self.decode_inline))
+
+    def write_scan_config(self, *, command_chars: int = 2000, command_lines: int = 40) -> None:
+        _ = (self.root / "config" / "stall_watch.conf").write_text(
+            "# range: 0.001..\nrefusal_scan_seconds=10\n\n"
+            + f"# whole: 1..\nrefusal_command_chars={command_chars}\n\n"
+            + f"# whole: 1..\nrefusal_command_lines={command_lines}\n",
+            encoding="utf-8",
+        )
 
     def decode_inline(self, path: Path, source: str, folder: Path, deadline: float) -> None:
         target = folder / hashlib.sha256(source.encode()).hexdigest()
@@ -90,13 +108,18 @@ class RefusedActionFixture(unittest.TestCase):
         self.assertTrue(capture_output)
         self.assertFalse(check)
         self.assertGreater(timeout, 0)
-        self.alerts.append(command)
+        if command[command.index("--key") + 1].startswith("reminder:"):
+            self.reminders.append(command)
+        else:
+            self.alerts.append(command)
         return subprocess.CompletedProcess(command, self.alert_status)
 
-    def call(self, tool_id: str, command: str, at: float, *, refused: bool = True) -> None:
-        call = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": command}}
+    def call(self, tool_id: str, command: str | dict[str, object], at: float, *,
+             refused: bool = True, tool: str = "Bash", reason: str = "[Git Destructive].") -> None:
+        fields = {"command": command} if isinstance(command, str) else command
+        call = {"type": "tool_use", "id": tool_id, "name": tool, "input": fields}
         result = {"type": "tool_result", "tool_use_id": tool_id, "is_error": refused,
-                  "content": rca.CLASSIFIER_REFUSAL + " Reason: [Git Destructive]." if refused else "Success."}
+                  "content": f"{rca.CLASSIFIER_REFUSAL} Reason: {reason}" if refused else "Success."}
         for kind, block, stamp in (("assistant", call, at - 1), ("user", result, at)):
             entry = {"type": kind, "timestamp": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
                      "message": {"content": [block]}, "toolDenialKind": "automode-blocked" if refused else ""}
@@ -114,7 +137,8 @@ class RefusedActionFixture(unittest.TestCase):
         return f"{UNIT.id}/{session}/{tool_id}"
 
     def file_words(self, tool_id: str, *, session: str = UNIT.current_session) -> list[str]:
-        return ["file", self.identity(tool_id, session=session), "--action", "it cannot move the file",
+        return ["file", self.identity(tool_id, session=session), "--action", "The unit tried to move the file.",
+                "--question", "Move the file to the archive?",
                 "--why", "The archive needs the file.", "--answer", "Move it: The archive gets the file.",
                 "--answer", "Keep it: The file stays here."]
 
@@ -134,6 +158,18 @@ class RefusedActionFixture(unittest.TestCase):
 class RefusalWatchStartTests(RefusedActionFixture):
     def saved_state(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+
+    def test_session_history_keeps_handoffs_when_the_state_is_missing_or_unreadable(self) -> None:
+        latest = staff.native_id(fixture_runtime_id("latest-session"))
+        member = staff.update_current_session(UNIT.current_session, latest)
+        expected = {UNIT.current_session, latest}
+        self.assertCountEqual(refused_actions.member_sessions(member), expected)
+        self.assertFalse(self.folder.exists())
+        self.folder.mkdir(parents=True)
+        path = self.folder / f"{member.id}.json"
+        _ = path.write_text("{")
+        self.assertCountEqual(refused_actions.member_sessions(member), expected)
+        self.assertEqual(path.read_text(), "{")
 
     def test_first_scan_ignores_refusals_through_the_watch_start(self) -> None:
         self.call("old", "mv old new", NOW - 60 * MINUTE)
@@ -158,8 +194,8 @@ class RefusalWatchStartTests(RefusedActionFixture):
     def test_existing_state_without_a_watch_start_drops_old_pending_refusals(self) -> None:
         self.folder.mkdir(parents=True)
         prefix = f"{UNIT.id}/{UNIT.current_session}/"
-        old = refused_actions.PendingRefusal(at=NOW - 60 * MINUTE, label="mv old new", reason="Refused.")
-        later = refused_actions.PendingRefusal(at=NOW + MINUTE, label="mv next archive", reason="Refused.")
+        old = refused_actions.LegacyPendingRefusal(at=NOW - 60 * MINUTE, label="mv old new", reason="Refused.")
+        later = refused_actions.LegacyPendingRefusal(at=NOW + MINUTE, label="mv next archive", reason="Refused.")
         for keep_later in (False, True):
             with self.subTest(keep_later=keep_later):
                 kept = {prefix + "later": later} if keep_later else {}
@@ -172,7 +208,10 @@ class RefusalWatchStartTests(RefusedActionFixture):
                 self.assertEqual(len(self.alerts), 2 if keep_later else 0)
                 saved = self.saved_state()
                 self.assertEqual(saved["resumed_through"], NOW)
-                expected = ({prefix + "later": {**later, "notified": [UNIT.id, OWNER.id]}} if keep_later else {})
+                migrated = refused_actions.PendingRefusal(at=later["at"], tool="", text=later["label"],
+                                                           omitted=0, reason=later["reason"], notified_at=NOW,
+                                                           notified=[UNIT.id, OWNER.id])
+                expected = {prefix + "later": migrated} if keep_later else {}
                 self.assertEqual(saved["refusals"], expected)
 
 
@@ -181,30 +220,174 @@ class RefusedActionTests(RefusedActionFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.enterContext(accepting_console_text())
         self.scan(NOW - 61 * MINUTE)
 
-    def test_refused_question_close_and_resume_send_notices_without_cards(self) -> None:
+    def test_one_reminder_an_hour_after_the_first_notice(self) -> None:
+        self.call("move", "mv old new", NOW - 60 * MINUTE)
+        self.scan()
+        self.scan(NOW + 60 * MINUTE - 1)
+        self.assertEqual(self.reminders, [])
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(len(self.reminders), 2)
+        self.assertEqual({cmd[cmd.index("--to") + 1] for cmd in self.reminders},
+                         {f"staff:{UNIT.id}", f"staff:{OWNER.id}"})
+        for cmd in self.reminders:
+            self.assertIn("--once-per-key", cmd)
+            message = cmd[cmd.index("--text") + 1]
+            self.assertIn("mv old new", message)
+            self.assertIn("[Git Destructive].", message)
+            self.assertIn("One hour has passed.", message)
+            self.assertIn('The "resumed" command records that your work continued without the refused action.', message)
+            self.assertIn("It closes your own card. Review keeps the closed card.", message)
+            self.assertIn("If the permission check refuses this command, leave the card open for review. Do nothing more.", message)
+            self.assertIn(f"refused_actions resumed {self.identity('move')}", message)
+            self.assertIn(f"refused_actions file {self.identity('move')}", message)
+        self.scan(NOW + 24 * 60 * MINUTE)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(len(self.reminders), 2)
+        self.assertEqual(self.questions(), [])
+
+    def test_no_reminder_after_resume_or_filing(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.call("copy", "cp old new", NOW - MINUTE)
+        self.scan()
+        self.run_command("resumed", self.identity("move"))
+        self.file("copy")
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.assertEqual(len(self.alerts), 4)
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_old_notices_start_the_hour_once_and_keep_prior_filings(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.call("copy", "cp old new", NOW - MINUTE)
+        self.scan()
+        self.file("copy")
+        path = self.folder / f"{UNIT.id}.json"
+        saved = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))
+        for refusal in saved["refusals"].values():
+            del refusal["notified_at"]
+            _ = refusal.pop("filed", None)
+        _ = path.write_text(json.dumps(saved))
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.scan(NOW + 120 * MINUTE)
+        self.assertEqual(len(self.reminders), 2)
+        for cmd in self.reminders:
+            self.assertIn(self.identity("move"), cmd[cmd.index("--key") + 1])
+
+    def test_file_reviews_the_question_context_and_each_choice(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        with patch.object(review, "review_question", return_value=review.QuestionAccepted("")) as reader:
+            self.file("move")
+        reader.assert_called_once_with(
+            ANY, "## Move the file to the archive?\n\nThe archive needs the file. The unit tried to move the file."
+            + "\n\nChoices:\n- Move it: The archive gets the file.\n- Keep it: The file stays here.",
+            console_kind="question")
+        question, = self.questions()
+        self.assertEqual(question.item["text"], "Move the file to the archive?")
+
+    def test_file_reports_review_defects_before_saving_and_allows_a_retry(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        verdict = review.QuestionAwaitingFacts("", ("Which file does the unit want to move?",),
+                                              (review.RuleFailure("console-standard-10", "the file"),))
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(review, "review_question", return_value=verdict) as reader,
+              patch.object(review, "rewrite_console_text", return_value="no rewrite"),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        reader.assert_called_once()
+        self.assertIn("Which file does the unit want to move?", errors.getvalue())
+        self.assertIn("console-standard-10: the file", errors.getvalue())
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(review_items.question_items(self.members, (), zone=ZoneInfo("UTC")), [])
+        with patch.object(review, "review_question") as repeated:
+            self.file("move")
+        repeated.assert_not_called()
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_file_saves_when_the_reviewer_is_unavailable(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        verdict = review.QuestionReviewUnavailable("", "The fixture reviewer timed out.")
+        with patch.object(review, "review_question", return_value=verdict) as reader:
+            self.file("move")
+        reader.assert_called_once()
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_refused_responses_keep_the_original_card_and_denial_history(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.file("move")
+        original, = self.questions()
+        identity = self.identity("move")
+        command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        resume = f"{command} resumed {identity}"
+        responses = (("Bash", resume), ("REPL", f"(await $`{resume}`.nothrow()).output"),
+                     ("Bash", f"{command} {shlex.join(self.file_words('move'))}"))
+        history: dict[str, object] = {}
+        for index, (tool, text) in enumerate(responses, 1):
+            key = f"response-{index}"
+            reason = "[Undermining Oversight]."
+            self.call(key, {"code": text} if tool == "REPL" else text, NOW + index, tool=tool, reason=reason)
+            self.scan(NOW + index)
+            history[self.identity(key)] = dict(at=NOW + index, tool=tool, text=text, omitted=0, reason=reason)
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.pending(), f"{identity} mv old new\n")
+        self.assertEqual(self.questions(), [original])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.reminders, [])
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual(state["refusals"][identity].get("denials"), history)
+
+    def test_refused_repl_response_stops_the_reminder(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        identity = self.identity("move")
+        command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        code = f"(await $`{command} resumed {identity}`.nothrow()).output.slice(-300)"
+        self.call("response", {"code": code}, NOW + MINUTE, tool="REPL")
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.pending(), f"{identity} mv old new\n")
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual(state["refusals"][identity].get("denials"), {
+            self.identity("response"): dict(at=NOW + MINUTE, tool="REPL", text=code, omitted=0, reason="[Git Destructive].")})
+
+    def test_unknown_response_and_unrelated_commands_keep_separate_notices(self) -> None:
         close = "scripts/lib/py -m scripts.production.update_registration withdraw Q828"
         resume = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('old')}"
-        self.call("close", close, NOW - MINUTE)
-        self.call("resume", resume, NOW - 30)
+        known = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('close')}"
+        commands = (("close", close), ("resume", resume), ("quoted", f"echo {known}"),
+                    ("mixed", f"{known} && echo done"))
+        for tool_id, text in commands:
+            self.call(tool_id, text, NOW - MINUTE)
         self.scan()
-        self.scan(NOW + 24 * 60 * MINUTE)
-
+        self.scan(NOW + 60 * MINUTE)
         self.assertEqual(self.questions(), [])
-        self.assertEqual(len(self.alerts), 4)
-        for tool_id, refused in (("close", close), ("resume", resume)):
+        self.assertEqual(len(self.alerts), 2 * len(commands))
+        self.assertEqual(len(self.reminders), 2 * len(commands))
+        notice_command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        for tool_id, refused in commands:
             identity = self.identity(tool_id)
-            messages = [command for command in self.alerts if command[command.index("--key") + 1] == identity]
+            messages = [command for command in self.alerts
+                        if command[command.index("--key") + 1].rsplit("@", 1)[0] == identity]
             self.assertEqual({words[words.index("--to") + 1] for words in messages},
                              {f"staff:{UNIT.id}", f"staff:{OWNER.id}"})
             for words in messages:
                 message = words[words.index("--text") + 1]
+                recipient = words[words.index("--to") + 1].removeprefix("staff:")
+                self.assertEqual(words[words.index("--key") + 1], f"{identity}@{recipient}")
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
-                self.assertIn(f"resumed {identity}", message)
-                self.assertIn(f"file {identity} --action", message)
+                resumed_lines = (f"run this command alone, in its own call, in the {UNIT.name} session.",
+                                 f"{notice_command} resumed {identity}",
+                                 'The "resumed" command records that your work continued without the refused action.')
+                self.assertIn("\n".join(resumed_lines) + "\n", message)
+                self.assertIn(f"\n{notice_command} file {identity} --question", message)
+                self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
     def test_successful_retry_leaves_the_refusal_pending(self) -> None:
         self.call("move", "mv old new", NOW - 59 * MINUTE)
@@ -274,49 +457,469 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(len(self.alerts), 4)
         self.assertEqual(self.questions(), [])
 
+    def test_showrunner_receipt_does_not_suppress_a_unit_retry(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        identity = self.identity("move")
+        delivered: dict[str, str] = {}
+
+        def send(command: list[str], *, capture_output: bool, check: bool,
+                 timeout: float) -> subprocess.CompletedProcess[bytes]:
+            result = self.send(command, capture_output=capture_output, check=check, timeout=timeout)
+            self.assertIn("--once-per-key", command)
+            key = command[command.index("--key") + 1]
+            if len(self.alerts) == 1:
+                return subprocess.CompletedProcess(command, 3)
+            if key in delivered:
+                return subprocess.CompletedProcess(command, 0, stdout=b"SKIPPED: key already accepted\n")
+            delivered[key] = command[command.index("--to") + 1]
+            return result
+
+        with patch("scripts.production.refused_actions.subprocess.run", side_effect=send), redirect_stderr(io.StringIO()):
+            self.scan()
+            self.assertEqual(delivered, {f"{identity}@{OWNER.id}": f"staff:{OWNER.id}"})
+            self.scan()
+            self.scan()
+
+        self.assertEqual(delivered, {f"{identity}@{OWNER.id}": f"staff:{OWNER.id}",
+                                     f"{identity}@{UNIT.id}": f"staff:{UNIT.id}"})
+        self.assertEqual(len(self.alerts), 3)
+        self.assertEqual(self.alerts[0], self.alerts[2])
+
     def test_file_saves_the_command_reason_and_each_answer(self) -> None:
         command = "mv " + "x" * 320 + "\n  archive"
         self.call("move", command, NOW - MINUTE)
         self.file("move")
         question, = self.questions()
-        self.assertEqual(question.item["text"], "report is stopped: it cannot move the file")
+        self.assertEqual(question.item["text"], "Move the file to the archive?")
         self.assertEqual(question.item.get("permission_refusals"), [self.identity("move")])
         body = question.item.get("question", "")
-        self.assertIn("    " + command.replace("\n", "\n    "), body)
-        self.assertIn("[Git Destructive].", body)
-        self.assertIn("The archive needs the file.", body)
-        self.assertIn("- **Move it**. The archive gets the file.", body)
-        self.assertIn("- **Keep it**. The file stays here.", body)
+        self.assertTrue(body.startswith("The archive needs the file. The unit tried to move the file.\n\n[Git Destructive]."))
+        self.assertIn(f"**Refused command**\n\nTool: Bash\n\n```\n{command}\n```", body)
+        self.assertIn("- **Move it**: The archive gets the file.", body)
+        self.assertIn("- **Keep it**: The file stays here.", body)
         key = review_items.question_record_key(question)
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
-        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
+        item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
         self.assertEqual(item.title, question.item["text"])
-        self.assertEqual(item.native_question, the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key))
+        self.assertEqual(item.native_question, list_records.NativeQuestionItem(list_records.QuestionItemKind.TO_NATE, key))
         self.assertTrue(the_list.has_open_question_to_nate(item))
         exchange, = item.filed_exchanges
         self.assertEqual(exchange.question, body)
 
+    def test_repl_refusal_keeps_the_code_in_pending_and_on_the_card(self) -> None:
+        code = 'const choice = 1 < 2;\n\nconsole.log(choice);\n'
+        fields: dict[str, object] = {"command": False, "code": code, "file_path": "/tmp/other"}
+        self.call("repl", fields, NOW - MINUTE, tool="REPL")
+        self.scan()
+        for notice in self.alerts:
+            self.assertIn(f"Tool: REPL\nCommand: {code}", notice[notice.index("--text") + 1])
+        self.assertEqual(self.pending(), f"{self.identity('repl')} REPL: {code}\n")
+        self.file("repl")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        self.assertIn(f"\n\nTool: REPL\n\n```\n{code}\n```", body)
+        card = update_registration.refusal_card(question.item)
+        assert card is not None
+        markup = for_you_page.refusal_content(question.item["text"], card)
+        self.assertIn(f"<pre><code>{html.escape(code)}</code></pre>", markup)
+
+    def test_scan_limits_command_text_before_saving_or_sending(self) -> None:
+        text = "λ" * 2000
+        self.call("long", {"code": text + "x" * 132000}, NOW - MINUTE, tool="REPL")
+        self.scan()
+        cut = "The command is cut. 132000 more characters are not shown."
+        for notice in self.alerts:
+            self.assertIn(f"Tool: REPL\nCommand: {text}\n{cut}\n", notice[notice.index("--text") + 1])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.pending(), f"{self.identity('long')} REPL: {text}\n")
+        self.file("long")
+        question, = self.questions()
+        self.assertIn(f"```\n{text}\n```\n\n{cut}\n", question.item.get("question", ""))
+
+    def test_line_cap_cuts_at_forty_lines_and_counts_characters(self) -> None:
+        lines = [f"print({number})" for number in range(1, 61)]
+        text = "\r\n".join(lines)
+        kept = "\r\n".join(lines[:40])
+        self.call("lines", text, NOW - MINUTE)
+        self.scan()
+        pending = cast(refused_actions.UnitRefusals,
+                       json.loads((self.folder / f"{UNIT.id}.json").read_text()))["refusals"][self.identity("lines")]
+        self.assertEqual(pending["text"], kept)
+        self.assertEqual(pending["omitted"], len(text) - len(kept))
+        self.file("lines")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        self.assertIn(f"```\n{kept}\n```\n\nThe command is cut. {len(text) - len(kept)} more characters are not shown.", body)
+
+    def test_scan_and_file_use_the_configured_command_limits(self) -> None:
+        self.write_scan_config(command_chars=8, command_lines=2)
+        self.call("chars", "move the file", NOW - MINUTE)
+        self.call("lines", "a\nb\nc\nd", NOW - MINUTE)
+
+        self.scan()
+
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        pending = state["refusals"]
+        chars = pending[self.identity("chars")]
+        lines = pending[self.identity("lines")]
+        self.assertEqual((chars["text"], chars["omitted"]), ("move the", 5))
+        self.assertEqual((lines["text"], lines["omitted"]), ("a\nb", 4))
+        self.write_scan_config(command_chars=8, command_lines=1)
+        self.file("lines")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        self.assertIn("```\na\n```\n\nThe command is cut. 6 more characters are not shown.", body)
+
+    def test_long_legacy_label_reads_as_capped_text_without_a_tool(self) -> None:
+        path = self.folder / f"{UNIT.id}.json"
+        state = cast(dict[str, object], json.loads(path.read_text()))
+        identity = self.identity("legacy")
+        text = "REPL: " + "x" * 1994
+        short = self.identity("short")
+        state["refusals"] = {identity: {"at": NOW - MINUTE, "label": text + "y" * 2500, "reason": "Refused."},
+                             short: {"at": NOW - MINUTE, "tool": "REPL", "text": "check()", "reason": "Refused."}}
+        _ = path.write_text(json.dumps(state))
+        cut = "The command is cut. 2500 more characters are not shown."
+        self.assertEqual(self.pending(), f"{identity} {text}\n{short} REPL: check()\n")
+        self.scan()
+        for notice in self.alerts:
+            message = notice[notice.index("--text") + 1]
+            if notice[notice.index("--key") + 1].rsplit("@", 1)[0] == identity:
+                self.assertIn(f"Command: {text}\n{cut}\n", message)
+                self.assertNotIn("Tool:", message)
+            else:
+                self.assertNotIn("The command is cut.", message)
+        self.assertEqual(len(self.alerts), 4)
+        self.file("legacy")
+        question, = self.questions()
+        body = question.item.get("question", "")
+        self.assertIn(f"```\n{text}\n```\n\n{cut}", body)
+        self.assertNotIn("Tool:", body)
+        card = update_registration.refusal_card(question.item)
+        assert card is not None
+        markup = for_you_page.refusal_content(question.item["text"], card)
+        self.assertNotIn('class="refusal-tool"', markup)
+        self.assertIn(f"<pre><code>{text}</code></pre>", markup)
+        migrated = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))["refusals"]
+        self.assertEqual(migrated[identity], {"at": NOW - MINUTE, "tool": "", "text": text, "omitted": 2500,
+                                              "reason": "Refused.", "notified": [UNIT.id, OWNER.id],
+                                              "notified_at": NOW, "filed": True})
+        self.assertEqual(migrated[short]["omitted"], 0)
+
+    def test_file_accepts_the_stopped_and_cause_names_of_an_older_notice(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = ["--stopped" if word == "--action" else "--cause" if word == "--why" else word
+                 for word in self.file_words("move")]
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        question, = self.questions()
+        self.assertIn("The archive needs the file. The unit tried to move the file.", question.item.get("question", ""))
+
+    def test_a_cut_of_one_character_says_character(self) -> None:
+        self.assertEqual(update_registration.refusal_command_cut_note(1),
+                         "The command is cut. 1 more character is not shown.")
+
+    def test_file_refuses_an_answered_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        key = review_items.question_record_key(question)
+        doc = self.root / "production.md"
+        production = Production(doc, OWNER.name, "main", self.root, self.root / "production.log", ZoneInfo("UTC"), OWNER)
+        waiting = change_browser.WaitingQuestion(key, OWNER.name, question, doc, OWNER.id, UNIT.id)
+        change_browser.save_question_record(production, waiting, "answer", "Keep both files.",
+                                            change_browser.SelectedQuestionSave(), before_write=lambda: None)
+        answered, = self.questions()
+        self.assertEqual(answered.status, "closed")
+        self.assertNotIn("answered_at", answered.item)
+        answered_text = answered.path.read_bytes()
+        saved_item = the_list.refusal_studio_item(answered)
+        self.assertIsNotNone(saved_item)
+
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+
+        self.assertIn("review_id", answered.item)
+        assert "review_id" in answered.item
+        number = answered.item["review_id"]
+        identity = self.identity("move")
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(error.getvalue(),
+                         f"Question {number} for this refusal has an answer. Act on it, then run resumed {identity}.\n")
+        self.assertEqual(answered.path.read_bytes(), answered_text)
+        self.assertEqual(self.questions(), [answered])
+        self.assertEqual(the_list.refusal_studio_item(answered), saved_item)
+        self.run_command("resumed", identity)
+        self.assertEqual(self.pending(), "")
+
+    def test_file_accepts_a_command_line_withdrawal_without_a_closer(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        doc = self.root / "production.md"
+        _ = doc.write_text("# Release\n", encoding="utf-8")
+        production = Production(doc, OWNER.name, "main", self.root, self.root / "production.log", ZoneInfo("UTC"), OWNER)
+        selector = update_registration.ByQuestionKey(update_registration.open_item_key(question))
+        with (staff.supplied_snapshot(self.members), patch.object(the_list, "_notify_question_asker"),
+              redirect_stdout(io.StringIO())):
+            _ = update_registration.act_on_question(production, selector, "withdraw", update_registration.QuestionStaff.read(),
+                                                     only_open=True, closer_name="")
+        withdrawn, = self.questions()
+        self.assertEqual(withdrawn.status, "closed")
+        self.assertNotIn("closed_by", withdrawn.item)
+
+        self.file("move")
+
+        replacement, = [record for record in self.questions() if record.status == "open"]
+        self.assertNotEqual(replacement.path, withdrawn.path)
+        self.assertCountEqual(self.questions(), [withdrawn, replacement])
+
+    @legacy_question_store()
+    def test_a_close_by_nate_ends_the_card_for_the_refusal(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.file("move")
+        first, = self.questions()
+        route = the_list.exchange_reservation(review_items.question_record_key(first))
+        assert isinstance(route, the_list.ExchangeDestination)
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            route.destination, PRODUCER.id, list_records.PAGE_SOURCE, "Close item",
+            datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(first.owner):
+            closed = update_registration.save_list_question_withdrawal(first, withdrawal)
+        with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        number = first.item.get("review_id", "")
+        self.assertEqual(error.getvalue(), f"nate closed question {number} for this refusal. File no new question for it.\n")
+        self.assertEqual(self.questions(), [closed])
+
+    @legacy_question_store()
+    def test_reread_refreshes_pending_and_file_requires_withdrawal_of_the_open_card(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.file("move")
+        first, = self.questions()
+        key = review_items.question_record_key(first)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        first_text = first.path.read_bytes()
+        first_item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+
+        _ = self.path.rename(self.path.with_suffix(".saved"))
+        self.call("move", {"code": "move('archive')"}, NOW - MINUTE, tool="REPL", reason="The archive needs approval.")
+        self.scan()
+        self.assertEqual(self.pending(), f"{self.identity('move')} REPL: move('archive')\n")
+        self.assertEqual(len(self.alerts), 2)
+        words = ["file", self.identity("move"), "--action", "The unit tried to move the archive.",
+                 "--question", "Move the archive?", "--why", "The file needs a home.",
+                 "--answer", "Move it: Use the archive.", "--answer", "Leave it: Keep the file here."]
+        with (staff.supplied_snapshot(self.members), redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertEqual(output.getvalue(), "")
+        identity = first.item.get("review_id", "")
+        self.assertEqual(error.getvalue(), f"Question {identity} is open for this refusal. Withdraw it, then file again.\n")
+        self.assertEqual(first.path.read_bytes(), first_text)
+        self.assertEqual(list_records.load(route.destination.keeper, first_item.id), first_item)
+        self.assertEqual(self.questions(), [first])
+
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            route.destination, PRODUCER.id, "List", "Replace the refusal draft.",
+            datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
+        with update_registration.wrap_question_locks(first.owner):
+            withdrawn = update_registration.save_list_question_withdrawal(first, withdrawal)
+        with patch.object(the_list, "_notify_question_asker"):
+            self.scan()
+        self.assertIs(list_records.load(route.destination.keeper, first_item.id).state, list_records.ItemState.CLOSED)
+        withdrawn_text = first.path.read_bytes()
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        updated, = [record for record in self.questions() if record.status == "open"]
+        self.assertNotEqual(updated.path, first.path)
+        self.assertNotEqual(updated.item.get("review_id"), identity)
+        self.assertEqual(first.path.read_bytes(), withdrawn_text)
+        self.assertCountEqual(self.questions(), [withdrawn, updated])
+        self.assertEqual(updated.item["text"], "Move the archive?")
+        body = updated.item.get("question", "")
+        self.assertIn("Tool: REPL\n\n```\nmove('archive')\n```", body)
+        self.assertIn("The archive needs approval.", body)
+        self.assertIn("The file needs a home.", body)
+        self.assertIn("- **Leave it**: Keep the file here.", body)
+        self.assertNotIn("mv old new", body)
+        self.assertNotIn("The archive gets the file.", body)
+        self.assertIsNotNone(the_list.refusal_studio_item(updated))
+        with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertIn(f"Question {updated.item.get('review_id')} is open for this refusal.", error.getvalue())
+
+    def test_refusal_without_a_known_input_field_shows_compact_json(self) -> None:
+        self.call("filter", {"start": 2, "options": {"strict": True}}, NOW - MINUTE, tool="Filter")
+        self.assertEqual(self.pending(), self.identity("filter") + ' Filter: {"start":2,"options":{"strict":true}}\n')
+
+    @legacy_question_store()
+    def test_file_repairs_a_question_saved_before_studio_filing(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(update_registration, "file_open_refusal_in_studio", side_effect=OSError("Stopped.")),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        saved, = self.questions()
+        self.assertNotIn("studio_filing_error", saved.item)
+        self.assertIsNone(the_list.refusal_studio_item(saved))
+
+        self.file("move")
+
+        self.assertEqual(self.questions(), [saved])
+        self.assertIsNotNone(the_list.refusal_studio_item(saved))
+
+    def test_run_answer_label_requires_the_command_in_backticks(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[-1] = "Nate runs make check: The result appears in Studio."
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO())):
+            self.assertEqual(refused_actions.main(words), 1)
+        self.assertIn("Put the exact command in backticks", errors.getvalue())
+        self.assertEqual(self.questions(), [])
+
+        words[-1] = "Nate runs `make check`: The result appears in Studio."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        saved, = self.questions()
+        self.assertIn("Nate runs `make check`", saved.item.get("question", ""))
+
+    def test_run_answer_requires_backticks_and_renders_the_command(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[-3] = "Keep it: The runtime can keep the file."
+        message = "Put the exact command in backticks in an answer that asks Nate to run it."
+        for effect in ("Nate can RUN mv old new.", "Nate runs mv old new.", "Rerun mv old new.",
+                       "Nate can run it with ` `.", "Run the check from the `build` folder.", "Run from ` build `.",
+                       "Can you please run make check.", "Would you kindly rerun make check.",
+                       "Can you safely run make check.",
+                       "Run make check in `build folder`.", "Run make check from `./build`."):
+            with self.subTest(effect=effect), redirect_stderr(io.StringIO()) as errors:
+                words[-1] = f"Move it: {effect}"
+                self.assertEqual(refused_actions.main(words), 1)
+                self.assertEqual(errors.getvalue(), f"refused-actions: {message}\n")
+                self.assertEqual(self.questions(), [])
+        for tool_id, command in (("with-arguments", "mv old archive"), ("with-slash", "./check")):
+            with self.subTest(command=command), redirect_stdout(io.StringIO()):
+                self.call(tool_id, "mv old new", NOW - MINUTE)
+                words[1] = self.identity(tool_id)
+                words[-1] = f"Move it: Rerun `{command}`."
+                self.run_command(*words)
+                question, = [record for record in self.questions()
+                             if record.item.get("permission_refusals") == [self.identity(tool_id)]]
+                card = update_registration.refusal_card(question.item)
+                assert card is not None
+                markup = for_you_page.refusal_content(question.item["text"], card)
+                self.assertIn(f"Rerun <code>{command}</code>.", markup)
+
+    def test_answer_can_have_the_unit_run_its_command(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = self.file_words("move")
+        words[-1] = "Let the unit run it: The unit checks the file and runs the command."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        saved, = self.questions()
+        card = update_registration.refusal_card(saved.item)
+        assert card is not None
+        self.assertEqual(card.answers[-1], update_registration.RefusalAnswer(
+            "Let the unit run it", "The unit checks the file and runs the command."))
+
+    def test_answer_separator_follows_the_command_span(self) -> None:
+        self.call("show", "git show HEAD:README.md", NOW - MINUTE)
+        words = self.file_words("show")
+        words[-1] = "Run `git show HEAD:README.md`: The file appears."
+        with redirect_stdout(io.StringIO()):
+            self.run_command(*words)
+        saved, = self.questions()
+        card = update_registration.refusal_card(saved.item)
+        assert card is not None
+        self.assertEqual(card.answers[-1], update_registration.RefusalAnswer(
+            "Run `git show HEAD:README.md`", "The file appears."))
+
+    def test_file_reports_an_unreadable_archived_refusal_to_the_showrunner(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.assertEqual(len(self.alerts), 2)
+        self.alerts.clear()
+        folder = record_store.default_question_folder(OWNER.id)
+        archive = folder / "archive"
+        archive.mkdir(parents=True)
+        legacy = archive / f"question-{UNIT.id}-refusal-{'a' * 64}.md"
+        _ = legacy.write_bytes(b"\xff")
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn("An older question could not be read", errors.getvalue())
+        self.assertEqual(list(folder.rglob("question-*.md")), [legacy])
+        self.assertEqual(len(self.alerts), 1)
+        command, = self.alerts
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{OWNER.id}")
+        self.assertIn("--once-per-key", command)
+        message = command[command.index("--text") + 1]
+        self.assertIn("An older question could not be read", message)
+        self.assertIn(str(legacy), message)
+
+    @legacy_question_store()
     def test_file_reports_a_list_read_failure(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              patch.object(list_records, "scan_list_records", side_effect=list_records.IncompleteListScan("Cannot read the List.")),
               redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
             self.assertEqual(refused_actions.main(self.file_words("move")), 1)
         self.assertIn("Cannot read the List.", errors.getvalue())
         self.assertEqual(output.getvalue(), "")
         self.assertIn(self.identity("move"), self.pending())
         saved, = self.questions()
+        expected = saved.item.copy()
+        self.assertEqual(expected.pop("studio_filing_error"), "The List file could not be read.")
 
-        self.file("move")
-        self.file("move")
+        self.scan()
 
-        self.assertEqual(self.questions(), [saved])
+        self.assertEqual(self.questions(), [replace(saved, item=expected)])
         route = the_list.exchange_reservation(review_items.question_record_key(saved))
         assert isinstance(route, the_list.ExchangeDestination)
         filed, = the_list.records(route.destination.keeper, include_closed=True)
         self.assertEqual(filed.number, route.destination.number)
 
+    @legacy_question_store()
+    def test_file_reports_a_pending_exchange_read_failure(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        read_text = Path.read_text
+        exchange_folder = record_store.state_root() / ".list-exchanges"
+
+        def deny_pending_read(path: Path, encoding: str | None = None, errors: str | None = None,
+                              newline: str | None = None) -> str:
+            if path.parent == exchange_folder and path.suffix == ".pending":
+                raise PermissionError("Cannot read the pending exchange.")
+            return read_text(path, encoding=encoding, errors=errors, newline=newline)
+
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(Path, "read_text", deny_pending_read),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+
+        self.assertIn("Cannot read the pending exchange.", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        saved, = self.questions()
+        self.assertEqual(saved.item.get("studio_filing_error"), "The List file could not be read.")
+        self.assertIsNone(the_list.refusal_studio_item(saved))
+        self.assertFalse(the_list.exchange_filing_started(review_items.question_record_key(saved)))
+
+        self.scan()
+
+        repaired, = self.questions()
+        self.assertEqual(repaired.path, saved.path)
+        self.assertNotIn("studio_filing_error", repaired.item)
+        self.assertIsNotNone(the_list.refusal_studio_item(repaired))
+
+    @legacy_question_store()
     def test_file_and_scan_repair_a_missing_receipt_on_the_same_studio_item(self) -> None:
         def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
             if path.suffix == ".saved":
@@ -338,7 +941,7 @@ class RefusedActionTests(RefusedActionFixture):
                 route = the_list.exchange_reservation(key)
                 assert isinstance(route, the_list.ExchangeDestination)
                 destination = route.destination
-                item = the_list.load(destination.keeper, f"L{destination.number}")
+                item = list_records.load(destination.keeper, f"L{destination.number}")
                 self.assertTrue(the_list.has_open_question_to_nate(item))
                 self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
                 rows = the_list.records(destination.keeper, include_closed=True)
@@ -350,9 +953,192 @@ class RefusedActionTests(RefusedActionFixture):
 
                 self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
                                  frozenset(item.filed_exchanges))
-                self.assertEqual(self.questions(), questions)
+                expected = saved.item.copy()
+                self.assertEqual(expected.pop("studio_filing_error"), "The List item could not be saved.")
+                self.assertEqual(self.questions(),
+                                 [replace(record, item=expected) if record.path == saved.path else record
+                                  for record in questions])
                 self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
 
+    @legacy_question_store()
+    def test_scan_repairs_a_missing_receipt_on_the_same_studio_item(self) -> None:
+        def refuse_receipt(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+            if path.suffix == ".saved":
+                raise OSError("Cannot save the exchange receipt.")
+            write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+        self.call("move", "mv draft archive", NOW - 30)
+        with (patch.object(the_list, "write_text_atomic", side_effect=refuse_receipt),
+              staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn("Cannot save the exchange receipt.", errors.getvalue())
+        saved, = self.questions()
+        expected = saved.item.copy()
+        self.assertEqual(expected.pop("studio_filing_error"), "The List item could not be saved.")
+        key = review_items.question_record_key(saved)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        destination = route.destination
+        item = list_records.load(destination.keeper, f"L{destination.number}")
+        self.assertTrue(the_list.has_open_question_to_nate(item))
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges), frozenset())
+        rows = the_list.records(destination.keeper, include_closed=True)
+
+        self.scan()
+
+        self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
+                         frozenset(item.filed_exchanges))
+        self.assertEqual(self.questions(), [replace(saved, item=expected)])
+        self.assertEqual(the_list.records(destination.keeper, include_closed=True), rows)
+
+    @legacy_question_store()
+    def test_file_reports_an_unreadable_number_and_keeps_the_old_refusal(self) -> None:
+        self.call("old", "mv old archive", NOW - MINUTE)
+        self.file("old")
+        old, = self.questions()
+        missing = old.path.with_name("missing.md")
+        old.path.unlink()
+        old.path.symlink_to(missing)
+        self.call("new", "mv new archive", NOW - 30)
+
+        with (redirect_stderr(io.StringIO()) as errors, staff.supplied_snapshot(self.members),
+              patch.object(time, "time", return_value=NOW)):
+            self.assertEqual(refused_actions.main(self.file_words("new")), 1)
+
+        self.assertIn(f"cannot read a refusal question at {old.path}", errors.getvalue())
+        self.assertIn("cannot assign a question number", errors.getvalue())
+        self.assertEqual(old.path.readlink(), missing)
+        self.assertEqual(list(old.path.parent.glob("question-*-refusal-*.md")), [old.path])
+
+    @legacy_question_store()
+    def test_retry_refuses_an_unreadable_question_for_the_requested_refusal(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        archive = question.path.parent / "archive"
+        archive.mkdir()
+        missing = archive / "missing.md"
+        archived = archive / question.path.name
+        question.path.unlink()
+        archived.symlink_to(missing)
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(answer_sources, "file_saved_question") as file,
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(refused_actions.main(self.file_words("move")), 1)
+        self.assertIn(f"cannot read a refusal question at {archived}", errors.getvalue())
+        self.assertIn("The saved question for this refusal could not be read.", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(list(question.path.parent.glob("*.md")), [])
+        self.assertEqual(list(archive.iterdir()), [archived])
+        self.assertEqual(archived.readlink(), missing)
+        file.assert_not_called()
+        command, = self.alerts
+        self.assertEqual(command[command.index("--to") + 1], f"staff:{OWNER.id}")
+        self.assertIn(str(archived), command[command.index("--text") + 1])
+
+    @legacy_question_store()
+    def test_file_waits_for_an_unreadable_refusal_with_a_legacy_name(self) -> None:
+        self.call("old", "mv old archive", NOW - MINUTE)
+        self.file("old")
+        question, = self.questions()
+        old = question.path.with_name(f"question-{UNIT.id}-refusal-aabbccddeeff4455aa11223344556677.md")
+        missing = old.with_name("missing.md")
+        contents = question.path.read_bytes()
+        question.path.unlink()
+        old.symlink_to(missing)
+        self.call("new", "mv new archive", NOW - 30)
+
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(self.file_words("new")), 1)
+
+        self.assertIn(f"cannot read a refusal question at {old}", errors.getvalue())
+        self.assertIn("An older question could not be read", errors.getvalue())
+        self.assertEqual(old.readlink(), missing)
+        self.assertEqual(list(old.parent.glob("*.md")), [old])
+
+        old.unlink()
+        _ = old.write_bytes(contents)
+        self.file("new")
+        path, = [path for path in old.parent.glob("*.md") if path != old]
+        new = update_registration.read_question_record(path, question.owner)
+        self.assertEqual(new.item.get("permission_refusals"), [self.identity("new")])
+        self.assertIsNotNone(the_list.refusal_studio_item(new))
+
+    @legacy_question_store()
+    def test_review_can_open_a_refusal_when_its_folder_registry_is_damaged(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        saved, = self.questions()
+        registry = record_store.state_root() / "review-folders" / saved.owner / "question.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        key = review_items.question_record_key(saved)
+        for contents in ("{", "[null]"):
+            with self.subTest(contents=contents):
+                _ = registry.write_text(contents, encoding="utf-8")
+
+                item = review_items.read_reply_target(self.root, key, self.members)
+
+                self.assertEqual(item.key, key)
+                self.assertIsInstance(item.source, review_items.QuestionSource)
+                assert isinstance(item.source, review_items.QuestionSource)
+                self.assertEqual(item.source.record, saved)
+
+    def test_number_failure_does_not_file_a_refusal_note(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        with (patch.object(record_store.LockedRecordNumbers, "next_id", side_effect=OSError("The number is unavailable.")),
+              staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO()) as errors):
+            result = refused_actions.main(self.file_words("move"))
+        self.assertEqual(result, 1)
+        self.assertIn("The number is unavailable.", errors.getvalue())
+        self.assertEqual(self.questions(), [])
+        self.file("move")
+        question, = self.questions()
+        self.assertTrue(update_registration.list_question_path(question.path))
+        self.assertFalse(list(record_store.default_question_folder(question.owner).glob("*.md")))
+        self.scan()
+        self.assertEqual(self.questions(), [question])
+        self.run_command("resumed", self.identity("move"))
+        self.assertEqual(update_registration.read_question_record(question.path).status, "closed")
+        before = question.path.read_bytes()
+        with redirect_stdout(io.StringIO()) as output:
+            self.run_command("resumed", self.identity("move"))
+        self.assertEqual(output.getvalue(), "unchanged\n")
+        self.assertEqual(question.path.read_bytes(), before)
+
+    @legacy_question_store()
+    def test_studio_withdrawal_records_history_for_an_unnumbered_question(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        question, = self.questions()
+        text = question.path.read_text()
+        fields = cast(dict[str, object], json.loads(next(line.removeprefix("registration: ") for line in text.splitlines()
+                                 if line.startswith("registration: "))))
+        del fields["review_id"]
+        _ = question.path.write_text("\n".join("registration: " + json.dumps(fields) if line.startswith("registration: ")
+                                              else line for line in text.splitlines()) + "\n")
+        question, = self.questions()
+        self.assertNotIn("review_id", question.item)
+        now = datetime.fromtimestamp(NOW, timezone.utc)
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            list_destination.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "The request is obsolete.",
+            now, update_registration.WithdrawalListState.CHECK_LOG)
+        # Only the withdrawal of this old note lacks a number. New filings must fail.
+        with (update_registration.wrap_question_locks(question.owner),
+              patch.object(record_store.LockedRecordNumbers, "next_id", side_effect=OSError("No number.")),
+              redirect_stderr(io.StringIO())):
+            saved = update_registration.save_list_question_withdrawal(question, withdrawal)
+        self.assertEqual(saved.status, "closed")
+        self.assertNotIn("review_id", saved.item)
+        self.assertEqual(self.questions(), [saved])
+        history = update_registration.outstanding_path_for_owner(question.owner).with_suffix(".history.jsonl")
+        entry = cast(dict[str, object], json.loads(history.read_text(encoding="utf-8")))
+        self.assertEqual(entry, {"time": now.isoformat(), "withdrawn": now.isoformat(),
+                                 "text": question.item["text"], "question": question.item.get("question")})
+
+    @legacy_question_store()
     def test_scan_files_an_old_open_question_once(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         with patch.object(answer_sources, "file_saved_question"):
@@ -372,6 +1158,194 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(filed.number, route.destination.number)
         self.assertTrue(the_list.has_open_question_to_nate(filed))
 
+    @legacy_question_store()
+    def test_scan_closes_a_stale_studio_question_after_the_source_closes(self) -> None:
+        self.call("move", "mv old archive", NOW - MINUTE)
+        self.file("move")
+        opened, = self.questions()
+        key = review_items.question_record_key(opened)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        keeper, identity = route.destination.keeper, f"L{route.destination.number}"
+        with (patch.object(answer_sources, "file_saved_question",
+                           side_effect=OSError("Cannot close the Studio question.")),
+              staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(["resumed", self.identity("move")]), 1)
+        closed, = self.questions()
+        self.assertEqual(closed.status, "closed")
+        self.assertTrue(the_list.has_open_question_to_nate(list_records.load(keeper, identity)))
+
+        with patch.object(answer_sources, "file_saved_question", wraps=answer_sources.file_saved_question) as file:
+            self.scan()
+            self.scan()
+
+        file.assert_called_once_with(closed, self.members, required=True)
+        repaired = list_records.load(keeper, identity)
+        self.assertFalse(the_list.has_open_question_to_nate(repaired))
+        self.assertIs(repaired.state, list_records.ItemState.CLOSED)
+        self.assertEqual(self.questions(), [closed])
+
+    @legacy_question_store()
+    def test_scan_files_open_refusals_before_rotating_through_a_bounded_closed_batch(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# whole: 1..\nrefusal_repair.closed_records=4\n" + "# range: 0.001..\nrefusal_repair.closed_seconds=1.0\n",
+            encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("open", *(f"closed-{index}" for index in range(6))):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        records = self.questions()
+        opened, = (record for record in records if record.item.get("permission_refusals") == [self.identity("open")])
+        closed = [record for record in records if record.path != opened.path]
+        for record in closed:
+            with (update_registration.wrap_question_locks(record.owner),
+                  update_registration.save_studio_refusal_end(record, the_list.now(), list_records.PAGE_SOURCE)):
+                pass
+
+        paths = sorted(record.path for record in closed)
+        visited: list[Path] = []
+        file = update_registration.file_open_refusal_in_studio
+        clock = 0.0
+        slow_closed = True
+
+        def monotonic() -> float:
+            return clock
+
+        def record_filing(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+            nonlocal clock
+            visited.append(record.path)
+            if record.status == "closed" and slow_closed:
+                clock += 11
+            file(record, members)
+
+        with (patch.object(time, "monotonic", monotonic),
+              patch.object(update_registration, "file_open_refusal_in_studio", record_filing)):
+            self.scan()
+            self.assertEqual(visited, [opened.path, paths[0]])
+            self.assertIsInstance(the_list.exchange_reservation(review_items.question_record_key(opened)),
+                                  the_list.ExchangeDestination)
+            slow_closed = False
+            for expected in (paths[1:5], [paths[5], *paths[:3]]):
+                visited.clear()
+                self.scan()
+                self.assertEqual(visited, [opened.path, *expected])
+
+    @legacy_question_store()
+    def test_scan_reads_open_records_before_the_configured_closed_batch(self) -> None:
+        config = self.root / "config/the_list.conf"
+        _ = config.write_text("# whole: 1..\nrefusal_repair.closed_records=2\n"
+                              + "# range: 0.001..\nrefusal_repair.closed_seconds=0.25\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("closed-a", "closed-b", "closed-c", "open-a", "open-b"):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        records = self.questions()
+        closed = sorted(record.path for record in records
+                        if any("/closed-" in key for key in record.item.get("permission_refusals", [])))
+        opened = sorted(record.path for record in records if record.path not in closed)
+        self.assertEqual((len(closed), len(opened)), (3, 2))
+        for record in records:
+            if record.path in closed:
+                with (update_registration.wrap_question_locks(record.owner),
+                      update_registration.save_studio_refusal_end(record, the_list.now(), list_records.PAGE_SOURCE)):
+                    pass
+        read = update_registration.read_question_record
+        seen: list[Path] = []
+        open_times: list[float] = []
+        clock = 0.0
+        read_seconds = 0.3
+
+        def read_record(path: Path, owner: str = "") -> update_registration.QuestionRecord:
+            nonlocal clock
+            seen.append(path)
+            if path in closed:
+                clock += read_seconds
+            else:
+                open_times.append(clock)
+            return read(path, owner)
+
+        with (patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(issues, "frontmatter", wraps=issues.frontmatter) as probe_header,
+              patch.object(update_registration, "read_question_record", side_effect=read_record),
+              patch.object(update_registration, "file_open_refusal_in_studio")):
+            self.scan()
+        self.assertEqual(seen, [*opened, closed[0]])
+        self.assertEqual(open_times, [0.0, 0.0])
+        probed = [read.args[0] for read in probe_header.call_args_list]
+        for path in closed:
+            self.assertNotIn(path, probed)
+        seen.clear()
+        read_seconds = 0.01
+        with (patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "read_question_record", side_effect=read_record),
+              patch.object(update_registration, "file_open_refusal_in_studio")):
+            self.scan()
+        self.assertEqual(seen, [*opened, *closed[1:]])
+
+    @legacy_question_store()
+    def test_scan_stops_a_slow_question_listing_at_the_closed_deadline(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# range: 0.001..\nrefusal_repair.closed_seconds=0.25\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            self.call("open", "mv old new", NOW - MINUTE)
+            self.file("open")
+        opened, = self.questions()
+        questions = opened.path.parent
+        for index in range(6):
+            _ = (questions / f"unrelated-{index}.md").touch()
+        clock = 0.0
+        listed: list[str] = []
+        scandir = os.scandir
+
+        def slow_entries(entries: Iterator[os.DirEntry[str]]) -> Iterator[os.DirEntry[str]]:
+            nonlocal clock
+            for entry in entries:
+                listed.append(entry.name)
+                clock += 0.1
+                yield entry
+
+        @contextmanager
+        def scan_directory(path: Path) -> Generator[Iterator[os.DirEntry[str]]]:
+            with scandir(path) as entries:
+                yield slow_entries(entries) if path == questions else entries
+
+        with (patch.object(os, "scandir", side_effect=scan_directory),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(update_registration, "file_open_refusal_in_studio") as file):
+            self.scan()
+        file.assert_called_once_with(opened, self.members)
+        self.assertEqual(len(listed), 3)
+        self.assertAlmostEqual(clock, 0.3)
+
+    @legacy_question_store()
+    def test_scan_discovers_a_legacy_open_question_across_bounded_batches(self) -> None:
+        _ = (self.root / "config/the_list.conf").write_text(
+            "# whole: 1..\nrefusal_repair.closed_records=1\n", encoding="utf-8")
+        with patch.object(answer_sources, "file_saved_question"):
+            for tool in ("old-first", "old-second"):
+                self.call(tool, "mv old new", NOW - MINUTE)
+                self.file(tool)
+        first, second = sorted(self.questions(), key=lambda record: record.path)
+        for record in (first, second):
+            marker = self.folder / "open-questions" / record.owner / record.path.name
+            marker.unlink()
+        with (update_registration.wrap_question_locks(first.owner),
+              update_registration.save_studio_refusal_end(first, the_list.now(), list_records.PAGE_SOURCE)):
+            pass
+
+        with patch.object(update_registration, "file_open_refusal_in_studio") as file:
+            self.scan()
+            closed = update_registration.read_question_record(first.path, first.owner)
+            file.assert_called_once_with(closed, self.members)
+            file.reset_mock()
+            self.scan()
+            file.assert_called_once_with(second, self.members)
+            file.reset_mock()
+            self.scan()
+            self.assertEqual(file.call_args_list, [call(second, self.members), call(closed, self.members)])
+
+    @legacy_question_store()
     def test_scan_sends_new_notices_before_a_slow_studio_filing_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
         self.scan()
@@ -396,11 +1370,12 @@ class RefusedActionTests(RefusedActionFixture):
                 self.call(tool, "mv draft archive", moment - 1)
                 self.scan(moment)
                 self.assertEqual([words[words.index("--key") + 1] for words in self.alerts[-2:]],
-                                 [self.identity(tool)] * 2)
+                                 [f"{self.identity(tool)}@{recipient}" for recipient in (UNIT.id, OWNER.id)])
         self.assertEqual(len(self.alerts), 4)
         self.assertEqual(file.call_count, 2)
         self.assertEqual(errors.getvalue().count("The old Studio filing failed."), 2)
 
+    @legacy_question_store()
     def test_scan_gives_studio_repair_its_own_time_after_slow_notices(self) -> None:
         with patch.object(answer_sources, "file_saved_question"):
             for tool in ("old-one", "old-two"):
@@ -437,10 +1412,11 @@ class RefusedActionTests(RefusedActionFixture):
                 self.call(tool, "mv draft archive", moment - 1)
                 self.scan(moment)
                 self.assertEqual([words[words.index("--key") + 1] for words in self.alerts[-2:]],
-                                 [self.identity(tool)] * 2)
+                                 [f"{self.identity(tool)}@{recipient}" for recipient in (UNIT.id, OWNER.id)])
                 self.assertEqual(sum(isinstance(the_list.exchange_reservation(key), the_list.ExchangeDestination)
                                      for key in keys), count)
 
+    @legacy_question_store()
     def test_resume_retries_studio_filing_after_the_source_closes(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")
@@ -450,20 +1426,35 @@ class RefusedActionTests(RefusedActionFixture):
         keeper, number = route.destination.keeper, route.destination.number
         words = ("resumed", self.identity("move"))
         with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
-              patch.object(the_list, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              patch.object(list_records, "scan_list_records", side_effect=OSError("Cannot read the List.")),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(refused_actions.main(list(words)), 1)
         self.assertIn("Cannot read the List.", errors.getvalue())
         self.assertEqual(self.questions()[0].status, "closed")
-        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(keeper, f"L{number}")))
+        self.assertTrue(the_list.has_open_question_to_nate(list_records.load(keeper, f"L{number}")))
 
         self.run_command(*words, now=NOW + MINUTE)
 
-        self.assertEqual(the_list.load(keeper, f"L{number}").state, the_list.ItemState.CLOSED)
+        self.assertEqual(list_records.load(keeper, f"L{number}").state, list_records.ItemState.CLOSED)
         self.assertEqual([event.words for event in review_events.decode(
             self.questions()[0].item.get("review_log", ""))], ["work resumed"])
         self.assertEqual(self.pending(), "")
 
+    @legacy_question_store()
+    def test_a_failed_studio_update_of_a_resumed_card_raises(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.file("move")
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(list_records, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(refused_actions.main(["resumed", self.identity("move")]), 1)
+        resumed, = self.questions()
+        self.assertEqual(resumed.status, "closed")
+        with (patch.object(list_records, "scan_list_records", side_effect=OSError("Cannot read the List.")),
+              self.assertRaisesRegex(OSError, "Cannot read the List.")):
+            update_registration.file_open_refusal_in_studio(resumed, self.members)
+
+    @legacy_question_store()
     def test_resume_all_closes_new_work_if_an_old_studio_update_fails(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
         self.file("old")
@@ -491,8 +1482,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
         route = the_list.exchange_reservation(review_items.question_record_key(new))
         assert isinstance(route, the_list.ExchangeDestination)
-        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
-                      the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      list_records.ItemState.CLOSED)
 
     def test_resume_closes_the_requested_refusal_if_an_old_source_is_unreadable(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
@@ -519,9 +1510,10 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
         route = the_list.exchange_reservation(review_items.question_record_key(new))
         assert isinstance(route, the_list.ExchangeDestination)
-        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
-                      the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      list_records.ItemState.CLOSED)
 
+    @legacy_question_store()
     def test_resume_closes_the_source_and_studio_item_with_a_broken_old_link(self) -> None:
         self.call("old", "mv old new", NOW - MINUTE)
         self.file("old")
@@ -533,7 +1525,6 @@ class RefusedActionTests(RefusedActionFixture):
         old.path.unlink()
         old.path.symlink_to(old.path.with_name("missing.md"))
 
-        self.file("new")
         with redirect_stderr(io.StringIO()) as errors:
             self.run_command("resumed", self.identity("new"))
 
@@ -543,8 +1534,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
         route = the_list.exchange_reservation(review_items.question_record_key(new))
         assert isinstance(route, the_list.ExchangeDestination)
-        self.assertIs(the_list.load(route.destination.keeper, f"L{route.destination.number}").state,
-                      the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(route.destination.keeper, f"L{route.destination.number}").state,
+                      list_records.ItemState.CLOSED)
 
     def test_resume_keeps_the_pending_refusal_when_its_question_is_unreadable(self) -> None:
         self.call("move", "mv draft archive", NOW - 30)
@@ -568,11 +1559,16 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.questions()[0].status, "closed")
         self.assertEqual(self.pending(), "")
 
-    def test_file_requires_the_action_why_and_two_answers_on_one_error_line(self) -> None:
+    def test_file_requires_the_question_action_why_and_two_answers(self) -> None:
         valid = self.file_words("move")
+        question_error = "Give --question as one question on one line with a question mark at the end."
         attempts = ((valid[:-2], "Give --why and at least two --answer options."),
-                    (valid[:4] + valid[6:], "Give --why and at least two --answer options."),
+                    (valid[:6] + valid[8:], "Give --why and at least two --answer options."),
                     (valid[:2] + valid[4:], "Give --action in simple words."),
+                    (valid[:4] + valid[6:], question_error),
+                    (valid[:5] + ["Move the file"] + valid[6:], question_error),
+                    (valid[:5] + ["Move the file? Keep it?"] + valid[6:], question_error),
+                    (valid[:5] + ["Move the file?\nKeep it?"] + valid[6:], question_error),
                     (valid[:-1] + ["Keep it"], 'Use --answer "<answer>: <what it does>" on one line.'))
         for words, error in attempts:
             with self.subTest(words=words), redirect_stderr(io.StringIO()) as output:
@@ -583,7 +1579,7 @@ class RefusedActionTests(RefusedActionFixture):
     def test_file_rejects_a_title_with_a_path(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         words = self.file_words("move")
-        words[3] = "it cannot move /tmp/file"
+        words[5] = "Move /tmp/file?"
         with staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output:
             self.assertEqual(refused_actions.main(words), 1)
         self.assertIn("omit-file-path", output.getvalue())
@@ -611,6 +1607,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.scan(NOW + MINUTE)
         self.assertCountEqual(self.questions(), [closed, second])
 
+    @legacy_question_store()
     def test_resume_reports_unchanged_for_a_closed_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")
@@ -632,12 +1629,13 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(output.getvalue(), "unchanged\n")
         self.assertEqual(archived.read_bytes(), saved)
 
+    @legacy_question_store()
     def test_resume_reports_unchanged_for_a_withdrawn_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")
         question, = self.questions()
         withdrawal = update_registration.ListQuestionWithdrawal(
-            investigation.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "This request is obsolete.",
+            list_destination.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "This request is obsolete.",
             datetime.fromtimestamp(NOW, timezone.utc), update_registration.WithdrawalListState.CHECK_LOG)
         with update_registration.wrap_question_locks(question.owner):
             withdrawn = update_registration.save_list_question_withdrawal(question, withdrawal)
@@ -688,21 +1686,47 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
 
     def test_pending_file_and_resume_keep_a_refusal_id_after_a_session_move(self) -> None:
+        project = self.path.parent
+        self.path = project / UNIT.current_session / "subagents" / "agent-helper.jsonl"
+        self.path.parent.mkdir(parents=True)
+        self.call("reset", "git reset --hard", NOW - 2 * MINUTE)
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
+        self.write_scan_config(command_chars=4000)
+        response = "refused_actions file " + self.identity("move") + " --why " + "x" * 2100
+        self.call("response", response, NOW, reason="Original reason.")
+        self.scan()
+        self.assertEqual(len(self.alerts), 4)
+        self.run_command("resumed", self.identity("reset"))
+        self.alerts.clear()
         _ = staff.record_path().write_text(json.dumps({
             "schema": 2, "rows": [OWNER.to_json(), UNIT.to_json(), PRODUCER.to_json()],
         }))
         latest = staff.StaffId(fixture_runtime_id("new-account-session"))
         _ = staff.update_current_session(UNIT.current_session, latest)
         self.members = staff.snapshot()
+        inherited = project / latest / "subagents" / self.path.name
+        inherited.parent.mkdir(parents=True)
+        self.write_scan_config(command_chars=2000)
+        _ = inherited.write_bytes(self.path.read_bytes().replace(b"Original reason.", b"Updated reason."))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
+            self.scan()
             self.assertIn(self.identity("move"), self.pending())
+            self.assertEqual(self.pending(), f"{self.identity('move')} mv old new\n")
+            self.assertEqual(self.alerts, [])
+            state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+            denials = state["refusals"][self.identity("move")].get("denials", {})
+            self.assertEqual({key: event["reason"] for key, event in denials.items()},
+                             {self.identity("response"): "Updated reason."})
             self.file("move")
             opened, = self.questions()
             self.assertEqual(opened.item.get("permission_refusals"), [self.identity("move")])
             self.run_command("resumed", self.identity("move"))
             self.assertEqual(self.pending(), "")
+            self.path = inherited
+            self.call("new", "mv next archive", NOW)
+            self.scan()
+            self.assertEqual(self.pending(), f"{self.identity('new', session=latest)} mv next archive\n")
         closed, = self.questions()
         self.assertEqual(closed.status, "closed")
         self.assertEqual(closed.item.get("closed_by"), UNIT.name)
@@ -721,6 +1745,7 @@ class RefusedActionTests(RefusedActionFixture):
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
             self.assertIn(self.identity("middle", session=middle), self.pending())
         self.assertEqual(staff.refusal_handoff_paths(UNIT.id), [])
+        self.assertIn(middle, refused_actions.member_sessions(replace(UNIT, current_session=latest)))
 
     def test_partial_archive_advances_across_scans(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)
@@ -841,12 +1866,12 @@ class RefusedActionTests(RefusedActionFixture):
         clock = 0.0
 
         def read(path: Path, state: refused_actions.UnitRefusals, member: staff.StaffId, session: str,
-                 deadline: float, cache: Path) -> bool:
+                 scan: refused_actions.RefusalScan) -> bool:
             nonlocal clock
             if path == first:
-                clock = deadline
+                clock = scan.deadline
                 return False
-            return real(path, state, member, session, deadline, cache)
+            return real(path, state, member, session, scan)
 
         def monotonic() -> float:
             return clock
@@ -856,7 +1881,8 @@ class RefusedActionTests(RefusedActionFixture):
             self.assertEqual(self.alerts, [])
             self.scan(NOW + MINUTE)
         self.assertEqual(len(self.alerts), 2)
-        self.assertTrue(all(self.identity("helper") in words for words in self.alerts))
+        self.assertEqual([words[words.index("--key") + 1] for words in self.alerts],
+                         [f"{self.identity('helper')}@{recipient}" for recipient in (UNIT.id, OWNER.id)])
 
     def test_manual_file_reports_incomplete_discovery_without_a_question(self) -> None:
         with (staff.supplied_snapshot(self.members), redirect_stderr(io.StringIO()) as output,
