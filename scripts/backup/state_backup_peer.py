@@ -705,8 +705,8 @@ def export_peer_files(request: PeerExport) -> dict[str, bytes]:
                 artifact = progress_history.SavedAssignmentArtifact(context, sha256(context).hexdigest())
                 saved = replace(saved, artifacts={**saved.artifacts, path: artifact}, catch_up=path)
         phase_fields = pass_record.object_dict(saved.record.get("phase")) or {}
-        order = Path(required_text(phase_fields, "work_order_file"))
-        work_orders[order if order.is_absolute() else run_path / order] = None
+        if order := pass_record.string(phase_fields.get("work_order_file")):
+            work_orders[run_path / order] = None
         if profile := pass_record.object_dict(saved.record.get("frozen_called_agent")):
             profiles[key.staff_id].append({"instance_id": key.instance_id, "agent": profile})
         worktree_file = assignment_worktree_file(run_path, phase_fields)

@@ -173,7 +173,19 @@ The move check uses expiry evidence only for a move already blocked by a missing
 It compares the login end from the live sign-in check with the usage store and uses the later date.
 It leaves the probe record unchanged.
 If the probe was refused and the stored login end has passed, the page still shows the login step.
-For other refused probes with an expired or missing token, status omits the problem line and the `*` and marks `read_ok` true.
+Before the weekly reset, a refused probe with no known login expiry keeps the reading current.
+Status omits the problem line and the `*` in this case.
+After the reset, the dot stays red and `read_ok` stays false until a new weekly reading arrives.
+Status marks a failed read with `*`.
+Status and the Accounts page show the last read time and the reason in the reading's time zone.
+For an expired or missing Claude token, they show the next renewal time.
+Renewal is due immediately after a reset that follows the last attempt, or if no attempt exists.
+Otherwise, the next attempt uses `login_renewal_interval_minutes` from the last attempt.
+A confirmed expiry takes priority and shows `login expired`.
+Otherwise, a reset after the last attempt changes `login failed` to `login renewal due`.
+A failure or refusal after the reset shows `login failed` again.
+The **left** message extends across three empty cells. The dot label repeats the message.
+Account pickers show a dash for the missing percentage.
 An observation removes a reported date when the same account has a different known end date.
 A missing date keeps the reported date.
 The natedev Accounts page uses the timer's next request selector with local dates.
@@ -531,13 +543,19 @@ A later notes pass starts an unfinished move again; workers already on the targe
 The detached process confirms registered requests for its final target, with the target home.
 It fails registered requests for other targets with `superseded by <label>`.
 Replay consumes the queued entry after either completion result.
-Each worker row records its own move result.
+The runner reports one result for each worker, including workers with nothing to move.
 Worker refusals do not keep the group request open.
 The next assign moves a refused or stopped worker to the selected account, so a lasting anomaly cannot cause endless group retries.
 One `accounts-workers-move` unit serves every target.
-The runner reads the role before each worker and repeats after a changed final role.
-A run lock serializes worker moves, including the fallback without systemd.
-Direct Codex worker moves use this runner and read the selected role before each worker.
+The move and preview read the staff record, run folders and panes once per selection.
+They skip closed workers with no open task or detached run.
+They retain workers with uncertain evidence or a held lock.
+The runner starts busy workers with open tasks first, then other workers with open tasks, then the remaining workers.
+The setting `restart.start_parallel` in `config/shutdown.conf` limits concurrent worker moves.
+A run lock permits one group move at a time, including the fallback without systemd.
+The runner reads the selected Codex role before each move.
+Before completion, it checks the role and selects workers again.
+It moves newly eligible workers and repeats moves that used a different target.
 A Codex worker move skips a target that may not spend credits and whose stored reading has no included usage left. The worker stays, its row records the reason, and the group request fails with the same reason.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
@@ -918,7 +936,7 @@ Closing the idle pane writes no move journal row.
 The next assign resumes it on the group account.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker without an active dispatch has nothing to move.
+A closed worker has nothing to move if it has no active dispatch and no live detached run.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.

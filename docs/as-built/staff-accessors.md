@@ -429,7 +429,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/lint/session_sweep.py` | read | snapshot; rule A keeps a session folder whose record owner has a staff row |
 | `scripts/lint/sweep.py` | read | local_snapshot, StaffSnapshot (type), StaffId; holder_sessions names the parent director of a detached worker run |
 | `scripts/lint/tmp_sweep.py` | read | snapshot, StaffRow, StaffId; keeps the runs and sessions of staff rows |
-| `scripts/list_copy/inside.py` | read | local_snapshot, StaffRow; finds the session of a scripted role in the copied staff file |
+| `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
+| `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
 | `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
@@ -491,6 +492,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/owner_report.py` | read | snapshot, by_id, page_name, qualified_name and the row types find what the Unit value of each open item means |
+| `scripts/production/work_read.py` | read | none (StaffId type for the owner of the work) |
 | `scripts/production/producer_names.py` | read | snapshot gives the current and former names of each producer for the end check (List 3016), and of each showrunner and unit for `--sessions` (List 3019); UNIT_TYPES marks a kind word |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check each producer_map row that /tune saves; the row holds staff IDs and no name |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |

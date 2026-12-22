@@ -1946,6 +1946,7 @@ class WorkerGroupPendingTests(StaffTestCase):
             home, {"XDG_STATE_HOME": str(home / "state"), "CODEX_HOME": str(home / ".codex")}, clear=False))
         Path(os.environ["NOTIFIER_SESSIONS_DIR"]).mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf")
         set_test_account("claude1")
         _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
         create_claude_account("claude1", "claude@example.invalid")
@@ -1977,6 +1978,11 @@ class WorkerGroupPendingTests(StaffTestCase):
         _ = self.enterContext(patch.object(accounts, "SCRIPTS", self.root / "no-launchers"))
         _ = self.enterContext(patch.object(herdr, "Herdr", autospec=True))
         _ = self.enterContext(patch.object(worker_panes, "observe", side_effect=self.stopped_workers))
+        _ = self.enterContext(patch.object(worker_panes, "observe_parents", side_effect=self.stopped_parents))
+
+    def stopped_parents(self, parents: Sequence[staff.StaffRow], record: staff.StaffSnapshot
+                        ) -> dict[staff.StaffId, list[worker_panes.WorkerPane]]:
+        return {parent.id: self.stopped_workers(parent.id, record) for parent in parents}
 
     @staticmethod
     def stopped_workers(parent: staff.StaffId, record: staff.StaffSnapshot) -> list[worker_panes.WorkerPane]:
@@ -3288,6 +3294,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 (staff, "publish_switch_owner", publish_destination),
             ):
                 _ = stack.enter_context(patch.object(module, method, side_effect=callback))
+            _ = stack.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = stack.enter_context(patch.object(models_registry, "claude_model", return_value="claude-opus-4-8"))
             _ = cast(object, stack.enter_context(patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_then_exit)))
             preview = accounts.preview_move(profile_scope, desired, request)

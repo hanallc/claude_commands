@@ -29,8 +29,9 @@ from scripts.direct.runner_result import (
     MAC_HISTORY_KEY_UNAVAILABLE as MAC_HISTORY_KEY_UNAVAILABLE,
     MAC_HISTORY_KEY_UNAVAILABLE_STATUS as MAC_HISTORY_KEY_UNAVAILABLE_STATUS,
 )
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.lib import process_start as process_identity
-from scripts.lib import conf
+from scripts.lib import conf, process_lineage
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.mac_test.mirror_root import (
     MacMirrorRoot, RESOLVE_MAC_REPOSITORY as RESOLVE_MAC_REPOSITORY, ResolveMacRepository as ResolveMacRepository,
@@ -132,6 +133,16 @@ class FreeMessageSent:
 FreeMessage = FreeMessageNotNeeded | FreeMessageOwed | FreeMessageSent
 
 
+def kept_caller(keep: tuple[process_lineage.ProcessIdentity, ...], lineage: process_lineage.CallerLineage) -> bool:
+    """Only a verified caller or ancestor can use a saved run."""
+    return isinstance(lineage, process_lineage.ConfirmedCallerLineage) and not lineage.processes.isdisjoint(keep)
+
+
+def local_lineage(pid: int) -> process_lineage.CallerLineage:
+    root = PROC_ROOT
+    return process_lineage.read_caller_lineage(root, pid, process_lineage.process_start_time(pid, root))
+
+
 @dataclass(frozen=True)
 class PendingMacBlock:
     """A block that is waiting for existing Mac work to finish."""
@@ -145,6 +156,7 @@ class PendingMacBlock:
     ci: CiSwitch
     waiting_on: WaitingOn
     words: HoldWords | WordsNotRecorded = WordsNotRecorded()
+    keep: tuple[process_lineage.ProcessIdentity, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -160,6 +172,7 @@ class ActiveMacBlock:
     ci: CiSwitch
     free_message: FreeMessage
     words: HoldWords | WordsNotRecorded = WordsNotRecorded()
+    keep: tuple[process_lineage.ProcessIdentity, ...] = ()
 
 
 MacBlockState = NoMacBlock | PendingMacBlock | ActiveMacBlock

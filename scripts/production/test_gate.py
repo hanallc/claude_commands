@@ -957,6 +957,25 @@ class GateProcessTreeTests(unittest.TestCase):
                 self.assertEqual(len(walked[fixture.pid]), 5)
                 self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
                 self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
+                pss = gate.process_pss_mib(fixture.pid)
+                self.assertGreater(pss, 0)
+                self.assertLessEqual(pss, gate.process_memory_mib({fixture.pid})[fixture.pid])
+
+    def test_pss_counts_shared_swap_and_falls_back_only_for_an_unreadable_process(self) -> None:
+        def rollup(path: Path) -> str:
+            if path.parent.name == "1":
+                return "Pss: 1024 kB\nPss_Anon: 512 kB\nSwap: 2048 kB\nSwapPss: 256 kB\n"
+            if path.parent.name == "2":
+                raise PermissionError
+            raise FileNotFoundError
+
+        with (mock.patch.object(gate, "process_tree", return_value={1: {1, 2, 3}}),
+              mock.patch.object(Path, "read_text", rollup),
+              mock.patch.object(gate, "resident_pages", return_value=1) as resident,
+              mock.patch.object(gate, "swapped_kib", return_value=512) as swapped):
+            self.assertEqual(gate.process_pss_mib(1), 1.75 + os.sysconf("SC_PAGE_SIZE") / (1 << 20))
+        resident.assert_called_once_with(2)
+        swapped.assert_called_once_with(2)
 
     def test_readiness_failure_stops_the_children_of_an_exited_fixture(self) -> None:
         command = """

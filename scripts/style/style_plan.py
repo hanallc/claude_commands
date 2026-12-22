@@ -1393,12 +1393,14 @@ def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: s
             print(style_ledger.widened_line(entry))
 
 
-def _rust_widen(ticket_id: str, widened: tuple[str, ...], manifests: list[Path], files: Path, paths_file: Path) -> None:
+def _rust_widen(ticket_id: str, worker: str, widened: tuple[str, ...], manifests: list[Path], files: Path, paths_file: Path) -> None:
     """Prepare all writes under the dispatch lock before changing any file."""
     records = {int(path.name.split("_")[1]): (path, cast(dict[str, object], json.loads(path.read_text())))
                for path in manifests}
     reply = _ticket_work("widen", status="active", ticket=ticket_id, widened=widened,
-                         manifests=[{"round": number, "worker": row.get("worker"), "paths": row.get("paths")}
+                         # The reader names a ticket's own dispatch style-ticket-<id>.
+                         manifests=[{"round": number, "paths": row.get("paths"),
+                                     "worker": f"style-ticket-{ticket_id}" if row.get("worker") == worker else row.get("worker")}
                                     for number, (_, row) in records.items()],
                          files=files.read_text().splitlines() if files.exists() else None,
                          ticket_paths=paths_file.read_text() if paths_file.exists() else None)
@@ -1419,7 +1421,7 @@ def _rust_widen(ticket_id: str, widened: tuple[str, ...], manifests: list[Path],
         if reply["manifest"] is not None:
             update = style_reader.json_object(reply["manifest"])
             target, manifest = records[style_reader.json_integer(update["round"])]
-            if manifest.get("worker") != f"style-ticket-{ticket_id}":
+            if manifest.get("worker") != worker:
                 raise style_reader.ReaderError("dispatch belongs to another worker")
             manifest["paths"] = paths(update["paths"])
             writes[target] = json.dumps(manifest).encode()
@@ -1431,6 +1433,14 @@ def _rust_widen(ticket_id: str, widened: tuple[str, ...], manifests: list[Path],
         atomic_write(path, content)
 
 
+def ticket_dispatch(passes: dict[str, dict[str, object]], ticket_id: str) -> tuple[str, dict[str, object]]:
+    """The worker and pass that write the ticket, an active pass first, or no worker and an empty pass."""
+    writing = {worker: passed for worker, passed in passes.items() if passed.get("kind") in ("impl", "fix")
+               and cast(dict[str, object], passed.get("phase") or {}).get("title") == ticket_id}
+    worker = next((name for name, passed in writing.items() if passed.get("status") == "active"), next(iter(writing), ""))
+    return worker, writing.get(worker, {})
+
+
 def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> None:
     """Add the widened paths to the active ticket's path list and dispatch manifest."""
     from scripts.direct import phase_reservation
@@ -1439,8 +1449,7 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
     record = run / unit_runs.STATE_FILE
     state = cast(dict[str, object], json.loads(record.read_text())) if record.is_file() else {}
     passes = cast(dict[str, dict[str, object]], state.get("pass", {}))
-    slot = f"style-ticket-{ticket_id}"
-    active = passes.get(slot, {})
+    worker, active = ticket_dispatch(passes, ticket_id)
     if active.get("status") != "active":
         return
     phase = cast(dict[str, str], active["phase"])
@@ -1452,11 +1461,11 @@ def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> 
         paths_file = directory / "ticket-paths.txt"
         files = directory / phase_reservation.FILES_FILE
         if style_config.ticket_source() is style_config.ReaderSource.RUST:
-            _rust_widen(ticket_id, widened, manifests, files, paths_file)
+            _rust_widen(ticket_id, worker, widened, manifests, files, paths_file)
             return
         for manifest_path in manifests:
             manifest = cast(dict[str, object], json.loads(manifest_path.read_text()))
-            if manifest.get("worker") == slot:
+            if manifest.get("worker") == worker:
                 break
         else:
             raise style_ledger.LedgerError(f"{ticket_id}: active dispatch has no path manifest; rerun widen")
@@ -3839,7 +3848,10 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
     record_path = run / unit_runs.STATE_FILE
     record = cast(dict[str, object], json.loads(record_path.read_text())) if record_path.exists() else {}
     passes = cast(dict[str, dict[str, object]], record.get("pass", {}))
-    passed = passes.get(slot, {})
+    worker, passed = ticket_dispatch(passes, ticket_id)
+    # A worker's next ticket replaces its pass. The status file still proves the completed work.
+    completed = passed.get("status") == "completed" or not passed and any(
+        path.read_text().strip() == "done" for path in (*directory.glob("impl*_status"), *directory.glob("fix*_status")))
     files = directory / phase_reservation.FILES_FILE
     with (directory / "ticket-paths.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -3853,11 +3865,13 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
         if not (directory / phase_reservation.STATE_FILE).exists() and not (directory / phase_reservation.RELEASED_FILE).exists():
             _ = phase_reservation.enroll(directory, phase_id, ticket_phase_board(worktree, ticket_id))
     _ = call([*recorder, "start-phase", *named])
-    if passed.get("status") not in ("active", "completed"):
+    if passed.get("status") != "active" and not completed:
         if quota_state.no_worker_mode():
             print(f"{slot}: {quota_state.NO_WORKER_START}")
         else:
-            _ = call(["bash", str(SCRIPTS / "direct/assign.sh"), "--role", "implement", "--new-worker", slot,
+            # A retry goes back to the ticket's worker, so its failed pass gets its notice.
+            target = ["--to", worker] if worker else ["--new-worker", slot]
+            _ = call(["bash", str(SCRIPTS / "direct/assign.sh"), "--role", "implement", *target,
                       "--session-dir", str(run), "--phase", phase_id, "--prompt", str(prompt),
                       "--cwd", str(worktree), "--paths", str(paths)])
 

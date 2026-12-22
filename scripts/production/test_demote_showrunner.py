@@ -21,7 +21,7 @@ from uuid import uuid4
 from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
 from scripts.herdr import pane_reader, herdr
-from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
+from scripts.lib import build_folders, conf, conf_fixture, models_registry, output_sweep_request, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
@@ -239,6 +239,21 @@ class DemoteShowrunnerTests(StaffTestCase):
         result = subprocess.run(["zsh", str(Path(__file__).parents[1] / "message/notifier.sh"), *args],
                                 capture_output=True, text=True, check=True)
         return result.stdout
+
+    def test_finish_demotion_publishes_the_changed_document_on_main(self) -> None:
+        child = replace(read_production(self.child), checkout=self.checkout, merge_branch="main",
+                        doc=self.checkout / "child.md")
+        write_text_atomic(child.doc, self.document())
+        _ = self.git("commit", "-am", "Use main for the child")
+        _ = self.git("push", "origin", "main")
+        base = self.git("rev-parse", "main")
+        with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep"):
+            demote.finish_demotion(child, read_production(self.parent), self.checkout / self.plan_relative)
+        tip = self.git("-C", str(self.root / "origin.git"), "rev-parse", "main")
+        self.assertEqual(self.git("rev-parse", "main"), tip)
+        self.assertEqual(self.git("diff", "--name-only", base, tip), "child.md")
+        self.assertIn("> **Status: ended", self.git("show", f"{tip}:child.md"))
+        self.assertEqual(self.git("status", "--porcelain", "--", "child.md"), "")
 
     def test_completed_demotion_removes_only_its_schedule_and_ends_the_old_document(self) -> None:
         files = self.cleanup_files()
