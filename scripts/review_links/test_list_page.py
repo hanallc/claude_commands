@@ -4790,7 +4790,7 @@ window.fetch=()=>new Promise(resolve=>{
  };
  thumb(1,'not works').click();
  const toast=()=>document.querySelector('[data-send-undo]');
- await ready(toast,'the Undo toast');
+ await ready(toast,'the Undo toast',null);
  check(toast().querySelector('span').textContent==='Sent to builds and morty.',
        'The Undo toast names the owner and producer.');
  check(!change(1).querySelector('details').open,'The change stays collapsed.');

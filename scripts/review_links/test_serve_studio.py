@@ -956,11 +956,12 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
   form.querySelector('[value="tell"]:enabled').click();
   const undo=()=>document.querySelector('[data-send-undo]:not([hidden]) button');
   await until(undo,'Tell did not show Undo.');
-  check(!row(page).getClientRects().length,'The Studio row leaves when the Undo toast appears.');
+  const pill=()=>row(page).querySelector('[data-label="State"] .list-state').textContent;
+  check(row(page).getClientRects().length && pill()==='Answering','The Studio row shows Answering in its place during Undo.');
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,seconds*1000-(performance.now()-start))));
   const pressEscape=control=>control.dispatchEvent(new realm.KeyboardEvent('keydown',{
    key:'Escape',bubbles:true,cancelable:true}));
-  check(!row(page).getClientRects().length,'The Studio row stays hidden during Undo.');
+  check(row(page).getClientRects().length,'The Studio row stays in its place during Undo.');
   check(undo()?.getClientRects().length && undo().previousElementSibling.textContent==='Sent to morty.',
    'The console must keep the recipient and Undo visible.');
   if(undoSend) undo().click();
@@ -2123,6 +2124,36 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(self.post(review_page.PAGE_PATH, case.card_body(cache.get(), key, 'later')+'&later=2030-12-02T18%3A30')[0], 200)
             self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(events, ['invalidate', 'respond', 'deliver'])
+
+    def test_change_verdict_reply_does_not_wait_for_the_review_publication(self) -> None:
+        # List 5921: the reply waited up to 46 s for the lock of a New item save.
+        case = self.review_fixture(changes=1)
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        key = 'page-owner/C1'
+        replied, published = threading.Event(), threading.Event()
+
+        def publish(row: str) -> None:
+            self.assertEqual(row, key)
+            if replied.wait(TEST_HANG_GUARD_SECS):
+                published.set()
+
+        headers = {review_page.DELIVERY_RESULT_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded'}
+        with (patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(self.server, 'review_cache', cache),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_page, 'send_to_staff', return_value=None) as send,
+              patch.object(cache, 'publish_delivery_result', side_effect=publish)):
+            try:
+                form = case.card_body(cache.get(), key, 'not works', 'The menu hides a choice.')
+                status, _, result = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
+            finally:
+                replied.set()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(status, 200, result)
+        self.assertIs(result['detail_closed'], True)
+        self.assertIs(result['delivery_pending'], False)
+        send.assert_called()
 
     def test_review_words_http_reports_a_retry_and_its_confirmed_replay(self) -> None:
         case = self.review_fixture()

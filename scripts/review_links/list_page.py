@@ -7596,8 +7596,18 @@ function listRowChip(data){
 }
 // Keep the row in place, but count it under its current state.
 function listFilterMatch(data,chips,show){
- if(chips.length && data.unparkShow===show) return data.unparkMatch;
+ if(chips.length && data.keptShow===show) return data.keptMatch;
  return chips.includes(show) ? show : chips[0];
+}
+function keepInShow(item){
+ const show=closedRowsSelection?.active.show;
+ if(!show || show==='all') return;
+ item.dataset.keptShow=show;
+ item.dataset.keptMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
+}
+function releaseFromShow(item){
+ delete item.dataset.keptShow;
+ delete item.dataset.keptMatch;
 }
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
@@ -8571,6 +8581,28 @@ function installListDetail(item,view=tableView){
 
 const linkedChangeLoads=new WeakMap();
 const linkedChangeForms=new WeakSet();
+// A verdict shows at the press. A card that loads during the save shows the same verdict.
+const pendingChangeVerdicts=new Map(),changeVerdictUndo=new WeakMap();
+const changeVerdictAction=button=>button.dataset.changeVerdict ?? button.dataset.changeOpen;
+function showChangeVerdict(card,action){
+ const buttons=[...card.querySelectorAll('.change-verdicts button')];
+ if(!buttons.some(button=>changeVerdictAction(button)===action)) return;
+ const title=card.querySelector('summary .list-chevron+span'),section=card.closest('.list-changes');
+ const before=buttons.find(button=>button.getAttribute('aria-pressed')==='true'),wasClosed=title.classList.contains('change-closed');
+ const show=(pressed,closed)=>{
+  for(const button of buttons) button.setAttribute('aria-pressed',String(button===pressed));
+  title.classList.toggle('change-closed',closed);
+  const total=section.querySelectorAll('[data-studio-change]').length;
+  section.querySelector(':scope>h3').textContent='Changes · '+section.querySelectorAll('.change-closed').length+' of '+total+' closed';
+ };
+ show(buttons.find(button=>changeVerdictAction(button)===action),action==='works');
+ changeVerdictUndo.set(card,()=>{show(before,wasClosed);changeVerdictUndo.delete(card);});
+}
+function setChangeSaving(card,saving){
+ if(saving) card.dataset.changeSaving='true';else delete card.dataset.changeSaving;
+ for(const button of card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])')) button.disabled=saving;
+}
+const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.escape(key)+'"]');
 ''' + page_frame.DETAIL_END_SCRIPT + r'''
 const studioDetailFailure='The item could not load. Close and open it to try again.';
 async function readStudioDetail(url,unavailable='The item is unavailable.'){
@@ -8620,6 +8652,10 @@ function bindLinkedChange(card,view){
  const notice=card.querySelector('[data-change-notice]');
  const showNotice=text=>showActionFailure(notice,text);
  const quick=card.querySelectorAll('[data-change-verdict]:not([aria-disabled=true])');
+ if(pendingChangeVerdicts.has(card.dataset.studioChange)){
+  showChangeVerdict(card,pendingChangeVerdicts.get(card.dataset.studioChange));
+  setChangeSaving(card,true);
+ }
  const send=async(form,data,button,control=button)=>{
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
@@ -8628,13 +8664,19 @@ function bindLinkedChange(card,view){
   const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
-  const hold=holdCard(card);
+  const action=data.get('outcome');
+  const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
+  const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
+  const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){undoAll();return showAll;}});
   const focus=control===document.activeElement ? control : null;
-  let refresh=false;
+  const unchanged=[...card.querySelectorAll('.change-verdicts [aria-pressed=true]')].some(button=>changeVerdictAction(button)===action);
+  let refresh=false,saved=false;
   startListSave();
   showNotice('');
   const refused=async reason=>{
    refresh=true;
+   // A card that loads after the refusal shows the saved verdict and accepts a new one.
+   pendingChangeVerdicts.delete(key);undoAll();
    showNotice(reason);
    if(view!==tableView) await refreshRefusedListOverlay(item,view,{changeKey:key,reason,focus});
   };
@@ -8642,12 +8684,13 @@ function bindLinkedChange(card,view){
    url:studioCardPath,form,hold,button,saveOnly:!button,
    confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
    sending:()=>{
-    card.dataset.changeSaving='true';
-    hold.preview();
-    setCardSubmitting(form,true);quick.forEach(control=>control.disabled=true);
+    pendingChangeVerdicts.set(key,action);
+    showAll();
+    setChangeSaving(card,true);
+    setCardSubmitting(form,true);
    },
    confirmedSave:result=>{
-    refresh=true;
+    refresh=saved=true;
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -8656,12 +8699,15 @@ function bindLinkedChange(card,view){
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),
    finished:()=>{
     saving--;
-    // saveReviewAction restores the controls on failure or Undo. Only a fresh card can submit after success.
-    if(hold.pending) return refreshAfterListSave(refresh);
-    delete card.dataset.changeSaving;
-    setCardSubmitting(form,false);
-    form.syncSendLabels?.();
-    quick.forEach(control=>control.disabled=false);
+    pendingChangeVerdicts.delete(key);
+    if(!saved) undoAll();
+    for(const shown of changeCards(key)) if(shown!==card) setChangeSaving(shown,false);
+    // After a new verdict, only a fresh card can submit. The same verdict again gives no fresh card.
+    if(!saved || unchanged){
+     setChangeSaving(card,false);
+     setCardSubmitting(form,false);
+     form.syncSendLabels?.();
+    }
     refreshAfterListSave(refresh);
    },
   });
@@ -9856,8 +9902,7 @@ function bindFeedbackForm(form,view=tableView){
    if(typeof result.item_marks==='string') confirmed.marks=result.item_marks;
    if(typeof result.needs_me==='string') confirmed.needsMe=result.needs_me;
    if(confirmed.state==='Closed' || result.parked==='true'){
-    delete item.dataset.unparkShow;
-    delete item.dataset.unparkMatch;
+    releaseFromShow(item);
    }
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
@@ -10303,11 +10348,7 @@ function bindFeedbackForm(form,view=tableView){
    let restoreLink;
    const previewUnpark=()=>{
     // Keep the row in the selected Show filter until fresh rows arrive.
-    const show=closedRowsSelection?.active.show;
-    if(view===tableView && show && show!=='all'){
-     item.dataset.unparkShow=show;
-     item.dataset.unparkMatch=item.closest('[data-linked-item]') ? listRowChip(item.dataset) : show;
-    }
+    if(view===tableView) keepInShow(item);
     unpark.hidden=true;
     if(parkedDetail) parkedDetail.hidden=true;
     if(parkedNote) parkedNote.hidden=true;
@@ -10318,8 +10359,7 @@ function bindFeedbackForm(form,view=tableView){
     showListState(item,item.dataset.state);
    };
    const restoreParking=(metadataOnly=false)=>{
-    delete item.dataset.unparkShow;
-    delete item.dataset.unparkMatch;
+    releaseFromShow(item);
     if(parkedNote) parkedNote.hidden=false;
     if(parkedDetail) parkedDetail.hidden=!parkedDetail.textContent;
     syncConfirmed(metadataOnly);
@@ -10359,15 +10399,40 @@ function bindFeedbackForm(form,view=tableView){
     if(releasesLink) restoreLink=view.releaseLink(key);
     return view.startAction(item,{redraw:!changesPriority});
    };
+   // An answer to a request in Needs me leaves the list. Other words keep the item in its place.
+   const staysInPlace=(action==='tell' || asksQuestion) && !['needs-me','question'].includes(listRowChip(item.dataset));
    const submission=changesPriority ? startSubmission() : view.preserveRecordRowTop(startSubmission);
-   let stateBeforeRepair;
-   const hold=holdCard(item,(hidden,undoEnded)=>{
-    // Change a Delivered row to Working when the Undo window ends.
-    if(undoEnded && rejectsRepair && item.dataset.state==='Delivered'){
-     stateBeforeRepair=item.dataset.state;showListState(item,'Working');
+   const showAnswering=()=>{
+    // Keep the row in the selected Show filter until the save result arrives.
+    if(view===tableView) keepInShow(item);
+    const data=item.dataset,question=data.questionItem!==undefined || data.itemType===questionType;
+    if(data.state==='Closed' ? asksQuestion && question : asksQuestion || !isParked(data)){
+     if(isParked(data)) data.askedAfterPark='true';
+     data.replyChip='answering';
+     data.replyPill=question || !itemMarks(data).some(mark=>mark!=='New answer') ? 'answering' : '';
+     showListState(item,asksQuestion && question && ['Answered','Closed'].includes(data.state) ? 'Working' : data.state);
     }
-    if(hidden || rejectsRepair) view.applyAction();
-   },{hideDuringUndo:!unparking,releaseAtUndoEnd:rejectsRepair,undoPressed(){
+    view.applyAction();
+   };
+   const restoreAnswering=()=>{
+    releaseFromShow(item);
+    syncConfirmed(stale);
+    showListState(item,confirmed.state,confirmed.marks);
+    view.applyAction();
+   };
+   let stateBeforeRepair;
+   const showRepair=()=>{
+    // Change a Delivered row to Working at the press.
+    if(item.dataset.state==='Delivered'){stateBeforeRepair=item.dataset.state;showListState(item,'Working');}
+    view.applyAction();
+   };
+   const hold=holdCard(item,hidden=>{if(hidden) view.applyAction();},{hideDuringUndo:!unparking && !rejectsRepair && !staysInPlace,undoPressed(){
+    if(staysInPlace){restoreAnswering();return showAnswering;}
+    if(rejectsRepair){
+     if(stateBeforeRepair!==undefined) showListState(item,stateBeforeRepair);
+     view.applyAction();
+     return showRepair;
+    }
     if(!heldSave || !latestRequest()) return;
     delete item.dataset.undoPending;
     if(unparking) restoreParking();
@@ -10392,10 +10457,13 @@ function bindFeedbackForm(form,view=tableView){
     item.dataset.replyPill='';
     item.dataset.unreadAnswer='false';
     showListState(item,'Working');
-   }else if(action==='tell' && view===tableView){
+   }else if(rejectsRepair) showRepair();
+   else if(staysInPlace){
     // Hide the submitted words but keep the priority action available.
     hold.preview(words);
-   }else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
+    showAnswering();
+   }else if(action==='tell' && view===tableView) hold.preview(words);
+   else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
       workAction || action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
@@ -10599,6 +10667,7 @@ function bindFeedbackForm(form,view=tableView){
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
     priority?.confirm(result);
+    if(staysInPlace) releaseFromShow(item);
     if(result.words_receipt){
      void checkActionWords(item,submission,data,{check:result.delivery});
     }else if(result.send_failure && carriesActionWords){
@@ -10658,8 +10727,8 @@ function bindFeedbackForm(form,view=tableView){
       installSavedListDetail(request,revision,text,undefined,view);
      }
      showSavedActionResult(result);
-     const show=item.dataset.unparkShow;
-     keptByFilter=unparking && show!==undefined && show===item.dataset.unparkMatch &&
+     const show=item.dataset.keptShow;
+     keptByFilter=unparking && show!==undefined && show===item.dataset.keptMatch &&
       show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
      if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
       const focus=document.activeElement;
@@ -10677,6 +10746,10 @@ function bindFeedbackForm(form,view=tableView){
     const unknownRead=questionRead && !saved && !refused && !undone;
     if(!latestRequest()){
      if(unknownRead) reportReadFailure(error);
+     if(staysInPlace && !saved){
+      hold.restore();restoreAnswering();
+      view.showActionResult(item,undefined,'Item '+item.dataset.number,{kind:undone ? 'undone' : 'failure',message:error.message});
+     }
      return;
     }
     delete item.dataset.undoPending;
@@ -10727,6 +10800,7 @@ function bindFeedbackForm(form,view=tableView){
       syncConfirmed(stale);
       showListState(item,confirmed.state,confirmed.marks);
      }
+     if(staysInPlace && !saved) restoreAnswering();
      if(stateBeforeRepair!==undefined && !saved){
       // A Not fixed that the server did not save keeps the row in its earlier state.
       showListState(item,stateBeforeRepair);
