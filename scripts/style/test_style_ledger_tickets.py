@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
@@ -69,12 +70,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = style_reader.TicketWriter(db)
 
     def test_ticket_writer_old_extension(self) -> None:
-        db = mock.create_autospec(sqlite3.Connection, instance=True)
-        db.execute.return_value.fetchone.return_value = (0, "a" * 64)
+        db = cast(sqlite3.Connection, mock.create_autospec(sqlite3.Connection, instance=True))
+        execute = cast(mock.Mock, db.execute)
+        execute.return_value = mock.Mock(fetchone=mock.Mock(return_value=(0, "a" * 64)))
         with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "cargo-style"),
               self.assertRaisesRegex(style_reader.ReaderError, "does not support ticket protocol 1")):
             _ = style_reader.TicketWriter(db, migrate=True)
-        db.execute.assert_called_once()
+        execute.assert_called_once()
 
     def _ticket_program(self, protocol: int) -> Path:
         self._use_reader_protocol()
@@ -82,7 +84,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = binary.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'cargo-style 99.0.0 protocol 1'\n"
                               + f"else echo '{protocol} {'a' * 64}'; fi\n")
         binary.chmod(0o700)
-        _ = self.enterContext(mock.patch.dict(os.environ, STYLE_READER_BINARY=str(binary)))
+        self.enterContext(mock.patch.dict(os.environ, STYLE_READER_BINARY=str(binary)))
         self.addCleanup(style_reader.reset_reader_cache)
         return binary
 
@@ -427,7 +429,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 output, errors = io.StringIO(), io.StringIO()
                 with (mock.patch.object(style_plan, "split_time_limit", return_value=nullcontext(deadline)),
                       mock.patch.object(style_plan, "bounded_split_measurement", return_value=measured),
-                      mock.patch.object(style_plan.time, "monotonic", return_value=0.0),
+                      mock.patch.object(time, "monotonic", return_value=0.0),
                       redirect_stdout(output), redirect_stderr(errors)):
                     code = style_plan.main(["split", "--unit", "names", "--repo", str(self.repo)])
                 replies[-1].append((code, output.getvalue(), errors.getvalue()))
@@ -2148,15 +2150,15 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         with closing(sqlite3.connect(copy.database)) as db, db:
                             _ = db.execute("UPDATE tickets SET checkpoint=?,base=? WHERE id='1'", (target, base))
                             _ = db.execute("UPDATE held_findings SET state='filed',built_at='',build_ticket='1',ticket=?,anchor_commit='',"
-                                           "path=?,line=1,text=? WHERE finding_id IN (?,?)", (origin, PARENT_FILE, site_text, *ids))
-                        self.git("config", "diff.orderFile", "missing-order-file")
+                                           + "path=?,line=1,text=? WHERE finding_id IN (?,?)", (origin, PARENT_FILE, site_text, *ids))
+                        _ = self.git("config", "diff.orderFile", "missing-order-file")
                         with self.assertRaises(subprocess.CalledProcessError):
-                            self.git("diff", base, target, "--", PARENT_FILE)
+                            _ = self.git("diff", base, target, "--", PARENT_FILE)
                     try:
                         self.assertEqual(copy.recheck_merged_findings(), ())
                     finally:
                         if origin == "1":
-                            self.git("config", "--unset", "diff.orderFile")
+                            _ = self.git("config", "--unset", "diff.orderFile")
 
         self.compare_ticket_writers(ledger, ("build-change",) * 7, exercise)
 
@@ -2559,7 +2561,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     with self.subTest(omitted=omitted):
                         if omitted:
                             with closing(sqlite3.connect(copy.database)) as db, db:
-                                plan, = db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1'").fetchone()
+                                plan, = cast(tuple[str], db.execute("SELECT plan FROM ticket_reservations WHERE ticket='1'").fetchone())
                                 _ = db.execute("UPDATE ticket_reservations SET plan=json_remove(plan, '$.moves') WHERE ticket='1'")
                             before = self.ledger_contents(copy)
                             with self.assertRaisesRegex(KeyError, "moves"):
@@ -3520,7 +3522,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_yields(self) -> None:
         def yield_path(copy: style_ledger.Ledger) -> None:
-            with copy._finding_observation() if files else nullcontext():
+            with copy._finding_observation() if files else nullcontext():  # pyright: ignore[reportPrivateUsage]
                 if files:
                     self.assertNotIn(self.sources[3], copy.files_naming(copy.synced_commit(), "path", ("*.rs", "*.md")))
                 self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
