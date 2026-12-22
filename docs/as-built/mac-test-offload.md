@@ -1034,14 +1034,14 @@ The scan accepts lsof output only with exit status 0 or 1.
 
 ## Documentation copies
 
-`verify.sh doc` calls `copies.py hold` without a staged-tree argument.
-`hold` computes the staged tree and passes it to `copies.standing` through `StagedSource(tree)`.
-It prints the tree identity and checkout path on separate lines.
-`verify.sh` reads both lines.
+For a remote machine, `verify.sh doc` calls `copies.py hold --scratch` with the staged tree.
+`hold` uses the `HEAD` commit when its tree is the staged tree. Otherwise it makes a private commit of the staged tree.
+A step that already runs in a numbered copy and goes to a Linux SSH machine uses `copies.remote_step_source`, which always makes the private commit.
+Each route prints the checkout path, and `verify.sh` reads that line.
 The private index folder uses the configured `prefixes.copies-index` name through `build_folders.temporary_build_folder`.
 The copy owner holds the lease until the verify shell closes its input descriptor.
 Both routes use the staged snapshot.
-Local rustdoc keeps the original target directory. Remote rustdoc uses its mirror's build output.
+Local rustdoc uses the Cargo target of its numbered copy. Remote rustdoc uses its mirror's build output.
 The source index remains unchanged.
 A pass record still requires the original staged tree identity after the step.
 The token boundary, local repair rule, and step records remain in verify.sh.
