@@ -365,7 +365,6 @@ fi
                 path = self.root / relative
                 if sparse_size:
                     path.touch()
-                    os.truncate(path, sparse_size)
                     limit = (
                         "import os, resource, sys\n"
                         f"limit = {address_limit}\n"
@@ -376,6 +375,12 @@ fi
                         arguments = [str(tree_watch.__file__), "--key", "--with-tree-content",
                                      *self.key_arguments(package)]
                         metadata = json.dumps(self.metadata)
+                        os.truncate(path, 0)
+                        empty = subprocess.run(
+                            [sys.executable, *arguments], input=metadata, env=self.environment,
+                            capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
+                        )
+                        os.truncate(path, sparse_size)
                         limited = subprocess.run(
                             [sys.executable, "-c", limit, *arguments], input=metadata, env=self.environment,
                             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
@@ -386,6 +391,7 @@ fi
                             capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
                         )
                         self.assertEqual(limited.stdout, unlimited.stdout)
+                        self.assertNotEqual(limited.stdout, empty.stdout, "the key must cover the large file")
                 else:
                     _ = path.write_text(path.read_text() + "changed\n")
                 self.assert_shell_observes(process)
