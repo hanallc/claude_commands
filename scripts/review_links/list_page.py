@@ -33,7 +33,8 @@ from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
-from scripts.review_links import for_you_page, list_question_delivery, needs_me_items
+from scripts.for_you.action import FOR_YOU_QUERY
+from scripts.review_links import for_you, for_you_page, list_question_delivery, needs_me_items
 from scripts.review_links.for_you_rows import ForYouRow, Requesters
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import image_store, images, item_links, new_item_dialog, page_frame, page_version, pasted_image
@@ -131,11 +132,14 @@ def studio_link(match: item_links.ItemUrlMatch) -> StudioLink:
         return StudioLink(match.text)
     query = parse_qs(route.query)
     fragment = parse_qs(route.fragment)
-    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item")):
+    for fields, field in ((query, "jump"), (query, "item"), (query, "body"), (fragment, "jump"), (fragment, "item"),
+                          (fragment, "body")):
         key = fields.get(field)
         if key:
             if len(key) != 1:
                 return StudioLink(match.text)
+            if for_you.is_action_card(key[0]):
+                return StudioLink(saved._replace(path="/console/", query=FOR_YOU_QUERY[1:], fragment="").geturl())
             shown_id = field == "item" and fragment.get("item-kind", query.get("item-kind")) == ["id"]
             place = review_actions.studio_card_url(key[0], shown_id=shown_id)
             if field == "body" and query.get("view") == ["card"] and (copy := query.get("list-copy")):
@@ -2190,12 +2194,16 @@ def go_request_row(entry: ListRecord, ask: list_records.Ask, requesters: Request
     href = PAGE_PATH + page_frame.list_item_fragment(entry.keeper, entry.item.number, only_item=True)
     return ForYouRow(f"list-go/{entry.key}/{ask.ask_id}", "action", ask.what, "", "", "",
                      owner_name(requesters.members, ask.target), ask.why, ask.stops, ask.opened.isoformat(),
-                     "open", "automatic", "", requester_reference=ask.target, requesters=requesters, question_href=href)
+                     "open", "automatic", requester_reference=ask.target, requesters=requesters, question_href=href)
 
 
 def go_rows(root: Path) -> tuple[for_you_page.GoRow, ...]:
     """Read the open Go requests from the published List rows, each with the signed fields of its Go and No forms."""
-    members = staff.snapshot()
+    try:
+        members = staff.snapshot()
+    except staff.StaffUnreadable:
+        # No Go request has a verified target. The action reader reports the staff error.
+        return ()
     requesters = Requesters(members)
     secret = form_secret(root)
     rows: list[for_you_page.GoRow] = []

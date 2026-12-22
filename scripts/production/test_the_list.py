@@ -30,7 +30,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.production import list_design, list_destination, list_settings
+from scripts.production import list_design, list_destination
 from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
