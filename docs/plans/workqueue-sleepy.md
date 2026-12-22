@@ -41,38 +41,28 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/sleepy.md and do its st
 
 ### Phase 1 — The four List functions (step 22A)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`scripts/production/the_list.py` has four functions for a unit queue whose entries are List items.
 
-**Goal:** the List can reserve numbers, make an item with a reserved number, link an item after others in one write, and end a unit queue row in one write.
+- `reserve_numbers(keeper, count) -> tuple[ReservedNumber, ...]` reserves item numbers in order, with no item. A number that gets no item stays unused.
+- `add(..., number=ReservedNumber(n))` makes the item with that number. It refuses a number that was not reserved and a number whose item exists.
+- `wait_after(keeper, identity, befores, words, *, source) -> ListItem` saves all After links in one write. A link alone sets no Blocked mark on a Queued item. Words for work with no item always go into the next step and set the Blocked mark. A repeat writes no log entry. A circle is refused.
+- `end_queue_row(keeper, identity, row, end, *, owner, made, source) -> ListItem` writes the `QueueDone(row)` entry and the item change together. `QueueRowEnd.OPENED` starts the owner's Queued item. `QueueRowEnd.REMOVED` closes a New or Queued item that the row made and the owner still owns.
+- `queue_row_ended(item, row) -> bool` tells if the item has the entry of the row.
 
-**Spec:**
-Cherry-pick commit `70c25a9e62` onto the current branch. Keep the names `ReservedNumber`, `reserve_numbers`, `wait_after`, `QueueRowEnd`, `queue_row_ended` and `end_queue_row`. Then make these corrections:
-
-1. In `_start_item`, remove the two lines that add 1 to `working_count`. A start does not change the count in this phase. The module `step_events.py` owns the count, and the model switch is off.
-2. Correct the new tests of that commit that expect a count of 1 or 2. `test_queue_row_end_by_state_owner_and_origin` expects the count that the item had. `test_queue_row_start_keeps_the_eta_and_counts_each_start_once` keeps its ETA check, expects no change of the count, and gets a name that says so.
-3. Do not change `test_list_format.py`. In `test_actions`, the start is the first of 12 actions on one item, and each later action checks the same `working_count`. The 12 failures probably have this one cause. Run the module after correction 1. If a check still fails, find its cause and report it.
-
-Behavior to keep:
-- `add` with a `ReservedNumber` refuses a number that was not reserved and a number whose item exists. Each other check of `add` stays.
-- `wait_after` sets no Blocked mark on a Queued item for a link. Words for work with no item always set the Blocked mark, also on a Queued item with a link. A repeat writes no log entry. A circle is refused.
-- `end_queue_row` writes the `QueueDone(row)` entry and the item change together. A row that has its entry changes nothing, also when two calls run at the same time. A retry repairs the queue order.
-- When only the entry is added, the item keeps its fields and its unread mark.
+A start does not change `working_count`; `step_events.py` owns that count. When only the entry is added, the item keeps its fields and its unread mark.
 
 **Files:**
-- `scripts/production/the_list.py` — the four functions, and the start rules in `_start_item`
+- `scripts/production/the_list.py` — the functions
 - `scripts/production/test_the_list.py` — their tests
 - `docs/as-built/the-list.md` — what the functions do
 
-**Workers:** 1 writer — the code exists, and the corrections are small.
-- `impl` — `scripts/production/the_list.py`, `scripts/production/test_the_list.py`, `docs/as-built/the-list.md`
+**Binds later work:** The names and signatures above. Words always set the Blocked mark, also on a Queued item with a link.
 
-**State:** List records, the item number reservation, and the queue order files. No command calls the functions yet.
+**Gotchas:** A stop between the close of an item and the start of its followers leaves the followers Blocked. Each close of an item has this gap. Step 23A removes the automatic start.
 
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `production/test_the_list.py` and `production/test_list_format.py` pass, and the affected gate of the Delegation Context passes. A start writes the same record as on main.
+**Ruled out:** A second start of the followers in the retry of `end_queue_row`: it can start an item too early.
 
 ### Phase 2 — The reader of a sequenced plan, with the owner (step 26A)  · status: done
 
