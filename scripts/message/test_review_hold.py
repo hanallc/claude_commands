@@ -994,6 +994,7 @@ class MessageKeyTests(unittest.TestCase):
         del records["padding"]
         review_hold.write_message_keys(self.root, records)
         self.assertEqual(review_hold.read_message_keys(self.root, require_readable=True), {"two": {"last": {}}})
+
     def test_full_write_keeps_existing_changes(self) -> None:
         records = self.read()
         records["new"] = {"last": {}}
@@ -1013,7 +1014,7 @@ class MessageKeyTests(unittest.TestCase):
         self.limit(1)
         records = self.read()
         records["two"] = {"once_confirmed": True}
-        _ = self.changes.touch()
+        self.changes.touch()
         with (mock.patch.object(review_hold, "write_bytes_atomic", side_effect=OSError("no space")),
               redirect_stderr(io.StringIO()) as errors):
             review_hold.write_message_keys(self.root, records)
@@ -1042,22 +1043,35 @@ class MessageKeyTests(unittest.TestCase):
                 self.assertNotIn("one", json.loads(self.base.read_bytes()))
 
     def test_two_processes_keep_both_keys(self) -> None:
+        self.initial["padding"] = {"text": "x" * (1024 * 1024)}
+        review_hold.write_message_keys(self.root, self.initial)
+        review_hold.prepare_message_keys(self.root)
         program = """
 from pathlib import Path
 import sys
 from scripts.message import review_hold
 
 root = Path(sys.argv[1])
+print("ready", flush=True)
 with review_hold.lock_message_state(root):
     records = review_hold.read_message_keys(root, require_readable=True)
     records[sys.argv[2]] = {"last": {}}
     review_hold.write_message_keys(root, records)
 """
         with review_hold.lock_message_state(self.root):
-            children = [self.enterContext(subprocess.Popen([sys.executable, "-c", program, str(self.root), key]))
-                        for key in ("left", "right")]
+            children = [
+                self.enterContext(subprocess.Popen(
+                    [sys.executable, "-c", program, str(self.root), key], stdout=subprocess.PIPE, text=True,
+                    cwd=Path(__file__).resolve().parents[2],
+                ))
+                for key in ("left", "right")
+            ]
+            for child in children:
+                assert child.stdout is not None
+                self.assertEqual(child.stdout.readline().strip(), "ready")
         for child in children:
             self.assertEqual(child.wait(), 0)
+        self.assertEqual(len(self.changes.read_bytes().splitlines()), 2)
         self.assertEqual(dict(self.read()), {**self.initial, "left": {"last": {}}, "right": {"last": {}}})
 
     def test_random_changes_match_a_dictionary(self) -> None:

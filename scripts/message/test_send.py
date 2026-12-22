@@ -3756,7 +3756,8 @@ class SendTests(SendFixture):
                     ]))
                 self.assertEqual(result.outcome, "sent", result.detail)
                 self.assertIn(key, [message.text for message in self.relayed])
-                self.assertFalse(changes.exists())
+                self.assertEqual(changes.exists(), not old_sends)
+                self.assertTrue(send.once_accepted(key))
 
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
