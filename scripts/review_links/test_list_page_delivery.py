@@ -1,5 +1,6 @@
 """Test List delivery actions and receipts."""
 from __future__ import annotations
+import base64
 import html
 import io
 import json
@@ -28,6 +29,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result, sessions
+from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
     change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
@@ -145,6 +147,60 @@ class ListPageDeliveryTests(ListPageFixture):
                              ['feedback: ' + words] * 3)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_tell_saves_a_picture_without_words(self) -> None:
+        item = self.add("Check this picture", number=1)
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const detail=await openRow(row(1));
+ const form=detail.querySelector('[data-feedback-form]'),words=form.elements.words;
+ const tell=form.querySelector('[value=tell]'),ask=form.querySelector('[value=question]');
+ const paste=file=>{
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(file);
+  words.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ };
+ const picture=new File([Uint8Array.from(atob('PNG_DATA'),c=>c.charCodeAt(0))],'gate.png',{type:'image/png'});
+ paste(new File([],'empty.png',{type:'image/png'}));
+ check(tell.disabled && ask.disabled && !words.value,'An empty picture cannot enable Tell or Ask.');
+ form.querySelector('[data-upload=failed] button').click();
+ paste(picture);
+ check(!tell.disabled && !ask.disabled && !words.textLength,'A picture enables Tell and Ask without visible text.');
+ form.querySelector('[data-upload=pending] button').click();
+ check(tell.disabled && ask.disabled && !words.value,'Delete disables both buttons.');
+ paste(picture);
+ const original=window.fetch,uploads=[],sends=[];
+ const stored=Promise.withResolvers();
+ window.fetch=async(path,options)=>{
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('action')==='tell'){
+   const headers=new Headers(options.headers);
+   sends.push(headers.get('X-Undo-Request'));
+   check(fields.get('words')==='Image:' && headers.get('X-Save-Pictures')==='1','Tell declares the picture.');
+  }
+  const response=await original(path,options);
+  if(String(path).startsWith('/console/save-picture?')){
+   uploads.push(new URL(path,location.href).searchParams);
+   stored.resolve(await response.clone().json());
+  }
+  return response;
+ };
+ tell.click();
+ const result=await Promise.race([stored.promise,new Promise((_,reject)=>
+  setTimeout(()=>reject(new Error('Tell did not store the picture.')),8000))]);
+ check(result.result==='stored' && sends.length===1 && uploads.length===1 &&
+  uploads[0].get('hold')===sends[0] && uploads[0].get('number')==='1' &&
+  uploads[0].get('name')==='gate.png','The picture uses the Tell request once.');
+ await until(()=>!form.dataset.sending);
+ check(words.value==='' && !document.hasUnresolvedImagePaste(words),'The saved Tell clears the box and picture.');
+""".replace("PNG_DATA", PNG))
+        saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+        self.assertEqual([entry.words for entry in saved.values() if entry.action == "tell"], ["Image:"])
+        notice, = (entry.words for entry in saved.values() if entry.action == "action-words")
+        self.assertEqual(Path(notice.split("Picture 1 (gate.png) ")[1]).read_bytes(), base64.b64decode(PNG))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_thumb_sends_your_words(self) -> None:
         delivered = threading.Event()
         with self.studio_linked_changes_fixture(delivery_finished=delivered) as (_, _page, _status, deliveries):
@@ -155,7 +211,7 @@ class ListPageDeliveryTests(ListPageFixture):
             self.assertEqual(fault.recipients, (OTHER.id, MORTY.id))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_linked_change_quick_works_waits_for_the_review_image(self) -> None:
+    def test_linked_change_quick_works_sends_the_review_image_after_the_verdict(self) -> None:
         with self.studio_linked_changes_fixture():
             self.check_linked_verdict_upload("works")
 
@@ -167,25 +223,33 @@ class ListPageDeliveryTests(ListPageFixture):
   : recordDetails(row(1)).querySelector('[data-feedback-form]').elements.words;
  words.value='The window closes too soon.';
  words.dispatchEvent(new Event('input',{bubbles:true}));
- const original=window.fetch,feedback=[];
- let finishUpload,started;
- const uploading=new Promise(resolve=>{started=resolve;});
- window.fetch=(url,options)=>{
-  if(url==='/console/pasted-image') return new Promise(resolve=>{finishUpload=resolve;started();});
-  if(options?.body?.get?.('outcome')===verdict) feedback.push(options.body.get('feedback'));
+ const original=window.fetch,feedback=[],pictures=[];
+ const uploaded=Promise.withResolvers();
+ window.fetch=async(url,options)=>{
+  if(String(url).startsWith('/console/save-picture?')){
+   pictures.push(new TextDecoder().decode(options.body));
+   uploaded.resolve();
+   return Response.json({result:'stored'});
+  }
+  const fields=new URLSearchParams(options?.body);
+  if(fields.get('outcome')===verdict){
+   feedback.push(fields.get('feedback'));
+   check(new Headers(options.headers).get('X-Save-Pictures')==='1','The verdict declares one picture.');
+  }
   return original(url,options);
  };
  const clipboard=new DataTransfer();
  clipboard.items.add(new File(['picture'],'screen.png',{type:'image/png'}));
  words.dispatchEvent(new ClipboardEvent('paste',{clipboardData:clipboard,bubbles:true,cancelable:true}));
  await ready(()=>words.nextElementSibling.querySelector('[data-upload]'),'the local preview');
+ check(!pictures.length,'Paste keeps the picture in the box.');
  thumb(1,verdict).click();
- check(!feedback.length && !row(1).getClientRects().length,'The item leaves while the upload continues.');
- await uploading;
- const path='/srv/attachments/pasted/'+'a'.repeat(20)+'.png';
- finishUpload(Response.json({path}));
+ check(!pictures.length && thumb(1,verdict).getAttribute('aria-pressed')==='true',
+  'The verdict appears before the picture upload.');
  await ready(()=>thumb(1,verdict).getAttribute('aria-pressed')==='true',verdict);
- check(feedback.length===1 && feedback[0].includes('The window closes too soon.') && feedback[0].split('Image: '+path).length===2,'The verdict includes the image once.');
+ await uploaded.promise;
+ check(feedback.length===1 && feedback[0]==='The window closes too soon.' &&
+  pictures.length===1 && pictures[0]==='picture','The verdict sends the words and then one picture.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")

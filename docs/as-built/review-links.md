@@ -4427,13 +4427,11 @@ The tab saves drafts with words or a pending action, including approval without 
 An empty feedback or question field shows its error on the open card.
 The error alone does not create a draft when the picture disappears.
 The Feedback field uses the shared paste script in `pasted_image.py`.
-A paste shows a thumbnail at once. Each saved image adds an `Image: <path>` line to the draft and the message.
-A refresh keeps pending uploads and failed uploads with the editable draft.
+A paste shows a local thumbnail. A refresh keeps the pictures with the editable draft.
 The paste status shows why the browser refused a file.
-Delete image removes one attachment. Retry starts the failed upload again.
-Approved, Send Feedback and Ask question hide the form at the press and wait for pending uploads.
-A failed upload restores the form and prevents the send.
-A read-only box keeps saved previews and drops failed and pending uploads.
+Delete image removes one picture. A read-only box keeps only saved previews.
+Approved, Send Feedback and Ask question hide the form at the press.
+The browser sends the pictures after the server confirms the words.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
@@ -5144,18 +5142,21 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 ### Pasted images in words boxes
 
 List 707. nate can paste an image into a words box. The image goes with the words to the assignee.
-- The boxes: the Studio item words box and its schedule words box, the Review item words box, the Mockups Feedback box and the Builds Kill box. A box has the `data-paste-image` attribute.
+- Studio, the schedule editor, Review, Changes, Mockups and Builds Kill use boxes with the `data-paste-image` attribute.
 - Title, filter and search fields take no image. The New item window keeps its own image upload.
 - `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
-- A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- A paste shows a local preview. An accepted picture enables Send even when the box has no words.
+- For a picture alone, the browser sends `Image:` as the words. The box hides this marker.
+- The browser sends each picture to `/console/save-picture` after the server confirms the words.
+- The server checks the origin, type, size and image data.
 - ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
   It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
-- The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
+- The producer receives the picture number, file name and path or the reason for a failure.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
-- Each preview has an × button. It deletes the image line from the box and the preview goes.
+- The × button removes the picture. Undo or a refusal restores the submitted pictures.
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
-- An image whose line nate deletes before the send stays in `pasted/`.
+- The browser does not upload a picture that nate removes before Send.
 
 ### Ten rules for Studio saves
 

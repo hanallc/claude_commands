@@ -2119,6 +2119,13 @@ function bindDraft(dialog, fresh = false) {
     !separateFromNativeDraft && (awaitingNativeRecovery || canResume);
  }
 
+ // New item keeps its files outside the shared paste box.
+ function submissionWords() {
+  if (words.value.trim() || isScheduled()) return words.value;
+  return images.some(({file}) => limits.types.includes(file.type) && file.size && file.size <= limits.imageBytes)
+   ? 'Image:' : words.value;
+ }
+
  function updateSend() {
   const recipient = recipientChips.querySelector('input:checked');
   const scheduled = isScheduled();
@@ -2142,7 +2149,7 @@ function bindDraft(dialog, fresh = false) {
   }
   send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
     (scheduled && awaitingEarlierSend && !recovering) ||
-    (!pendingPayload() && (!recipient || !words.value.trim()));
+    (!pendingPayload() && (!recipient || !submissionWords().trim()));
   renewButton.disabled = sending || !token || !canCapturePage();
   omitButton.disabled = sending || !token;
   producerHint.hidden = !assignees || !token || !!recipient || !!pendingPayload();
@@ -3079,7 +3086,7 @@ function bindDraft(dialog, fresh = false) {
   form.elements.mockup.value = original.mockup_first === false ? 'none' : 'first';
   selectedRecipient = original.recipient_id;
   selectedAssignee = original.assignee_id || null;
-  words.value = original.words;
+  words.value = draft.pictureOnly ? '' : original.words;
   includePage.checked = draft.includeScreenshot ?? Boolean(original.capture_key);
   const url = original.page_state?.url ? new URL(original.page_state.url) : null;
   pageContext = draft.pageContext || {
@@ -3453,7 +3460,7 @@ function bindDraft(dialog, fresh = false) {
   const type = form.elements.kind.value, recipient = recipientChips.querySelector('input:checked');
   if (!recipient) throw new Error('Select a recipient.');
   const kind = type;
-  const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: words.value,
+  const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: submissionWords(),
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
                    ...(isReportKind(type) && {mockup_first: form.elements.mockup.value !== 'none'})};
@@ -3513,7 +3520,8 @@ function bindDraft(dialog, fresh = false) {
    const pictures = images.map(image => image.file);
    if (submittedDraft?.payload !== item) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
-    const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
+    const draft = {payload: item, mode: 'live', recipientName, pageContext, pictureOnly: !words.value.trim(),
+                   selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
     if (item.kind !== 'scheduled') {
      const pending = includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing';

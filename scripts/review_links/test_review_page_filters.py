@@ -1641,7 +1641,8 @@ window.fetch=async(url,options)=>{
  let releaseRefresh;
  const refreshResponse=new Promise(resolve=>{releaseRefresh=resolve;});
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===answered && options.body.get('outcome')==='question')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===answered && fields.get('outcome')==='question')
    return Promise.resolve(Response.json(SAVED_RESPONSE));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body')) return refreshResponse;
@@ -1838,7 +1839,8 @@ window.fetch=async(url,options)=>{
  };
  const fetchPage=window.fetch;
  window.fetch=(url,options)=>{
-  if(options?.method==='POST' && options.body.get('row')===question && options.body.get('outcome')==='answer')
+  const fields=options?.method==='POST' && new URLSearchParams(options.body);
+  if(fields && fields.get('row')===question && fields.get('outcome')==='answer')
    return Promise.resolve(Response.json({answer:'Use wide cards.',words_saved:true,state:'Done'}));
   const params=new URL(url,location.href).searchParams;
   if(params.has('version') && !params.has('body'))

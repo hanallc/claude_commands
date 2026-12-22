@@ -4612,7 +4612,9 @@ async function pasteImage(id, png, scenario) {
    throw new Error('The card still shows a picture error.');
  }
  await preview().decode();
- const card = imageCard(id), words = card.querySelector('textarea').value;
+ const card = imageCard(id), box = card.querySelector('textarea'), words = box.value;
+ if (refresh && (box.textLength || new FormData(box.form).get('feedback') !== 'Image:'))
+  throw new Error('The form must send the picture marker without showing it in the box.');
  if (actions.length || uploads.length) throw new Error('Paste sent a request before Send.');
  if (card.querySelector('button[value=feedback]').disabled)
   throw new Error('The feedback button must accept the pasted picture.');
@@ -4622,6 +4624,7 @@ async function pasteImage(id, png, scenario) {
   throw new Error('Send did not hide the form at once.');
  const hold = await deferred;
  const result = await stored.promise;
+ if (refresh && (box.value || box.textLength)) throw new Error('The save left a picture marker in the draft.');
  window.fetch = originalFetch;
  return {words, actions, hold, result, uploads};
 }
@@ -4683,7 +4686,7 @@ async function pasteImage(id, png, scenario) {
                 before = len(self.sent)
                 result = cast(dict[str, object], run(f"pasteImage({identity}, {png}, {json.dumps(scenario)})"))
                 self.assertEqual(result["actions"], ["feedback"])
-                self.assertEqual(result["words"], "" if scenario == "refresh" else "Check the picture.")
+                self.assertEqual(result["words"], "Image:" if scenario == "refresh" else "Check the picture.")
                 hold = result["hold"]
                 self.assertIsInstance(hold, str)
                 uploads = cast(list[str], result["uploads"])
@@ -4697,7 +4700,7 @@ async function pasteImage(id, png, scenario) {
                 feedback, picture = self.sent[before:]
                 self.assertEqual(feedback[:2], self.sent[0][:2])
                 self.assertEqual(picture[:2], feedback[:2])
-                prefix = "Feedback:" if scenario == "refresh" else "Feedback: Check the picture."
+                prefix = "Feedback: Image:" if scenario == "refresh" else "Feedback: Check the picture."
                 self.assertEqual(feedback[2].splitlines()[1], prefix)
                 self.assertEqual(picture[2].splitlines(), [picture_id, f"Picture 1 (feedback.png) {saved['path']}"])
 

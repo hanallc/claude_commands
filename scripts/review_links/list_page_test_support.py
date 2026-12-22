@@ -1695,7 +1695,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         loads = "const linkedChangeLoads=new WeakMap();"
         loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
         change_key = "const key=card.dataset.studioChange;"
-        saving = "    pendingChangeVerdicts.set(key,action);"
+        saving = "pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
         finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
         refresh_ready = "restorePictureDeletes();"

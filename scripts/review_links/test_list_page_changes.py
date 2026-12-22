@@ -1514,7 +1514,7 @@ class ListPageTests(ListPageFixture):
     return response;
    }
    const response=await fetchPage(url,options);
-   if(url==='/console/studio/card' && options?.method==='POST' && options.body.get('row')===changeRow && response.ok &&
+   if(url==='/console/studio/card' && options?.method==='POST' && new URLSearchParams(options.body).get('row')===changeRow && response.ok &&
       (await response.clone().json()).words_saved===true){
     return Response.json(null);
    }
@@ -1627,7 +1627,7 @@ class ListPageTests(ListPageFixture):
  if(details.open) details.querySelector('summary').click();
  const fetchPage=window.fetch.bind(window),posts=[];
  window.fetch=(url,options)=>{
-  if(url===reviewPagePath && options?.method==='POST') posts.push(options.body.get('outcome'));
+  if(url===reviewPagePath && options?.method==='POST') posts.push(new URLSearchParams(options.body).get('outcome'));
   return fetchPage(url,options);
  };
  try{
@@ -1748,7 +1748,7 @@ class ListPageTests(ListPageFixture):
  let readRequest;
  window.fetch=(path,options)=>{
   const response=fetchPage(path,options);
-  if(options?.method==='POST' && options.body instanceof URLSearchParams && options.body.get('action')==='read')
+  if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read')
    readRequest=response;
   return response;
  };
@@ -2013,7 +2013,7 @@ class ListPageTests(ListPageFixture):
  let report,sendToServer=false;
  window.fetch=(url,options)=>{
   if(url===reviewSaveFailurePath) report=new URLSearchParams(options.body);
-  if(url===location.pathname && options?.method==='POST' && options.body.get('action')==='read'){
+  if(url===location.pathname && options?.method==='POST' && new URLSearchParams(options.body).get('action')==='read'){
    const incomplete=()=>Response.json({state:'read'});
    return sendToServer ? realFetch(url,options).then(incomplete) : Promise.resolve(incomplete());
   }

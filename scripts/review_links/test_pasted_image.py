@@ -218,6 +218,18 @@ Image: __PATH__
  words.value = '';
  await new Promise(r => setTimeout(r, 1200));
  check(previews.hidden && !previews.children.length, 'a cleared box hides its previews');
+ paste(words, new File(['x'], 'wrong.bmp', {type:'image/bmp'}));
+ check(!words.value, 'A refused picture cannot supply the words.');
+ words.value = '';
+ upload();
+ const batch = selectPastedPictures(words)();
+ check(words.value === 'Image:' && !words.textLength, 'The submitted draft keeps its value during the save.');
+ batch.restore();
+ check(words.value === 'Image:' && !words.textLength && previews.querySelector('[data-upload=pending]'),
+       'Undo restores the picture without showing the marker.');
+ words.value = '';
+ words.value = 'Image:';
+ check(!words.textLength && !words.value, 'A restored draft has no marker without a picture.');
  await fetch('/accounts', {method: 'POST', body: JSON.stringify(failures)});
 })();</script>"""
         url = pasted_image.PATH + "?name=" + "a" * 20 + ".png"

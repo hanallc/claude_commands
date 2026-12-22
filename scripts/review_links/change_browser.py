@@ -28,7 +28,7 @@ from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
-from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
+from scripts.review_links import pasted_image, review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
 
@@ -348,6 +348,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
         form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
             '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
+        form = form.replace('<textarea ', f'<textarea {pasted_image.ATTRIBUTE} ', 1)
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -763,7 +764,10 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
+    page = change_page.document(content, change_page.TITLES[kind])
+    if kind == "changes":
+        page = pasted_image.with_assets(page)
+    return page_frame.complete_detail(page_frame.rendered(page, started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}

@@ -8746,7 +8746,7 @@ window.fetch=async path=>{if(path===PAGE_SAVE_REPORT) return {ok:true,json:async
   check(saves.length===1 && saves[0].path===location.pathname && saves[0].options.method==='POST','Save posts to this page');
   const form=new URLSearchParams(saves[0].options.body);
   check(form.get('key')==='account.claude1' && form.get('value')==='#123456' && [...form.keys()].length===2 &&
-   saves[0].options.headers.get('Content-Type')==='application/x-www-form-urlencoded','Save sends the form fields');
+   new Headers(saves[0].options.headers).get('Content-Type')==='application/x-www-form-urlencoded','Save sends the form fields');
   timer().load();dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await flush();
   check(swatch.isConnected && state()==='Paused','a pending POST holds interval and visibility refreshes');
   other.click();
@@ -8778,7 +8778,7 @@ window.fetch=async path=>{if(path===PAGE_SAVE_REPORT) return {ok:true,json:async
   check(!line().textContent.includes('network unavailable'),'The pending save shows no network error.');
   dispatchEvent(new Event('online'));await flush();
   const retry=saves.pop();
-  check(retry.options.headers.get('X-Undo-Request')===saves[2].options.headers.get('X-Undo-Request'),
+  check(new Headers(retry.options.headers).get('X-Undo-Request')===new Headers(saves[2].options.headers).get('X-Undo-Request'),
    'The retry keeps the request ID.');
   retry.resolve(Response.json({reason:'Choose a color.'},{status:400}));await flush();
   check(other.dataset.savedColor==='#fedcba' && otherLabel.style.color==='rgb(254, 220, 186)' &&

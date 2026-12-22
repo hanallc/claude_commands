@@ -35,6 +35,9 @@ const shown = new Set();
 // The box keeps its image paths here, out of the words that it shows (List 2553).
 // Its value is the shown words and one image line for each path, so the page code reads and writes both.
 const images = new WeakMap();
+const pictureOnly = PREFIX.trimEnd();
+// Keep the submitted value until the form compares it with the draft or the user edits the box.
+const sentPictureOnly = new WeakSet();
 const marked = box => box instanceof HTMLTextAreaElement && box.hasAttribute('__ATTRIBUTE__');
 const nativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
 function imageLine(line) {
@@ -50,16 +53,21 @@ function storeValue(box, text) {
  images.set(box, paths);
  // The image lines end the value, so the words lose the line break before them.
  const words = lines.filter(line => !imageLine(line)).join('\n');
- nativeValue.set.call(box, paths.length ? words.replace(/\n+$/, '') : words);
+ nativeValue.set.call(box, paths.length ? words.replace(/\n+$/, '') : words === pictureOnly ? '' : words);
 }
 Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
  configurable: true, enumerable: nativeValue.enumerable,
  get() {
   const words = nativeValue.get.call(this);
-  return marked(this) ? withImages(words, images.get(this) || []) : words;
+  if (!marked(this)) return words;
+  const value = withImages(words, images.get(this) || []);
+  if (!value.trim() && (sentPictureOnly.has(this) || parts.get(this)?.previews.querySelector('[data-upload=pending]')))
+   return pictureOnly;
+  return value;
  },
  set(text) {
   if (!marked(this)) { nativeValue.set.call(this, text); return; }
+  sentPictureOnly.delete(this);
   if (text === '') {
    for (const tile of unsaved(this)) uploads.get(tile).discard();
   }
@@ -80,9 +88,11 @@ window.selectPastedPictures = box => {
  const tiles = unsaved(box);
  if (!tiles.length) return;
  return () => {
+  if (!nativeValue.get.call(box).trim() && box.value === pictureOnly) sentPictureOnly.add(box);
   const pictures = tiles.map(tile => uploads.get(tile)?.take()).filter(Boolean);
   if (!pictures.length) return;
   const restore = () => {
+   sentPictureOnly.delete(box);
    for (const file of pictures) addPreview(partsOf(box), file);
   };
   return {rows: saveOutbox.describe(pictures, LIMIT), pictures, restore};
@@ -103,7 +113,7 @@ window.takePastedPictures = body => {
 // A form read takes the box value with its image lines.
 document.addEventListener('formdata', event => {
  for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
-  if (!box.disabled && images.get(box)?.length) event.formData.set(box.name, box.value);
+  if (!box.disabled && box.value !== nativeValue.get.call(box)) event.formData.set(box.name, box.value);
 }, true);
 // A box that the server drew with image lines shows only its words.
 function adopt(root) {
@@ -215,6 +225,7 @@ function deleteImage(box, name) {
 }
 // A page can clear a box without an input event after a send, so the previews follow the box while they show.
 setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
+document.addEventListener('input', event => sentPictureOnly.delete(event.target), true);
 document.addEventListener('input', event => {
  const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
  if (box) preview(box);
@@ -229,12 +240,13 @@ function addPreview(found, file) {
  const refusal = imageRefusal(file);
  const url = refusal ? '' : URL.createObjectURL(file);
  const tile = refusal ? document.createElement('div') : imageTile(url, discard);
- function discard() {
+ function discard(event) {
   if (!uploads.delete(tile)) return;
   if (url) URL.revokeObjectURL(url);
   tile.remove();
   previews.hidden = !previews.childElementCount;
   status.textContent = errors.firstElementChild?.dataset.reason || '';
+  if (event) found.box.dispatchEvent(new Event('input', {bubbles: true}));
  }
  if (refusal) {
   tile.dataset.upload = 'failed';
