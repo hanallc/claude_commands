@@ -971,6 +971,12 @@ Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
 `select_worker` gives the next task to the first idle worker with no hold, in role-number order.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
+A worker name is a role and the lowest free number, for example `impl2`.
+`worker_for_name` applies this to `worker.py add --name` and to `assign.sh --new-worker` and `--to`.
+An existing worker and an Astra worker keep their names.
+A new name becomes the idle worker, or the lowest free number when no worker of the role is idle. One line names the worker.
+The style launcher asks for `style-ticket-<id>` and gets a worker the same way. `ticket_dispatch` finds the ticket's worker by the phase title.
+A retry of a ticket goes back to its worker.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.

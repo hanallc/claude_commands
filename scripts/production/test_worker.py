@@ -6382,6 +6382,23 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((added.row.name, added.row.id), ("impl", idle.row.id))
         self.assertEqual([row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")], ["impl"])
 
+    def test_add_maps_a_new_name_and_keeps_an_existing_name(self) -> None:
+        def add(name: str) -> tuple[str, str]:
+            with redirect_stderr(io.StringIO()) as errors:
+                added = worker.add(self.fixture.parent.id, "impl", name=name)
+            assert isinstance(added, worker_panes.OpenWorker)
+            return added.row.name, errors.getvalue()
+
+        line = "style-ticket-7: a worker name is a role and a number. {} does this work.\n"
+        first = self.opened("impl")
+        self.assertEqual(add("style-ticket-7"), ("impl", line.format("impl")))
+        self.fixture.world.locations[first.pane]["agent_status"] = "working"
+        self.assertEqual(add("style-ticket-7"), ("impl2", line.format("impl2")))
+        _ = self.opened("old-name")
+        self.assertEqual(add("old-name"), ("old-name", ""))
+        self.assertEqual({row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")},
+                         {"impl", "impl2", "old-name"})
+
     def test_first_standard_assignment_creates_the_default_team(self) -> None:
         default_team = {"impl", "fix", "review", "test"}
         for role, ready_hooks, after_hold in (

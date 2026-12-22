@@ -1750,7 +1750,7 @@ class AssignLauncherTests(HookAssignmentFixture):
             model = self.native.fixture.world.requests[-1][1]
             self.assertEqual(model[model.index("--model") + 1], "gpt-refreshed-sol")
             sync.reset_mock()
-            _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
+            _ = self.successful("test", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
             sync.assert_called_once()
             effort = self.native.fixture.world.requests[-1][1]
             self.assertIn('model_reasoning_effort="medium"', effort)

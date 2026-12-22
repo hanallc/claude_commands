@@ -2606,6 +2606,20 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     return _free_name(parent, role, record)
 
 
+def worker_for_name(parent: StaffId, role: WorkerRole, name: str, record: staff.StaffSnapshot, *,
+                    additional_runs: tuple[Path, ...] = ()) -> WorkerName:
+    """Give an existing worker its own work, and map a new name to a free worker or the lowest free number."""
+    named = WorkerName.parse(name)
+    if role.startswith("astra-") or worker_admission.find_worker(record, parent, name) is not None:
+        return named
+    # A worker name is a role and the lowest free number (List 2996).
+    selected = select_worker(parent, role, record, additional_runs=additional_runs)
+    chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
+    if chosen.value != name:
+        print(f"{name}: a worker name is a role and a number. {chosen.value} does this work.", file=sys.stderr)
+    return chosen
+
+
 def _first_reusable(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot,
                     reusable: list[worker_panes.WorkerPane], *, runs: unit_runs.LauncherRunDirectories | None,
                     additional_runs: tuple[Path, ...]) -> WorkerName | None:
@@ -2649,12 +2663,14 @@ def launch(target: worker_panes.StaffWorker,
 def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
-        if not name:
+        record = staff.snapshot()
+        if name:
+            chosen = worker_for_name(parent, role, name, record)
+        else:
             # An idle worker takes the work first; a new name only when none is free (List 2996).
-            record = staff.snapshot()
-            chosen = select_worker(parent, role, record)
-            name = (chosen if isinstance(chosen, WorkerName) else _free_name(parent, role, record)).value
-        return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
+            selected = select_worker(parent, role, record)
+            chosen = selected if isinstance(selected, WorkerName) else _free_name(parent, role, record)
+        return worker_panes.start_or_resume(parent, chosen, role, configuration=configuration)
 
 
 @herdr.pane_evidence_run()
@@ -2749,8 +2765,12 @@ def assign(parent: StaffId, role: WorkerRole, prompt: Path, *, session_dir: Path
             record = staff.snapshot()
         runs = unit_runs.LauncherRunDirectories({}, {}) if name else _assignment_runs(
             record, parent, role, additional=(session_dir,))
-        chosen = (WorkerName.parse(name) if name else
-                  select_worker(parent, role, record, runs=runs))
+        if not name:
+            chosen = select_worker(parent, role, record, runs=runs)
+        elif name == _free_name(parent, role, record).value:
+            chosen = WorkerName.parse(name)
+        else:
+            chosen = worker_for_name(parent, role, name, record, additional_runs=(session_dir,))
         if not isinstance(chosen, WorkerName):
             if isinstance(chosen, worker_panes.StartRefused) and chosen.reason is worker_panes.StartRefusal.BUSY_ROLE_CHANGE:
                 print(f"{chosen.reason.value}: {chosen.detail}", file=sys.stderr)
