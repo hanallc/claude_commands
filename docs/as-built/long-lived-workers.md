@@ -823,6 +823,8 @@ A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
 A stop ends only the detached run, regardless of who requests it.
+Agents start in the configured agents slice, even when a detached run starts them.
+An existing pane clears `DETACHED_RUN_SLICE` before it starts an agent.
 The pass stays open. The worker receives the STOPPED result and the reason as its next message.
 The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.

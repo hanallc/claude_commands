@@ -170,7 +170,7 @@ A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
 For fixed answers, use `ask --kind choice` with `--then` and repeated `--answer` options.
-See docs/as-built/the-list.md, Commands and callers, for the example and owner permissions.
+The item owner can open this ask too.
 
 For an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.

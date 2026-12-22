@@ -70,6 +70,7 @@ The start refusal shows Nate's words and the end time.
 
 ## Build holds
 
-The natedev `clear` and `drain` commands and the Mac `block` command use the same prompt record proof.
-They accept only a session record from a natedev account.
-`quote_max_age_hours` in `config/holds.conf`: a hold of natedev or the Mac needs a typed request of nate. This is the most hours that the request can be old. An older request permits no hold.
+A build hold with `clear` or `drain` needs the request of nate. The reason in `--for` quotes his words. The tool does not verify them.
+The Mac `block` command verifies the typed words of nate.
+It accepts only a session record from a natedev account.
+`quote_max_age_hours` in `config/holds.conf` is the maximum age of that request in hours. An older request permits no Mac block.

@@ -4657,13 +4657,13 @@ def main(arguments: list[str] | None = None) -> int:
     _ = ending.add_argument("--session-dir", default="")
     _ = ending.add_argument("--parent", default="")
     adding = commands.add_parser("add")
-    _ = adding.add_argument("role", choices=staff.WORKER_ROLES)
+    _ = adding.add_argument("role", choices=staff.ORDINARY_WORKER_ROLES)
     _ = adding.add_argument("--name", default="")
     _ = adding.add_argument("--json", action="store_true")
     _ = adding.add_argument("--session-dir", default="")
     assignment = commands.add_parser("assign")
     _ = assignment.add_argument("--parent", default="")
-    _ = assignment.add_argument("role", choices=staff.WORKER_ROLES)
+    _ = assignment.add_argument("role", choices=staff.ORDINARY_WORKER_ROLES)
     _ = assignment.add_argument("prompt")
     for flag in ("session-dir", "slot", "phase", "kind", "lens", "name", "reply", "dispatch-id", "fix-cause", "activity", "early-ready", "model", "effort"):
         aliases = {"name": "--to", "reply": "--reply-file"}
@@ -4689,12 +4689,8 @@ def main(arguments: list[str] | None = None) -> int:
     try:
         configuration: models_registry.LaunchModelConfiguration | None = None
         if args.command in ("add", "assign"):
-            preflight_role = cast(WorkerRole, args.role)
-
             def preflight_kind() -> Literal["claude", "codex"] | None:
                 nonlocal configuration
-                if preflight_role.startswith("astra-"):
-                    return worker_panes.resume_launch_kind(preflight_role, None)
                 try:
                     configuration = models_registry.launch_snapshot()
                 except (OSError, ValueError, subprocess.SubprocessError):
@@ -4746,21 +4742,13 @@ def main(arguments: list[str] | None = None) -> int:
                 return ExitCode.OK
             code = startup_result(WorkerName.parse(args.role), result)
         else:
-            policy: worker_panes.UseRolePolicy | worker_panes.LaunchPolicy = worker_panes.UseRolePolicy.CURRENT
-            role = cast(WorkerRole, args.role)
-            model, effort = args.model, args.effort
-            if (model or effort) and role.startswith("astra-"):
-                selected = worker_panes.launch_policy(role, configuration=configuration)
-                policy = replace(selected, settings=selected.settings._replace(
-                    model=model or selected.settings.model, effort=effort or selected.settings.effort))
-                model, effort = "", ""
-            code = assign(owner.id, role, Path(args.prompt), session_dir=Path(args.session_dir),
+            code = assign(owner.id, cast(WorkerRole, args.role), Path(args.prompt), session_dir=Path(args.session_dir),
                 slot=args.slot, phase=args.phase, kind=args.kind, lens=args.lens, name=args.name,
                 reply=Path(args.reply) if args.reply else REPLY_BESIDE_PROMPT, dispatch_id=args.dispatch_id,
                 launcher_command=_launcher_arguments(args.launcher_command), fix_cause=args.fix_cause,
                 fix_pass=args.fix_pass, activity=args.activity,
-                early_ready=Path(args.early_ready) if args.early_ready else SINGLE_STAGE_REVIEW, policy=policy,
-                model=model, effort=effort,
+                early_ready=Path(args.early_ready) if args.early_ready else SINGLE_STAGE_REVIEW,
+                model=args.model, effort=args.effort,
                 completion_actions=pass_recorder.dispatch_delivery({"delivery": {"actions": cast(object, json.loads(args.completion_actions))}}).actions,
                 new_pass_instance_id=args.new_pass_instance_id, configuration=configuration)
         if isinstance(code, DispatchSubmission):

@@ -669,6 +669,42 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             save.assert_called_once()
         self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys), frozenset())
 
+    def test_live_server_protects_drafts_during_the_first_index_repair(self) -> None:
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        class HeldRepairServer(ReviewLinksTestServer):
+            @override
+            def publish_list_projections(self) -> None:
+                started.set()
+                if release.wait(TEST_HANG_GUARD_SECS):
+                    super().publish_list_projections()
+                    finished.set()
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              HeldRepairServer(("127.0.0.1", 0), self.root, initialize_review=False) as server,
+              patch.object(self, "port", server.server_port)):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                headers = {"Accept": "*/*"}
+                early = self.request(serve.LEGACY_DELIVERED_PATH, headers=headers)
+                self.assertEqual(early.status, 200)
+                self.assertFalse(server.delivered_draft_keys.ready)
+                self.assertNotIn(b"data-script-version", early.body)
+                release.set()
+                self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
+                ready = self.request(serve.LEGACY_DELIVERED_PATH, headers=headers)
+                self.assertIn(f'data-delivered-key="{keeper.id}/{item.id}"'.encode(), ready.body)
+                self.assertIn(b"data-script-version", ready.body)
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
     def test_legacy_delivered_refresh_keeps_published_keys_until_repair(self) -> None:
         keeper = self.configure_list_keeper()
         item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
