@@ -1421,7 +1421,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         result = self.cli("status", "--json")
                         replies[-1].append((result.returncode, result.stdout, result.stderr))
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True)
+        self.compare_ticket_writers(seed, ("tip-done", "listed-sites"), exercise, coverage=True)
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -2398,8 +2398,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(refills[0], refills[1])
 
         missing = "crates/alpha/src/z.rs"
-        tip = self.commit_tip(ledger, {missing: "fn unrelated_to_the_rename() {}\n",
-                                       "crates/beta/src/mention.rs": "// Parent\n"})
+        mention = "crates/beta/src/mention.rs"
+        tip = self.commit_tip(ledger, {missing: "fn unrelated_to_the_rename() {}\n", mention: "// Parent\n"})
+        readable = {refill_inputs.input_identity(self.git("rev-parse", f"{tip}:{path}")) for path in (PARENT_FILE, mention)}
         oid = self.git("rev-parse", f"{tip}:{missing}")
         blob = self.repo / self.git("rev-parse", "--git-path", f"objects/{oid[:2]}/{oid[2:]}")
         readings: list[style_ledger.DeclarationReading] = []
@@ -2413,6 +2414,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 saved = cast(tuple[int] | None, db.execute(
                     "SELECT 1 FROM refill_findings WHERE finding_id=? AND view='synced'", (identity,)).fetchone())
                 self.assertIsNone(saved)
+                if (style_config.finding_source() == style_config.ReaderSource.PYTHON
+                        and copy.reader_source == style_config.ReaderSource.PYTHON):
+                    rows = cast(list[tuple[str]], db.execute(
+                        "SELECT input_identity FROM refill_inputs WHERE input_kind='finding_declarations'").fetchall())
+                    self.assertEqual({key for key, in rows}, readable)
 
         held_blob = blob.rename(self.root / "unrelated-blob")
         try:
@@ -3035,7 +3041,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
 
         self.compare_ticket_writers(ledger, ("build-change",), batch)
-        self.compare_ticket_writers(ledger, ("build-change",) * 5, exercise)
+        self.compare_ticket_writers(ledger, ("build-change",) * 4, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_need(self) -> None:

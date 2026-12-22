@@ -12606,6 +12606,16 @@ class Ledger:
             _ = self._judgment_objects_available(tuple(dict.fromkeys(oid for group in objects.values() for oid in group)))
             for index, source in sources.items():
                 source["available"] = self._judgment_objects_available(objects[index])
+            # A missing blob prevents proof reuse. Other blobs still have valid declarations.
+            if self.reader_source == style_config.ReaderSource.PYTHON:
+                for (endpoint, _), reads in details.items():
+                    if endpoint or not reads["save_synced"]:
+                        continue
+                    for path, blob in cast(dict[str, str], reads["metadata"]).items():
+                        if (self._judgment_objects_available((blob,))
+                                and isinstance(results.facts.input_fact("finding_declarations", blob, 1), UnstoredFact)):
+                            items = self._declared_file(tip.commit, path).declared_items
+                            results.facts.publish_input("finding_declarations", blob, 1, encode_proof(items))
         for endpoint in (False, True):
             batch = [source for (is_endpoint, _), source in sources.items() if is_endpoint == endpoint]
             if not batch:
@@ -12646,11 +12656,6 @@ class Ledger:
                         results.store(key, "follow_quiet", portable[key], quiet, versions, links, objects[endpoint, key], approvals)
                 if reads["save_synced"]:
                     metadata = tuple(sorted(cast(dict[str, str], reads["metadata"]).items()))
-                    if self.reader_source == style_config.ReaderSource.PYTHON:
-                        for path, blob in metadata:
-                            if isinstance(results.facts.input_fact("finding_declarations", blob, 1), UnstoredFact):
-                                items = self._declared_file(tip.commit, path).declared_items
-                                results.facts.publish_input("finding_declarations", blob, 1, encode_proof(items))
                     results.store(key, "synced", identities[key],
                                   (outcome, self._follow_evidence[(finding, tip.commit)], self._finding_anchors[finding], metadata),
                                   versions, links, objects[endpoint, key], approvals, crate=tip.crate(finding.path))
