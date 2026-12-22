@@ -1456,6 +1456,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             ticket = copy.ticket_get("1")
+            self.assertIsInstance(copy.checkpoint_restamps({**ticket, "base": ""}, checkpoint), style_ledger.NoRestamps)
             for _ in range(2):
                 evidence = copy.checkpoint_restamps(ticket, checkpoint)
                 assert isinstance(evidence, style_ledger.CheckpointRestamps)

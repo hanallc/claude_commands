@@ -7635,37 +7635,28 @@ class Ledger:
         return result
 
     def _carry_ids(self, writer: style_reader.TicketWriter, ticket: TicketRecord, checkpoint: str,
-                   latest: tuple[TicketJudgment, ...], removals: frozenset[tuple[int, str, str, str, str]]) -> set[int]:
-        boundaries: dict[tuple[str, str], list[str]] = {}
-        for _, _, rule, path, commit in sorted(removals):
-            boundaries.setdefault((rule, path), []).append(commit)
-        candidates: list[dict[str, object]] = []
-        for row in latest:
-            if row.verdict == "removed" or row.commit == checkpoint:
-                continue
-            candidates.append({"id": row.judgment_id, "commit": row.commit,
-                               "paths": (row.path, *row.reads.paths) if isinstance(row.reads, ReadFiles) else (row.path,),
-                               "removals": boundaries.get((row.rule, row.path), [])})
-        if not candidates:
-            return set()
-        return set(cast(list[int], self._history(writer, {"carry": {
-            "base": ticket["base"], "end": checkpoint, "judgments": candidates}})))
+                   latest: tuple[TicketJudgment, ...], removals: frozenset[tuple[int, str, str, str, str]]) -> tuple[list[object], bool]:
+        judgments = [{"id": row.judgment_id, "rule": row.rule, "path": row.path, "verdict": row.verdict,
+                      "commit": row.commit, "declared": row.declared_scope,
+                      "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None} for row in latest]
+        return cast(tuple[list[object], bool], self._history(writer, {"carry": {
+            "base": ticket["base"], "end": checkpoint, "state": ticket["state"], "kind": ticket["kind"],
+            "judgments": judgments, "removals": sorted(removals)}}))
 
     def checkpoint_restamps(self, ticket: TicketRecord, checkpoint: str) -> CheckpointRestamps | NoRestamps:
         """The verdicts of this ticket that carry across edits made only by this ticket."""
-        if not ticket["base"] or not self._is_ancestor(ticket["base"], checkpoint):
+        if self._ticket_writer is not None:
+            if not self._history(self._ticket_writer, {"restamp": [ticket["base"], checkpoint]}):
+                return NoRestamps()
+        elif not ticket["base"] or not self._is_ancestor(ticket["base"], checkpoint):
             return NoRestamps()
         latest = self.latest_ticket_judgments(ticket["id"])
         removals = self._removals(latest)
         if self._ticket_writer is not None:
-            selected = self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
-            if not selected:
+            inputs, check_branch = self._carry_ids(self._ticket_writer, ticket, checkpoint, latest, removals)
+            if not inputs:
                 return CheckpointRestamps(latest, removals, ())
-            inputs = [{"id": row.judgment_id, "rule": row.rule, "path": row.path,
-                       "file": row.declared_scope == DeclaredInputScope.FILE,
-                       "reads": row.reads.paths if isinstance(row.reads, ReadFiles) else None}
-                      for row in latest if row.judgment_id in selected]
-            branch = self._style_branch_name() if ticket["state"] == "assigned" and ticket["kind"] in ("read", "listed") else ""
+            branch = self._style_branch_name() if check_branch else ""
             result = self._ticket_coverage(checkpoint={"commit": checkpoint, "family": ticket["family"],
                                                        "judgments": inputs, "branch": branch})
             rows = cast(list[tuple[int, str, str]], result["carried"])
