@@ -36,7 +36,9 @@ A plan has no production-name header; its unit's staff parent selects the produc
 Callers share one staff snapshot within an operation.
 
 `agents retire NAME` finds the unit and its workers in one staff snapshot.
-Uncommitted work and commits outside the merge branch can prevent retirement.
+Uncommitted work can prevent retirement.
+Retirement and wrap also accept commits on `origin/main` when the production merge branch lacks them.
+Commits that neither branch contains can prevent retirement.
 The recorder's only added `Project started` line does not count as uncommitted work.
 Retire removes the unit and worker records before it stops sessions and cleans up the checkout.
 It releases build holds, berth reservations, and Mac claims.
