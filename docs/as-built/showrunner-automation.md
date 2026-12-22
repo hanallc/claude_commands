@@ -240,7 +240,7 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 - The `unit` row in `[roles]` sets the unit director default. Unit directors launch on Claude.
 - `director_agent` resolves the unit profile and adds the model and effort to the launch. `--check` also validates the profile.
-- `/default_models production.director <model>:<effort>` updates the unit director default.
+- `/default_models unit <model>:<effort>` updates the unit director default.
 
 - **Resume** in `<LaunchUnits/>` uses `add_unit.py` and checks the live session and pane launch.
   It uses the model and effort from the latest real assistant turn.
