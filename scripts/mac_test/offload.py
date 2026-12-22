@@ -2365,13 +2365,14 @@ def caller_signs_of_life(order_stream: IO[bytes]) -> Generator[None]:
     ended = threading.Event()
 
     def send() -> None:
-        with suppress(OSError):
+        with suppress(OSError), cancellation.deferred_stops():
             while not ended.wait(eligibility.SERVER_ALIVE_INTERVAL_SECONDS):
+                cancellation.check()
                 _ = order_stream.write(folder_record.CALLER_ALIVE)
                 order_stream.flush()
 
     sender = threading.Thread(target=send, name="folder-holder-signs", daemon=True)
-    sender.start()
+    cancellation.start_masked_thread(sender)
     try:
         yield
     finally:
