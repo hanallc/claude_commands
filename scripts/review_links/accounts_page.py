@@ -19,6 +19,9 @@ import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+LOAD_STARTED_NS = time.time_ns()
+
+from scripts.review_links import accounts_ready
 from scripts.accounts import account_colors
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
@@ -2674,12 +2677,19 @@ def render() -> bytes:
     return render_with_facts().content
 
 
-def render_with_facts() -> AccountsRender:
+class RenderMode(StrEnum):
+    ON_DEMAND = "start a fresh process"
+
+
+def render_with_facts(program: accounts_ready.ReadyProgram | RenderMode = RenderMode.ON_DEMAND) -> AccountsRender:
     """Measure the child process and keep its finish time."""
     seconds = conf.read("review_links").number("accounts_page_seconds")
     started = time.perf_counter()
     try:
-        done = subprocess.run(CHILD, capture_output=True, timeout=seconds, check=False)
+        if isinstance(program, accounts_ready.ReadyProgram):
+            done = program.run(started + seconds)
+        else:
+            done = subprocess.run(CHILD, capture_output=True, timeout=seconds, check=False)
     except subprocess.TimeoutExpired as error:
         raise OSError(f"the page took longer than {seconds:g} s") from error
     elapsed = time.perf_counter() - started
@@ -2691,6 +2701,8 @@ def render_with_facts() -> AccountsRender:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--ready"] and not accounts_ready.accept_request(LOAD_STARTED_NS):
+        return 0
     _ = sys.stdout.buffer.write(page())
     return 0
 

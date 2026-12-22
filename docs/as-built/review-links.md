@@ -1855,9 +1855,31 @@ A malformed retry or any other response shows `The retry did not start. Try agai
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
-The first request waits for a render in a child process (`accounts_page.py`).
+The first request waits for a child process to render the page.
+The live server prepares one child at startup and loads one replacement after each render.
+The server owns the child across cache replacements.
+The private probe measured 58 MiB of resident memory (RSS) and 44 MiB of proportional memory (PSS) for one idle child.
+One program load used 0.47 seconds of CPU time.
+Test servers and the List fixture start a child on demand.
+
+The child has three states.
+
+1. **Loading.** The child imports the code for `accounts_page.py`. A request can use the child during this step.
+2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
+3. **Gone.** The request starts a new child on demand.
+
+The child compares the modification times and sizes of its loaded source files before it reads the page data.
+A changed or unreadable file makes the server use a fresh child within the same deadline.
+The render time excludes the work that the child completed before the request.
+The child exits without a page if its input pipe closes before a request.
+A server restart closes the pipes and the new server reaps the previous children.
+The server kills and reaps a child that exceeds the deadline.
+The child reads status in a separate process so its stderr capture cannot include the server's request log.
+A temporary file stores the prepared child's diagnostics.
+If the child exits before it signals readiness, the server starts a fresh child within the same deadline.
+
 The server records the data revision before it starts each render.
-The revision is the usage store file metadata plus the name, change time and size of each move progress record.
+The revision includes metadata for the usage store, the model registry and each move progress record.
 File absence is a revision.
 A request returns the kept page at once if its revision matches the data and its age is at most `page_refresh_seconds`.
 It starts a background render if no render is in progress.
@@ -1869,7 +1891,6 @@ The server reads `page_refresh_seconds` from `config/review_links.conf` when it 
 If the server cannot read this setting, it returns the last good page with a read error.
 It returns 503 if it has no good page.
 Only requests start renders.
-The child keeps the status read's stderr capture away from the server's request log.
 `accounts_page_seconds` in `config/review_links.conf` limits each render.
 A failed or late first render gives 503 with **The Accounts page is not available.**
 A failed render keeps the last good page and writes one line to stderr.
