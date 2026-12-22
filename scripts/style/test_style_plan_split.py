@@ -247,6 +247,7 @@ class StylePlanTests(StylePlanFixture):
         return issue, ledger, findings
 
     def test_refill_reports_rank_waits_and_changed_judgments_together(self) -> None:
+        _ = self.types_unit()
         issue, _, _ = self.decisions_with_rank_wait_and_changed_judgment()
         with mock.patch.object(style_proposals, "proposal_command") as command:
             _, output, errors = self.run_next()

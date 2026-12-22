@@ -636,6 +636,9 @@ class StylePlanFixture(unittest.TestCase):
 
     def refill_decisions(self) -> str:
         """Refills with the proposal commands stubbed and a GitHub root for the rule links a decision refresh writes."""
+        if not (self.rule_dir.parent / ".git").exists():
+            _ = self.git("init", "-q", "--initial-branch=main", cwd=self.rule_dir.parent)
+            _ = self.git("remote", "add", "origin", "https://github.com/example/nate_style.git", cwd=self.rule_dir.parent)
         with (mock.patch.object(style_proposals, "proposal_command"),
               mock.patch.object(style_proposals, "github_rule_root", return_value=style_proposals.GitHubRuleRoot("example/nate_style", "main"))):
             code, output, errors = self.run_next()
