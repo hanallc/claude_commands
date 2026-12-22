@@ -5309,7 +5309,7 @@ class Ledger:
     @_ticket_operation("yield")
     def ticket_yield_findings(self, id: str, identities: Sequence[str]) -> tuple[YieldedFinding, ...]:
         """Release named findings and all findings that share their edit paths."""
-        if not identities:
+        if self._ticket_writer is None and not identities:
             raise LedgerError(f"{id}: name at least one finding to yield")
 
         def pending(ticket: TicketRecord) -> tuple[str, ...]:
@@ -5327,28 +5327,38 @@ class Ledger:
             return named
 
         def attempt() -> tuple[YieldedFinding, ...]:
+            if self._ticket_writer is not None:
+                with _rule_request.session(_requirements(self._ticket_writer)):
+                    plan = self._path_read(yield_findings={"ledger": str(self.database), "id": id, "named": identities})
+                    if plan["status"] == "matching":
+                        return ()
+                    if plan["status"] == "changed":
+                        raise ChangedBeforeLock(text(plan["message"]))
+                    yielded = tuple(YieldedFinding(style_reader.json_text(row["finding_id"]),
+                                                   style_reader.json_text(row["reason"]))
+                                    for row in map(style_reader.json_object, style_reader.json_list(plan["freed"])))
+                    with self._connection:
+                        _ = self._connection.execute("BEGIN IMMEDIATE")
+                        if self.revision() != plan["revision"]:
+                            raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                        ticket = self._ticket(id)
+                        previous = self.open_ticket_reservation(ticket)
+                        updated = self._reservation_change(ticket, previous, release=True, locked=True,
+                                                           freed=[item.finding_id for item in yielded])
+                        self._rust_ticket_edit(ticket, "yield-findings", _now(),
+                                               {"named": plan["named"], "paths": plan["paths"]}, previous)
+                        self._save_reservation(id, updated)
+                    return yielded
             ticket = self._ticket(id)
             self._check_publication_mutation(id)
             named = pending(ticket)
             if not named:
                 return ()
             tip = self.synced_commit()
-            revision = self.revision() if self._ticket_writer is not None else None
-            if self._ticket_writer is None:
-                _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
+            _ = _git(self.repo, "cat-file", "-e", f"{tip}^{{tree}}")
             findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
             needs = tuple(self.finding_needs(finding.finding_id) for finding in findings)
-            if self._ticket_writer is None:
-                paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
-            else:
-                plan = self._ticket_read("yield_findings", id=id, named=identities)
-                if (plan.get("revision") != revision or plan.get("tip") != tip
-                        or plan.get("base") != ticket["base"] or plan.get("named") != list(named)):
-                    raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
-                paths = {key: tuple(map(style_reader.json_text, style_reader.json_list(value)))
-                         for key, value in style_reader.json_object(plan["paths"]).items()}
-                yielded = tuple(YieldedFinding(style_reader.json_text(row["finding_id"]), style_reader.json_text(row["reason"]))
-                                for row in map(style_reader.json_object, style_reader.json_list(plan["freed"])))
+            paths, yielded = self._finding_yield_closure(ticket["base"], tip, named, findings)
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 current = self._ticket(id)
@@ -5356,39 +5366,28 @@ class Ledger:
                 if not pending(current):
                     return ()
                 if (current != ticket or self.synced_commit() != tip
-                        or (self._ticket_writer is not None and self.revision() != revision)
                         or tuple(self._held(identity) for identity in current["finding_ids"]) != findings
                         or tuple(self.finding_needs(finding.finding_id) for finding in findings) != needs):
                     raise ChangedBeforeLock(f"{id}: the ticket or its edit paths changed during yield; rerun")
                 if len(yielded) == len(findings):
                     raise LedgerError(f"{id}: the yield frees every finding; drop the ticket with style_ledger.py ticket drop")
                 now = _now()
-                updated = None
-                if self._ticket_source is style_config.ReaderSource.RUST:
-                    updated = self._reservation_change(ticket, self.open_ticket_reservation(ticket), release=True,
-                                                       locked=True, freed=[item.finding_id for item in yielded])
-                    self._rust_ticket_edit(ticket, "yield-findings", now, {"named": named, "paths": paths},
-                                           self.open_ticket_reservation(ticket))
-                else:
-                    freed = frozenset(item.finding_id for item in yielded)
-                    self._release_yielded_findings(ticket, freed, now)
-                    kept = tuple(finding for finding in findings if finding.finding_id not in freed)
-                    kept_issues = {str(finding.state.proposal) for finding in kept if isinstance(finding.state, Filed)}
-                    self._keep_yield_decisions(ticket, kept_issues)
-                    kept_rules = {finding.rule for finding in kept}
-                    _ = self._connection.execute(
-                        "UPDATE tickets SET rules=?,rule_blobs=? WHERE id=?",
-                        (json.dumps([rule for rule in ticket["rules"] if rule in kept_rules]),
-                         json.dumps({rule: blob for rule, blob in ticket["rule_blobs"].items() if rule in kept_rules}), id),
-                    )
-                    _ = self._connection.executemany(
-                        "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
-                        [(id, item.finding_id, item.reason, now) for item in yielded],
-                    )
-                if updated is None:
-                    self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
-                else:
-                    self._save_reservation(id, updated)
+                freed = frozenset(item.finding_id for item in yielded)
+                self._release_yielded_findings(ticket, freed, now)
+                kept = tuple(finding for finding in findings if finding.finding_id not in freed)
+                kept_issues = {str(finding.state.proposal) for finding in kept if isinstance(finding.state, Filed)}
+                self._keep_yield_decisions(ticket, kept_issues)
+                kept_rules = {finding.rule for finding in kept}
+                _ = self._connection.execute(
+                    "UPDATE tickets SET rules=?,rule_blobs=? WHERE id=?",
+                    (json.dumps([rule for rule in ticket["rules"] if rule in kept_rules]),
+                     json.dumps({rule: blob for rule, blob in ticket["rule_blobs"].items() if rule in kept_rules}), id),
+                )
+                _ = self._connection.executemany(
+                    "INSERT INTO ticket_finding_yields VALUES (?,?,?,?)",
+                    [(id, item.finding_id, item.reason, now) for item in yielded],
+                )
+                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
             return yielded
 
         return retry_on_change(attempt)
@@ -5937,6 +5936,14 @@ class Ledger:
                 and (change == "assign" or "checkpoint" in inputs) and (locked or not self._connection.in_transaction)):
             request = {"id": ticket["id"], "change": change, "report": True, **inputs}
             reply = json_object(_decision(self._ticket_writer, "reservation-plan", request))
+        elif "freed" in inputs and _rule_request.in_setup():
+            request = json.dumps({"operation": "reservation", "id": ticket["id"], "change": change, "report": True,
+                                  "word_class": self._reader_word_class.value if self._maintaining_findings else "ascii",
+                                  **inputs})
+            try:
+                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
+            except (OSError, style_reader.ReaderError) as error:
+                raise LedgerError(str(error)) from error
         else:
             reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
                                       word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",

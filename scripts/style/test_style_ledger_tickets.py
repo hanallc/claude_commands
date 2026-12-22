@@ -3885,6 +3885,10 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             self.assertEqual(copy.ticket_yield("7001", "./" + self.sources[2]), ())
 
         def yield_named(copy: style_ledger.Ledger) -> None:
+            for names, reason in (((), "at least one"), (("missing",), "does not belong"),
+                                  (tuple(copy.ticket_get("7001")["finding_ids"]), "frees every finding")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, reason):
+                    _ = copy.ticket_yield_findings("7001", names)
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), (style_ledger.YieldedFinding(named, "named"),))
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), ())
 
