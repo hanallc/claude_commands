@@ -3367,16 +3367,25 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
+# The saved text of these keys is the key itself.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
+    wanted = tuple(key.encode() for key in naming) if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
     path = record_store.state_root()
     seen: set[Path] = set()
@@ -3403,6 +3412,10 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and row.stem not in only_items):
                     continue
                 location = f"{keeper}/{row.stem}"
+                if wanted:
+                    saved = row.read_bytes()
+                    if not any(key in saved for key in wanted):
+                        continue
                 try:
                     rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
                 except (OSError, ListError, RecursionError) as error:
