@@ -13,21 +13,24 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import file_digest
 from http.client import HTTPConnection
-from threading import Thread
+from threading import Event, Thread
 from typing import cast
 from urllib.parse import urlencode
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts.for_you.action import ActionListItem
+from scripts.lib.showrunner_state import state_root
+from scripts.list_copy import manifest
 from scripts.list_copy.box import BOX_ADDRESS, OUTBOX, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
@@ -42,9 +45,261 @@ CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
 
 
+type Snapshot = dict[Path, backup.Entry]
+
+
+type Checksums = dict[tuple[int, int, int, int, int], backup.Entry]
+
+
+def snapshot(cache: Checksums) -> Snapshot:
+    local = Path.home() / ".local"
+    roots = {local / "state", local / "share", *(store.path for store in manifest.read().stores)}
+    files: Snapshot = {}
+
+    def visit(path: Path) -> None:
+        info = path.lstat()
+        mode = info.st_mode
+        if stat.S_ISREG(mode):
+            key = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            if key not in cache:
+                cache[key] = backup.entry(path)
+            files[path] = cache[key]
+        elif stat.S_ISLNK(mode) or stat.S_ISDIR(mode):
+            files[path] = backup.entry(path)
+        else:
+            files[path] = {"kind": str(stat.S_IFMT(mode)), "mode": stat.S_IMODE(mode), "content": ""}
+        if stat.S_ISDIR(mode):
+            for child in path.iterdir():
+                visit(child)
+
+    for root in sorted(roots):
+        if root not in files and (root.exists() or root.is_symlink()):
+            visit(root)
+    return files
+
+
+def compare(proof: Proof, family: Family, step: str, before: Snapshot, current: Snapshot, restored: Snapshot,
+            covered: set[Path], *, recovery: bool = False) -> None:
+    folder = list_stop.read_settings().backup_folder
+    named = family_move.backup_files(family)
+    working = (
+        "*.lock",  # The stop and the writers create locks.
+        "seen entries",  # Only release adds keys. A restore keeps them after an interrupted release.
+        "stop record",  # Admission keeps the last state.
+        "stop backup",  # The next stop removes the backup.
+        "family-moves",  # The plan, inventory and report share this folder.
+    )
+    groups: dict[tuple[str, str, bool, bool], list[Path]] = {}
+    passed = True
+    for path in before.keys() | current.keys():
+        if before.get(path) == current.get(path):
+            continue
+        action = "added" if path not in before else "removed" if path not in current else "changed"
+        if path.is_relative_to(folder):
+            kind = "stop backup"
+        elif path == state_root() / admission.STATE_FILE:
+            kind = "stop record"
+        elif family is Family.CHANGES and path == change_move.seen_path():
+            kind = "seen entries"
+        elif path.name.startswith(change_review.VERDICT_CLEANUP_PREFIX):
+            kind = "stopped verdict"
+        elif path.name.startswith(change_routing.DELIVERY_PREFIX):
+            kind = "change delivery"
+        elif path == named[0].parent:
+            kind = "family-moves"
+        elif path.name.endswith(".lock") and action == "added" and current[path]["kind"] == "file":
+            kind = "*.lock"
+        elif path.match(".list-projection/L*.json.z"):
+            kind = ".list-projection/L*.json.z"
+        elif path.match("list/L*.md"):
+            kind = "list/L*.md"
+        elif path.match(".found-work-L*-W*"):
+            kind = ".found-work-L*-W*"
+        elif path.match(".list-exchanges/*.saved"):
+            kind = ".list-exchanges/*.saved"
+        elif path.parent.parent.name == "list-question-links":
+            kind = "list-question-links/*/Q*"
+        else:
+            kind = str(path)
+        held = path in covered or path in named
+        back = before.get(path) == restored.get(path)
+        groups.setdefault((kind, action, held, back), []).append(path)
+        if kind not in working and (recovery or not held or not back):
+            passed = False
+    for (kind, action, held, back), paths in sorted(groups.items()):
+        print("FILES", step, kind, action, len(paths), min(paths), "yes" if held else "no", "yes" if back else "no", sep=" | ")
+    proof.check(f"{step} preserves all files outside the backup", passed, 0)
+
+
+@dataclass(frozen=True)
+class StoppedFile:
+    path: Path
+    original: bytes
+
+    def unchanged(self) -> bool:
+        return self.path.is_file() and self.path.read_bytes() == self.original
+
+
+@dataclass(frozen=True)
+class StoppedAnswer(StoppedFile):
+    parent: str
+    question: list_records.AgentQuestion
+    child: int
+
+    def intact(self, keeper: staff.StaffId) -> bool:
+        return (self.unchanged()
+                and not list_records.item_store(keeper).path(f"L{self.child}").exists()
+                and self.question in list_records.load(keeper, self.parent).agent_questions)
+
+
+ANSWER = "Use Studio for the new work."
+
+
+def stop_answer(plan: family_move.Plan) -> StoppedAnswer:
+    members = staff.authority_snapshot()
+    keeper = plan.keeper
+    store = list_records.item_store(keeper)
+    registered = {row["item"] for row in plan.moved() if row["group"] == "registered"}
+    for identity in (*plan.writes, *(row["item"] for row in plan.moved())):
+        item = list_records.load(keeper, identity)
+        producer = members.by_id(item.producer)
+        if (identity not in registered and item.state is not list_records.ItemState.CLOSED
+                and not isinstance(item.owner, list_records.UnassignedOwner) and producer and not producer.awaits_legacy_removal):
+            break
+    else:
+        producer = list_settings.active_keeper()
+        assert producer
+        item = the_list.add(keeper, "Check the Studio page", owner=producer.id, source="nate", changes={})
+    print(f"Found work on {item.id}, in the planned writes: {item.id in plan.writes}", flush=True)
+    work = list_records.FoundWork("Fix the link", "The link opens the wrong page.", "The link opens Studio.",
+                                  list_records.ItemType.BUG, list_records.FoundWorkAnswer.START, "The reader needs the page.")
+    parent = keeper, item.id
+    list_settings.write_model(store.folder(), list_settings.Model.NEW)
+    question = the_list.found_work(*parent, producer, work, request="proof-ask")
+    claim = store.folder() / f".found-work-{item.id}-{question.question_id}"
+    try:
+        with patch.object(record_store.NumberedRecords, "write", side_effect=InterruptedError):
+            _ = the_list.answer_question(*parent, question.question_id, list_records.FoundWorkAnswer.START, ANSWER, "proof-answer")
+    except InterruptedError:
+        original = claim.read_bytes()
+        return StoppedAnswer(claim, original, item.id, question, cast(int, json.loads(original)["number"]))
+    raise RuntimeError("The answer did not stop at the claim.")
+
+
+def recover_answer(keeper: staff.StaffId, item: list_records.ListItem, claim: StoppedAnswer, proof: Proof) -> None:
+    # The server admits List feedback recovery only after release. Stop before it delivers other notices.
+    with admission.operation(wait=False) as entered:
+        assert entered is admission.Admission.ADMITTED
+        list_page.recover_pending(review_link.review_root(), stopping=lambda: True)
+    child = list_records.load(keeper, f"L{claim.child}")
+    the_list.recover_found_answers()
+    saved = list_records.load(keeper, claim.parent)
+    answer = saved.agent_questions[-1].status
+    source = f"Found work on {item.id} {claim.question.question_id}"
+    children = [row.id for row in the_list.records(keeper, include_closed=True) if row.log and row.log[0].source == source]
+    proof.check("startup recovery and retry keep one child, the answer and the moved history",
+                not claim.path.exists() and children == [child.id] and isinstance(answer, list_records.AgentQuestionAnswer)
+                and answer.words == ANSWER and answer.number == child.number and saved.filed_exchanges == item.filed_exchanges, 0)
+
+
+FAULT = "The page still opens the wrong item."
+VERDICT = f"not works: {FAULT}"
+
+
+def verdict_words(item: list_records.ListItem, key: str) -> tuple[str, tuple[str, ...]]:
+    details = item.record_details.get(key, {}).get("verdict", {})
+    events: list[str] = []
+    for entry in item.log:
+        extra = dict(entry.extra_keys)
+        if extra.get("change") == key and str(extra.get("request")).startswith(change_review.LIST_VERDICT_MARK):
+            events.append(str(entry.what))
+    return cast(dict[str, str], details).get("words", ""), tuple(events)
+
+
+@dataclass(frozen=True)
+class StoppedVerdict(StoppedFile):
+    identity: str
+    key: str
+    table: Path
+    table_bytes: bytes
+
+    def intact(self, keeper: staff.StaffId) -> bool:
+        item = list_records.load(keeper, self.identity)
+        return (self.unchanged() and self.table.read_bytes() == self.table_bytes
+                and verdict_words(item, self.key) == ("", ()))
+
+
+def stop_verdict(plan: family_move.Plan) -> StoppedVerdict:
+    root = review_link.review_root()
+    status = change_page.DeliveryStatus(root)
+    reserved = {"hana/A1", "hana/D1", "linus/C2045", "linus/C1872", *(f"linus/C{n}" for n in range(4129, 4137))}
+    for row in plan.moved():
+        key = row["key"]
+        if not row["open"] or key in reserved:
+            continue
+        item = list_records.load(plan.keeper, row["item"])
+        if item.state is list_records.ItemState.CLOSED or isinstance(item.owner, list_records.UnassignedOwner):
+            continue
+        path = Path(row["path"])
+        number = key.partition("/")[2]
+        cleanup = change_review.PendingVerdictCleanup.for_row(root, path, number)
+        if cleanup.intent.exists() or verdict_words(item, key) != ("", ()):
+            continue
+        snapshot = change_review.review_snapshot(path)
+        cells = next(entry for entry in snapshot.pending if entry["#"] == number)
+        if (cells.get(change_review.ITEM) != item.id or change_review.LIST_VERDICT_MARK in cells.get("Review log", "")
+                or change_review.current_verdict(cells).kind is not change_review.ChangeVerdictKind.NONE):
+            continue
+        routing = change_page.list_routing({path: snapshot})
+        assignment = routing.owner_and_production(path, cells)
+        if isinstance(assignment.owner, change_routing.UnroutedChange) or not isinstance(assignment.production, Path):
+            continue
+        page = change_page.AssignedReviewPage(path, assignment.production, (number,), secrets.token_urlsafe(), assignment.owner)
+        target = change_page.LinkedChange(plan.keeper, item.id, item.owner, item.producer)
+        body = urlencode(dict(row=number, token=page.token, outcome="not works", feedback=FAULT))
+        original = path.read_bytes()
+
+        class TableWriteStopped(Exception):
+            pass
+
+        try:
+            with (change_page.linked_change_actions(target),
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+                  patch.object(change_review, "prepared_replacement", side_effect=TableWriteStopped)):
+                _ = change_page.submit(page, body, status, defer_verdict_cleanup=True)
+        except TableWriteStopped:
+            saved = StoppedVerdict(cleanup.intent, cleanup.intent.read_bytes(), item.id, key, path, original)
+            assert change_review.PendingVerdictCleanup.load(saved.path).verdict == VERDICT and saved.intact(plan.keeper)
+            return saved
+        raise RuntimeError(f"The verdict for {key} did not stop at the table write.")
+    raise RuntimeError("The plan has no open change for the stopped verdict.")
+
+
+def recover_verdict(keeper: staff.StaffId, saved: StoppedVerdict, proof: Proof) -> None:
+    root = review_link.review_root()
+
+    def recover() -> None:
+        with admission.operation(wait=False) as entered:
+            assert entered is admission.Admission.ADMITTED
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                change_page.recover_pending(change_page.DeliveryStatus(root))
+
+    recover()
+    item = list_records.load(keeper, saved.identity)
+    words, events = verdict_words(item, saved.key)
+    proof.check(f"startup recovery saves one verdict for {saved.key} on {saved.identity}",
+                words in ("", VERDICT) and events == (VERDICT,) and not saved.path.exists()
+                and saved.table.read_bytes() == saved.table_bytes, 0)
+    cache: Checksums = {}
+    before = snapshot(cache)
+    recover()
+    proof.check("a second recovery changes no file", snapshot(cache) == before and not saved.path.exists()
+                and saved.table.read_bytes() == saved.table_bytes, 0)
+
+
 def content(family: Family) -> dict[str, backup.Entries]:
     saved = {store.name: backup.scan(store) for store in list_stop.read_settings().stores}
-    for path in (family_move.plan_path(family), family_move.inventory_path(family), family_move.report_path(family)):
+    for path in family_move.backup_files(family):
         if path.exists():
             saved[str(path)] = {"": backup.entry(path)}
     if family is Family.CHANGES:
@@ -190,10 +445,10 @@ def stop_command(*args: str) -> bool:
                           cwd=CODE, check=False).returncode == 0
 
 
-def undo_stop(family: Family) -> None:
+def undo_stop(family: Family, name: str = "Undo proof") -> None:
     plan = family_move.read_plan(family)
-    with list_stop.list_stop("Undo proof") as stop:
-        stop.back_up([family_move.plan_path(family), family_move.inventory_path(family), family_move.report_path(family)])
+    with list_stop.list_stop(name) as stop:
+        stop.back_up(family_move.backup_files(family))
         stop.start_change()
         list_settings.write_routes(list_records.folder(plan.keeper), {family: Route.SOURCE})
         stop.start_check()
@@ -215,7 +470,16 @@ def release_with_hold(family: Family, identity: str, words: str) -> bool:
         return family_move.release(family)
 
 
-def http_forms(plan: family_move.Plan, proof: Proof) -> None:
+def changed_paths(step: str, before: dict[str, backup.Entries], after: dict[str, backup.Entries]) -> None:
+    roots = {store.name: store.path for store in list_stop.read_settings().stores}
+    for name in sorted(before.keys() | after.keys()):
+        old, new = before.get(name, {}), after.get(name, {})
+        for path in sorted(old.keys() | new.keys()):
+            if old.get(path) != new.get(path):
+                print(step, roots.get(name, Path(name)) / path, flush=True)
+
+
+def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer) -> None:
     """Use the page handlers and the Undo store. Stop delivery only at the staff boundary."""
     root = review_link.review_root()
     linked = next(row for row in plan.moved()[1:] if row["group"] == "history")
@@ -234,7 +498,18 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
         return [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)
                 and words in entry.what.words]
 
-    with patch.object(change_page, "send_to_staff", new=accept), page_server() as server:
+    recovered = Event()
+    recover = list_page.recover_pending
+
+    def startup(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
+                stopping: Callable[[], bool]) -> None:
+        before = content(plan.family)
+        recover(ledger, send_notice=send_notice, stopping=stopping)
+        changed_paths("List startup recovery changed", before, content(plan.family))
+        recovered.set()
+
+    with (patch.object(change_page, "send_to_staff", new=accept),
+          patch.object(list_page, "recover_pending", startup), page_server() as server):
         for kind in ("release", "direct", "recover"):
             words = f"Keep the {kind} proof layout."
             fields = {"row": key, "token": token, "outcome": "answer", "feedback": words}
@@ -256,6 +531,7 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
                 if not proof.passed:
                     return
                 if kind == "release":
+                    proof.check("server startup leaves the stopped answer open", claim.intact(plan.keeper), 0)
                     proof.timed("release", lambda: stop_command("held-release", linked["item"], words, plan.family))
                 else:
                     proof.timed("recover while Undo holds the form", lambda: stop_command("recover", plan.family)
@@ -272,6 +548,8 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
                         bool(result.get("studio_url")) and len(saved) == 1 and saved[0].state == "sent"
                         and saved[0].words.count(words) == 1 and sum(words in text for text in deliveries) == 1, 0)
             if kind == "release":
+                proof.timed("server startup completes the answer after release",
+                            lambda: recovered.wait(120) and not claim.path.exists())
                 check_released(plan.family, proof)
             if not proof.passed:
                 return
@@ -279,8 +557,14 @@ def http_forms(plan: family_move.Plan, proof: Proof) -> None:
 
 def check_released(family: Family, proof: Proof) -> None:
     released = content(family)
-    proof.timed("recovery after release cannot restore old data",
-                lambda: stop_command("recover", family) and content(family) == released and list_settings.is_moved(family))
+    def unchanged() -> bool:
+        ok = stop_command("recover", family)
+        after = content(family)
+        if after != released:
+            changed_paths("Recovery after release changed", released, after)
+        return ok and after == released and list_settings.is_moved(family)
+
+    proof.timed("recovery after release cannot restore old data", unchanged)
 
 
 @contextmanager
@@ -573,13 +857,21 @@ def main() -> int:
         die(family, APPROVED, sys.argv[2])
         return 1
     proof = Proof()
-    before = content(family)
+    initial = family_move.make_plan(family)
+    claim = stop_answer(initial)
+    verdict = stop_verdict(initial) if family is Family.CHANGES else None
     plan = family_move.make_plan(family)
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
     pictures = picture_checksums() if family is Family.CHANGES else {}
     seen: frozenset[str] = _seen() if family is Family.CHANGES else frozenset()
     outbox = _outbox() if family is Family.CHANGES else b""
+    before = content(family)
+
+    def check_verdict(step: str) -> None:
+        if verdict:
+            proof.check(f"{step} keeps the stopped verdict", verdict.intact(plan.keeper), 0)
+
     states: dict[str, list_records.ItemState] = {}
     place: tuple[str, str, tuple[str, ...]] = ("", "", ())
     if family is Family.QUESTIONS:
@@ -587,6 +879,15 @@ def main() -> int:
                   for identity in ("L600", "L1015", "L898", "L901", "L1048", "L1071", "L1077")}
         place = question_place(plan.keeper)
     family_move.write_map(plan, APPROVED)
+    stores = list_stop.read_settings().stores
+
+    def coverage() -> set[Path]:
+        return {store.path / name for store in stores for name in backup.scan(store)}
+
+    covered = {store.path / name for store in stores for name in before[store.name]}
+    cache: Checksums = {}
+    baseline = snapshot(cache)
+    print("FILES | step | kind | action | count | example | backup holds it | the restore brings it back")
     for point in ("first", "last", "switch", "route", "release"):
         process = subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, family],
                                  cwd=CODE, check=False)
@@ -604,7 +905,16 @@ def main() -> int:
             path = change_move.seen_path()
             if path.exists():
                 before[str(path)] = {"": backup.entry(path)}
+        stopped = snapshot(cache)
+        held = covered | coverage()
+        proof.check(f"the answer stays open with its claim at {point}", claim.intact(plan.keeper), 0)
+        check_verdict(point)
         proof.timed(f"recovery at {point}", lambda: list_stop.main(["recover"]) == 0)
+        restored = snapshot(cache)
+        compare(proof, family, point, baseline, stopped, restored, held)
+        compare(proof, family, f"recover {point}", baseline, restored, restored, held, recovery=True)
+        proof.check(f"the restore at {point} keeps the stopped answer", claim.intact(plan.keeper), 0)
+        check_verdict(f"restore at {point}")
         proof.timed(f"the data and route after {point} match the backup",
                     lambda: content(family) == before and not list_settings.is_moved(family))
         if not proof.passed:
@@ -629,7 +939,14 @@ def main() -> int:
                     lambda: fails(family, "inventory check", store.path(identity), add_event))
     with patch.object(family_move, "route_matches", fail_route):
         proof.timed("the inline check fails and keeps the stop", lambda: not family_move.release(family) and admission.is_stopped())
+    stopped = snapshot(cache)
+    held = covered | coverage()
     proof.timed("recover after the failed check", lambda: list_stop.main(["recover"]) == 0)
+    restored = snapshot(cache)
+    compare(proof, family, "failed check", baseline, stopped, restored, held)
+    compare(proof, family, "recover check", baseline, restored, restored, held, recovery=True)
+    proof.check("the restore after the failed check keeps the stopped answer", claim.intact(plan.keeper), 0)
+    check_verdict("restore after the failed check")
     proof.timed("recovery restores and releases the List",
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
     if family is Family.CHANGES:
@@ -644,22 +961,39 @@ def main() -> int:
     proof.timed("the inventory and all checks pass during the stop", lambda: family_move.show_check(family))
     if not proof.passed:
         return 1
-    if family is Family.QUESTIONS:
-        http_forms(plan, proof)
-    else:
-        proof.timed("release", lambda: family_move.release(family))
+    with admission.operation(wait=False) as entered:
+        proof.check("the stop blocks server recovery", entered is admission.Admission.STOPPED, 0)
+    proof.check("the move keeps the stopped answer", claim.intact(plan.keeper), 0)
+    check_verdict("the move")
+    compare(proof, family, "move and check", baseline, snapshot(cache), restored, covered | coverage())
+    if not proof.passed:
+        return 1
+    proof.timed("release", lambda: family_move.release(family))
+    if family is Family.CHANGES:
+        print(f"Full stop through release: {time.monotonic() - started:.2f} s", flush=True)
+    compare(proof, family, "released", baseline, snapshot(cache), restored, covered | coverage())
+    proof.check("release keeps the claim for server recovery", claim.intact(plan.keeper), 0)
+    check_verdict("release")
     if not proof.passed:
         return 1
     if family is Family.CHANGES:
-        print(f"Full stop through release: {time.monotonic() - started:.2f} s", flush=True)
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: picture_checksums() == pictures)
         _check_changes(plan, proof, verdicts, seen, feedback)
-    if family is not Family.QUESTIONS:
-        check_released(family, proof)
+    moved_parent = list_records.load(plan.keeper, claim.parent)
+    check_released(family, proof)
+    if family is Family.QUESTIONS:
+        # Repeat the route switch under a new stop. The HTTP saves stay outside the file comparison.
+        undo_stop(family, f"move of the {family}")
+        http_forms(plan, proof, claim)
+    if not proof.passed:
+        return 1
+    recover_answer(plan.keeper, moved_parent, claim, proof)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))
     if family is Family.CHANGES and proof.passed:
+        assert verdict
+        recover_verdict(plan.keeper, verdict, proof)
         _change_forms(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():

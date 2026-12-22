@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from scripts.message import session_send
 from scripts.production import change_move as move, change_routing, list_exchange as exchange
-from scripts.production import list_records as r, list_settings, new_records, staff, the_list
+from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
 from scripts.review_links import console, list_page, review_events
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
@@ -230,7 +230,7 @@ class ChangeMoveTests(ListPageFixture):
         both = move.join(one, self.history(original, "sdlc/C2"))
         expected = move.apply(original, both, MOMENT)
         _ = self.save(original, one)
-        with patch.object(the_list, "_publish_item", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+        with patch.object(record_store.NumberedRecords, "write", side_effect=InterruptedError), self.assertRaises(InterruptedError):
             move.save(MORTY.id, item.id, both, MOMENT)
         partial = r.load(MORTY.id, item.id)
         saved = self.save(partial, both)
