@@ -5640,10 +5640,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, f"The {label} could not be saved. Try again.", error)
             return
         reply: dict[str, object] = {"state": "sent", **({"detail_unavailable": True} if current is None else current)}
-        if not go_id:
+        if "answer" in fields:
             reply["saved_answer"] = fields["answer"][0]
-            self.json_response(200, reply)
-            return
         if not carries_words and self.headers.get("X-Review-Delivery-Result") == "go":
             try:
                 reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))

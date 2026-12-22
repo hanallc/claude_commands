@@ -169,10 +169,8 @@ Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
-The owner, the item producer and the List producer can ask for a choice.
-Use `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`.
-Give 2 to 4 different answers. The first button is primary.
-A choice grants no permission.
+For fixed answers, use `ask --kind choice` with `--then` and repeated `--answer` options.
+See docs/as-built/the-list.md, Commands and callers, for the example and owner permissions.
 
 For an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.

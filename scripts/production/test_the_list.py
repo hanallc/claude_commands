@@ -5405,6 +5405,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command(*args, "go", "--team", RUNNER.id, "--stops", "The merge waits."),
                              (0, f"{item.id} A1\n", ""))
 
+    def test_choice_state_in_table_and_owner_withdrawal(self) -> None:
+        item = self.add()
+        choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+            what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        with self.subTest("state"):
+            self.assertIn("Which view? (Keep / Undo)", the_list.table(MORTY.id).splitlines()[-1].split("|")[5])
+        with self.subTest("current owner"):
+            the_list.withdraw_ask(MORTY.id, item.id, choice.ask_id, "The report changed.", caller=RUNNER)
+            self.assertNotIn("Which view?", the_list.table(MORTY.id))
+
     def test_owner_names_answers_and_withdraws_the_choice(self) -> None:
         item = self.add()
         args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--what", "Which view?",
@@ -7590,6 +7601,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(retry, the_list.UnchangedEdit)
         self.assertEqual(list_records.load(MORTY.id, item.id), read)
 
+        for state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED):
+            with self.subTest(state=state):
+                other = self.add(changes={"state": state, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
+                current = self.page_read(other).item
+                self.assertIn(f"now {state.value}", the_list.feedback_requests(current)["read"].words)
+
     def test_page_mark_read_notice_command_writes_the_next_step_for_each_producer(self) -> None:
         for producer in (MORTY, BOB):
             with self.subTest(producer=producer.name):
@@ -7666,6 +7683,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("Producers and the List producer must supply --keeper for a legacy item.", help_text)
         self.assertIn("Owner updates refuse --keeper. They try a unique legacy folder "
                       + "if the item is absent from the configured List folder.", help_text)
+
+        for command in ("add", "update"):
+            with self.subTest(command=command):
+                help_output = io.StringIO()
+                with redirect_stdout(help_output), self.assertRaises(SystemExit):
+                    _ = the_list.main([command, "--help"])
+                self.assertIn("ask --kind choice", " ".join(help_output.getvalue().split()))
 
     def test_update_without_keeper_edits_mortys_item(self) -> None:
         # bob's own legacy folder holds a copy with the same number, and update still edits morty's item.

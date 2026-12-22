@@ -808,9 +808,7 @@ An empty optional time removes that time.
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
 The ids are `A1`, `A2` and on for each item.
 The item producer and the List producer can open asks. The target must have a staff row.
-The owner can also open a choice and withdraw it.
-Use `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`.
-Repeat `--answer` for 2 to 4 different labels. The first button is primary.
+See the-list.md, Commands and callers, for choice labels and owner permissions.
 `--config` marks a settings.json, CLAUDE.md or config change. The page shows the same button for it.
 Each ask stores the kind, What, Why, the target, the config flag, the opened time, the closed time and the go id.
 The frontmatter stores the asks as JSON. Old records without the field load with no asks and are not written.
@@ -822,7 +820,7 @@ The List removes the button for the withdrawn ask. `go_check.py` refuses it.
 The List page Go closes the ask with its go id and logs a “Go given” line; see review-links.md, [Asks for nate's Go](review-links.md#asks-for-nates-go).
 When no ask that shows a box stays open, the item becomes read if it has no other unread change.
 An ask whose target has no staff row shows no box.
-A Go that leaves no ask with a box on a Needs me item also sets Working and asks the producer for the next step, as Mark read does.
+When a Go or Mark read clears Needs me, the notice gives the current state and requests the next step.
 A Go message that does not reach a recipient adds a “Go not delivered” log line.
 nate's Go counts as his go for the one named change only after `go_check.py` prints `go ok` for the target session.
 

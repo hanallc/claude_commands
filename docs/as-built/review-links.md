@@ -3309,13 +3309,14 @@ The server still controls the Undo period. A second press during the same save s
 
 #### Named answers in Needs me
 
-Use `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`.
-The wide row and the open card show the same 2 to 4 buttons. The first button is primary.
-The Then line tells nate what happens next. The row omits a Needs me sentence that repeats the question.
-One press saves the label and sends the question and answer to the target.
-A repeated press shows the saved answer. The server refuses a different answer.
-Withdraw the old choice before you ask a new question.
-The List uses its delivery ledger and retries pending sends at startup. A choice grants no permission.
+See the-list.md, Commands and callers, for the choice command and the Needs me sentence rule.
+The wide row and the open card show the same buttons.
+The Then line tells nate what happens next.
+A refresh keeps a draft and shows the current choices and approvals.
+A failed save returns focus to the button that nate pressed.
+The item keeps a refusal until the next press or until the row disappears.
+A repeated press shows the saved answer and retries delivery only for recipients who still need it.
+The server refuses a different answer. Withdraw the old choice before you ask a new question.
 
 #### Asks for nate's Go
 

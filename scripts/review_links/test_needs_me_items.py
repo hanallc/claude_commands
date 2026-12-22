@@ -81,10 +81,57 @@ class NeedsMeItemsTests(ListPageFixture):
                 self.assertIn("Waits 2 days", preview)
                 self.assertNotIn("data-wait-cell", rows["3"])
 
-    def choice(self, number: int) -> list_records.Ask:
+    def test_row_shows_a_question_in_its_title_once(self) -> None:
+        question = self.studio_team_question()
+        _ = self.add("Check the totals.", number=2)
+        self.mark(2)
+        _ = self.add("Publish the report.", number=3)
+        _ = self.request(3)
+        _ = self.add("Check the totals.", number=4)
+        _ = self.choice(4)
+        page = list_page.render(self.root / "reviews", rows_from=list_page.StudioRows.PUBLISHED).decode()
+        rows = [match.group() for match in re.finditer(r'<article class="stop-row wait-item".*?</article>', page, re.S)]
+        self.assertEqual(len(rows), 4)
+        for title, left in ((question.title, "Both layouts fit the list."), ("Publish the report.", "The team needs the totals."),
+                            ("Check the totals.", "The report needs a check."), ("Check the totals.", "")):
+            with self.subTest(title=title, left=left):
+                row = next(row for row in rows if title in row and left in row)
+                self.assertEqual(row.count(title), 1)
+                rows.remove(row)
+
+    def choice(self, number: int, question: str = "Check the totals.") -> list_records.Ask:
         return the_list.add_ask(MORTY.id, f"L{number}", kind=list_records.AskKind.CHOICE, target=OWNER.id,
-            what="Check the totals.", why="The report includes `Totals`.", config=False, requester=OWNER.id,
+            what=question, why="The report needs a check.", config=False, requester=OWNER.id,
             source=OWNER.name, details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+
+    def test_choice_keeps_only_unanswered_sentences(self) -> None:
+        names = staff_names.StaffNames(staff.snapshot())
+        cases: tuple[tuple[int, str, bool, bool, list[str]], ...] = (
+            (1, "Which date?", False, False, ["Which date?"]),
+            (2, "Check the totals.", True, False, []),
+            (3, "Check the totals.", False, True, ["Check the totals."]),
+            (4, "Check the totals.", False, False, []),
+        )
+        for number, sentence, another, withdrawn, expected in cases:
+            with self.subTest(number=number):
+                item = self.add("Review totals", number=number)
+                _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                    "needs_me_sentence": sentence}, source=OWNER.name)
+                ask = self.choice(number)
+                if another:
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
+                        what="Which date?", why="The report needs a date.", config=False, requester=OWNER.id,
+                        source=OWNER.name, details=list_records.ChoiceDetails(("Today", "Tomorrow"), "We set the date."))
+                if withdrawn:
+                    the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "The report changed.", caller=OWNER)
+                else:
+                    _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "a"*32, source="nate", answer="Keep")
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(list_records.ItemMark.NEEDS_ME in saved.marks, bool(expected) or another)
+                waits = needs_me_items.decisions(MORTY.id, saved, names)
+                self.assertEqual([w.sentence for w in waits if isinstance(w, needs_me_items.YourAnswer)], expected)
+                if not withdrawn:
+                    self.assertNotIn("Keep / Undo", the_list.table(MORTY.id))
 
     def test_choice_delivery_replay_and_recovery(self) -> None:
         root = self.root / "reviews"
@@ -99,35 +146,48 @@ class NeedsMeItemsTests(ListPageFixture):
 
         old = self.choice(5)
         the_list.withdraw_ask(MORTY.id, item.id, old.ask_id, "The report changed.", caller=OWNER)
-        choice = self.choice(5)
-        approval = self.request(5)
+        choice = self.choice(5, "Check `Totals`.")
+        approval = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+            what="Publish `Report`.", why="The team needs the report.", config=False, requester=MORTY.id, source=MORTY.name)
+        with self.subTest("public name in the question"):
+            self.assertIn("`Totals`", choice.what)
         for ask, value, reason in ((approval, "Keep", "Only a choice"), (choice, "", "Select an answer"),
                                    (choice, "Other", "Select an answer"), (old, "Keep", "This question changed")):
             with self.subTest(value=value, ask=ask.ask_id), self.assertRaisesRegex(ValueError, reason):
                 _ = press(ask, value)
         receipt = press(choice, "Keep")
-        self.assertEqual(press(choice, "Keep"), "")
+        with self.subTest("duplicate"):
+            self.assertEqual(press(choice, "Keep"), receipt)
         with self.assertRaisesRegex(ValueError, "You already answered Keep"):
             _ = press(choice, "Undo")
         self.assertFalse(go_ledger.check(root, receipt, OWNER.id)["ok"])
+        grant = press(approval, "")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            _ = list_page.deliver_go(root, grant)
         output = io.StringIO()
-        with patch("sys.stdin", io.StringIO('[["Totals"]]')), redirect_stdout(output):
+        with patch("sys.stdin", io.StringIO('[["Totals"],["Report"]]')), redirect_stdout(output):
             _ = runpy.run_module("scripts.review_links.public_item_approvals", run_name="__main__")
-        self.assertEqual(output.getvalue().strip(), "[]")
+        self.assertEqual(output.getvalue().strip(), '["Report"]')
         with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
               patch.object(change_page, "alert_delivery_failures") as alert):
             self.assertIsInstance(list_page.deliver_go(root, receipt), change_page.FailedDelivery)
             self.assertEqual(alert.call_args.kwargs["title"], "List answer needs attention")
+        with self.subTest("failed answer"):
+            failure = list_page.go_words_status(root, receipt)
+            assert isinstance(failure, change_page.FailedDelivery)
+            self.assertIn("answer", failure.last_error)
         saved = list_records.load(MORTY.id, item.id)
         self.assertIsInstance(saved.log[-1].what, list_records.GoNotDelivered)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
-            list_page.recover_goes(root)
-            self.assertEqual(press(choice, "Keep"), "")
+            retry = press(choice, "Keep")
+            self.assertEqual(retry, receipt)
+            _ = list_page.deliver_go(root, retry)
+            sent.assert_called_once()
             list_page.recover_goes(root)
             _ = list_page.deliver_go(root, receipt)
             sent.assert_called_once()
             self.assertEqual(sent.call_args.args[0], OWNER.id)
-            self.assertEqual(sent.call_args.args[2], "nate answered Keep on item 5.\nQuestion: Check the totals.")
+            self.assertEqual(sent.call_args.args[2], "nate answered Keep on item 5.\nQuestion: Check `Totals`.")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox checks both choice forms.")
     def test_press_choice_in_row_and_card(self) -> None:
@@ -169,6 +229,85 @@ class NeedsMeItemsTests(ListPageFixture):
         for identity, answer in (("L1", "Keep"), ("L2", "Undo")):
             ask, = list_records.load(MORTY.id, identity).asks
             self.assertEqual(ask.status, list_records.ChoiceAnswered(NOW, ask.go_id, answer))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks choice refresh and focus.")
+    def test_choice_forms_keep_focus_notices_and_drafts(self) -> None:
+        _ = self.add("Review totals", number=1)
+        _ = self.choice(1)
+        _ = self.choice(1)
+        _ = self.request(1)
+        _ = self.choice(1)
+        script = list_page.SCRIPT.removesuffix("})();") + r"""
+window.openChoice=key=>showListCard(key,'Review totals',{restore:()=>{}});
+window.refreshChoice=snapshot=>{
+ const {item,view}=activeListCard();
+ return refreshListOverlay(item,view,{snapshot,current:()=>true});
+};
+})();"""
+        with patch.object(list_page, "SCRIPT", script):
+            self.browser_action_sequence(r"""
+ show('needs-me');
+ const undo='button[value="Undo"]';
+ const press=async(button,reply)=>{
+  button.focus();button.click();finishPost(reply);await flush();await flush();
+ };
+ const cardUndo=recordDetails(row).querySelector(undo);
+ await press(cardUndo,{status:503,reason:'Offline.'});
+ check(document.activeElement===cardUndo,'Restore card Undo.');
+ const snapshot=listSnapshot();
+ const next=new DOMParser().parseFromString(snapshot,'text/html');
+ const incoming=next.querySelector('tbody[data-number="1"]');
+ incoming.querySelector('[data-ask="A1"]').remove();
+ incoming.querySelector('.wait-item').remove();
+ row.querySelector('[data-wait-title]').click();await flush();
+ const wide=row.querySelector('.wait-item '+undo);
+ await press(wide,{status:503,reason:'Offline.'});
+ check(document.activeElement===wide,'Restore row Undo.');
+ const changed='This question changed. Your answer was not sent.';
+ refreshMarkup=studioFixtureMarkup(next.documentElement);
+ await press(wide,{reason:changed});
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();await flush();
+ const fresh=document.querySelector('tbody[data-number="1"]');
+ check(!wide.isConnected && fresh.innerText.includes(changed),'Keep the refusal on the new row.');
+ refreshMarkup=snapshot;
+ await openChoice(fresh.dataset.key);await flush();await flush();
+ const dialog=document.querySelector('[data-list-linked-overlay]');
+ const draft=()=>dialog.querySelector('[data-feedback-form] textarea[name=words]');
+ draft().value='Unsent draft';draft().dispatchEvent(new Event('input'));
+ incoming.querySelector('[data-ask="A2"]').remove();
+ check(Boolean(dialog.querySelector('[data-ask="A2"]')),'Load the original question.');
+ await refreshChoice(incoming);
+ check(!dialog.querySelector('[data-ask="A2"]') && dialog.querySelector('[data-ask="A3"]'),'Refresh the asks.');
+ check(draft().value==='Unsent draft','Keep the draft.');
+ draft().value='';draft().dispatchEvent(new Event('input'));
+ await press(dialog.querySelector('[data-ask="A4"] '+undo),{saved_answer:'Undo'});
+ check(dialog.innerText.includes('You answered Undo.') && !dialog.querySelector('.go-failure'),'Show saved answer in dialog.');
+ await press(dialog.querySelector('[data-ask="A3"] button'),{send_failure:'Offline.'});
+ check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
+    def test_choice_retry_after_reload(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Review totals", number=1)
+        ask = self.choice(1)
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+        body = urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token, page=list_page.PAGE_PATH,
+                              words="Check the date too.", answer="Undo"))
+        receipt, _ = list_page.save_go(root, root, body, "192.0.2.2")
+        with patch.object(change_page, "send_to_staff", side_effect=OSError("offline")), patch.object(change_page, "alert_delivery_failures"):
+            _ = list_page.deliver_go(root, receipt)
+        fields = {key: [value] for key, value in self.fields(item, "read").items()}
+        retries = list_page.saved_words_retries(root, root, fields)
+        with self.subTest("saved labels"):
+            self.assertEqual([retry["fields"].get("answer") for retry in retries], ["Undo"])
+        self.browser_action_sequence("readback=()=>({words_retries:" + json.dumps(retries) + """});
+ row.querySelector('.list-toggle').click();await flush();
+ row.querySelector('.list-toggle').click();await flush();await flush();
+ const retry=recordDetails(row).querySelector('[data-action-words-retries] button');
+ check(retry?.textContent==='Retry answer delivery','Retry label: '+retry?.textContent);
+""", add_item=False, reduced_motion=True)
 
     def test_missing_record_keeps_the_open_control(self) -> None:
         item = self.add("Read the request", marks=frozenset({list_records.ItemMark.NEEDS_ME}))
@@ -303,6 +442,8 @@ class NeedsMeItemsTests(ListPageFixture):
   const expected=style(go.querySelector(selector)),actual=style(item.querySelector(selector));
   check(expected===actual,'Different control sizes for '+selector+' '+expected+' vs '+actual);
  }
+ const titleHeight=node=>node.querySelector('h2').getBoundingClientRect().height;
+ check(titleHeight(go)===titleHeight(item),'Different title space '+titleHeight(go)+' vs '+titleHeight(item));
  row(3).querySelector('[data-wait-open]').click();
  await until(()=>dialog.open,deadline('No dialog.'));
  check(dialog.textContent.includes('Read the notes'),'Open shows the marked item.');

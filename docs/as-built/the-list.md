@@ -490,7 +490,11 @@ Only `done` and `refused` store `result` and `result_at`.
   Give each label and the next action on one line.
   The first label names the primary button.
   `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
-  The owner can withdraw a choice they opened.
+  The current owner can withdraw any choice on the item.
+  The State column shows each open choice with its answers. The item log keeps the selected answer.
+  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
+  A different sentence keeps the Needs me mark after a choice.
+  A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.

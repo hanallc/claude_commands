@@ -64,7 +64,6 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
     for ask in the_list.needs_me_asks(item, names.members):
         if ask.kind is list_records.AskKind.CHOICE:
             waits.append(Choice(ask))
-            questions.add(ask.what.strip())
         else:
             waits.append(Approval(ask))
     if the_list.has_open_question_to_nate(item):
@@ -73,10 +72,16 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
                     and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN):
                 waits.append(AgentQuestion(exchange))
                 questions.add(exchange.question.strip())
-    sentence = item.needs_me_sentence.strip()
+    sentence = the_list.separate_needs_me_sentence(item)
     if list_records.ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
         waits.append(YourAnswer(sentence, mark_time(item)))
     return waits or [MissingQuestionText(mark_time(item))]
+
+
+def below_title(words: str, title: str) -> str:
+    """Leave out a first line that repeats the title of the row."""
+    first, _, rest = words.strip().partition("\n")
+    return rest.strip() if first.strip() == title.strip() else words
 
 
 def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_names.StaffNames, today: datetime, *,
@@ -93,18 +98,18 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
             case Approval(ask) | Choice(ask):
                 opened = ask.opened
                 requester = ask.target
-                reason = text(ask.what) + " " + text(ask.why)
+                reason = " ".join(filter(None, (text(below_title(ask.what, item.title)), text(ask.why))))
                 controls = approval(ask)
                 then = "continues the work"
             case AgentQuestion(exchange):
                 opened = exchange.asked_at
                 requester = staff.StaffId(exchange.asker)
-                reason = text(exchange.question)
+                reason = text(below_title(exchange.question, item.title))
                 controls = (f'<button type="button" class="primary" data-wait-answer="{html.escape(exchange.source_key)}"'
                             + ' aria-haspopup="dialog">Answer</button>')
             case YourAnswer(sentence, opened):
                 requester = item.owner
-                reason = html.escape(sentence)
+                reason = html.escape(below_title(sentence, item.title))
                 controls = '<button type="button" class="primary" data-wait-answer aria-haspopup="dialog">Answer</button>'
             case MissingQuestionText(opened):
                 requester = item.owner
@@ -122,7 +127,7 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
             start = str(times[-1])
         actions = (f'<div class="stop-controls">{controls}{question}</div>'
                    + '<p class="for-you-notice" role="alert" hidden></p>')
-        body = for_you_page.stop_row(title=item.title, title_button=True, kind=ANSWER, reason=f'<p>{reason}</p>',
+        body = for_you_page.stop_row(title=item.title, title_button=True, kind=ANSWER, reason=f'<p>{reason}</p>' if reason else '',
             controls=actions, number=number, requester=names.html(str(requester), name),
             waits=for_you_page.wait_value(moment, today), stops="", outcome_label="Then",
             outcome=outcome)

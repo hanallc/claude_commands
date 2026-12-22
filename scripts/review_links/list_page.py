@@ -4582,8 +4582,10 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
                 f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
             continue
         token = signed_token(secret, keeper, identity, go_ledger.token_prefix(ask.ask_id))
-        retries.append(SavedWordsRetry(kind="go", fields=dict(keeper=keeper, id=identity, ask=ask.ask_id,
-                                                             token=token, words=preview["words"]), preview=preview))
+        retry_fields = dict(keeper=keeper, id=identity, ask=ask.ask_id, token=token, words=preview["words"])
+        if isinstance(ask.status, list_records.ChoiceAnswered):
+            retry_fields["answer"] = ask.status.answer
+        retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
     return retries
 
 
@@ -5133,7 +5135,7 @@ def _remove_unheld_go(ledger: Path, keeper: staff.StaffId, identity: str, go_id:
 def save_go(root: Path, ledger: Path, body: str, client: str, *,
             review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK
             ) -> tuple[str, SavedActionState | None]:
-    """Close the ask. Return an empty delivery ID when nate repeats a saved choice."""
+    """Close the ask. Reuse the delivery ID when nate repeats an answer."""
     keeper, identity, ask_id, page, words, answer = _signed_go(root, body)
     with go_ledger.locked(ledger):
         item = list_records.load(keeper, identity)
@@ -5184,8 +5186,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
     except Exception as error:
         print(f"review-links List Go {identity}: {error}", file=sys.stderr)
         state = None
-    # Recovery sends any pending answer. A repeated press does not send it.
-    return ("" if answer and previous else entry["go_id"]), state
+    return entry["go_id"], state
 
 
 class GoNo(NamedTuple):
@@ -5246,7 +5247,9 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     if not pending and not entry.get("words_unconfirmed"):
         return change_page.DeliveryConfirmed()
     if any(entry["reported"].get(recipient, False) for recipient in pending):
-        return change_page.FailedDelivery(go_id, ledger, entry["item"], "The Go has an undelivered recipient.")
+        found = go_ledger.closed_ask(entry, for_delivery=True)
+        label = "answer" if found and found[2].kind is list_records.AskKind.CHOICE else "Go"
+        return change_page.FailedDelivery(go_id, ledger, entry["item"], f"The {label} has an undelivered recipient.")
     return change_page.DeliveryUnconfirmed()
 
 
@@ -6867,7 +6870,9 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
 }''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + needs_me_items.STYLE + '''
-.go-failure{margin:8px 0 0;color:var(--error)}
+[data-answer-notice]{margin:8px 0 0;overflow-wrap:anywhere}
+.go-failure{color:var(--error)}
+.wait-item .for-you-notice[role=status]{color:var(--ink)}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
 .list-eta.warning .list-eta-text small{color:var(--warning)}
@@ -8453,12 +8458,14 @@ function syncUnread(item,form,unread,unreadSort){
  syncSuggestedAction(item,form);
 }
 const approvalStates=new WeakMap();
+const answerNotices=new Map();
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
   approvalStates.get(view===tableView ? item : rowIn(content,item.dataset.key))?.sync(item);
+  showAnswerNotice(item);
   hidePendingPictureRows(detail);
   if(listSearchQuery) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
@@ -8617,7 +8624,8 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
                      nextLinks?.querySelector('[data-links-revision]')?.dataset.linksRevision;
   const sequenceChanged=shown.querySelector('[data-sequence]')?.dataset.sequenceVersion!==
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
-  const replaceDetails=answersChanged || sequenceChanged || proseChanged;
+  const asks=detail=>[...detail.querySelectorAll('[data-ask]')].map(box=>box.dataset.ask).join();
+  const replaceDetails=answersChanged || sequenceChanged || proseChanged || asks(shown)!==asks(incoming);
   if(!replaceDetails && !changesChanged && !linksChanged) return;
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
@@ -10875,7 +10883,7 @@ function bindActionWordsRetries(item,view){
   context.append(words);
   const button=document.createElement('button');
   button.type='button';
-  button.textContent=retry.go ? 'Retry Go delivery' : 'Retry words';
+  button.textContent=retry.data.has('answer') ? 'Retry answer delivery' : retry.go ? 'Retry Go delivery' : 'Retry words';
   button.setAttribute('aria-describedby',context.id);
   button.onclick=async()=>{
    if(!row.isConnected || records.get(request)!==retry) return;
@@ -11015,12 +11023,32 @@ document.addEventListener('click',event=>{
  void showListCard(key,'#'+item.dataset.number+' '+item.querySelector('[data-wait-title]').textContent,
   {key,restore:()=>button.focus({preventScroll:true})},{answer:button.dataset.waitAnswer});
 });
-function goNotice(data,message){
+function showAnswerNotice(item){
+ const notice=answerNotices.get(item.dataset.key);
+ const detail=recordDetails(item);
+ const state=item.querySelector('.list-row [data-label="State"]');
+ state?.querySelector('[data-answer-notice]')?.remove();
+ detail?.querySelector('[data-answer-notice]')?.remove();
+ const wide=item.querySelector('.wait-item .for-you-notice');
+ if(wide){
+  showActionFailure(wide,notice?.message);
+  wide.setAttribute('role',notice?.failure===false ? 'status' : 'alert');
+ }
+ if(!notice) return;
  const line=document.createElement('p');
- line.className='go-failure';
- line.setAttribute('role','alert');
- line.textContent=message+' ('+data.get('id')+')';
- content.before(line);
+ line.dataset.answerNotice='';
+ if(notice.failure) line.className='go-failure';
+ line.setAttribute('role',notice.failure ? 'alert' : 'status');
+ line.textContent=notice.message;
+ if(state) state.append(line.cloneNode(true));
+ if(detail?.firstElementChild) (detail.querySelector('.list-asks') ?? detail).prepend(line);
+}
+function answerNotice(key,message,failure=true){
+ if(message) answerNotices.set(key,{message,failure});
+ else answerNotices.delete(key);
+ const row=rowIn(content,key),dialog=activeListCard()?.item;
+ if(row) showAnswerNotice(row);
+ if(dialog?.dataset.key===key) showAnswerNotice(dialog);
 }
 // A card can load while its approval is in flight. Keep the waits until the server accepts them.
 function approvalState(row){
@@ -11085,6 +11113,8 @@ document.addEventListener('submit',async event=>{
  const row=view===tableView ? item : rowIn(content,key) ?? item;
  const feedback=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name=words]');
  data.set('words',wide ? '' : feedback?.value ?? drafts.get(key)?.words ?? '');
+ const pressed=event.submitter;
+ answerNotice(key,'');
  const finish=approvalState(row).begin(data.get('ask'));
  if(!finish) return;
  startListSave();
@@ -11093,23 +11123,20 @@ document.addEventListener('submit',async event=>{
  try{
   result=await sendGoAnswer(path,data,()=>{},(reason,refused)=>{
    finish(false);
-   refreshListToken=refused && (reason===listTokenRefusal || data.has('answer'));
+   refreshListToken=refused && (reason===listTokenRefusal || reason==='This question changed. Your answer was not sent.');
    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
     'Not sent: '+unsentListWords(reason,data.get('words'));
    tableView.applyAction();
-   if(wide && !waitsHeading().hidden && !row.hidden){
-    showActionFailure(wide.querySelector('[role=alert]'),message);
-    if(hadFocus) void view.settled().then(()=>{
-     if(listOwnsFocus() && document.activeElement===document.body) form.querySelector('button').focus();
-    });
-   }else if(box.isConnected) view.showActionResult(item,submission,'Item '+item.dataset.number,{kind:'failure',message});
-   else goNotice(data,message);
+   answerNotice(key,message);
+   if(hadFocus) void view.settled().then(()=>{
+    if(listOwnsFocus() && document.activeElement===document.body) pressed?.focus();
+   });
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
-  },message=>goNotice(data,message));
+  },message=>answerNotice(key,message));
   if(!result) return;
   const state=finish(true);
-  if(result.saved_answer) goNotice(data,'You answered '+result.saved_answer+'.');
+  if(result.saved_answer && !result.send_failure) answerNotice(key,'You answered '+result.saved_answer+'.',false);
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
   tableView.preserveRecordRowTop(()=>{
    const updated={...result,...state};
@@ -11129,7 +11156,8 @@ document.addEventListener('submit',async event=>{
   }
  }finally{
   saving--;
-  refreshAfterListSave(Boolean(result) || refreshListToken);
+  if(refreshListToken && view!==tableView) void pageRefresh.refresh(true);
+  else refreshAfterListSave(Boolean(result) || refreshListToken);
  }
 });
 let listCounts=null,reviewSaveVersion=0;
@@ -11435,6 +11463,14 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
 function applyListSnapshot(fresh){
+ replaceListRows(fresh);
+ for(const key of answerNotices.keys()){
+  const row=rowIn(content,key);
+  if(row) showAnswerNotice(row);
+  else answerNotices.delete(key);
+ }
+}
+function replaceListRows(fresh){
  // A row edit usually leaves every control in place. Keep focus, drafts and scroll in the live tree.
  if(fresh.sameShell && fresh.studioUpdates && !clearsAwaitingSnapshot.size &&
     !fresh.querySelector('[data-closed-row]') && fresh.studioUpdates.every(([old,row])=>

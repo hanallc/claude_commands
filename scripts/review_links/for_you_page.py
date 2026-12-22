@@ -481,7 +481,7 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-heading,.stop-controls{display:flex;align-items:center;flex-wrap:wrap}
 .stop-heading{gap:6px 12px;justify-content:space-between;align-items:flex-start}
 .stop-heading h2{flex:1 1 9em;margin:0;font-size:17px;line-height:24px}
-.stop-heading button{display:block;max-width:100%;height:auto;min-height:0;padding:0;border:0;background:none;
+.stop-heading button{display:block;max-width:100%;height:auto;min-height:0;margin:0;padding:0;border:0;background:none;
  color:inherit;font:inherit;text-align:left;overflow-wrap:anywhere;white-space:normal;cursor:pointer}
 .stop-row :is(button,a):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .stop-main p,.stop-main .for-you-question{margin:7px 0 0;color:var(--ink-2)}
