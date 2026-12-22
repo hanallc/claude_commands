@@ -76,6 +76,12 @@ class CloudDeclined:
     decline_kind: placement.DeclineKind = 'temporary'
 
 
+class _CargoUploadDeclined(Exception):
+    def __init__(self, decline: CloudDeclined) -> None:
+        super().__init__(decline.reason)
+        self.decline: CloudDeclined = decline
+
+
 def alert_gate_fault(key: str, message: str) -> None:
     """Send one alert for this AWS gate fault."""
     from scripts.production import duty_alert, staff
@@ -1146,8 +1152,15 @@ class GateWorker:
         pack_count = 2 if request.get('task') == 'cargo' else 1
         packs, inputs = uploads[:pack_count], uploads[pack_count:]
 
+        def check_cargo_upload() -> None:
+            if queued_cargo(request):
+                permission = self.launch_switch(request)
+                if isinstance(permission, CloudDeclined):
+                    raise _CargoUploadDeclined(permission)
+
         def upload_input(key: str, path: Path) -> None:
             with self._launch_access(request, deployment):
+                check_cargo_upload()
                 self.upload(bucket, key, path)
 
         def upload_pack(key: str, path: Path) -> bool:
@@ -1162,6 +1175,7 @@ class GateWorker:
                         seconds = remaining()
                         if seconds <= 0:
                             return False
+                        check_cargo_upload()
                         _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path),
                                           service='s3api', timeout_s=max(self.api.timeout_s, seconds))
                     return True
@@ -2070,6 +2084,7 @@ class GateWorker:
 
         launch.update(launch_order(next_variant))
         save(path, launch)
+        offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
         # Cargo saves the offer order before upload. A key refusal must leave no send record.
         if queued_cargo(request) and private_source and saved_order.get('uploads_pending'):
             def cargo_remaining() -> float:
@@ -2078,8 +2093,11 @@ class GateWorker:
             permission = self.launch_switch(request)
             if isinstance(permission, CloudDeclined):
                 return permission
-            if not self.upload_current_files(folder, request, deployment, cargo_remaining):
-                return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            try:
+                if not self.upload_current_files(folder, request, deployment, cargo_remaining):
+                    return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            except _CargoUploadDeclined as error:
+                return error.decline
             del saved_order['uploads_pending']
             save(path, launch_order(next_variant))
             permission = self.launch_switch(request)
@@ -2090,8 +2108,23 @@ class GateWorker:
             if reason:
                 return CloudDeclined(reason)
             booking = self.book.require_gate_launchable(attempt)
+            current = lane_spot_policy('cargo-aws.cargo-liner', settings())
+            if current.cap < offer_policy.cap:
+                offer_policy = replace(offer_policy, cap=current.cap)
+                affordable: list[GateLaunchVariant] = []
+                for row in eligible:
+                    if offer_prices[row.region, row.instance_type, row.zone] <= offer_policy.cap:
+                        affordable.append(row)
+                    else:
+                        self.dropped_offer_evidence[row.region, row.instance_type, row.zone] = {
+                            'region': row.region, 'instance_type': row.instance_type, 'zone': row.zone, 'reason': 'price_cap'}
+                variants = (*variants[:next_variant], *affordable, *deferred_spot_variants)
+                launch_end = next_variant + len(affordable)
+                saved_order['variants'] = [asdict(row) for row in variants]
+                save(path, launch_order(next_variant))
+                if not affordable:
+                    return CloudDeclined(NO_LIVE_SPOT_OFFER)
         regional_rows = {ledger.text(row, 'region'): row for row in ledger.rows(deployment, 'regions')}
-        offer_prices = {(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices}
         unreachable: set[str] = set()
         refused_pools = {
             ledger.SpotQuotaPool(ledger.text(row, 'region'), ledger.spot_quota_class(ledger.text(row, 'instance_type')))

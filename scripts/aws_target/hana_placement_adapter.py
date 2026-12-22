@@ -292,7 +292,7 @@ def assigned_gpu_cost(trials: Sequence[str], *, completed: bool = False) -> str:
         else:
             bookings = [row for row in book.read_snapshot().gate_reservations
                         if row.placement_claim in trials or isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id in trials]
-        booked_attempts = {row.attempt for row in bookings}
+        booked_attempts = {row.attempt: row.state for row in bookings}
         launch_attempts: dict[str, str] = {}
         with cancellation.deferred_stops():
             for trial in trials:
@@ -307,6 +307,8 @@ def assigned_gpu_cost(trials: Sequence[str], *, completed: bool = False) -> str:
                     attempt = ledger.text(request, 'attempt')
                     if attempt not in booked_attempts:
                         raise ValueError('missing ledger row for GPU attempt ' + attempt)
+                    if isinstance(booked_attempts[attempt], ledger.GateAbsent):
+                        continue
                     launch_attempts[attempt] = ''
                     if launch.parent == folder:
                         record = ledger.mapping(cast(object, json.loads(launch.read_text())))

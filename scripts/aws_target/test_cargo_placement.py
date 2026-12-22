@@ -230,6 +230,9 @@ class CargoControllerTests(CostFixture):
                 self.assertIn('(estimate)', assigned_gpu_cost([layout]))
                 if layout == 'cargo':
                     self.assertIn('m7a.4xlarge in us-east-1', assigned_gpu_cost([layout]))
+                    cloud_gate.save(folder / 'launch.json', {'variants': []})
+                    book.resolve_gate(layout, ledger.GateAbsent(150))
+                    self.assertEqual(assigned_gpu_cost([layout]), '0 USD, no box launched')
 
 
 class CargoVerifyTests(VerifySshRoutingFixture):

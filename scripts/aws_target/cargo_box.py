@@ -1,7 +1,7 @@
 """Send a local Cargo tree to a CPU box and check its nextest result."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
@@ -23,8 +23,11 @@ from scripts.lib import conf, process_supervisor
 from scripts.production.gate import process_memory_mib
 
 
-CREDENTIAL = re.compile(r'\b(?:\w*_)?(?:SECRET|PASSWORD|TOKEN|CREDENTIALS|KEY)(?:_\w*)?\b', re.I)
-ASSIGNMENT = re.compile('(' + CREDENTIAL.pattern + r')=[^\r\n]*', re.I)
+SENSITIVE_WORD = r'(?:SECRET|PASSWORD|TOKEN|CREDENTIALS|KEY)'
+CREDENTIAL = re.compile(r'\b(?:\w*_)?' + SENSITIVE_WORD + r'(?:_\w*)?\b', re.I)
+# Match the whole name once, even when no equals sign follows it.
+ASSIGNMENT = re.compile('(?>' + CREDENTIAL.pattern + r')[ \t]*=', re.I)
+VALUE = re.compile(r'[^\r\n]*')
 SIGNED_LINK = re.compile(r'https?://[^\s?#]+\?[^\s#]+', re.IGNORECASE)
 GUEST_REPO = Path(__file__).resolve().parents[2]
 
@@ -124,10 +127,19 @@ def run_guest(root: Path, task: dict[str, object], links: Mapping[str, object],
                memory_mib=settings.number('gate_box_module_memory_gib') * 1024)
 
 
+class LoggedError(ValueError):
+    """The command already wrote this error to stderr."""
+
+
 def compile_error(source: Path, diagnostics: list[dict[str, object]], stderr: str) -> bool:
     failed: set[str] = set()
     lines = iter(stderr.split('\n'))
     for line in lines:
+        if line.lstrip().startswith(('LLVM ERROR:', 'rustc-LLVM ERROR:')):
+            return False
+        if re.match(r"\s*(?:signal: 9, SIGKILL|No space left on device|Input/output error|out of memory|"
+                    + r"process didn't exit successfully)\b", line, re.I):
+            return False
         if not line.startswith(('error:', 'Caused by:')):
             continue
         summary = re.fullmatch(r"error: could not compile `([^`]+)`(?: \([^)]+\))?(?: due to .*)?", line)
@@ -136,7 +148,7 @@ def compile_error(source: Path, diagnostics: list[dict[str, object]], stderr: st
         elif not re.fullmatch(r'error: command .* exited with code 101', line):
             if line == 'Caused by:':
                 line += ' ' + next(lines, '').strip()
-            raise ValueError(line)
+            raise LoggedError(line)
     errors: set[str] = set()
     for event in diagnostics:
         if event.get('reason') != 'compiler-message':
@@ -167,6 +179,44 @@ def compile_error(source: Path, diagnostics: list[dict[str, object]], stderr: st
     return bool(failed) and failed == errors
 
 
+LOG_BLOCK = 65536
+MAX_LOG_RECORD = 1024 * 1024
+# Consume unsigned links too. This avoids a new scan at each embedded URL.
+LOG_LINK = re.compile(r'https?://[^\s?#]+(\?[^\s#]+)?', re.I)
+
+
+def log_blocks(file: BinaryIO, start: int, end: int) -> Iterator[bytes]:
+    """Read a fixed range without moving the child's write position."""
+    while start < end:
+        block = os.pread(file.fileno(), min(LOG_BLOCK, end - start), start)
+        if not block:
+            raise OSError('Incomplete Cargo output')
+        yield block
+        start += len(block)
+
+
+def secret_suffix(text: bytearray, secret: bytes) -> int:
+    """Find the longest secret prefix at the end of the record in linear time."""
+    size = min(len(text), len(secret))
+    if not size:
+        return 0
+    prefix = [0] * size
+    matched = 0
+    for index in range(1, size):
+        while matched and secret[index] != secret[matched]:
+            matched = prefix[matched - 1]
+        if secret[index] == secret[matched]:
+            matched += 1
+        prefix[index] = matched
+    matched = 0
+    for char in text[-size:]:
+        while matched and char != secret[matched]:
+            matched = prefix[matched - 1]
+        if char == secret[matched]:
+            matched += 1
+    return matched
+
+
 def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, seconds: float,
         memory_mib: float) -> dict[str, object]:
     from scripts.aws_target.gpu_size_trial import check_nextest_pass, nextest_options
@@ -189,29 +239,82 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
                                   if path and Path(path).name != 'build-tool-tripwires')
 
     writing = Lock()
-    secrets: list[str] = []
+    secret_bytes: list[bytes] = []
+    known: re.Pattern[str] | None = None
 
-    def redact(text: str) -> str:
-        text = SIGNED_LINK.sub('[redacted]', text)
-        for secret in secrets:
-            text = text.replace(secret, '[redacted]')
-        return ASSIGNMENT.sub(r'\1=[redacted]', text)
+    def redact(text: str, cut: int | None = None) -> str:
+        # Keep the furthest end at each start. The final scan joins adjacent ranges too.
+        ends: list[int] = []
+
+        def mark(start: int, end: int) -> None:
+            if not ends:
+                ends.extend([0] * (len(text) + 1))
+            ends[start] = max(ends[start], end)
+
+        if known:
+            for match in known.finditer(text):
+                mark(*match.span(1))
+        if cut is not None:
+            mark(cut, len(text))
+
+        # A query parameter inside a signed link is not a separate assignment.
+        links = [link.span() for link in LOG_LINK.finditer(text) if link[1]]
+        for start, end in links:
+            mark(start, end)
+        index = value_end = 0
+        for label in ASSIGNMENT.finditer(text):
+            if label.start() < value_end:
+                continue
+            while index < len(links) and links[index][1] <= label.start():
+                index += 1
+            if index < len(links) and links[index][0] <= label.start():
+                continue
+            if value := VALUE.match(text, label.end()):
+                value_end = value.end()
+                mark(*value.span())
+
+        if not ends:
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for start, end in enumerate(ends):
+            if end:
+                if start > cursor or not parts:
+                    parts.extend((text[cursor:start], '[redacted]'))
+                cursor = max(cursor, end)
+        return ''.join(parts) + text[cursor:]
 
     def write_log(text: str) -> None:
-        with writing, log.open('a') as stream:
+        with writing, log.open('a', encoding='utf-8') as stream:
             print(redact(text).removesuffix('\n'), file=stream)
 
-    def log_records(file: BinaryIO) -> None:
-        _ = file.seek(0)
-        limit = 65536
-        while record := file.readline(limit):
-            if len(record) == limit and not record.endswith(b'\n'):
-                # Never expose a partial credential at a block boundary.
-                while record and not record.endswith(b'\n'):
-                    record = file.readline(limit)
-                write_log('[long record omitted]')
-            else:
-                write_log(record.decode(errors='replace'))
+    def log_records(file: BinaryIO, start: int, end: int) -> None:
+        if start == end:
+            return
+        record = bytearray()
+        omitted = False
+        with writing, log.open('a', encoding='utf-8') as stream:
+            for block in log_blocks(file, start, end):
+                start += len(block)
+                parts = block.split(b'\n')
+                for index, part in enumerate(parts):
+                    omitted = omitted or len(record) + len(part) > MAX_LOG_RECORD
+                    if not omitted:
+                        record.extend(part)
+                    final = index == len(parts) - 1
+                    if final and (start < end or not (record or omitted)):
+                        break
+                    if omitted:
+                        print('[record over 1 MiB omitted]', file=stream)
+                    else:
+                        cut = None
+                        if final:
+                            tail = max((secret_suffix(record, secret) for secret in secret_bytes), default=0)
+                            if tail:
+                                cut = len(record[:-tail].decode(errors='replace'))
+                        print(redact(record.decode(errors='replace'), cut), file=stream)
+                    record.clear()
+                    omitted = False
 
     def raw(file: BinaryIO) -> str:
         _ = file.seek(0)
@@ -222,6 +325,7 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
         if time.monotonic() >= deadline:
             raise TimeoutError('The Cargo box reached its time limit')
         with tempfile.TemporaryFile(dir=root) as output, tempfile.TemporaryFile(dir=root) as errors:
+            logged = scanned = 0
             try:
                 with process_supervisor.launch(words, cwd=source, env=env, stdout=output, stderr=errors) as child:
                     with sampling:
@@ -242,7 +346,16 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
                                 code = child.wait(timeout=min(remaining, .2))
                                 break
                             except subprocess.TimeoutExpired:
-                                continue
+                                if test:
+                                    end = os.fstat(errors.fileno()).st_size
+                                    complete = logged
+                                    for block in log_blocks(errors, scanned, end):
+                                        if (newline := block.rfind(b'\n')) >= 0:
+                                            complete = scanned + newline + 1
+                                        scanned += len(block)
+                                    if complete > logged:
+                                        log_records(errors, logged, complete)
+                                        logged = complete
                     finally:
                         with sampling:
                             sessions.remove(child.session_id)
@@ -250,8 +363,8 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
                 original = sys.exception()
                 try:
                     if not test:
-                        log_records(output)
-                    log_records(errors)
+                        log_records(output, 0, os.fstat(output.fileno()).st_size)
+                    log_records(errors, logged, os.fstat(errors.fileno()).st_size)
                 except OSError:
                     if original is None:
                         raise
@@ -265,8 +378,12 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
 
     try:
         entries = ledger.mapping(task['test_environment'])
-        secrets = sorted((v for k, v in entries.items() if CREDENTIAL.fullmatch(k) and isinstance(v, str) and v),
+        secrets = sorted({part for k, v in entries.items() if CREDENTIAL.fullmatch(k) and isinstance(v, str)
+                          for part in v.splitlines() if part},
                          key=len, reverse=True)
+        if secrets:
+            secret_bytes = [value.encode() for value in secrets]
+            known = re.compile('(?=(' + '|'.join(map(re.escape, secrets)) + '))')
         args = string_list(task['arguments'])
         _ = nextest_name_filters(args)
         release = ledger.text(task, 'nextest_version')
@@ -361,7 +478,8 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
         reason = str(error) or 'The Rust toolchain is missing'
         report['error'] = redact(reason)
         try:
-            write_log(reason)
+            if not isinstance(error, LoggedError):
+                write_log(reason)
         except OSError as log_error:
             error.add_note(f'Cannot write the Cargo log. {log_error}')
     report.update(gate_finished_at=time.time(), gate_s=time.monotonic() - started,

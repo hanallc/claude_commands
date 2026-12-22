@@ -37,8 +37,43 @@ elif tool == 'nix':
         Path('child').write_text(str(child.pid))
         print('Nix stopped during setup', flush=True)
         print('Nix detail https://example.invalid/?signature=private', file=sys.stderr, flush=True)
+        if case == 'prepare-timeout-output':
+            print('first-priv', end='', flush=True)
         Path('printed').touch()
         signal.pause()
+    if case == 'cut-overlap':
+        os.write(1, b'private-X\xc3')
+        sys.exit(1)
+    if case in ('label-overlap', 'link-overlap', 'value-overlap'):
+        print({'label-overlap': 'TEST_API_KEY=fixture',
+               'link-overlap': 'https://example.invalid/?signature=private after',
+               'value-overlap': 'left-middle-right'}[case])
+        sys.exit(1)
+    if case == 'cut-utf8':
+        os.write(1, 'private-é'.encode()[:-1])
+        sys.exit(1)
+    if case == 'embedded-assignment':
+        print('first-private TOKEN=second-private')
+        sys.exit(1)
+    if case == 'repeated':
+        print('e')
+        sys.exit(1)
+    if case == 'multiline':
+        print('TEST_API_KEY = "synthetic-nix";')
+        print('first-private\nsecond-private')
+        print('d'*65531 + ' first-private\nsecond-private end')
+        print('f'*131072 + ' https://example.invalid/?X-Amz-Security-Token=private trailing detail')
+        print('https://example.invalid/' + 'q'*131072 + '?signature=hidden after')
+        sys.exit(1)
+    if case == 'long':
+        print('a'*65530 + ' TEST_API_KEY = "synthetic-nix";')
+        print('b'*65530 + ' https://example.invalid/?signature=private end')
+        print('x'*65530 + ' TOKEN_β=hidden')
+        print('https://'*2048 + ' plain')
+        print('KEY_'*262144)
+        print('z'*1048576)
+        print('omit-me' + 'w'*1048570)
+        os.write(2, b'k'*65535 + b'\xff\xff\n')
     if case == 'hook-secret':
         print('Shell failure TEST_API_KEY=synthetic-example')
         print('Value from request: synthetic-received', file=sys.stderr)
@@ -50,6 +85,8 @@ elif tool == 'nix':
         print('Missing system library')
         sys.exit(1)
     print('Shell startup')
+    if case == 'long':
+        print('c'*65536, end='')
     assert args[-4:-1] == ['-c', 'env -0 > "$1"', 'bash']
     Path(args[-1]).write_text('LIBRARY_PATH=fixture\0PATH=build-tool-tripwires:' + os.environ['PATH'] + '\0')
 elif tool == 'curl':
@@ -92,9 +129,20 @@ else:
         sys.exit(101)
     if case == 'nextest-stderr-link':
         print('Test warning https://example.invalid/?signature=private', file=sys.stderr)
+    if case == 'live':
+        import select
+        print('Live detail https://example.invalid/?signature=private', file=sys.stderr, flush=True)
+        select.select([], [], [], 1)
+        assert 'Live detail [redacted]' in Path('../gate.log').read_text()
     if case == 'compile-progress':
         print('   Compiling proc-macro2 v1.0.106', file=sys.stderr)
-    if case in ('compile-and-ice', 'unsupported', 'compile-progress', 'identifier-killed', 'panic', 'rustc', 'compile', 'killed', 'disk', 'unknown', 'io', 'oom', 'signal-text', 'macro', 'process', 'second', 'no-span'):
+    faults = {'llvm':'LLVM ERROR: IO failure', 'rustc-llvm':'rustc-LLVM ERROR: IO failure on output stream: No space left on device',
+              'bare-killed':'signal: 9, SIGKILL', 'bare-disk':'No space left on device',
+              'bare-io':'Input/output error', 'bare-oom':'out of memory',
+              'bare-process':"  process didn't exit successfully: rustc (signal: 9, SIGKILL)"}
+    if case in faults:
+        print(faults[case], file=sys.stderr)
+    if case in faults or case in ('compile-and-ice', 'unsupported', 'compile-progress', 'identifier-killed', 'panic', 'rustc', 'compile', 'killed', 'disk', 'unknown', 'io', 'oom', 'signal-text', 'macro', 'process', 'second', 'no-span'):
         if case != 'unknown':
             header = {'macro': 'Too many open files', 'identifier-killed': 'cannot find value `killed` in this scope',
                       'panic': 'proc macro panicked: Too many open files (os error 24)'}.get(case, 'mismatched types')
@@ -230,6 +278,12 @@ class CargoBoxTests(unittest.TestCase):
         self.assertEqual(lost, cargo_box.NotRun('lost'))
         for case, verdict in (('off', 'pass'), ('on', 'pass'), ('prepare', 'error'), ('version', 'error'),
                               ('missing', 'error'), ('compile', 'fail'), ('failure', 'fail'), ('network', 'error'),
+                              ('bare-killed', 'error'), ('bare-disk', 'error'), ('bare-io', 'error'),
+                              ('bare-oom', 'error'), ('bare-process', 'error'), ('long', 'pass'), ('live', 'pass'),
+                              ('label-overlap', 'error'), ('cut-overlap', 'error'),
+                              ('link-overlap', 'error'), ('value-overlap', 'error'),
+                              ('cut-utf8', 'error'), ('embedded-assignment', 'error'),
+                              ('multiline', 'error'), ('repeated', 'error'), ('llvm', 'error'), ('rustc-llvm', 'error'),
                               ('killed', 'error'), ('disk', 'error'), ('unknown', 'error'), ('io', 'error'), ('oom', 'error'),
                               ('hook', 'pass'), ('fetch', 'error'), ('signal-text', 'fail'), ('macro', 'error'),
                               ('compile-and-ice', 'error'), ('unsupported', 'error'), ('final-record', 'error'),
@@ -255,6 +309,22 @@ class CargoBoxTests(unittest.TestCase):
                 if case == 'exact':
                     task['arguments'] = ['--workspace', '--', '--exact', 'check']
                 task['test_environment'] = {'TEST_API_KEY': 'synthetic-received'} if case == 'hook-secret' else {'CASE': 'yes'}
+                if case == 'label-overlap':
+                    task['test_environment'] = {'TEST_API_KEY': 'KEY'}
+                if case == 'cut-overlap':
+                    task['test_environment'] = {'TOKEN': 'private-X', 'PASSWORD': 'Xé-end'}
+                if case == 'link-overlap':
+                    task['test_environment'] = {'TOKEN': 'https://example.invalid/'}
+                if case == 'value-overlap':
+                    task['test_environment'] = {'TOKEN': 'left-middle', 'PASSWORD': 'middle-right'}
+                if case == 'cut-utf8':
+                    task['test_environment'] = {'TEST_API_KEY': 'private-é-end'}
+                if case == 'embedded-assignment':
+                    task['test_environment'] = {'TEST_API_KEY': 'first-private TOKEN=second-private'}
+                if case == 'repeated':
+                    task['test_environment'] = {'TEST_API_KEY': 'e\n'*30}
+                if case in ('multiline', 'prepare-timeout-output'):
+                    task['test_environment'] = {'TEST_API_KEY': 'first-private\nsecond-private'}
                 if case in ('orphan', 'timeout', 'prepare-memory-output', 'prepare-timeout-output'):
                     child = subprocess.run([sys.executable, '-c', CHILD_CASE, str(source)],
                         cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True,
@@ -269,6 +339,51 @@ class CargoBoxTests(unittest.TestCase):
                     report = ledger.mapping(cast(object, json.loads(child.stdout.splitlines()[1])))
                 else:
                     report = run_fixture(source, task)
+                if case == 'long':
+                    text = log.read_text()
+                    self.assertTrue('a'*65530 + ' TEST_API_KEY =[redacted]' in text)
+                    self.assertTrue('b'*65530 + ' [redacted] end' in text)
+                    self.assertTrue('Shell startup\n' + 'c'*65536 + '\n' in text)
+                    with self.subTest(record='unicode'):
+                        self.assertTrue(' TOKEN_β=[redacted]' in text)
+                    with self.subTest(record='invalid'):
+                        self.assertTrue('k'*65535 + '\ufffd\ufffd\n' in text)
+                    self.assertTrue('\n' + 'KEY_'*262144 + '\n' in text)
+                    with self.subTest(record='limit'):
+                        self.assertTrue('z'*1048576 + '\n[record over 1 MiB omitted]\n' in text)
+                        self.assertFalse('omit-me' in text)
+                    self.assertTrue('https://'*2048 + ' plain' in text)
+                    self.assertNotIn('synthetic-nix', text)
+                if case == 'label-overlap':
+                    self.assertIn('TEST_API_[redacted]=[redacted]', log.read_text().splitlines())
+                if case == 'link-overlap':
+                    self.assertIn('[redacted] after', log.read_text().splitlines())
+                if case in ('cut-overlap', 'value-overlap'):
+                    self.assertIn('[redacted]', log.read_text().splitlines())
+                if case == 'cut-utf8':
+                    self.assertNotIn('private-', log.read_text())
+                    self.assertIn('[redacted]', log.read_text().splitlines())
+                if case == 'embedded-assignment':
+                    self.assertNotIn('first-private', log.read_text())
+                    self.assertNotIn('second-private', log.read_text())
+                    self.assertIn('[redacted]', log.read_text().splitlines())
+                if case == 'disk':
+                    self.assertEqual(log.read_text().count('error: No space left on device'), 1)
+                if case == 'repeated':
+                    self.assertLess(log.stat().st_size, 256)
+                if case == 'prepare-timeout-output':
+                    self.assertNotIn('first-priv', log.read_text())
+                    self.assertIn('Nix stopped during setup\n[redacted]\n', log.read_text())
+                if case == 'live':
+                    self.assertEqual(log.read_text().count('Live detail'), 1)
+                if case == 'multiline':
+                    self.assertNotIn('synthetic-nix', log.read_text())
+                    self.assertNotIn('first-private', log.read_text())
+                    self.assertNotIn('second-private', log.read_text())
+                    self.assertTrue('d'*65531 + ' [redacted]\n[redacted] end' in log.read_text())
+                    self.assertTrue('[redacted] trailing detail' in log.read_text())
+                    self.assertIn('[redacted] after', log.read_text())
+                    self.assertNotIn('example.invalid', log.read_text())
                 if case == 'memory':
                     self.assertIn('memory limit', str(report['error']))
                     self.assertGreaterEqual(int(str(report['memory_peak_bytes'])), 10 * 1024**3)
