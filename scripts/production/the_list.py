@@ -9080,9 +9080,13 @@ def _queue_owner(item: ListItem) -> staff.StaffId:
     return item.owner
 
 
-def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str) -> ListItem:
+def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
+               request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
     """Put a New, Queued or Working item at the bottom, or the top, of its owner's queue."""
     owner = _queue_owner(list_records.load(keeper, identity))
+
+    def place() -> None:
+        queue_order.write(owner, queue_order.placed(queue_order.read(owner), identity, top=top))
 
     def edit(item: ListItem, _: datetime) -> ListItem:
         _open(item)
@@ -9090,24 +9094,38 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str) 
             raise ListError(f"Only a New, Queued or Working item can go to a queue. {item.id} is {item.state}.")
         if _queue_owner(item) != owner:
             raise ListError(f"The owner of {item.id} changed. Try again.")
+        # The List checks the request before this edit. Save the order before the receipt.
+        if isinstance(request, PageRequest):
+            place()
         return replace(item, state=ItemState.QUEUED, work_group="")
 
     with queue_order.locked(owner):
         queued = _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"state": item.state}), source,
-                         unread=False).item
-        queue_order.write(owner, queue_order.placed(queue_order.read(owner), identity, top=top))
+                         unread=False, page_action=request).item
+        if request is NoPageRequest.ABSENT:
+            place()
     return queued
 
 
-def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
+def move_before(keeper: staff.StaffId, identity: str, target: str, *,
+                request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> None:
     """Move a Queued item to just before another Queued item of the same owner."""
-    item, other = list_records.load(keeper, identity), list_records.load(keeper, target)
+    item = list_records.load(keeper, identity)
     owner = _queue_owner(item)
-    for row in (item, other):
-        if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
-            raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
-    with queue_order.locked(owner):
+
+    def move(current: ListItem) -> ListItem:
+        for row in (current, list_records.load(keeper, target)):
+            if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
+                raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
         queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
+        return current
+
+    with queue_order.locked(owner):
+        if isinstance(request, PageRequest):
+            _ = _change(keeper, identity, lambda current, _: move(current), request, PAGE_SOURCE,
+                        unread=False, page_action=request)
+        else:
+            _ = move(item)
 
 
 def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str) -> ListItem:
