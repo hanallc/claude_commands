@@ -1798,12 +1798,12 @@ def _target_check_retries() -> Generator[None]:
 
 
 @contextmanager
-def observation_snapshot() -> Generator[None]:
+def observation_snapshot(*, fresh_panes: tuple[HerdrPlace, ...] = ()) -> Generator[None]:
     """Read each pane, process, and layout once for a status pass."""
     if pane_reader.pane_observations.get() is not None:
         yield
         return
-    token = pane_reader.pane_observations.set(pane_reader.PaneObservations())
+    token = pane_reader.pane_observations.set(pane_reader.PaneObservations(fresh_panes=fresh_panes))
     try:
         with pane_evidence_run(), process_snapshot():
             yield
@@ -3130,6 +3130,7 @@ class Herdr(pane_reader.HerdrReader):
                                     load.composer_ready()
                                 with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                                     if isinstance(restart_pane, ScopedRestartPane):
+                                        restart_pane.observe_start()
                                         self.check_command_target(pane, terminal, target=restart_pane.identity,
                                                                   codex=kind == "codex")
                                     _ = self.run("agent", "rename", pane, agent_name)
@@ -6159,12 +6160,14 @@ class ScopedRestartPane(ExistingPane):
 
     identity: str
     why: str
+    observe_start: Callable[[], None]
 
     @classmethod
-    def for_agent(cls, pane: str, terminal: str, identity: str, why: str) -> ScopedRestartPane:
+    def for_agent(cls, pane: str, terminal: str, identity: str, why: str,
+                  observe_start: Callable[[], None] = lambda: None) -> ScopedRestartPane:
         if pane_reader.platform() != "linux":
             raise OSError("This machine has no agent scope limits")
-        return cls(pane, terminal, identity, why)
+        return cls(pane, terminal, identity, why, observe_start)
 
     def command(self, agent: list[str]) -> list[str]:
         line = f"Restarting this session. {self.why}"
