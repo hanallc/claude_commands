@@ -2118,6 +2118,16 @@ class SendTests(SendFixture):
                     send.deliver_kept(worker.id)
                     self.assertTrue(any(body in item["text"] for item in send.read_queue(target)), body[-1])
                     self.assertEqual(len(send.read_queue(source)), 2)
+            retries: dict[staff.StaffId, float] = {}
+            with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "offline")) as attempt:
+                for _ in bodies:
+                    send.release_kept(director.id, retries, ready=True)
+                self.assertEqual(attempt.call_count, 2)
+                self.assertGreater(retries[director.id], expiry)
+                for _ in bodies:
+                    send.release_kept(worker.id, retries, ready=True)
+                    send.release_kept(director.id, retries, ready=True)
+                self.assertEqual(attempt.call_count, 2)
             # The earlier handoffs also need a turn to settle their receipts.
             for _ in send.read_queue(target):
                 send.deliver_kept(director.id)
@@ -2194,12 +2204,15 @@ class SendTests(SendFixture):
                     remote = send.parse(args)
                     index = args.index("--result-context")
                     older = send.parse(args[:index] + args[index + 2:])
+                    args[index + 1] = json.dumps({"role": "source", "after_stop": stopped})
+                    contradictory = send.parse(args)
                     args[index + 1] = '{"role":"handoff","after_stop":"false"}'
                     invalid = send.parse(args)
 
                 with mock.patch.object(send, "_send", self.busy_director):
                     self.assertEqual(send.send(older).outcome, "retry")
                     self.assertEqual(send.send(invalid).outcome, "retry")
+                    self.assertEqual(send.send(contradictory).outcome, "retry")
                     self.assertFalse(send.read_queue(send.queue_path(address)))
                     self.assertEqual(source.read_bytes(), pending)
                     self.assertEqual(send.send(remote).outcome, "queued")
@@ -2248,6 +2261,14 @@ class SendTests(SendFixture):
                 self.assertEqual(copy.to, f"uds:{self.root / 'director.sock'}")
                 self.assertEqual(send.send(options._replace(text=body + " changed")).outcome, "sent")
                 self.assertIn(body + " changed", self.relayed[-1].text)
+
+                stream_options = options._replace(text=None)
+                complete = body + "\nLog: /private/peer.log"
+                with mock.patch.object(sys, "stdin", io.StringIO(body[:20])):
+                    self.assertEqual(send.send(stream_options).outcome, "sent")
+                with mock.patch.object(sys, "stdin", io.StringIO(complete)):
+                    self.assertEqual(send.send(stream_options).outcome, "sent")
+                self.assertIn(complete, self.relayed[-1].text)
 
     def test_director_recovery_after_interruption_before_queue_cleanup(self) -> None:
         director = self.result_mailboxes()
@@ -4223,6 +4244,50 @@ class SendTests(SendFixture):
         self.assertEqual(first, second)
         self.assertTrue(list(folder.glob("*.json")))
         self.assertIn("process unavailable", str(self.log()[-1]["detail"]))
+
+    def test_result_arrives_at_the_end_of_launch_recovery(self) -> None:
+        self.session("director", "director")
+        director = staff.StaffId("director")
+        scan = send.release_requests
+        late = True
+
+        def requests(folder: Path, failed: dict[Path, tuple[int, int]] | None,
+                     deferred: dict[Path, send.DeferredRelease] | None = None
+                     ) -> Generator[tuple[Path, tuple[int, int] | OSError]]:
+            nonlocal late
+            yield from scan(folder, failed, deferred)
+            if late:
+                late = False
+                send.enqueue(send.Message("staff:director", "fixture", "Result", "Detached run: late",
+                                          "kept-handoff:kept-attempt:late"), "busy", send.now(),
+                             recipient=send.StableRecipient("staff:director"), kept_after_busy=True)
+                self.assertTrue(send.request_result_delivery(director))
+
+        with (mock.patch.object(send, "release_requests", new=requests),
+              mock.patch.object(review_hold, "subprocess", wraps=subprocess) as processes,
+              redirect_stderr(io.StringIO())):
+            processes.DEVNULL = subprocess.DEVNULL
+            processes.Popen.side_effect = OSError("launch failed")
+            self.assertTrue(send.request_result_delivery(staff.StaffId("recipient")))
+        self.assertTrue(any("Detached run: late" in item.text for item in self.relayed))
+
+    def test_busy_owner_cannot_hide_a_lost_retry_request(self) -> None:
+        self.session("director", "director")
+        director = staff.StaffId("director")
+        send.enqueue(send.Message("staff:director", "fixture", "Result", "Detached run: offline",
+                                  "kept-handoff:kept-attempt:offline"), "busy", send.now(),
+                     recipient=send.StableRecipient("staff:director"), kept_after_busy=True)
+        folder = review_hold.release_inbox()
+        with ((folder / "owner").open("a") as owner,
+              mock.patch.object(review_hold, "write_text_atomic", side_effect=OSError("request failed")),
+              mock.patch.object(send, "send_kept", return_value=send.Result("retry", "offline")),
+              mock.patch.object(review_hold, "arm_kept_timer", return_value=False),
+              redirect_stderr(io.StringIO())):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            owned = send.request_result_delivery(director)
+            self.assertTrue(not owned or any(send.release_requests(folder, None)))
+        send.deliver_kept(director)
+        self.assertTrue(any("Detached run: offline" in item.text for item in self.relayed))
 
     def test_rejected_timer_and_scope_leave_a_worker_with_the_inbox_lock(self) -> None:
         from scripts.lib import process_stop
