@@ -667,6 +667,9 @@ A live unit keeps its build output.
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
+Before removal, the command saves the retired unit's current and former names in its retirement record.
+The staff row and the copy cleanup receipt protect the names during removal.
+An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
 The staff authority checks checkout absence and compares the origin tip immediately before it publishes the staff change.
 These checks share half the staff operation lock wait limit.

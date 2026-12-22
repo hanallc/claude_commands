@@ -1,5 +1,8 @@
 """Check retirement evidence against private staff and journal files."""
+import os
 from dataclasses import replace
+from typing import override
+from unittest.mock import patch
 
 from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import retired_units, staff
@@ -7,6 +10,11 @@ from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
 
 class RetiredUnitTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, SHUTDOWN_STATE_DIR=str(self.root / "shutdown")))
+
     def test_staff_and_open_retirements_protect_names(self) -> None:
         parent = fixture_member("showrunner", name="studio")
         owner = fixture_member("unit", name="garden", parent=parent.id)
@@ -25,6 +33,11 @@ class RetiredUnitTests(StaffTestCase):
                     self.assertEqual(retired_units.free_names(),
                                      retired_units.CleanupNames(frozenset((free, "spare")), ()))
         self.forget_rows(owner.id)
+        with staff.retain_local_staff_read():
+            self.assertIn("garden", retired_units.free_names().names)
+            _ = self.staff_file.write_text(staff.StaffSnapshot((parent, owner)).encode())
+            self.assertEqual(retired_units.free_names().names, {"orchard", "spare"})
+        self.forget_rows(owner.id)
         journal = retirement_journal_folder() / f"{owner.id}.json"
         self.write_json(journal, {"completed_row": alias.to_json()})
         self.assertEqual(retired_units.free_names(), retired_units.CleanupNames(frozenset(("garden", "spare")), ()))
@@ -32,8 +45,14 @@ class RetiredUnitTests(StaffTestCase):
         blocked = retired_units.free_names()
         self.assertFalse(blocked.names)
         self.assertIn(str(journal), " ".join(blocked.problems))
-        journal.unlink()
         _ = self.write_document({"schema": 2, "rows": [parent.to_json()], "retirement_cleanup": {owner.id: "a" * 32}})
+        for name in ("", " ", None):
+            with self.subTest(invalid_name=name):
+                self.write_json(journal, {"completed_row": {**owner.to_json(), "name": name}})
+                blocked = retired_units.free_names()
+                self.assertFalse(blocked.names)
+                self.assertIn(str(journal), " ".join(blocked.problems))
+        journal.unlink()
         blocked = retired_units.free_names()
         self.assertFalse(blocked.names)
         self.assertIn(owner.id, " ".join(blocked.problems))
@@ -44,9 +63,13 @@ class RetiredUnitTests(StaffTestCase):
 
     def test_invalid_record_does_not_hide_other_retirements(self) -> None:
         parent, unit, worker = self.tree()
-        self.forget_rows(worker.id, unit.id)
-        for member in (worker, parent, replace(unit, kind="test_unit"), unit):
-            retired_units.record_retirement(member)
+        test_unit = replace(unit, kind="test_unit", id=staff.StaffId("s00000000001"))
+        self.forget_rows(worker.id, unit.id, parent.id)
+        for member in (worker, parent, test_unit):
+            with self.subTest(excluded=member.kind):
+                retired_units.record_retirement(member)
+                self.assertEqual(retired_units.read_records(), retired_units.RetirementHistory((), ()))
+        retired_units.record_retirement(unit)
         bad = retired_units.record_folder() / f"{worker.id}.json"
         self.write_json(bad, {"name": "broken"})
         result = retired_units.free_names()

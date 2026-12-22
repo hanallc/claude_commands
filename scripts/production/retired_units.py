@@ -8,6 +8,7 @@ from pathlib import Path
 from time import time_ns
 from typing import cast
 
+from scripts.agents import staff_record
 from scripts.lib import atomic_file, removal_guard
 from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import staff
@@ -38,7 +39,12 @@ def record_folder() -> Path:
 
 
 def _path(identity: staff.StaffId) -> Path:
-    return record_folder() / f"{staff.native_id(identity)}.json"
+    if not staff_record.valid_staff_id(identity):
+        raise ValueError(f"invalid staff ID: {identity!r}")
+    folder = record_folder()
+    if folder.is_symlink():
+        raise ValueError(f"{folder} is a symbolic link")
+    return folder / f"{identity}.json"
 
 
 def _files(folder: Path) -> list[Path]:
@@ -71,7 +77,9 @@ def _read(path: Path) -> RetiredUnit:
     fields = _fields(path)
     if fields.keys() != {"staff_id", "name", "former_names", "retired_ns"}:
         raise ValueError("invalid retirement fields")
-    identity = staff.native_id(path.stem)
+    identity = staff.StaffId(path.stem)
+    if not staff_record.valid_staff_id(identity):
+        raise ValueError("invalid staff ID")
     if fields["staff_id"] != identity:
         raise ValueError("staff ID differs from the file name")
     former = fields["former_names"]
@@ -88,10 +96,27 @@ def record_retirement(row: staff.StaffRow) -> None:
     """Publish once. A retry must preserve the first retirement time."""
     if row.kind != "unit":
         return
-    current = staff.authority_snapshot()
+    with staff.retain_local_staff_read():
+        current = staff.authority_snapshot()
     if (current.completeness != staff.StaffCompleteness.COMPLETE or current.by_id(row.id) is not None
             or row.id in current.retirement_cleanup):
         raise staff.StaffRefused(f"{row.id}: staff cannot confirm retirement")
+    _publish(row)
+
+
+def record_legacy_retirement(row: staff.StaffRow) -> None:
+    """Save the names of an already retired unit before staff drops its last row."""
+    if row.kind != "unit":
+        return
+    with staff.retain_local_staff_read():
+        current = staff.authority_snapshot()
+    if (current.completeness != staff.StaffCompleteness.COMPLETE or not isinstance(row.worktree, staff.RemovedWorktree)
+            or current.by_id(row.id) != row):
+        raise staff.StaffRefused(f"{row.id}: cannot confirm the retired staff row")
+    _publish(row)
+
+
+def _publish(row: staff.StaffRow) -> None:
     path = _path(row.id)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not stat.S_ISDIR(path.parent.lstat().st_mode):
@@ -111,7 +136,7 @@ def delete_record(identity: staff.StaffId) -> None:
     atomic_file.sync_folder(path.parent)
 
 
-READ_ERRORS = (OSError, ValueError, staff.StaffRefused, RecursionError)
+READ_ERRORS = (OSError, ValueError, staff.StaffRefused, RecursionError, TypeError, KeyError)
 
 
 def read_records() -> RetirementHistory:
@@ -131,13 +156,18 @@ def read_records() -> RetirementHistory:
 def free_names() -> CleanupNames:
     history = read_records()
     try:
-        current = staff.authority_snapshot()
+        with staff.retain_local_staff_read():
+            current = staff.authority_snapshot()
         if current.completeness != staff.StaffCompleteness.COMPLETE:
             raise ValueError("incomplete staff record")
         owners = {row.id: row for row in current.all_rows}
         for path in _files(retirement_journal_folder()):
             try:
                 row = staff.StaffRow.from_json(_fields(path).get("completed_row"))
+                if row.kind not in ("unit", "test_unit", "showrunner", "test_showrunner"):
+                    raise ValueError("unexpected retirement role")
+                for name in row.current_and_former_names:
+                    _ = _unit_name(name)
                 if row.id != path.stem:
                     raise ValueError("journal staff ID differs from the file name")
             except READ_ERRORS as error:
@@ -145,7 +175,9 @@ def free_names() -> CleanupNames:
             owners[row.id] = row
         # Receipts contain IDs, not names. An unresolved ID can hide any alias.
         for identity, receipt in current.retirement_cleanup.items():
-            if identity not in owners and not isinstance(receipt, staff.ShowrunnerRetirementReceipt):
+            if isinstance(receipt, staff.ShowrunnerRetirementReceipt):
+                continue
+            if identity not in owners or owners[identity].kind not in ("unit", "test_unit"):
                 raise ValueError(f"no staff row or journal identifies retirement names for {identity}")
     except READ_ERRORS as error:
         return CleanupNames(frozenset(), (*history.problems, f"cannot check staff and retirement journals: {error}"))

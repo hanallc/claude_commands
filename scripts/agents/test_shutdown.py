@@ -67,9 +67,10 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
 
     def test_idle_scan_starts_recovery_only_for_work_or_uncertainty(self) -> None:
         command = [self.recovery_command()[0], "--retry"]
-        key = review_hold.BatchRecipientKey.director("idle")
-        path = key.state_path
-        review_hold.record_user_prompt(key, 1.0)
+        path = review_hold.BatchRecipientKey.director("idle").state_path
+        path.parent.mkdir(parents=True)
+        self.write_json(path, {"typed_at": None, "messages": [], "releasing": None, "ready": False,
+                               "timer": None, "paused": [], "wait": "group"})
         calls = self.root / "calls"
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertFalse(calls.exists())
@@ -153,13 +154,41 @@ def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
 
 
 class RetirementProofTests(StaffTestCase):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, SHUTDOWN_STATE_DIR=str(self.root / "shutdown")))
+
+    def test_legacy_retirement_preserves_names_before_staff_removal(self) -> None:
+        from scripts.agents.shutdown_cli_test_support import RetireUnitFixture
+
+        case = RetireUnitFixture()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        row = staff.by_id(case.unit_staff_id)
+        assert row is not None
+        journal = shutdown.retirement_journal(row)
+        case.check_retired_record_journal(row, journal, "a complete journal from the old writer")
+        history = retired_units.read_records()
+        self.assertEqual(history.problems, ())
+        self.assertEqual([(item.staff_id, item.name, item.former_names) for item in history.records],
+                         [(row.id, row.name, row.former_names)])
+        retired_units.delete_record(row.id)
+        self.write_json(journal, case.legacy_retirement_facts(row))
+        with redirect_stdout(io.StringIO()) as notice:
+            self.assertTrue(shutdown.forget_retirement_journal(row.id, row.id))
+        self.assertIn("no retirement record", notice.getvalue())
+        self.assertEqual(retired_units.read_records(), retired_units.RetirementHistory((), ()))
+
     def test_completed_retirement_retains_proof_across_retries(self) -> None:
         parent = fixture_member("showrunner", name="studio")
-        for name in ("complete", "blocked", "kept"):
+        for name in ("complete", "blocked", "kept", "short"):
             with self.subTest(name=name):
                 row = fixture_member("unit", name=name, parent=parent.id,
                                      worktree=staff.PresentWorktree(remote.local_machine(), self.root / name))
                 self.forget_rows(row.id)
+                if name == "short":
+                    row = replace(row, id=staff.StaffId("s12345678901"))
                 journal = shutdown.retirement_journal(row)
                 facts: dict[str, object] = {
                     "session": row.current_session, "branch": name, "worktree": str(self.root / name),
