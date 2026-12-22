@@ -2525,11 +2525,38 @@ class PublishedReplies:
     explain: wire.ExplainReply
     wait_positions: dict[str, int]
     placement_waits: dict[str, PublishedPlacementWait]
-    view_bytes: bytes
     cloud_slots_used: int
     providers: ProviderConfiguration
+    # The first reader of a reply makes its text; a reply that nobody reads costs nothing.
+    view_bytes: bytes = b""
     explain_bytes: bytes = b""
     mine_bytes: bytes = b""
+
+
+class SnapshotFile:
+    """Write the last state of one published file, at most one time in each interval.
+
+    A state that comes too soon after a write waits, and only the last waiting state is written.
+    """
+
+    def __init__(self) -> None:
+        self.waiting: Callable[[], None] | None = None
+        self.last_write: float = float("-inf")
+
+    def due_at(self, interval: float) -> float:
+        return float("inf") if self.waiting is None else self.last_write + interval
+
+    def write(self, now: float) -> None:
+        """Write the waiting state, if there is one."""
+        write, self.waiting = self.waiting, None
+        if write is None:
+            return
+        self.last_write = now
+        try:
+            write()
+        except OSError:
+            # The last complete file stays. It expires without a change of the admission result.
+            pass
 
 
 @dataclass(frozen=True)
@@ -3498,6 +3525,8 @@ class AdmissionServer:
         # Each replay ledger keeps the encoding of each entry, so a new reply encodes one entry, not the whole ledger.
         self.replay_entry_encodings: dict[str, dict[str, tuple[ReplayEntry, str]]] = {}
         self.published: PublishedReplies | NoPass = NoPass()
+        self.view_file: SnapshotFile = SnapshotFile()
+        self.queue_file: SnapshotFile = SnapshotFile()
         self.system_reader: SystemReader | NoSystemReader = NoSystemReader()
         self.trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = trace_policy
         self.system_evidence: SystemEvidence | NoPass = NoPass()
@@ -5571,6 +5600,7 @@ class AdmissionServer:
                     self._prune_places()
             self.persist()
             self._retry_guest_cleanup_actions()
+            self.view_file.waiting = self.queue_file.waiting = None
             (self.state_dir / "queue.json").unlink(missing_ok=True)
             (self.state_dir / queue_snapshot.VIEW_NAME).unlink(missing_ok=True)
             for episode, waiting in tuple(self.waiters.items()):
@@ -5684,13 +5714,10 @@ class AdmissionServer:
         snapshot_owners = (inputs.waiter_orders.keys() | held_owners) & remaining
         ordered = [(path, row) for path, row in visible_order if (owner := records.waiter_owner(row)) in snapshot_owners
                    and published.wait_positions.get(owner, 1)]
-        try:
-            queue_snapshot.write_queue_snapshot(self.state_dir,
-                replace(inputs, ordered=ordered, spacing=self.spacing,
-                        slots=gate.return_slot_claims(inputs.slots, result.policy.returned_claims)), policy)
-        except OSError:
-            # An old snapshot expires without changing the admission result.
-            pass
+        saved_inputs = replace(inputs, ordered=ordered, spacing=self.spacing,
+                               slots=gate.return_slot_claims(inputs.slots, result.policy.returned_claims))
+        self.queue_file.waiting = partial(queue_snapshot.write_queue_snapshot, self.state_dir, saved_inputs, policy)
+        self._write_when_due(self.queue_file)
         if self.reader_requested:
             self.start_reader()
         if not isinstance(self.system_reader, NoSystemReader):
@@ -6385,9 +6412,8 @@ class AdmissionServer:
         occupancy = self._local_occupancy(self.last_inputs)
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
-        view_bytes = wire.encode_reply(view).encode()
         waits = self.published.placement_waits if isinstance(self.published, PublishedReplies) else {}
-        return PublishedReplies(view, explain, positions, waits, view_bytes, slots_used, providers)
+        return PublishedReplies(view, explain, positions, waits, slots_used, providers)
 
     def _publish_replies(self, published: PublishedReplies | NoPass, *,
                          placement_keys: PlacementEvidenceKeys | None = None) -> None:
@@ -6400,11 +6426,20 @@ class AdmissionServer:
         config = self.configuration.config
         written_at = self.clock.now()
         longest_interval = max(config.running_pass_seconds, config.waiting_pass_seconds, config.min_pass_gap_seconds)
-        try:
-            queue_snapshot.write_view_snapshot(self.state_dir, written_at, written_at + longest_interval, published.view_bytes)
-        except OSError:
-            # Keep the last complete file when publication fails.
-            pass
+        # The next state can wait one write interval before it reaches the file.
+        fresh_until = written_at + longest_interval + config.waiting_pass_seconds
+        self.view_file.waiting = lambda: queue_snapshot.write_view_snapshot(
+            self.state_dir, written_at, fresh_until, self.reply_bytes(published.view))
+        self._write_when_due(self.view_file)
+
+    def _write_when_due(self, snapshot: SnapshotFile) -> None:
+        """Write the waiting state of a published file when its write interval has passed."""
+        if (now := self.clock.monotonic()) >= snapshot.due_at(self._snapshot_interval()):
+            snapshot.write(now)
+
+    def _snapshot_interval(self) -> float:
+        config = self.last_usable_configuration
+        return config.waiting_pass_seconds if isinstance(config, records.MemoryConfig) else 0.0
 
     def _publish_placement_waits(self, keys: PlacementEvidenceKeys) -> dict[str, PublishedPlacementWait]:
         waits: dict[str, PublishedPlacementWait] = {}
@@ -6440,6 +6475,8 @@ class AdmissionServer:
         published = self.published
         if isinstance(published, PublishedReplies):
             if reply is published.view:
+                if not published.view_bytes:
+                    published.view_bytes = wire.encode_reply(reply).encode()
                 return published.view_bytes
             if reply is published.explain:
                 if not published.explain_bytes:
@@ -11918,7 +11955,7 @@ done
         positions = wait_positions(reading)
         view = wire.ViewReply(reading)
         self._publish_replies(replace(published, view=view, wait_positions=positions, placement_waits={},
-                                      view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
+                                      view_bytes=b"", mine_bytes=b""))
 
     def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision,
                           ranked: list[tuple[Path, records.RankedWaiter]]
@@ -12694,7 +12731,9 @@ done
         now = self.clock.monotonic()
         # While steps wait, the effective pass interval is the larger of the waiting interval and the minimum pass gap.
         due = max(self._pass_due_at(), self._pass_allowed_at())
-        delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry) - now))
+        interval = self._snapshot_interval()
+        delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry,
+                                        self.view_file.due_at(interval), self.queue_file.due_at(interval)) - now))
         ready = self.epoll.poll(-1 if delay == float("inf") else delay)
         connections = {descriptor: ConnectionReadiness(connection, events) for descriptor, events in ready
                        if (connection := self.connections.get(descriptor)) is not None}
@@ -12799,6 +12838,8 @@ done
                 self._schedule_pass()
         if self.stopped:
             return
+        self._write_when_due(self.view_file)
+        self._write_when_due(self.queue_file)
         if self.clock.monotonic() >= self.next_source_check:
             self._check_sources()
         if not self.stopped:
@@ -12883,6 +12924,9 @@ done
             recoveries = tuple(self.mac_disk_recoveries.values())
             berth_install = self.mac_berth_install
         self.stopped = True
+        # The last state reaches the files before a stop or a reload.
+        for snapshot in (self.view_file, self.queue_file):
+            snapshot.write(self.clock.monotonic())
         self.alerts.close()
         if self.stack_sampler is not None:
             self.stack_sampler.close()
