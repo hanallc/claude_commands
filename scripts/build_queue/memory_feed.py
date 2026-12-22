@@ -796,7 +796,7 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
                        ) -> admission_state.ServiceState | AdmissionStateUnavailable:
     """Read the saved assignments for this version of the queue state."""
     try:
-        return admission_state.read_state(admission)
+        return admission_state.read_state_without_replies(admission)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return AdmissionStateUnavailable()
 
