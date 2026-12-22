@@ -4469,7 +4469,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
-                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
+                               "late_reason": the_list.late_reason(item, local_today, zone=zone,
+                                                                   model=list_settings.read_model(list_records.folder(owner))),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "needs_me": str(the_list.needs_nate(item, members, parked=parked, asked_after_park=asked_after_park)).lower(),
                                "unpark_needs_me": str(the_list.needs_nate(item, members, parked=False, asked_after_park=False)).lower(),
@@ -6533,7 +6534,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        late_reason = the_list.late_reason(entry.item, today, zone=zone)
+        late_reason = the_list.late_reason(entry.item, today, zone=zone, model=model, followup=open_followup)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill,

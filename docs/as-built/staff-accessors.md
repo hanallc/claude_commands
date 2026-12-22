@@ -506,6 +506,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/family_move.py` | read | snapshot gives the staff names for the moved question history; StaffId names the keeper of the List. |
 | `scripts/production/family_move_proof.py` | read | StaffId names the keeper of the List in the sealed copy. |
+| `scripts/production/item_changes.py` | read | StaffSnapshot routes a new change. StaffId names the owner and the requester. |
+| `scripts/production/new_records.py` | read | StaffId (type) names the keeper, the owner, the producer and the author of a new record. |
 | `scripts/production/fast_track.py` | read | copies.source_owner |
 | `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |

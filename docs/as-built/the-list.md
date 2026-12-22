@@ -1,5 +1,10 @@
 # The List
 
+With the `source` route, a new change has a C number and a row in the Markdown change list.
+With the `moved` route, a new change uses the item's L number.
+The List saves the change text in the first report or in `later_reports`.
+The same key identifies its facts in `record_details`.
+
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
@@ -293,8 +298,10 @@ Studio actions can still save while a follow-up is pending.
 A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
 A reopen clears the closing words, time, and caller.
 A closed question to nate reopens as **Answered** if it has a saved answer.
-Without a saved answer, it reopens as **New**.
-Ask a follow-up on a reopened New question moves it to Working.
+With the new model, an open question to nate starts in **Working** with **Needs me** and no step.
+The old model starts it in **New**.
+Without a saved answer, the question reopens in the start state of its model.
+After nate asks a follow-up, the question is **Working** in both models.
 Filing the same closed source again keeps the item open.
 For both directions, Studio shows each question and answer once in the card or log.
 If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
@@ -474,6 +481,8 @@ No command changes these settings in this release.
 - On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
 - On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
   The List stores a new proposal under `proposal/<owner>/L<n>`. A moved file keeps its original key.
+  With the new model, an agent requests an Enhancement. A form from nate requests a Proposal.
+  An approved style decision starts in Working at Writing.
   Both paths reach the item. The report holds the text. The keyed `record_details` entry holds ranking, approval, style and submission fields.
   The List supplies the state and closing words. Review messages go to `filed_exchanges`.
   An old Review form saves the action name and words as a message from nate.
@@ -483,7 +492,8 @@ No command changes these settings in this release.
   The check compares the item fields, queue places, file checksums and old links, including keys without files.
   The source route stays active until `family_move.py release proposals`. Before release, `list_stop.py recover` restores the backup.
 - On `source`, a new efficiency candidate gets its E number from its line in the ledger.
-  On `moved`, a new candidate gets only an L number. The List stores it as a Proposal with the `efficiency` tag.
+  On `moved`, a new candidate gets only an L number. It keeps the `efficiency` tag.
+  The new model gives it the type Enhancement and names the agent as requester. The old model gives it the type Proposal.
   The nightly command prints the L number and title. Existing ledger lines keep their E numbers.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 

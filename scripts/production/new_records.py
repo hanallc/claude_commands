@@ -51,7 +51,20 @@ class EfficiencyDetails(TypedDict):
     source_report: str
 
 
-type RecordDetails = dict[str, EfficiencyDetails | ProposalDetails | InvestigationDetails | dict[str, object]]
+class ChangeDetails(TypedDict):
+    merge: str
+    live: str
+    check: str
+    image: str
+    production: str
+    producer: str
+    from_record: bool
+    request: str
+    listing: str
+    urgency: str
+
+
+type RecordDetails = dict[str, ChangeDetails | EfficiencyDetails | ProposalDetails | InvestigationDetails | dict[str, object]]
 
 
 def investigation_details(details: RecordDetails, key: str) -> InvestigationDetails:
