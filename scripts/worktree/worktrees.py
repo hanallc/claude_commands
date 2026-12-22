@@ -74,6 +74,7 @@ from scripts.worktree.worktree_records import (
     registered_checkout,
     state_folder,
     worktree_branches,
+    worktree_list,
 )
 
 if TYPE_CHECKING:
@@ -89,6 +90,8 @@ class Landed:
 
 @dataclass(frozen=True)
 class NotLanded:
+    """The first commit, or the first changed path, that is not on the target."""
+
     commits: tuple[str, ...]
     paths: tuple[str, ...] = ()
 
@@ -726,31 +729,27 @@ def landed(record: WorktreeRecord, target: str) -> Landed | NotLanded:
         raise Refused(1, ancestor.stderr.strip())
     equivalent = {line[2:] for line in git(repo, "cherry", target, branch).stdout.splitlines()
                   if line.startswith("- ")}
-    remaining: list[str] = []
-    for commit in git(repo, "rev-list", f"{target}..{branch}").stdout.splitlines():
-        parents = git(repo, "rev-list", "--parents", "-n", "1", commit).stdout.split()
-        if commit in equivalent or len(parents) > 2:
+    for line in git(repo, "rev-list", "--parents", f"{target}..{branch}").stdout.splitlines():
+        commit, *parents = line.split()
+        if commit in equivalent or len(parents) > 1:
             continue
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit).stdout
         if all(plan_path(path) for path in paths.split("\0") if path):
             continue
-        remaining.append(commit)
+        return NotLanded((commit,))
+    # One comparison serves every path. A path that is a folder on one side differs when a file inside it differs.
+    different: set[str] = set()
+    for path in git(repo, "diff", "--name-only", "--no-renames", "-z", target, branch).stdout.split("\0"):
+        if path:
+            different.update((path, *(str(folder) for folder in Path(path).parents)))
     changed = git(repo, "diff", "--name-only", "--no-renames", "-z", record.base, branch).stdout
     last_commit = int(git(repo, "log", "-1", "--format=%ct", branch).stdout.strip())
-    unmatched: list[str] = []
     for path in changed.split("\0"):
-        if not path or plan_path(path):
+        if not path or plan_path(path) or path not in different:
             continue
-        difference = git(repo, "diff", "--quiet", target, branch, "--", path, check=False)
-        if difference.returncode == 0:
-            continue
-        if difference.returncode != 1:
-            raise Refused(1, difference.stderr.strip())
         last_change = git(repo, "log", "-1", "--format=%ct", target, "--", path).stdout.strip()
         if not last_change or int(last_change) <= last_commit:
-            unmatched.append(path)
-    if remaining or unmatched:
-        return NotLanded(tuple(remaining), tuple(unmatched))
+            return NotLanded((), (path,))
     return Landed()
 
 
@@ -3170,7 +3169,7 @@ class RegisteredTree:
 
 def linked_trees(repo: Path) -> tuple[RegisteredTree, ...]:
     """Read each linked entry, including detached and missing worktrees."""
-    sections = git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0")
+    sections = worktree_list(repo).split("\0\0")
     entries: list[RegisteredTree] = []
     for section in sections[1:]:
         fields = section.split("\0")

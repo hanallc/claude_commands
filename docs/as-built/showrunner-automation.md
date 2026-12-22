@@ -94,7 +94,8 @@ With no remit, `recorded_plan` reads the mode from the unit worktree's `.unit.to
   A rerun must use the recorded mode. `recorded_mode` reads the commit subject, plan, then stub source.
   A missing stub means brief mode. The worktree path must be free or already use the requested branch.
   Existing local or origin branches require the corresponding row and worktree.
-  A plan path remit must exist on the merge branch. A plain resume accepts the existing row's recorded plan and transcript.
+  A plan inside the repository must exist on the merge branch.
+  An outside plan must exist as a file. Use its absolute path. A plain resume accepts the existing row's recorded plan and transcript.
   A resume with a different plan refuses. An existing brief stub must contain the same words.
   Preflight returns `UnitLaunch(identity=UnitIdentity(unit, session), ...)` with the row and director.
   `session` is the requested launch name and is not recorded.
@@ -277,7 +278,10 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 `docs/direct/phase_end.md` defines `<PhaseEnd/>`, the one order a loop or verbose phase ends in: (1) code commit (`<CheckpointCommit/>`, with the phase `status: done` and its Work Order still in place); (2) the code-ready notice, whose hash is mergeable now; (3) the plan review, where a defect in the committed phase becomes a follow-up phase run next; (4) the add-on check; (5) worker cleanup and `finish-phase`; (6) the next phase's launch; (7) the shrink beside the next phase's workers, its commit and the shrink notice. With no phase left, step 7 runs, then `<FinalGate/>`. A due `<PeriodicCI/>` point outside a production runs step 7 before step 6, so CI sees a clean tree. The other phase-end docs point to it in one line.
 
-- `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan doc and an approved next-items file, refuses any other staged path, commits `shrink(<plan-slug>): phase N — <title>`, runs `<PushCheckpoint/>` and owns no reservation.
+- For an outside plan, the unit stages neither the plan nor its `-next.md` file and skips the shrink commit.
+  For a plan inside the repository, `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan and an approved next-items file.
+  It refuses any other staged path. It commits `shrink(<plan-slug>): phase N — <title>` and runs `<PushCheckpoint/>`.
+  It holds no reservation.
 - The shrink notice is `phase <N> shrink <hash> — plan doc only.` or `… — plan doc and <next-items path>.`
 - A failed shrink blocks only `<ShrinkCommit/>`; the next `<CheckpointCommit/>` refuses while an earlier `done` phase still has a Work Order.
 - **Closing work in the recorder** (`scripts/direct/progress_history.py`). `start-activity` succeeds whenever the run is active and a phase has been started in it, still active or already closed by `finish-phase`, so work after step 5 with no next phase started (the last phase's `shrink` activity) keeps its row. On a closed phase `activity_started` and `activity_finished` carry that phase's `phase_instance_id`, and the phase's status, `finished_at` and elapsed time stay as `finish-phase` left them; `finish-activity` records status, result and elapsed seconds as it does inside a phase. `start-activity` exits 1 with `Start a phase before starting an activity` when the run has no phase, and with `Cannot start an activity: the run is finished` after `finish-run`.
@@ -390,7 +394,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      An as-built commit passes when every changed path is Markdown and the commit changes or deletes `<plan folder>/<slug>.md`, from its `docs(<slug>): as-built` subject.
      The plan folder is the folder of the plan in `.unit.toml`, for example `docs/cargo-tile` in a cargo-liner unit.
      When the as-built step has pointed that plan at an as-built doc, the plan folder is beside the as-built folder: `docs/plans` for `docs/as-built`, `docs/<crate>` for `docs/<crate>/as-built`.
-     A standby or permanent unit uses `docs/plans`. A shrink finds its plan in the same folder.
+     A standby unit, a permanent unit or a unit with an outside plan uses `docs/plans`. A shrink finds its plan in the same folder.
      It also passes when that plan is absent on the production's merge branch and every changed path matches `docs/as-built/*.md`.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
@@ -1310,11 +1314,10 @@ Pane labels do not identify a consultation.
   A legacy queue without `pulls` represents one default `~/.claude` pull.
   `ZONE_SSH`, `ZONE_BROADCAST`, and `ZONE_STATE` select private test dependencies.
   A repeated request commits an uncommitted zone even when its stored value already matches.
-- **Status line assignment.** `scripts/statusline/assignment.py` puts the assignment of every staff session in the shared rows of the status line.
-  `statusline.jq` selects the entry of the native session ID. See `docs/as-built/statusline.md`.
+- **Status line assignment.** `scripts/statusline/statusline.jq` finds the staff row of the native session ID in `staff.json` at each draw. See `docs/as-built/statusline.md`.
   The row supplies the current name, kind, and parent name.
   A showrunner displays `<name> showrunner`; a worker displays `worker`.
-  A producer displays `<name> producer`.
+  A producer displays `<name> the producer`.
   A unit displays `<name> unit`, with `for <parent>` when the parent exists.
   Its first line displays `<assignment> | <folder> | <branch>` when the branch is available.
   Branch lookup starts at `workspace.current_dir`, else `cwd`, else the process folder from `--arg pwd`.
@@ -1337,7 +1340,7 @@ Pane labels do not identify a consultation.
   It gets the account label from the local Codex home and account notes.
   The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `statusline.sh` reads the shared rows, as for the Claude footer.
+  `statusline.sh` takes the account label from the shared rows. The Claude footer uses only the age and the comparison time of those rows.
   The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read that waits for new shared rows can take over five seconds under load.

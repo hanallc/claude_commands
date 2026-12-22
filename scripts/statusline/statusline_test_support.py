@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from collections.abc import Callable
@@ -20,13 +21,12 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production import staff
 from scripts.review_links.test_for_you import comparison_cache_details
-from scripts.statusline import assignment, rebuild_row
+from scripts.statusline import rebuild_row
 
 
 PROGRAM = Path(__file__).with_name("statusline.jq")
 
 
-CONSOLE_HOST_SHELL = "export STATUSLINE_SYSTEM=Linux; "
 
 
 USER_ZONE = ZoneInfo("America/New_York")
@@ -45,9 +45,15 @@ SHELLS = ("/bin/sh", "zsh") if shutil.which("zsh") else ("/bin/sh",)
 ZONE_FILES = {"TZDIR": os.environ["TZDIR"]} if "TZDIR" in os.environ else {}
 
 
-def shared_rows(home: Path) -> Path:
-    """Return the file that holds the rows of all sessions for one test home."""
-    return home / ".local/state/showrunner/counts/statusline/rows.json"
+def shared_rows(home: Path, configuration: str = "") -> Path:
+    """Return the shared file of the status line for one test home, and for CONF_DIR when the session sets it."""
+    return home / f".local/state/showrunner/counts/statusline/{configuration}/rows.json"
+
+
+def write_shared_rows(path: Path, accounts: dict[str, str] | None = None, *, age: float = 0.0) -> None:
+    """Write shared rows of this age with the account label of each Codex home."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(json.dumps({"at": time.time() - age, "codex_accounts": accounts or {}}), encoding="utf-8")
 
 
 def fixture_actions(home: Path) -> Path:
@@ -82,8 +88,7 @@ def fixture_colors(path: Path) -> Path:
         + "role.producer=#90fe42\n"
         + "account.claude1=#53d5fd\naccount.claude2=#cd54f2\naccount.claude3=#ffc800\n"
         + "account.claude4=#ff8700\naccount.claude5=#19d772\naccount.codex1=#ff1261\naccount.codex2=#4bf331\n"
-        + "counts.questions=bright-red\ncounts.proposals=purple\ncounts.adhoc_items=pink\n"
-        + "counts.changes=bright-cyan\ncounts.efficiency=bright-green\n"
+        + "counts.adhoc_items=pink\n"
         + "level.ok=bright-green\nlevel.warn=bright-yellow\nlevel.alarm=bright-red\n"
         + "tokens.warn=80\ntokens.alarm=90\nleft.warn=10\nleft.alarm=5\n", encoding="utf-8")
     return path
@@ -129,18 +134,16 @@ def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None
 
 def status_lines(*inputs: object, labels: Path | None = None, account: str = "claude1",
                  colors: Path | str = "",
-                 rebuild: str = "", adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
+                 staff_text: str = "", **marks: str) -> list[str]:
     """Run statusline.jq once over every input and return its output lines.
 
     `colors` is a file path or temporary config text; empty text omits the argument.
+    The five lines that statusline.sh takes from the start of each answer are left out.
     """
-    record = assignment.staff_record(staff_text) or staff.StaffSnapshot(())
-    label, role = assignment.assignment(record, str(cast(dict[str, object], inputs[0]).get("session_id", "")) if isinstance(inputs[0], dict) else "")
     stdin = "\n".join(json.dumps(each) for each in inputs)
     stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
-    parent = ["--arg", "assignment", label, "--arg", "role", role,
-              "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc,
-              "--arg", "for_you", marks.pop("for_you", "")]
+    shared = ["--arg", "staff", staff_text, "--arg", "last", "1",
+              "--arg", "shared", json.dumps({"at": time.time(), "codex_accounts": {}})]
     with tempfile.TemporaryDirectory() as directory:
         configured: list[str] = []
         if colors:
@@ -149,12 +152,13 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
                 _ = path.write_text(colors, encoding="utf-8")
             configured = ["--rawfile", "colors", str(path)]
         result = subprocess.run(
-            ["jq", "-r", "--arg", "pwd", "/tmp", "--arg", "account", account,
-             *stored, *parent, *configured, "-f", str(PROGRAM)],
+            ["jq", "--arg", "pwd", "/tmp", "--arg", "account", account,
+             *stored, *shared, *configured, "-f", str(PROGRAM)],
             input=stdin, capture_output=True, text=True, check=True,
             env={**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "TZ": USER_ZONE.key, **ZONE_FILES, **marks},
         )
-    return result.stdout.splitlines()
+    answers = [cast(str, json.loads(answer)) for answer in result.stdout.splitlines()]
+    return [line for answer in answers for line in answer.split("\n")[5:]]
 
 
 def seed_rebuild_cache(home: Path, configuration: Path, row: str = "", *, cache: Path | None = None) -> None:
@@ -213,7 +217,7 @@ class ConfiguredShellTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         cls.runtime = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.shell_command = CONSOLE_HOST_SHELL + fixture_command(cls.runtime)
+        cls.shell_command = fixture_command(cls.runtime)
 
 
 class RoleFixture(ConfiguredShellTests):
@@ -222,6 +226,8 @@ class RoleFixture(ConfiguredShellTests):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
         self.home: Path = Path()
+        # The render function of cache_shell adds these variables.
+        self.marks: dict[str, str] = {}
 
     @override
     def setUp(self) -> None:
@@ -239,9 +245,9 @@ class RoleFixture(ConfiguredShellTests):
     def command_lines(self, payload: object, *, command: str = "", shell: str = "/bin/sh", **marks: str) -> list[str]:
         """Run the statusLine command as Claude Code does, with only `marks` beside a bare environment.
 
-        The command makes new shared rows, because rows of an earlier command can be some seconds old.
+        The shared rows are new, so the command starts no read that continues after the test.
         """
-        shared_rows(self.home).unlink(missing_ok=True)
+        write_shared_rows(shared_rows(self.home, marks.get("CONF_DIR", "")))
         seed_rebuild_cache(self.home, self.runtime / "config/statusline.conf")
         read_log = {"CONF_READ_LOG": os.environ["CONF_READ_LOG"]} if "CONF_READ_LOG" in os.environ else {}
         env = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home),
@@ -272,6 +278,7 @@ class RoleFixture(ConfiguredShellTests):
             encoding="utf-8")
         launcher.chmod(0o700)
         seed_interpreter_cache(self.home / ".cache", launcher)
+        write_shared_rows(shared_rows(self.home), {str(self.home / ".codex"): "codex1"})
         environment = {**SHELL_ENVIRONMENT, "PATH": os.environ["PATH"], "HOME": str(self.home),
                        "FOR_YOU_ACTIONS_DIR": str(fixture_actions(self.home))}
 
@@ -281,7 +288,7 @@ class RoleFixture(ConfiguredShellTests):
                 payload["cwd"] = str(current_dir)
             result = subprocess.run([shell, "-c", self.shell_command],
                                     input=json.dumps(payload, indent=2), capture_output=True,
-                                    text=True, check=True, env=environment, cwd=self.home)
+                                    text=True, check=True, env={**environment, **self.marks}, cwd=self.home)
             self.assertEqual(result.stderr, "")
             return result.stdout
 

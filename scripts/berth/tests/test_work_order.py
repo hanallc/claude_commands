@@ -60,6 +60,19 @@ class WorkersFieldTest(unittest.TestCase):
             _ = plan.write_text(_plan(workers_block), encoding="utf-8")
             _ = _validated_orders(str(plan), Path(root), ExactPhaseSelection("1"))
 
+    def test_outside_plan_requires_an_absolute_path(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            repository = Path(root) / "checkout"
+            repository.mkdir()
+            plan = Path(root) / "plan.md"
+            _ = plan.write_text(_plan(""), encoding="utf-8")
+            selection = ExactPhaseSelection("1")
+            path, orders = _validated_orders(str(plan), repository, selection)
+            self.assertEqual(path, str(plan))
+            self.assertEqual(orders[0].phase, "1")
+            with self.assertRaisesRegex(WorkOrderValidationError, "outside the repository"):
+                _ = _validated_orders("../plan.md", repository, selection)
+
     def test_absent_workers_validates(self) -> None:
         self._validate("")
 

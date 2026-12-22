@@ -69,8 +69,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
-        again, reply = self.post(go_ledger.GO_PATH, body)
-        self.assertEqual((again, json.loads(reply)["reason"]), (400, "This ask is no longer open."))
+        note = self.post_kept(go_ledger.GO_PATH, body, "Go", "")
+        self.assertEqual((note.keeper, note.identity, note.producer), (morty.id, item.id, saved.producer))
+        self.assertEqual(list_records.load(morty.id, item.id).asks, saved.asks)
         self.assertEqual(len(self.go_ledger_records()), 1)
 
     def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
@@ -701,8 +702,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(list_records.load(keeper.id, target.id), target)
             self.assertEqual(action(request, "unlink-item", words)[0], 200)
             self.assertEqual(list_records.load(keeper.id, item.id), removed)
-            self.assertEqual(action(uuid4().hex, "unlink-item", json.dumps([target.number, before]))[0], 400)
-            self.assertEqual(list_records.load(keeper.id, item.id), removed)
+            stale = uuid4().hex
+            old_links = json.dumps([target.number, before])
+            form = urlencode({"keeper": keeper.id, "id": item.id, "request": stale, "until": "",
+                              "token": list_page.request_token(self.root, keeper.id, item.id, stale),
+                              "action": "unlink-item", "words": old_links})
+            _ = self.post_kept(studio_page.PAGE_PATH, form, "Unlink item", old_links)
+            current = list_records.load(keeper.id, item.id)
+            self.assertEqual(replace(current, log=removed.log, updated=removed.updated), removed)
 
             undo = uuid4().hex
             status, saved = action(undo, "undo-unlink-item", request)
@@ -1202,12 +1209,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             closed = the_list.close(morty.id, item.id, "This report is retired.", source="nate")
             code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
             self.assertEqual((code, json.loads(body)["state"]), (200, "saved"))
-            self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(
-                {**fields, "request": f"{request}.{uuid4().hex}"}))[0], 400)
+            _ = self.post_kept(list_page.PAGE_PATH, urlencode(
+                {**fields, "request": f"{request}.{uuid4().hex}"}), "Ask question", words)
             current = self.request(list_page.PAGE_PATH + "?" + urlencode({"item-state": item.id, "keeper": morty.id}))
             self.assertEqual(current.status, 200)
             self.assertEqual(json.loads(current.body)["item_state"], "Closed")
-            self.assertEqual(list_records.load(morty.id, item.id), closed)
+            kept = list_records.load(morty.id, item.id)
+            self.assertEqual(replace(kept, log=closed.log, updated=closed.updated), closed)
             self.assertEqual(len(deliveries), 2)
 
             with self.subTest(recovery="live retry takes the claim"):

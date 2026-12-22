@@ -46,7 +46,7 @@ import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -7020,8 +7020,14 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
     scanned = (_ScannedMerges(production, merge_branch)
                if isinstance(selection, ReadinessScan) and review_list is None and rehearsal is None else None)
     try:
-        rows = _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer, commits,
-                                rehearsal, scanned, limit if scanned is not None else None)
+        # List 6000: each entry reads the whole List under its locks, so all entries of the scan share one read.
+        with list_records.held_list_items():
+            if isinstance(selection, AddBeforePush):
+                # Read before the first lock. An error here comes back from the read under the locks.
+                with suppress(ChangeReviewError, OSError, ValueError):
+                    _ = _list_items_api().change_backfill_records()
+            rows = _scan_ready_rows(repo, production, merge_branch, review_list, record, selection, known_producer,
+                                    commits, rehearsal, scanned, limit if scanned is not None else None)
     finally:
         commits.commit()
         commits.report()

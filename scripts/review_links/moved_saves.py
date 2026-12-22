@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
 
 from scripts.lib import conf
-from scripts.production import investigation, list_exchange, list_records, staff, the_list
+from scripts.production import investigation, list_exchange, list_records, staff, the_list, update_registration
 from scripts.review_links import change_page, family_routes, item_links, list_page, new_item_dialog
-from scripts.review_links import list_question_delivery, review_actions, review_page, review_submissions, send_hold
+from scripts.review_links import list_question_delivery, review_actions, review_items, review_page, review_submissions, send_hold
 
 
 class StoredRecord(Enum):
@@ -73,7 +73,7 @@ def studio_url(row: list_records.ScannedListRow) -> str:
     return item_links.ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED).studio_url()
 
 
-def task_draft(request: str) -> str:
+def question_draft(request: str) -> str:
     return "r6-" + hashlib.sha256(request.encode()).hexdigest()[:32]
 
 
@@ -94,7 +94,7 @@ def save_message(status: change_page.DeliveryStatus, key: str, request: str, but
     message = f"nate: {button}\n{review_page.card_url(key)}" + (f"\n{words}" if words else "")
     row = destination(key)
     if isinstance(row, StoredRecord):
-        return file_task(status, request, message)
+        return file_question(status, key, request, message)
     keeper, item = row.keeper, row.item
     recipient = item.producer if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
     notice = the_list.save_feedback(keeper, item.id, list_records.PageFeedback(
@@ -104,17 +104,43 @@ def save_message(status: change_page.DeliveryStatus, key: str, request: str, but
     return studio_url(row)
 
 
-def file_task(status: change_page.DeliveryStatus, request: str, message: str) -> str:
-    """Use the same New item draft on every send of this request."""
+def record_owner(root: Path, key: str, members: staff.StaffSnapshot) -> staff.StaffId:
+    from scripts.production import obsolete_records
+
+    source = obsolete_records.old_records().sources.get(key)
+    if source is not None:
+        if source.kind == "question":
+            return update_registration.read_question_record(source.path).owner
+        if source.kind == "investigation":
+            return investigation.review_owner(source.path)
+    if key.startswith(new_item_dialog.KEY_PREFIX) and key.count("/") > 2:
+        with review_submissions.scoped_submission(new_item_dialog.read_submission_key(key), members=members) as located:
+            return located.destination.owner
+    try:
+        return review_items.read_reply_target(root, key, members).owner
+    except review_items.ReviewRecordMissing:
+        return staff.StaffId("")
+
+
+def file_question(status: change_page.DeliveryStatus, key: str, request: str, message: str) -> str:
+    """Use the same Question draft on every send of this request."""
     members = staff.snapshot()
-    producer = review_submissions.list_producer(conf.read_or_repository("console"), members)
-    if not isinstance(producer, staff.StaffRow):
+    owner = members.by_id(record_owner(status.root, key, members))
+    if owner is None:
+        owner = review_submissions.list_producer(conf.read_or_repository("console"), members)
+    if not isinstance(owner, staff.StaffRow):
         raise OSError("The List owner is unavailable.")
-    task = new_item_dialog.NewItemRequest(task_draft(request), "task", producer.id, message, new_item_dialog.NoEvidence(),
-                                         page="studio", page_recipient=new_item_dialog.PageRecipient.LIST_OWNER)
-    with investigation.file_for_list(investigation.InvestigationPurpose.TASK):
-        saved = review_submissions.submit(task, members=members, limits=review_submissions.moved_task_limits(message),
-                                          initial_delivery=review_submissions.InitialDelivery())
+    planned = the_list.report_route(owner.id, members)
+    route = review_submissions.ListFilingRoute(keeper=planned.keeper, producer=planned.producer, unit=planned.unit,
+                                               owner=owner.id, source="nate via New item")
+    question = new_item_dialog.NewItemRequest(
+        question_draft(request), new_item_dialog.SubmissionKind.QUESTION, owner.id, message,
+        new_item_dialog.NoEvidence(), page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+    # Keep the full form when the button and link take it past the dialog limit.
+    limits = new_item_dialog.read_new_item_limits()
+    saved = review_submissions.submit(question, members=members,
+                                      limits=replace(limits, words_chars=max(limits.words_chars, len(message))),
+                                      initial_delivery=review_submissions.MovedQuestionDelivery(route=route))
     review_actions.ensure_submission_list_item(saved.address)
     receipt = review_actions.submission_list_receipt(saved, members)
     url = receipt.get("list_url")

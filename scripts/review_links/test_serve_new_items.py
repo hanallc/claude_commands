@@ -55,7 +55,7 @@ from scripts.review_links import (
     console_tune, for_you_page, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
     list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
-    serve, settings_page, studio_page,
+    serve, settings_page, studio_page, workflow_page,
 )
 from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
 from scripts.lib.process_group import run_process_group
@@ -1113,6 +1113,7 @@ addEventListener('DOMContentLoaded', async () => {
         from scripts.disks import disks_page
         from scripts.review_links.test_new_item_dialog import DialogFixture, capture_dialogs
 
+        _ = write_config_fixture(conf.path("workflow"))
         owner = fixture_member("producer", name="console-owner")
         poc = self.root.parent / placement_disk.PAGE_NAME
         _ = poc.write_bytes(change_page.document("<h1>placement_disk</h1>"))
@@ -1145,6 +1146,7 @@ addEventListener('DOMContentLoaded', async () => {
             "review": review_page.PAGE_PATH,
             "settings": settings_page.PAGE_PATH,
             "studio": studio_page.PAGE_PATH,
+            "workflow": workflow_page.PAGE_PATH,
         }
         probe = b"""<script>
 (async ()=>{
@@ -1357,6 +1359,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the owner action tests.")
     def test_configured_and_server_only_owner_controls_read_the_current_test_owner(self) -> None:
+        _ = write_config_fixture(conf.path("workflow"))
         shared = set(page_frame.OWNER_PAGES)
         prefix = f"i1716-{uuid4().hex[:8]}-4"
         member = fixture_member("test_producer", name=f"{prefix}-before")
@@ -2859,6 +2862,20 @@ addEventListener('DOMContentLoaded', async () => {
         stored, = (self.root / send_hold.HOLD_FOLDER).glob("*.json")
         pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
         self.assertEqual(base64.b64decode(pending["body"]), b"words")
+
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, _, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
+        picture = new_item_dialog.PastedImage("image/png", PNG)
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
+                                               headers={send_hold.HOLD_HEADER: "1"})
+        self.assertEqual((code, marker), (202, "held"), result)
+        key = result["hold"]
+        stored = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), large)
 
     def test_a_held_review_answer_leaves_after_the_undo_time_with_its_normal_answer(self) -> None:
         case = self.review_fixture(changes=1)
@@ -6487,10 +6504,33 @@ addEventListener('DOMContentLoaded', async () => {
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
-        with (patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
+        session = browser.session
+        proof = os.environ.get("LIST_SCHEDULE_PROOF")
+
+        def width(pixels: int) -> None:
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": pixels, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+
+        def evaluate(expression: str) -> None:
+            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "userGesture": True,
+                                     "returnByValue": True, "expression": expression}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+        def picture(name: str) -> None:
+            if proof:
+                evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))")
+                result = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
+                _ = (Path(proof) / (name + ".png")).write_bytes(base64.b64decode(result["data"]))
+
+        width(1440)
+        _ = browser.command("Emulation.setEmulatedMedia", {"features": [
+            {"name": "prefers-color-scheme", "value": "dark"}]}, session)
+        with (patch.dict(os.environ, USER_ZONE="Asia/Bangkok"),
+              patch.object(the_list, "now", return_value=datetime(2026, 12, 22, 8, tzinfo=timezone.utc)),
+              patch.object(unrouted_alert, "message_outcome", return_value=(sent, "")),
               capture_sender("send_message")):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=review")
-            result = browser.command("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression": r"""
+            evaluate(r"""
 (async () => {
  const until = async (test, message) => {
   for (const end = performance.now() + __GUARD_MS__; performance.now() < end;) {
@@ -6526,6 +6566,7 @@ addEventListener('DOMContentLoaded', async () => {
   observer.observe(recipients, {childList:true});
  });
  producer().click();
+ dialog.ownerDocument.defaultView.Date.now=()=>Date.parse('2026-12-22T08:00:00Z');
  dialog.querySelector('[name="kind"][value="scheduled"]').click();
  const words = dialog.querySelector('[name="words"]');
  const send = dialog.querySelector('[type="submit"]');
@@ -6536,12 +6577,138 @@ addEventListener('DOMContentLoaded', async () => {
   send.click();
   if (dialog.open) throw new Error('Send did not close the dialog.');
  }
- const past = 'Check the Scheduled item. Start 2000-11-30T09:00Z.';
- submit(past);
- await until(() => dialog.open || document.querySelector('[data-send-undo]'), 'No response to the past start.');
- if (!dialog.open || words.value !== past || dialog.querySelector('.new-item-error').textContent !== 'The start must be in the future.')
-  throw new Error('The past start needs an immediate refusal with the original words.');
- submit('Check the Scheduled item. Start 2099-11-30T09:00Z.');
+ const find = selector => dialog.querySelector(selector);
+ const date = find('[data-schedule-date]'), time = find('[data-later-time]'), repeat = find('[data-repeat]');
+ const check = (ok,message) => {if (!ok) throw new Error(message);};
+ const choose = value => {repeat.value=value;repeat.dispatchEvent(new Event('change'));};
+ const day = n => {date.click();find('[data-date="2026-12-'+n+'"]').click();};
+ check(date.textContent==='Dec 23, 2026' && time.value==='09:00' && find('[data-schedule-zone]').textContent==='GMT+07',
+       'The first start must use tomorrow morning in the server zone.');
+ check([time,repeat].every(control=>getComputedStyle(control).fontSize===getComputedStyle(date).fontSize),
+       'The New item date, time and repeat controls use the same font size.');
+ words.value='Check the disk space of the build machine and tell me the result.';
+ words.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ day(22);
+ check(send.disabled && find('[data-schedule-status]').textContent==='Select a time in the future.',
+       'The form must refuse a past time.');
+ day(24);
+ time.value='1';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(send.disabled && find('[data-schedule-status]').textContent==='Type a 24-hour time, for example 09:00.',
+       'An incomplete time must say which time to type.');
+ time.value='09:00';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(!send.disabled,'The new start must enable Send.');
+ const done=async()=>{
+  const editor=find('[data-custom-repeat]');
+  const closed=new Promise(resolve=>editor.addEventListener('close',resolve,{once:true}));
+  editor.querySelector('[data-done]').click();
+  await closed;
+ };
+ const savedRule=()=>JSON.parse(sessionStorage.getItem('console.new-item.edit.page:studio')).schedule.repeat;
+ window.scheduleProof={find,check,choose,day,date,time,repeat,send,done,dialog,until,submit,frame,reviewDocument,draft,savedRule};
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__QUESTION__", json.dumps(question)).replace(
+                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000)))
+            picture("scheduled")
+            width(390)
+            evaluate("""{
+ const {dialog,check,repeat}=scheduleProof;
+ const box=repeat.getBoundingClientRect();
+ check(box.left>=0 && box.right<=390 && dialog.scrollWidth<=dialog.clientWidth,'The controls must fit the phone.');
+}""")
+            picture("phone")
+            width(1440)
+            evaluate("scheduleProof.date.click()")
+            picture("calendar")
+            evaluate("""{
+ const {find,check}=scheduleProof;
+ const last=find('[data-date="2026-12-31"]');
+ last.focus();
+ last.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+ const calendar=find('[data-calendar]').getBoundingClientRect();
+ check(find('[data-date="2027-01-01"]').matches(':focus') && calendar.top>=0 &&
+       calendar.bottom<=last.ownerDocument.defaultView.innerHeight,'January must fit after ArrowRight.');
+}""")
+            picture("january")
+            evaluate("""{
+ const {find,time,check}=scheduleProof;
+ find('[data-later-month-step="-1"]').click();
+ check(find('[data-date="2026-12-21"]').disabled,'Earlier dates must stay disabled.');
+ find('[data-date="2026-12-24"]').click();
+ time.focus();time.click();
+}""")
+            picture("time")
+            evaluate("""{
+ const {find,time,check}=scheduleProof;
+ find('[data-later-times] [aria-selected=true]').nextElementSibling.click();
+ check(time.value==='09:15','Select the next time.');
+ time.value='0900';time.dispatchEvent(new Event('input',{bubbles:true}));time.blur();
+ check(time.value==='09:00','Use the typed time.');
+}""")
+            if proof:
+                evaluate("scheduleProof.repeat.showPicker()")
+                picture("repeat")
+                for event in ("keyDown", "keyUp"):
+                    _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape",
+                                        "code": "Escape", "windowsVirtualKeyCode": 27}, session)
+            evaluate("""{
+ const {choose,day,repeat,check,find}=scheduleProof;
+ for(const [key,label] of [['daily','Daily'],['weekly','Weekly on Friday'],
+  ['monthly','Monthly on the last Friday'],['yearly','Annually on December 25'],
+  ['weekdays','Every weekday (Monday to Friday)']]){
+  choose(key);day(25);
+  check(repeat.selectedOptions[0].textContent===label,'The date must give '+label);
+  day(24);
+ }
+ choose('none');choose('custom');
+ const every=find('[data-repeat-interval]');
+ every.value='2';every.dispatchEvent(new Event('input',{bubbles:true}));
+ find('[data-weekday=MO]').click();
+ check(find('[data-repeat-end-date]').value==='2027-03-25' && find('[data-repeat-end-date]').disabled &&
+  find('[data-repeat-count]').disabled,'An open series shows the end choices.');
+}""")
+            picture("weeks")
+            evaluate("""(async()=>{
+ const {choose,day,repeat,check,find,send,done}=scheduleProof;
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH','Keep both weekdays in the draft.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 weeks on Monday and Thursday','Show the saved days.');
+ day(25);check(send.disabled,'A custom rule must keep its days.');day(24);
+ choose('custom');
+ check(find('[data-repeat-interval]').value==='2' && find('[data-weekday=MO]').ariaPressed==='true','Restore Custom.');
+ const unit=find('[data-repeat-frequency]');
+ unit.value='MONTHLY';unit.dispatchEvent(new Event('change',{bubbles:true}));
+})();""")
+            picture("months")
+            evaluate(r"""
+(async()=>{
+ const {dialog,find,done,choose,check,repeat,send,until,submit,frame,reviewDocument,draft}=scheduleProof;
+ find('[data-custom-repeat] [value=count]').click();
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=24;COUNT=13','Keep the day and the count.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 months on day 24 for 13 occurrences','Show the day and count.');
+ choose('custom');
+ find('[data-repeat-month-day]').value='weekday';
+ find('[data-custom-repeat] [value=date][type=radio]').click();
+ await done();
+ check(scheduleProof.savedRule()==='FREQ=MONTHLY;INTERVAL=2;BYDAY=4TH;UNTIL=20270325T165959Z',
+       'Keep the fourth Thursday and the end of the local day.');
+ check(repeat.selectedOptions[0].textContent==='Every 2 months on the fourth Thursday until Mar 25, 2027',
+       'Show the monthly day and end date.');
+ choose('custom');
+ find('[data-custom-repeat] [value=count]').click();
+ find('[data-repeat-count]').value='731';
+ await done();
+ const instruction='Check the long series.';
+ submit(instruction);
+ // The dialog reads the user zone again before it enables Send.
+ await until(()=>dialog.open && find('.new-item-error').textContent && !send.disabled,'The server did not explain the refusal.');
+ check(find('.new-item-error').textContent.includes('The repeat exceeds the series limit of 730 runs.') &&
+       find('[name=words]').value===instruction && scheduleProof.date.textContent==='Dec 24, 2026' &&
+       scheduleProof.time.value==='09:00' &&
+       repeat.selectedOptions[0].textContent==='Every 2 months on the fourth Thursday for 731 occurrences',
+       'Restore the instruction and schedule after the server refuses the series.');
+ choose('none');
+ submit('Check the Scheduled item.');
  await until(() => document.querySelector('[data-send-undo] button'), 'The Undo button did not appear.');
  const toast = await until(() => document.querySelector('[data-report-receipt]'), 'The receipt did not appear.');
  if (dialog.open || toast.querySelector('button') || !toast.textContent.includes('List item 1.\nStarts: ') ||
@@ -6553,11 +6720,46 @@ addEventListener('DOMContentLoaded', async () => {
      draft.value !== 'Keep this unsent Review draft.')
   throw new Error('The receipt lost the Review draft.');
 })();
-""".replace("__PRODUCER__", json.dumps(producer.id)).replace("__ITEM__", json.dumps(f"{keeper.id}/L1")).replace(
-                "__QUESTION__", json.dumps(question)).replace(
-                "__GUARD_MS__", str(TEST_HANG_GUARD_SECS * 1000))}, browser.session)
+""".replace("__ITEM__", json.dumps(f"{keeper.id}/L1")))
+            evaluate("""
+(async()=>{
+ const {frame,until,check}=scheduleProof;
+ const studio=frame('studio');
+ const reload=async()=>{
+  const loaded=new Promise(resolve=>studio.addEventListener('load',resolve,{once:true}));
+  studio.contentWindow.location.reload();
+  await loaded;
+  return until(()=>studio.contentDocument.querySelector('dialog[open] [data-schedule]:not([hidden])')
+   ?.closest('dialog'),'The draft did not open.');
+ };
+ studio.contentDocument.querySelector('[data-owner-new]').click();
+ const dialog=await until(()=>studio.contentDocument.querySelector('dialog[open] [data-kind=scheduled] input:enabled')
+   ?.closest('dialog'),'The next draft did not open.');
+ dialog.querySelector('[data-kind=scheduled] input').click();
+ const type=(field,text)=>{field.value=text;field.dispatchEvent(new Event('input',{bubbles:true}));};
+ type(dialog.querySelector('[name=words]'),'Keep the unfinished start.');
+ dialog.querySelector('[data-schedule-date]').click();
+ for(let i=0;i<2;i++) dialog.querySelector('[data-later-month-step="1"]').click();
+ dialog.querySelector('[data-date="2027-02-15"]').click();
+ const time=dialog.querySelector('[data-later-time]');
+ type(time,'16:00');type(time,'1');
+ const resumed=await reload();
+ check(resumed.querySelector('[data-schedule-date]').textContent==='Feb 15, 2027' &&
+       resumed.querySelector('[data-later-time]').value==='1' && resumed.querySelector('[type=submit]').disabled,
+       'Reload must keep the date and incomplete time.');
+ resumed.querySelector('[data-cancel]').click();
+ const words='Check the old item. Start 2000-11-30T09:00Z.';
+ sessionStorage.setItem('console.new-item.submitted',JSON.stringify({payload:{
+  request_id:'s1-'+crypto.randomUUID().replaceAll('-',''),page:'studio',page_recipient:'producer',
+  recipient_id:__PRODUCER__,kind:'scheduled',words}}));
+ const refused=await reload();
+ await until(()=>refused.querySelector('.new-item-error').textContent.includes('future'),'The old start needs a refusal.');
+ check(refused.querySelector('[name=words]').value===words && !refused.querySelector('[data-schedule-date]').textContent &&
+       !refused.querySelector('[data-later-time]').value && refused.querySelector('[type=submit]').disabled,
+       'The old instruction needs a new date and time.');
+})();
+""".replace("__PRODUCER__", json.dumps(producer.id)))
             self.finish_new_item_posts()
-        self.assertNotIn("exceptionDetails", result, result)
         item, = the_list.records(keeper.id)
         self.assertEqual((item.id, item.title, item.producer), ("L1", "Check the Scheduled item.", producer.id))
         self.assertIsNotNone(item.schedule)
@@ -6606,6 +6808,40 @@ addEventListener('DOMContentLoaded', async () => {
             status, _, replay = self.held_http("GET", hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
         self.assertEqual(len(the_list.records(keeper.id)), 1)
+
+        _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
+        instruction = "Start Monday and read the Repeat report."
+        selected = {**request, "words": instruction, "zone": "Asia/Bangkok", "start": "2099-11-30T09:00", "repeat": ""}
+        self.enterContext(patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
+        old_zone = json.dumps({**selected, "zone": "UTC", "request_id": "s1-" + uuid4().hex}).encode()
+        reply = self.new_item_http(old_zone, finished=True)
+        self.assertEqual((reply.status, json.loads(reply.body)),
+                         (400, {"error": "The time zone is now Asia/Bangkok. Check the start time. Then select Send."}))
+        for change in ({"zone": "Unknown/Here"}, {"repeat": "FREQ=BAD"}, {"start": "2000-01-01T09:00"},
+                       {"start": "2099-02-30T09:00"}, {"repeat": "FREQ=DAILY;COUNT=731"},
+                       {"repeat": "FREQ=MONTHLY;BYMONTHDAY=1"}):
+            with self.subTest(change=change):
+                body = json.dumps({**selected, **change, "request_id": "s1-" + uuid4().hex}).encode()
+                reply = self.new_item_http(body, finished=True)
+                self.assertEqual(reply.status, 400, reply.body)
+        for rule in ("", "FREQ=DAILY;COUNT=13"):
+            with self.subTest(rule=rule):
+                fields = {**selected, "repeat": rule, "request_id": "s1-" + uuid4().hex}
+                body = json.dumps(fields).encode()
+                saved = self.new_item_http(body, finished=True)
+                self.assertEqual(saved.status, 200, saved.body)
+                retry = self.new_item_http(body, finished=True)
+                self.assertEqual((retry.status, json.loads(retry.body)), (200, json.loads(saved.body)))
+                item = list_records.load(keeper.id, cast(dict[str, str], json.loads(saved.body))["id"])
+                self.assertEqual(item.title, instruction)
+                self.assertIsInstance(item.schedule, list_records.ScheduledSeries if rule else list_records.ScheduledRun)
+                start = item.schedule.first if isinstance(item.schedule, list_records.ScheduledSeries) else item.schedule
+                assert isinstance(start, list_records.ScheduledRun)
+                self.assertEqual(start.start.isoformat(), "2099-11-30T09:00:00+07:00")
+                for change in ({"zone": "UTC"}, {"start": "2099-12-01T09:00"}, {"repeat": "FREQ=YEARLY"}):
+                    conflict = self.new_item_http(json.dumps({**fields, **change}).encode(), finished=True)
+                    self.assertEqual(conflict.status, 409, conflict.body)
+        self.assertEqual(len(the_list.records(keeper.id)), 3)
 
     def test_task_and_scheduled_choices_by_model(self) -> None:
         case = self.review_fixture()

@@ -2546,8 +2546,8 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
     raise herdr_types.HerdrFailure(failure)
 
 
-def _codex_start_session(client: herdr.Herdr, pane: str, *,
-                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
+def codex_start_session(client: herdr.Herdr, pane: str, *,
+                        pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
     row = client.pane_row(pane) if isinstance(pane_row, pane_reader.PaneNotRead) else pane_row
     if isinstance(row, pane_reader.NoPane):
         raise herdr_types.HerdrFailure("Codex pane is missing")
@@ -2678,7 +2678,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         return AdmissionRefused(str(error))
                 recorder_lock.close()
                 try:
-                    native = (_codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
+                    native = (codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
                               client.native_session(identity, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
                     if policy.settings.kind == "codex":
                         entry = client.codex_launch(identity)
@@ -2917,7 +2917,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if not identity and policy.settings.kind == "codex":
             if isinstance(outcome, herdr.PromptNotSubmitted) and deferred_opening is None:
                 raise herdr_types.HerdrFailure(outcome.reason)
-            native = _codex_start_session(client, launched.pane)
+            native = codex_start_session(client, launched.pane)
             command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
                 command.environment, command.argv, kind="codex")

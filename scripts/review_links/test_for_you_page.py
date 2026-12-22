@@ -339,7 +339,7 @@ class ForYouStudioTests(ListPageFixture):
             self.assertTrue(updated.endswith(controls + '<dl class="stop-facts">' + facts))
             self.assertNotEqual(re.findall('data-card-revision="([^"]+)"', updated),
                                 re.findall('data-card-revision="([^"]+)"', card))
-            unapplied_saves.clear(root, MORTY.id, item.id)
+            unapplied_saves.clear(root, MORTY.id, item.id, "A1")
             self.assertEqual(go_card(), card)
         with self.subTest(kind="no item"):
             service = replace(action, item=NoActionListItem.ABSENT, card_kind=AWS_PRICE_CARD, requested_by="price-service")
@@ -478,13 +478,6 @@ return [first.top === second.top, first.right <= second.left, row.scrollWidth <=
         if filed:
             answer_sources.file_saved_question(record, staff.snapshot(), required=True)
         return record
-
-    def test_status_line_counts_an_open_refusal_question(self) -> None:
-        _ = self.refusal_card_fixture(filed=False)
-        with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
-                                     "REBUILD_NEEDS_DIR": str(self.root / "needs")}):
-            snapshot = for_you.read_for_status_line(rebuild=rebuild_row.RebuildAnswer((), False, needs=()))
-        self.assertEqual(snapshot.status_line_actions().other_count, 1)
 
     def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
         for filed in (False, True):
@@ -776,8 +769,7 @@ check();
                     "disabled": True, "count": "1",
                 })
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                   {"args": [False], "script": probe}))
@@ -848,8 +840,7 @@ return {
                 question = update_registration.file_refusal_question(unit, NOW, draft)
                 self.assertNotIn("studio_filing_error", question.item)
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask a question", page_frame.STUDIO_PAGE_PATH],
@@ -898,7 +889,7 @@ window.fetch=(url,options)=>options?.method==='POST' ? Promise.resolve(Response.
 section.querySelector('[data-go-box-form="go"] button').click();
 """}))
                         self.assertEqual(result["value"], [True, True, "1"])
-                        unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id)
+                        unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id, "A1")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
