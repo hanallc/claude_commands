@@ -7,6 +7,7 @@ import math
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import time
 import unittest
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -941,6 +943,65 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
             code = shutdown.main(args)
         return code, output.getvalue()
 
+    def retirement_reset(self) -> Callable[[], None]:
+        """Keep the private paths and open locks that the fixture uses."""
+        roots = (self.root, self.staff.root, Path(self.pane_world.process_directory.name))
+
+        def files() -> dict[Path, tuple[int, bytes | str]]:
+            entries: dict[Path, tuple[int, bytes | str]] = {}
+            for root in roots:
+                for path in root.rglob("*"):
+                    mode = path.lstat().st_mode
+                    if stat.S_ISLNK(mode):
+                        entries[path] = mode, os.readlink(path)
+                    elif stat.S_ISDIR(mode):
+                        entries[path] = mode, b""
+                    else:
+                        self.assertTrue(stat.S_ISREG(mode), path)
+                        entries[path] = mode, path.read_bytes()
+            return entries
+
+        def pane_state() -> dict[str, object]:
+            fields: dict[str, object] = vars(self.pane_world)
+            return {name: value for name, value in fields.items()
+                    if isinstance(value, (dict, set, list))}
+
+        prepared = files()
+        panes = deepcopy(pane_state())
+        sessions_before = deepcopy(self.claude)
+        marked = self.marked
+        calls = deepcopy(self.calls)
+
+        def restore() -> None:
+            current = files()
+            # Remove children first. Leave identical files in place, including the staff lock.
+            for path in sorted(current, reverse=True):
+                if current[path] != prepared.get(path):
+                    if stat.S_ISDIR(current[path][0]):
+                        path.rmdir()
+                    else:
+                        path.unlink()
+            for path, (mode, content) in sorted(prepared.items()):
+                if current.get(path) == (mode, content):
+                    continue
+                if isinstance(content, str):
+                    path.symlink_to(content)
+                    continue
+                if stat.S_ISDIR(mode):
+                    path.mkdir()
+                else:
+                    _ = path.write_bytes(content)
+                path.chmod(stat.S_IMODE(mode))
+            vars(self.pane_world).update(deepcopy(panes))
+            self.claude = deepcopy(sessions_before)
+            self.marked = marked
+            self.calls = deepcopy(calls)
+            self.assertEqual(files(), prepared)
+            self.assertEqual(pane_state(), panes)
+            self.assertEqual((self.claude, self.marked, self.calls), (sessions_before, marked, calls))
+
+        return restore
+
     def move_to_other_machine(self, machine: str = "mac") -> staff.StaffRow:
         row = staff.by_id(self.unit_staff_id)
         assert row is not None
@@ -1054,11 +1115,13 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
             self.assertEqual(ready.read(1), b"R", "the orphan fixture did not start")
         return child
 
-    def check_delayed_copy_cleanup(self, *, new_receipt: bool) -> None:
+    def prepare_delayed_copy_cleanup(self) -> staff.StaffRow:
         self.park_without_worktree()
         row = self.move_to_other_machine()
-        row = staff.set_worktree(row.id, staff.RemovedWorktree("mac", self.worktree, staff.ParkedBranch("alpha-branch")),
-                                 expected=row.worktree)
+        return staff.set_worktree(row.id, staff.RemovedWorktree("mac", self.worktree, staff.ParkedBranch("alpha-branch")),
+                                  expected=row.worktree)
+
+    def check_delayed_copy_cleanup(self, row: staff.StaffRow, *, new_receipt: bool) -> None:
         parent = staff.snapshot().parent_of(row)
         assert parent is not None
         base = git(self.checkout, "rev-parse", "main")

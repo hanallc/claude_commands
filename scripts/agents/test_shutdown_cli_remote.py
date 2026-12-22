@@ -31,180 +31,188 @@ class RetireUnitTests(RetireUnitFixture):
         deferred = ("mirror host is unreachable during receipt cleanup",
                     "mirror owner is stored without UUID dashes",
                     "Linux mirror host reads the staff authority over SSH")
+        restore_local = self.retirement_reset()
+        for failure in deferred:
+            with self.subTest(failure=failure):
+                restore_local()
+                self.check_deferred_retired_mirror(dashless=failure == deferred[1], linux_receiver=failure == deferred[2])
+
+        restore_local()
+        parked = self.prepare_delayed_copy_cleanup()
+        restore_parked = self.retirement_reset()
+        for failure in delayed:
+            with self.subTest(failure=failure):
+                restore_parked()
+                self.check_delayed_copy_cleanup(parked, new_receipt=failure == delayed[1])
+
+        restore_local()
+        remote_unit = self.move_to_other_machine()
+        restore_remote = self.retirement_reset()
         for failure in ("stop", "remove", "branch", "origin", "ssh", "answer", "hold", "copy", "journal", "journal removal",
                         "authority write", "legacy authority write", "authority response",
                         "removed worktree with a saved token", "pane-only cleanup with a saved token",
-                        *delayed, *deferred, *self.RETIRED_JOURNAL_CASES):
+                        *self.RETIRED_JOURNAL_CASES):
             with self.subTest(failure=failure):
-                case = RetireUnitTests()
-                case.setUp()
-                try:
-                    if failure in delayed:
-                        case.check_delayed_copy_cleanup(new_receipt=failure == delayed[1])
-                        continue
-                    if failure in deferred:
-                        case.check_deferred_retired_mirror(dashless=failure == deferred[1], linux_receiver=failure == deferred[2])
-                        continue
-                    row = case.move_to_other_machine()
-                    journal = case.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
-                    if failure in self.RETIRED_JOURNAL_CASES:
-                        case.check_retired_record_journal(row, journal, failure)
-                        continue
-                    branch = "alpha-branch"
-                    pane_only = failure == "pane-only cleanup with a saved token"
-                    saved_token = ""
-                    if failure == "legacy authority write":
-                        _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
-                        journal.parent.mkdir(parents=True)
-                        write_text_atomic(journal, json.dumps({"session": row.current_session, "worktree": str(case.worktree),
-                            "checkout": str(case.checkout), "branch": branch, "pane_id": "", "pane_session": ""}))
-                    if pane_only or failure == "removed worktree with a saved token":
-                        _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
-                        row = staff.set_worktree(row.id, staff.RemovedWorktree("mac", case.worktree,
-                            staff.ParkedBranch(branch)), expected=row.worktree)
-                        if pane_only:
-                            case.worktree.mkdir()
-                            _ = case.stop_session(DIRECTOR)
-                            _ = case.stop_session(SEAT)
-                            case.calls.clear()
-                        with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(journal.parent.parent)}):
-                            saved_token = case.save_retirement_before_staff_write(row, pane_only=pane_only)
-                    remove_member = staff.remove_unit_for_retirement
+                restore_remote()
+                row = remote_unit
+                self.assertEqual(staff.by_id(row.id), row)
+                journal = self.root / "remote-shutdown/retire-worktrees" / f"{row.id}.json"
+                if failure in self.RETIRED_JOURNAL_CASES:
+                    self.check_retired_record_journal(row, journal, failure)
+                    continue
+                branch = "alpha-branch"
+                pane_only = failure == "pane-only cleanup with a saved token"
+                saved_token = ""
+                if failure == "legacy authority write":
+                    _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+                    journal.parent.mkdir(parents=True)
+                    write_text_atomic(journal, json.dumps({"session": row.current_session, "worktree": str(self.worktree),
+                        "checkout": str(self.checkout), "branch": branch, "pane_id": "", "pane_session": ""}))
+                if pane_only or failure == "removed worktree with a saved token":
+                    _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+                    row = staff.set_worktree(row.id, staff.RemovedWorktree("mac", self.worktree,
+                        staff.ParkedBranch(branch)), expected=row.worktree)
+                    if pane_only:
+                        self.worktree.mkdir()
+                        _ = self.stop_session(DIRECTOR)
+                        _ = self.stop_session(SEAT)
+                        self.calls.clear()
+                    with mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(journal.parent.parent)}):
+                        saved_token = self.save_retirement_before_staff_write(row, pane_only=pane_only)
+                remove_member = staff.remove_unit_for_retirement
 
-                    def fail_authority(unit: staff.StaffRow, parent: staff.StaffRow, workers: Sequence[staff.StaffRow], token: str) -> None:
-                        case.assertEqual(remote.local_machine(), "mac")
-                        if saved_token:
-                            case.assertEqual(token, saved_token)
-                        if failure == "authority response":
-                            remove_member(unit, parent, workers, token)
-                        raise staff.StaffUnreadable(f"fixture {failure} failed")
+                def fail_authority(unit: staff.StaffRow, parent: staff.StaffRow, workers: Sequence[staff.StaffRow], token: str) -> None:
+                    self.assertEqual(remote.local_machine(), "mac")
+                    if saved_token:
+                        self.assertEqual(token, saved_token)
+                    if failure == "authority response":
+                        remove_member(unit, parent, workers, token)
+                    raise staff.StaffUnreadable(f"fixture {failure} failed")
 
-                    remove = shutdown.retirement_remove
-                    def blocked_remove(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
-                                         settings: conf.ConfigRead) -> list[str]:
-                        case.assertEqual(remote.local_machine(), "mac")
-                        if failure == "remove":
-                            return ["fixture removal failed"]
-                        if failure == "origin":
-                            _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
-                            _ = git(case.checkout, "branch", "-D", "alpha-branch")
-                            return ["fixture branch deletion failed"]
-                        result = remove(unit, checked, settings=settings)
-                        return ["fixture completion failed"] if failure == "branch" else result
-                    def stop(identity: str, *, deadline: float = math.inf) -> StopResult:
-                        case.assertEqual(remote.local_machine(), "mac")
-                        if failure == "stop":
-                            return stop_resume.StopFailed(identity, "fixture stop failed")
-                        return case.stop_session(identity, deadline=deadline)
-                    with (mock.patch.object(shutdown, "retirement_remove", side_effect=blocked_remove),
-                          mock.patch.object(stop_resume, "stop", side_effect=stop),
-                          mock.patch.object(shutdown, "run_remote", side_effect=case.remote_call) as ssh,
-                          mock.patch.object(copies, "remove_trees", wraps=copies.remove_trees) as trees,
-                          mock.patch.object(shutdown, "retirement_holds", wraps=shutdown.retirement_holds) as holds):
-                        if failure == "copy":
-                            trees.side_effect = admission_records.CopyError("TEST copy removal failed")
-                        if failure in ("ssh", "answer"):
-                            ssh.side_effect = None
-                            ssh.return_value = (255, "") if failure == "ssh" else (0, "unreadable answer")
-                        if failure == "hold":
-                            holds.side_effect = None
-                            holds.return_value = (DIRECTOR,)
-                        if failure == "journal":
-                            _ = git(case.checkout, "worktree", "remove", "--force", str(case.worktree))
-                            code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            case.assertIn("Retirement is incomplete:", output)
-                            case.assertIn("branch is unknown", output)
-                            case.assertEqual(staff.by_id(row.id), row)
-                            case.assertEqual(case.stops(), [])
-                            case.assertNotEqual(git(case.checkout, "ls-remote", "--heads", "origin", "alpha-branch"), "")
-                            continue
-                        if failure == "journal removal":
-                            unlink = Path.unlink
-                            def refuse_journal(path: Path, missing_ok: bool = False) -> None:
-                                if path == journal:
-                                    case.assertIsNone(staff.by_id(row.id))
-                                    raise PermissionError("fixture journal removal failed")
-                                unlink(path, missing_ok=missing_ok)
-                            with mock.patch.object(Path, "unlink", refuse_journal):
-                                code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            case.assertEqual(output.count("Cleanup journal retained."), 1, output)
-                            case.assertIn("Journal cleanup is incomplete: fixture journal removal failed", output)
-                            case.assertNotIn("alpha retired", output)
-                            case.assertTrue(journal.exists())
-                            code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            case.assertFalse(journal.exists())
-                            continue
-                        if saved_token or failure in ("authority write", "legacy authority write", "authority response"):
-                            with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=fail_authority):
-                                code, output = case.retire()
-                            case.assertEqual(code, 0 if failure == "authority response" else 1, output)
-                            case.assertIn(f"fixture {failure} failed", output)
-                            case.assertEqual(staff.by_id(row.id), None if failure == "authority response" else row)
-                            case.assertEqual(case.stops(), [])
-                            trees.assert_not_called()
-                            case.assertTrue(journal.exists())
-                            case.assertNotEqual(git(case.checkout, "branch", "--list", branch), "")
-                            with (mock.patch.object(shutdown, "retirement_pane",
-                                                   side_effect=AssertionError("journal lost")),
-                                  mock.patch.object(staff, "remove_unit_for_retirement", wraps=remove_member) as retry):
-                                code, output = case.retire()
-                            case.assertEqual(code, 0, output)
-                            if saved_token:
-                                retry.assert_called_once()
-                                case.assertEqual(retry.call_args.args[3], saved_token)
-                            case.assertIsNone(staff.by_id(row.id))
-                            case.assertFalse(journal.exists())
-                            if pane_only:
-                                case.assertTrue(case.worktree.is_dir())
-                                case.assertNotEqual(git(case.checkout, "branch", "--list", branch), "")
-                                case.assertNotEqual(git(case.root / "origin.git", "branch", "--list", branch), "")
-                            else:
-                                case.assertFalse(case.worktree.exists())
-                                case.assertEqual(git(case.checkout, "branch", "--list", branch), "")
-                                case.assertEqual(git(case.root / "origin.git", "branch", "--list", branch), "")
-                            continue
-                        code, output = case.retire()
-                    if failure in ("stop", "copy", "hold", "remove", "branch", "origin"):
-                        case.assertEqual(code, 0, output)
-                        case.assertIn(f"Cleanup journal retained. Run agents retire {row.id} again.", output)
-                    else:
-                        case.assertEqual(code, 1, output)
+                remove = shutdown.retirement_remove
+                def blocked_remove(unit: shutdown.RetiringUnit, checked: shutdown.RetirementCheck, *,
+                                     settings: conf.ConfigRead) -> list[str]:
+                    self.assertEqual(remote.local_machine(), "mac")
+                    if failure == "remove":
+                        return ["fixture removal failed"]
+                    if failure == "origin":
+                        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+                        _ = git(self.checkout, "branch", "-D", "alpha-branch")
+                        return ["fixture branch deletion failed"]
+                    result = remove(unit, checked, settings=settings)
+                    return ["fixture completion failed"] if failure == "branch" else result
+                def stop(identity: str, *, deadline: float = math.inf) -> StopResult:
+                    self.assertEqual(remote.local_machine(), "mac")
+                    if failure == "stop":
+                        return stop_resume.StopFailed(identity, "fixture stop failed")
+                    return self.stop_session(identity, deadline=deadline)
+                with (mock.patch.object(shutdown, "retirement_remove", side_effect=blocked_remove),
+                      mock.patch.object(stop_resume, "stop", side_effect=stop),
+                      mock.patch.object(shutdown, "run_remote", side_effect=self.remote_call) as ssh,
+                      mock.patch.object(copies, "remove_trees", wraps=copies.remove_trees) as trees,
+                      mock.patch.object(shutdown, "retirement_holds", wraps=shutdown.retirement_holds) as holds):
                     if failure == "copy":
-                        case.assertIn("Copy cleanup is incomplete: TEST copy removal failed", output)
+                        trees.side_effect = admission_records.CopyError("TEST copy removal failed")
                     if failure in ("ssh", "answer"):
-                        case.assertFalse(shutdown.retirement_journal(row).exists())
-                        case.assertFalse(journal.exists())
-                    case.assertNotIn("alpha retired", output)
-                    case.assertEqual(staff.by_id(row.id), row if failure in ("ssh", "answer") else None)
-                    case.assertIsInstance(unit_config.read_parked(row.id, cleanup=False), unit_config.ConfigMissing)
-                    case.assertEqual(case.worktree.exists(), failure not in ("origin", "branch"))
-                    if failure == "origin":
-                        case.assertIn("fixture branch deletion failed", output)
-                        _ = git(case.checkout, "switch", "--detach", "main")
-                        write_text_atomic(case.checkout / "work.txt", "unmerged remote work\n")
-                        _ = git(case.checkout, "commit", "-qam", "Unmerged remote work")
-                        commit = git(case.checkout, "rev-parse", "HEAD")
-                        _ = git(case.checkout, "switch", "main")
-                        _ = git(case.checkout, "push", "-q", "origin", f"{commit}:refs/heads/alpha-branch")
-                        code, output = case.retire()
-                        case.assertEqual(code, 0, output)
-                        case.assertIn("Checkout cleanup is incomplete: unmerged commits on alpha-branch", output)
-                        case.assertIsNone(staff.by_id(row.id))
-                        case.assertTrue(journal.exists())
-                        case.assertIn(commit, git(case.checkout, "ls-remote", "--heads", "origin", "alpha-branch"))
-                        _ = git(case.checkout, "merge", "-q", "--ff-only", commit)
-                    code, output = case.retire()
-                    case.assertEqual(code, 0, output)
-                    case.assertFalse(case.worktree.exists())
-                    case.assertIsNone(staff.by_id(row.id))
-                    case.assertFalse(journal.exists())
-                    if failure == "origin":
-                        case.assertEqual(git(case.checkout, "ls-remote", "--heads", "origin", "refs/heads/alpha-branch"), "")
-                finally:
-                    case.doCleanups()
+                        ssh.side_effect = None
+                        ssh.return_value = (255, "") if failure == "ssh" else (0, "unreadable answer")
+                    if failure == "hold":
+                        holds.side_effect = None
+                        holds.return_value = (DIRECTOR,)
+                    if failure == "journal":
+                        _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
+                        code, output = self.retire()
+                        self.assertEqual(code, 0, output)
+                        self.assertIn("Retirement is incomplete:", output)
+                        self.assertIn("branch is unknown", output)
+                        self.assertEqual(staff.by_id(row.id), row)
+                        self.assertEqual(self.stops(), [])
+                        self.assertNotEqual(git(self.checkout, "ls-remote", "--heads", "origin", "alpha-branch"), "")
+                        continue
+                    if failure == "journal removal":
+                        unlink = Path.unlink
+                        def refuse_journal(path: Path, missing_ok: bool = False) -> None:
+                            if path == journal:
+                                self.assertIsNone(staff.by_id(row.id))
+                                raise PermissionError("fixture journal removal failed")
+                            unlink(path, missing_ok=missing_ok)
+                        with mock.patch.object(Path, "unlink", refuse_journal):
+                            code, output = self.retire()
+                        self.assertEqual(code, 0, output)
+                        self.assertEqual(output.count("Cleanup journal retained."), 1, output)
+                        self.assertIn("Journal cleanup is incomplete: fixture journal removal failed", output)
+                        self.assertNotIn("alpha retired", output)
+                        self.assertTrue(journal.exists())
+                        code, output = self.retire()
+                        self.assertEqual(code, 0, output)
+                        self.assertFalse(journal.exists())
+                        continue
+                    if saved_token or failure in ("authority write", "legacy authority write", "authority response"):
+                        with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=fail_authority):
+                            code, output = self.retire()
+                        self.assertEqual(code, 0 if failure == "authority response" else 1, output)
+                        self.assertIn(f"fixture {failure} failed", output)
+                        self.assertEqual(staff.by_id(row.id), None if failure == "authority response" else row)
+                        self.assertEqual(self.stops(), [])
+                        trees.assert_not_called()
+                        self.assertTrue(journal.exists())
+                        self.assertNotEqual(git(self.checkout, "branch", "--list", branch), "")
+                        with (mock.patch.object(shutdown, "retirement_pane",
+                                               side_effect=AssertionError("journal lost")),
+                              mock.patch.object(staff, "remove_unit_for_retirement", wraps=remove_member) as retry):
+                            code, output = self.retire()
+                        self.assertEqual(code, 0, output)
+                        if saved_token:
+                            retry.assert_called_once()
+                            self.assertEqual(retry.call_args.args[3], saved_token)
+                        self.assertIsNone(staff.by_id(row.id))
+                        self.assertFalse(journal.exists())
+                        if pane_only:
+                            self.assertTrue(self.worktree.is_dir())
+                            self.assertNotEqual(git(self.checkout, "branch", "--list", branch), "")
+                            self.assertNotEqual(git(self.root / "origin.git", "branch", "--list", branch), "")
+                        else:
+                            self.assertFalse(self.worktree.exists())
+                            self.assertEqual(git(self.checkout, "branch", "--list", branch), "")
+                            self.assertEqual(git(self.root / "origin.git", "branch", "--list", branch), "")
+                        continue
+                    code, output = self.retire()
+                if failure in ("stop", "copy", "hold", "remove", "branch", "origin"):
+                    self.assertEqual(code, 0, output)
+                    self.assertIn(f"Cleanup journal retained. Run agents retire {row.id} again.", output)
+                else:
+                    self.assertEqual(code, 1, output)
+                if failure == "copy":
+                    self.assertIn("Copy cleanup is incomplete: TEST copy removal failed", output)
+                if failure in ("ssh", "answer"):
+                    self.assertFalse(shutdown.retirement_journal(row).exists())
+                    self.assertFalse(journal.exists())
+                self.assertNotIn("alpha retired", output)
+                self.assertEqual(staff.by_id(row.id), row if failure in ("ssh", "answer") else None)
+                self.assertIsInstance(unit_config.read_parked(row.id, cleanup=False), unit_config.ConfigMissing)
+                self.assertEqual(self.worktree.exists(), failure not in ("origin", "branch"))
+                if failure == "origin":
+                    self.assertIn("fixture branch deletion failed", output)
+                    _ = git(self.checkout, "switch", "--detach", "main")
+                    write_text_atomic(self.checkout / "work.txt", "unmerged remote work\n")
+                    _ = git(self.checkout, "commit", "-qam", "Unmerged remote work")
+                    commit = git(self.checkout, "rev-parse", "HEAD")
+                    _ = git(self.checkout, "switch", "main")
+                    _ = git(self.checkout, "push", "-q", "origin", f"{commit}:refs/heads/alpha-branch")
+                    code, output = self.retire()
+                    self.assertEqual(code, 0, output)
+                    self.assertIn("Checkout cleanup is incomplete: unmerged commits on alpha-branch", output)
+                    self.assertIsNone(staff.by_id(row.id))
+                    self.assertTrue(journal.exists())
+                    self.assertIn(commit, git(self.checkout, "ls-remote", "--heads", "origin", "alpha-branch"))
+                    _ = git(self.checkout, "merge", "-q", "--ff-only", commit)
+                code, output = self.retire()
+                self.assertEqual(code, 0, output)
+                self.assertFalse(self.worktree.exists())
+                self.assertIsNone(staff.by_id(row.id))
+                self.assertFalse(journal.exists())
+                if failure == "origin":
+                    self.assertEqual(git(self.checkout, "ls-remote", "--heads", "origin", "refs/heads/alpha-branch"), "")
 
     def test_retirement_keeps_the_transcript_in_its_original_folder(self) -> None:
         folder = self.outside_director()
