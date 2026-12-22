@@ -138,6 +138,8 @@ def gate_type_report(directory: Path, day: str, days: int, *,
                        run_cost.median_run_time([run.box_s for run in matching])))
     lines.append('| All shown days | ' + ' | '.join([*totals, trend_cost_cell(runs, allocations)]) + ' |')
     for at, row in sorted(fallbacks, key=lambda entry: entry[0], reverse=True):
+        if row.get('mode') == 'gpu-size-trial':
+            continue
         reason = next((line.strip() for line in str(row.get('reason', '')).splitlines() if line.strip()),
                       'Reason unavailable')
         reason = ' '.join(reason.split())

@@ -4893,10 +4893,7 @@ def _run_types_only(args: GateArguments, repo: Path, target: Callable[[], GateTa
 
     def run_types(assigned: GateTarget) -> GateRun:
         try:
-            job = args.gate_job
-            if isinstance(assigned, AwsGateAssignment):
-                with suppress(OSError, ValueError, LookupError):
-                    job = aws_test_job(args, admission_records.request_owner(str(repo)))
+            job = aws_test_job(args, repo) if isinstance(assigned, AwsGateAssignment) else args.gate_job
             return run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
                                    full=True, gate_job=job, target=assigned,
                                    types_only=True, daily_limit=daily_limit_scope(args.daily_limit_words))
@@ -5429,8 +5426,13 @@ def run_queued_nightly_types(repo: Path, type_dirs: Sequence[str], module_time_l
     tried: set[str] = set()
 
     def run_types(assigned: GateTarget) -> GateRun:
+        job = args.gate_job
+        if isinstance(assigned, AwsGateAssignment):
+            if isinstance(job, StepJob) and isinstance(gate_job, StepJob):
+                job = replace(job, unit=gate_job.unit)
+            job = aws_test_job(replace(args, gate_job=job), repo)
         run = run_gate_suites(repo, type_dirs, module_time_limit_s, full=True, target=assigned,
-                              gate_job=args.gate_job, types_only=True,
+                              gate_job=job, types_only=True,
                               daily_limit=daily_limit, place_missing_nightly_types=False)
         if isinstance(assigned, (MacLinuxAssignment, AwsGateAssignment)):
             tried.add(assigned.assignment.destination.target)
@@ -5821,15 +5823,24 @@ def aws_staff_name(caller: admission_records.QueueCaller | admission_records.Own
     return ""
 
 
-def aws_test_job(args: GateArguments, caller: admission_records.QueueCaller | admission_records.OwnerNotGiven) -> StepJob | GateJobNotRecorded:
+def aws_run_unit(caller: Path | admission_records.QueueCaller | admission_records.OwnerNotGiven) -> str:
+    from scripts.buildlog.aws_costs import recorded_unit
+
+    with suppress(OSError, ValueError, LookupError, TypeError):
+        owner = admission_records.request_owner(str(caller.resolve())) if isinstance(caller, Path) else caller
+        return recorded_unit(owner.unit or aws_staff_name(owner))
+    return ""
+
+
+def aws_test_job(args: GateArguments, caller: Path | admission_records.QueueCaller | admission_records.OwnerNotGiven) -> StepJob | GateJobNotRecorded:
     """Add the caller to the AWS record after the queue checks the command."""
     from scripts.buildlog.aws_costs import recorded_unit
 
     job = args.gate_job
     if not isinstance(job, StepJob):
         return job
-    name = job.unit or caller.unit or aws_staff_name(caller)
-    return replace(job, unit=recorded_unit(name), branch=job.branch or args.merge_branch or args.unit_branch)
+    name = recorded_unit(job.unit) if job.unit else aws_run_unit(caller)
+    return replace(job, unit=name, branch=job.branch or args.merge_branch or args.unit_branch)
 
 
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:

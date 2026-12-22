@@ -11167,6 +11167,23 @@ print('200', end='')
         self.assertEqual([(row['attempt'], row['result'], row['gate_job']) for row in book.launches()],
                          [(folder.name, 'fallback', unknown_job), (folder.name, 'finished', unknown_job)])
 
+    def test_second_nightly_type_check_records_the_team_on_aws(self) -> None:
+        from scripts.build_queue import first_step
+
+        assigned = gate.AwsGateAssignment(mock.Mock(spec=placement.PlacementAssignment, destination=mock.Mock(target='aws')))
+        check = gate.GateJobResult('types', 'basedpyright', 0, 1, '', kind=gate.GateJobKind.TYPE_CHECK)
+        for original in ('', 'tools'):
+            with (self.subTest(original=original),
+                  mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('aws',), ())),
+                  mock.patch.object(first_step, 'admitted_run'),
+                  mock.patch.object(gate, 'gate_target_from_admission', return_value=nullcontext(assigned)),
+                  mock.patch.object(admission_records, 'request_owner', return_value=admission_records.QueueCaller('', 'impl', 'builds')),
+                  mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((check,), 1, 1)) as suites):
+                _ = gate.run_queued_nightly_types(self.repo, ('scripts',), 60, StepJob('test-nightly', original, 'main'),
+                                                  COUNTED_IN_DAILY_LIMIT)
+                assert suites.call_args is not None
+                self.assertEqual(suites.call_args.kwargs['gate_job'], StepJob('test-nightly', original or 'builds', 'main'))
+
     def test_aws_test_cost_uses_the_caller_from_the_queue(self) -> None:
         from scripts.production import staff
 
