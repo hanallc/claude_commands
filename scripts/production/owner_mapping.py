@@ -459,6 +459,7 @@ def _standing(text: str) -> bool:
 def _facts(owner: staff.StaffRow, keeper: staff.StaffId, sources: Sources,
            items: tuple[list_records.ListItem, ...]) -> ListFacts:
     named: dict[str, int] = {}
+    phase_items: dict[str, int] = {}
     waits: dict[str, Wait] = {}
     phases: dict[tuple[Path, str], str] = {}
     for entry in sources.entries:
@@ -468,7 +469,13 @@ def _facts(owner: staff.StaffRow, keeper: staff.StaffId, sources: Sources,
             found = (unit_queue_list.named_item(keeper, entry.phase) if entry.phase else None)
             found = found or unit_queue_list.named_item(keeper, entry.words)
             if found is not None:
-                named[entry.key] = found.number
+                if entry.source is Source.PHASE:
+                    phase_items[entry.key] = found.number
+                else:
+                    named[entry.key] = found.number
+
+    counts = Counter(phase_items.values())
+    named.update((key, number) for key, number in phase_items.items() if counts[number] == 1)
 
     for entry in sources.entries:
         if not entry.after:

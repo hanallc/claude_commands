@@ -103,7 +103,10 @@ def _differences(saved: OwnerMapping, current: OwnerMapping) -> tuple[str, ...]:
 
 def _title(words: str) -> str:
     limit = conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("max_chars.title")
-    return words if len(words) <= limit else words[:limit - 1].rstrip() + "…"
+    if len(words) <= limit:
+        return words
+    title = words.partition(" - ")[0]
+    return title if len(title) <= limit else words[:limit - 1].rstrip() + "…"
 
 
 def _phase_body(section: str) -> str:
@@ -310,7 +313,7 @@ class Transfer:
         report = EntryReport(entry, result, (self.numbers[key],), made=result.container is None)
         if result.container is None:
             plan = the_list.add(self.keeper, _title(entry.words), owner=self.route.producer, source=SOURCE,
-                number=the_list.ReservedNumber(self.numbers[key]),
+                number=the_list.ReservedNumber(self.numbers[key]), requested_by=self.owner.id,
                 changes={"item_type": ItemType.PLAN, "producer": self.route.producer, "unit": self.route.unit,
                          "state": ItemState.QUEUED})
         else:

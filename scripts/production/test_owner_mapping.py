@@ -225,6 +225,30 @@ class OwnerMappingTests(unittest.TestCase):
         unit_queue_map.state_root().mkdir()
         return root, keeper, unit
 
+    def test_read_reuses_only_unique_phase_items(self) -> None:
+        root, keeper, unit = self.owner_files()
+        shared = the_list.add(keeper, "Mail", owner=unit.id, source="nate", changes={})
+        other = the_list.add(keeper, "Archive", owner=unit.id, source="nate", changes={})
+        _ = unit_queue.state_path(unit.id).write_text(json.dumps([shared.id]))
+        plan = root / "mail.md"
+        send = f"Item {shared.number} tools: send mail"
+        read = f"Item {shared.number} tools: read mail"
+        save = f"Item {other.number} archive mail"
+        _ = plan.write_text(f"# Mail\n\n### Phase 1 — {send}  · status: todo\n\n"
+                            + f"### Phase 2 — {read}  · status: todo\n\n"
+                            + f"### Phase 3 — {save}  · status: todo\n")
+        mapping = owner_mapping.make(unit, plans=(plan,))
+        keys = {row.entry.words: row.entry.key for row in mapping.reviewed}
+        _ = owner_mapping.mark(unit.id, keys["Mail"], Keep())
+        mapping = owner_mapping.mark(unit.id, keys[shared.id], Keep())
+        self.assertEqual(mapping.results[keys[send]], QUEUED)
+        self.assertEqual(mapping.results[keys[read]], QUEUED)
+        self.assertEqual(mapping.results[keys[save]], UseItem(other.number, Wait(), False, ""))
+        self.assertEqual(mapping.results[keys[shared.id]], UseItem(shared.number, Wait(), False, ""))
+        mapping = owner_mapping.mark(unit.id, keys[send], Keep(item=shared.number))
+        self.assertEqual(mapping.results[keys[send]], UseItem(shared.number, Wait(), False, ""))
+        self.assertEqual(mapping.results[keys[read]], QUEUED)
+
     def test_read_keeps_reviews(self) -> None:
         root, keeper, unit = self.owner_files()
         work = the_list.add(keeper, "Check the inbox", owner=unit.id, source="nate", changes={})

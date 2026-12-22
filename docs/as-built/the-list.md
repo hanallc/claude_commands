@@ -893,6 +893,7 @@ The command reads the unit queue and plans with unfinished phases from the staff
 It reads each `-next.md` file once and reads `next_items_pending.md` in the open run folder.
 It finds standing plans in `docs/style-production/units/` in the owner’s worktree.
 Only a standing plan uses the style item.
+If several phases name the same item in one read, each phase gets a new item unless you specify `--item`.
 Each later read includes the saved plan paths and add-on paths.
 The `mark` command applies the same options to all keys and uses the List facts from the last read.
 An unknown key stops the command before it saves any review.

@@ -150,7 +150,10 @@ class OwnerTransferTests(unittest.TestCase):
                             + "### Phase 3 — Send mail  · status: todo\n**Depends on:** 2\n**Goal:** Send the message.\n"
                             + "Keep the receipt.\n**Details:** Use mail.\n~~~md\n**Status:** sample\n~~~\n")
         later = self.plans / "mail-next.md"
-        _ = later.write_text("- [ ] **Show receipts**\n")
+        suggestion = ("Show receipts - Include the date and time of each delivery. Show the sender and recipient. "
+                      "Keep a copy of the message with each receipt. Let the sender save the receipt as a file "
+                      "and print a copy for the archive.")
+        _ = later.write_text(f"- [ ] {suggestion}\n")
         additions = self.plans / "requests.md"
         _ = additions.write_text("- Save a copy\n- Add a date\n- Remove the check\n")
         approval = "May we notify the readers?"
@@ -170,13 +173,22 @@ class OwnerTransferTests(unittest.TestCase):
         self.assertEqual(rows["Old task"].items, ())
         self.assertEqual(rows["Prepare mail"].items, (phase.number,))
         self.assertEqual(rows[named].items, (proof.number,))
-        made = [number for row in report.entries if row.made for number in row.items]
+        made: list[int] = []
+        for row in report.entries:
+            if row.made:
+                made.extend(row.items)
+                if not isinstance(row.result, owner_mapping.NewProposal):
+                    for number in row.items:
+                        self.assertEqual(self.item(number).requested_by, self.unit.id)
+        for saved in (phase, proof, task, unplaced):
+            self.assertEqual(self.item(saved.number).requested_by, saved.requested_by)
         self.assertCountEqual(made, [item.number for item in the_list.records(self.keeper)
                                      if item.number not in (phase.number, proof.number, task.number, unplaced.number)])
         container = self.item(rows["Mail"].items[0])
         line = self.item(rows["Send mail"].items[0])
         queued = self.item(rows["Notify readers"].items[0])
-        proposal = self.item(rows["Show receipts"].items[0])
+        proposal = self.item(rows[suggestion].items[0])
+        self.assertEqual((proposal.title, proposal.description), ("Show receipts", suggestion))
         self.assertEqual((container.item_type, container.state, container.owner),
                          (ItemType.PLAN, ItemState.QUEUED, container.producer))
         self.assertEqual((line.part_of, self.item(phase.number).part_of), (container.number, container.number))
@@ -634,6 +646,7 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
                 self.assertEqual((item.title, item.latest_status), ("Style tickets", "0 open, 0 merged, 0 dropped"))
                 row, = (entry for entry in report.entries if entry.entry.source == Source.PLAN)
                 self.assertEqual((row.items, row.made), ((item.number,), not prior))
+                self.assertEqual(item.requested_by, previous.requested_by if previous is not None else self.unit.id)
                 if previous is not None:
                     self.assertEqual(item.number, previous.number)
                 self.end("release" if prior else "restore")
