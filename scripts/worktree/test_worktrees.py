@@ -2086,12 +2086,15 @@ for path in paths:
         plans = worktree_links.transcript_moves
         checks = 0
 
-        def discover(source: Path, destination: Path) -> worktree_links.TranscriptMoves:
+        def discover(
+            source: Path, destination: Path, *,
+            existing: worktree_links.ExistingProjectFolder = worktree_links.ExistingProjectFolder.REFUSE,
+        ) -> worktree_links.TranscriptMoves:
             nonlocal checks
             checks += 1
             if checks == 3:
                 former.mkdir(parents=True)
-            return plans(source, destination)
+            return plans(source, destination, existing=existing)
 
         with (patch.dict(os.environ, self.environment, clear=True), build_folders.independent_publications()):
             with (patch.object(worktree_links, "transcript_moves", discover),
