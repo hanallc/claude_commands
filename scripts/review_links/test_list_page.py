@@ -2167,7 +2167,7 @@ addEventListener('load',async()=>{
               patch.object(list_page, "SCRIPT", script),
               patch.object(list_page, "WORK_SCRIPT", list_page.WORK_SCRIPT.replace(
                   'const savedStudioTop=', setup + 'const savedStudioTop=', 1)), self.studio_review_server() as origin):
-            for action in ("agent", "schedule", "inline", "refused", "tell", "again", "late", "other", "withdrawn"):
+            for action in ("agent", "schedule", "inline", "refused", "tell", "again", "late", "other", "elsewhere", "withdrawn"):
                 with self.subTest(action=action):
                     setup = """
  const action='ACTION',twice=['again','late'].includes(action),number=action==='inline'?1:2,agent=['agent','withdrawn'].includes(action);
@@ -2202,6 +2202,20 @@ addEventListener('load',async()=>{
   check(reply.ok,'The other tab saves the note.');
   localStorage.removeItem(pending()[0]);
  }
+ if(action==='elsewhere'){
+  // Another tab reads and confirms the refusal before this tab reads it.
+  const key=pending()[0],entry=JSON.parse(localStorage.getItem(key));
+  const body=new URLSearchParams(entry.body);
+  body.set('words','');
+  await originalFetch(entry.path,{method:'POST',headers:entry.headers,body:String(body)});
+  const path='/send-hold/'+entry.id;
+  const refused=await originalFetch(path);
+  check(refused.status>=400 && refused.headers.get('X-Send-Hold-Outcome')==='result','The server refuses the note.');
+  sessionStorage.reason=(await refused.json()).reason;
+  const confirmed=await originalFetch(path+'/confirm',{method:'POST',headers:{'X-Undo-Request':entry.id}});
+  check(confirmed.ok,'The other tab confirms the refusal.');
+  localStorage.removeItem(key);
+ }
 """)
                     self.chrome().navigate("about:blank")
                     if action == "withdrawn":
@@ -2220,6 +2234,20 @@ addEventListener('load',async()=>{
   check(reply?.headers.get('X-Send-Hold-Outcome')==='result','Read the saved result by request ID.');
   await paint();
   check(!attempts.length && !fieldOf(form).value,'A save in another tab stays saved.');
+  return failures;
+ }
+ if(action==='elsewhere'){
+  const reply=await window.resultRead;
+  check(reply?.headers.get('X-Send-Hold-Outcome')==='result' && !reply.ok,'Read the refusal after its confirmation.');
+  await openCopy(row(number).dataset.key);
+  for(const current of [form,dialog.querySelector(selector)]){
+   await until(()=>fieldOf(current).value);
+   check(fieldOf(current).value==='Send this once.','A refusal in another tab returns the words. '+fieldOf(current).value);
+   check(current.querySelector('[data-send-status]')?.textContent===sessionStorage.reason,'Show the reason of the refusal.');
+  }
+  check(!attempts.length,'Do not send the refused words again.');
+  edit(fieldOf(dialog.querySelector(selector)),'');
+  close();
   return failures;
  }
  if(action==='schedule'){

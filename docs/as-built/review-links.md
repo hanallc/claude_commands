@@ -5445,12 +5445,13 @@ A failed attempt delays later requests for the same item or shared value. The se
 The server stores new requests during shutdown. The next process applies them.
 
 A read keeps the result. A page can confirm receipt with `POST /send-hold/<id>/confirm`.
-Confirmation removes the result from disk or memory and cancels any retry of the result write.
+Confirmation removes an applied result from disk or memory and cancels any retry of the result write.
+Confirmation keeps a refusal. Another tab then reads the same refusal and returns the words to the editor.
 The server writes the browser delay once before it records confirmation.
 A repeated confirmation returns 200. A final read has `X-Send-Hold-Outcome: result`.
-After confirmation, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
+After confirmation of an applied result, a read returns 404 and a repeated POST returns 200. Both give the outcome `confirmed`.
 Another tab uses the stored reply or reports success without details. It does not send the action again.
-After `save.result_keep_days` (30 days), the sweep replaces an unread result with a confirmation mark.
+After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
 
 ### Pictures after the words
