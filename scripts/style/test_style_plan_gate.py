@@ -29,7 +29,7 @@ from scripts.production.issues import frontmatter
 from scripts.lib import berth_board
 from scripts.style import fake_fmt
 from scripts.style import rules
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_next_adapter
 from scripts.style.approved_renames import NoAppliedCheck
 
 from scripts.style.unit_plans import AllCrates
@@ -1082,6 +1082,7 @@ fn lint_commands_parse() {
         self.proposals_field(folder)
         with (mock.patch.object(berth_board, "read_board", return_value=self.board(self.sources[0])),
               mock.patch.object(style_proposals, "proposal_command") as start,
+              mock.patch.object(style_next_adapter, "run_cargo_style", wraps=style_next_adapter.run_cargo_style) as select,
               mock.patch.object(style_ledger.Ledger, "cells", autospec=True, side_effect=style_ledger.Ledger.cells) as coverage):
             code, output, errors = self.run_next()
             self.assertEqual(code, 3, errors)
@@ -1089,7 +1090,9 @@ fn lint_commands_parse() {
             self.assertEqual(self.count_tickets(), 0)
             self.assertEqual(frontmatter(issue)["stage"], ["backlog"])
             start.assert_not_called()
-            self.assertEqual(coverage.call_count, 2)
+            coverage.assert_not_called()
+            select.assert_called_once()
+            self.assertEqual(output.splitlines().count(f"waiting {issue}: {self.sources[0]} busy"), 2)
         def start_issue(*args: str) -> None:
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(proposal_issue.main(list(args)), 0)
