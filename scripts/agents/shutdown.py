@@ -47,6 +47,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["status"]:
 
     raise SystemExit(status_entry.main(sys.argv[1:], usage=_usage))
 
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "_recover-director-groups":
+    from scripts.message import review_hold
+
+    raise SystemExit(review_hold.migrate_director_group_retry(sys.argv[2]))
+
 import argparse
 import json
 import os
@@ -56,7 +61,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Generator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from threading import Thread, Timer
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -1330,12 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
     if len(arguments) == 2 and arguments[0] == "_recover-director-groups":
-        try:
-            review_hold.migrate_director_group_retry(staff.StaffId(arguments[1]))
-        except RETIREMENT_IO_ERRORS as error:
-            print(f"director group for {arguments[1]}: {error}", file=sys.stderr)
-            return 1
-        return 0
+        return review_hold.migrate_director_group_retry(arguments[1])
     if len(arguments) == 2 and arguments[0] == "_release-director-groups":
         identity = staff.StaffId(arguments[1])
         try:
@@ -3705,102 +3705,95 @@ def release_saved_retirement_groups(identity: staff.StaffId, record: staff.Staff
 def scan_director_group_recovery() -> int:
     from scripts.message import send
 
+    owners: set[staff.StaffId] = set()
     errors: list[str] = []
-    failed = False
+    interval = review_hold.batch_retry_seconds()
+    deadline = worker_lifecycle.effective_deadline(time.monotonic() + interval)
+
+    def cutoff() -> None:
+        try:
+            pending = ", ".join(sorted(owners.copy())) or "discovery"
+            _ = os.write(2, f"director group scan timed out: {pending}\n".encode())
+        finally:
+            os._exit(124)
+
+    alarm = Timer(2 * interval, cutoff)
+    alarm.start()
     try:
-        generation = review_hold.director_scan_generation()
-        scan = review_hold.scan_director_batches()
-        try:
-            scan.require_complete()
-        except review_hold.DirectorBatchScanIncomplete as error:
-            errors.append(str(error))
-        record = staff.authority_snapshot()
-        owners: set[staff.StaffId] = set()
-        for session, owner in scan.groups.items():
-            if isinstance(owner, review_hold.NoDirectorBatchOwner):
-                row = record.by_current_session(session)
-                if row is not None and base_kind(row.kind) in ("unit", "showrunner"):
-                    owners.add(row.id)
-                else:
-                    errors.append(f"{session}: the saved group has no confirmed director")
-            else:
-                owners.add(owner)
-        try:
-            journals = list(retirement_journal_folder().iterdir())
-        except FileNotFoundError:
-            journals = []
-        except OSError as error:
-            errors.append(str(error))
-            journals = []
-        for journal in journals:
-            if journal.suffix != ".json":
-                continue
-            identity = staff.StaffId(journal.stem)
-            receipt = record.retirement_cleanup.get(identity)
-            if not isinstance(receipt, (staff.RetirementCheckoutClaim, staff.ShowrunnerRetirementReceipt)):
-                continue
-            if not unit_machine_is_local(receipt.machine) or identity in owners:
-                continue
+        with send.recipient_release_budget(deadline):
+            scan = review_hold.scan_director_batches()
             try:
-                saved = read_retirement_journal(journal)
-                if isinstance(saved, NoRetirementJournal):
-                    continue
-                row = staff.StaffRow.from_json(saved.get("completed_row"))
-                if row.id == identity and send.retired_director_groups_pending(identity, str(row.current_session)):
-                    owners.add(identity)
-            except RETIREMENT_IO_ERRORS as error:
+                scan.require_complete()
+            except review_hold.DirectorBatchScanIncomplete as error:
+                errors.append(str(error))
+            record = staff.authority_snapshot()
+        for session, owner in scan.groups.items():
+            if not isinstance(owner, review_hold.NoDirectorBatchOwner):
+                owners.add(owner)
+            elif (row := record.by_current_session(session)) is not None and row.kind in ("unit", "showrunner"):
+                owners.add(row.id)
+            elif row is None:
+                errors.append(f"{session}: no current director owns this group")
+                owners.update(staff.StaffId(path.stem) for path in retirement_journal_folder().glob("*.json")
+                              if record.by_id(staff.StaffId(path.stem)) is None)
+        for mailbox in (send.STATE / "queue").glob("staff_*.jsonl"):
+            identity = staff.StaffId(mailbox.stem.removeprefix("staff_"))
+            if record.by_id(identity) is None:
+                owners.add(identity)
+
+        def retry(identity: staff.StaffId) -> None:
+            try:
+                with send.recipient_release_budget(deadline):
+                    if recover_director_groups(identity, record):
+                        errors.append(f"{identity}: retry pending")
+            except Exception as error:
                 errors.append(f"{identity}: {error}")
-        if not owners and not errors and not scan.groups:
-            review_hold.stop_director_group_scan(generation)
+            finally:
+                owners.discard(identity)
 
-        def retry(identity: staff.StaffId) -> int:
-            with send.recipient_release_budget(deadline):
-                return recover_director_groups(identity, record)
-
-        if owners:
-            deadline = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
-            with ThreadPoolExecutor(max_workers=len(owners)) as pool:
-                jobs = {identity: pool.submit(copy_context().run, retry, identity) for identity in sorted(owners)}
-                for identity, job in jobs.items():
-                    try:
-                        failed |= bool(job.result())
-                    except Exception as error:
-                        errors.append(f"{identity}: {error}")
+        jobs: list[Thread] = []
+        for identity in sorted(owners):
+            try:
+                job = Thread(target=copy_context().run, args=(retry, identity))
+                job.start()
+                jobs.append(job)
+            except (RuntimeError, OSError) as error:
+                errors.append(f"{identity}: {error}")
+        for job in jobs:
+            job.join()
     except RETIREMENT_IO_ERRORS as error:
         errors.append(str(error))
+    finally:
+        alarm.cancel()
+        alarm.join()
     for message in errors:
         print(f"director group scan: {message}", file=sys.stderr)
-    return int(bool(errors) or failed)
+    return int(bool(errors))
 
 
 def recover_director_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
     from scripts.message import send
 
-    try:
-        row = record.by_id(identity)
-        if row is not None:
-            result = send.recover_director_groups(row)
-            send.report_group_wait(f"director group for {identity}", result)
-            if isinstance(result, send.DirectorBatchLockBusy):
-                return 1
-            if result.outcome not in ("sent", "queued", "kept", "skipped"):
-                raise OSError(result.detail)
-        else:
-            if identity in record.retirement_cleanup:
-                release_saved_retirement_groups(identity, record)
-            else:
-                journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
-                current = ""
-                if not isinstance(journal, NoRetirementJournal):
-                    retired = staff.StaffRow.from_json(journal.get("completed_row"))
-                    if retired.id != identity:
-                        raise ValueError("the director's retirement journal names another owner")
-                    current = str(retired.current_session)
-                if send.retired_director_groups_pending(identity, current):
-                    raise OSError("the staff record does not confirm retirement for the saved groups")
-    except RETIREMENT_IO_ERRORS as error:
-        print(f"director group for {identity}: {error}", file=sys.stderr)
-        return 1
+    row = record.by_id(identity)
+    if row is not None:
+        result = send.recover_director_groups(row)
+        send.report_group_wait(f"director group for {identity}", result)
+        if isinstance(result, send.DirectorBatchLockBusy):
+            return 1
+        if result.outcome not in ("sent", "queued", "kept", "skipped"):
+            raise OSError(result.detail)
+    else:
+        journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
+        current = ""
+        if not isinstance(journal, NoRetirementJournal):
+            retired = staff.StaffRow.from_json(journal.get("completed_row"))
+            if retired.id != identity:
+                raise ValueError("the director's retirement journal names another owner")
+            current = str(retired.current_session)
+        if send.retired_director_groups_pending(identity, current):
+            if identity not in record.retirement_cleanup:
+                raise OSError("the staff record does not confirm retirement for the saved groups")
+            release_saved_retirement_groups(identity, record)
     return 0
 
 

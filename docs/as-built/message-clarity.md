@@ -440,12 +440,17 @@ That command arms the scan before it stops the staff timer.
 If the scan cannot start, the staff timer keeps the next attempt.
 
 The timer `director-group-scan-<platform>` runs `director_group_recovery.sh --scan`.
-One Python process finds the owners and retries them in parallel.
-Each owner has one retry interval for locks, receipt checks and delivery.
-The interval is `director_batch_retry_seconds` (30 seconds by default).
-The next tick targets 30 seconds from the start of the scan.
-Systemd does not start a second copy while the scan runs.
-The inactive trigger also schedules a retry after the scan ends.
+The timer stays active when no group waits.
+The launcher checks the batch files, retirement journals and staff mailboxes before it loads the delivery code.
+The scan retries the owners in parallel.
+The first scan starts after 30 seconds.
+Later scans use `director_batch_retry_seconds` (30 seconds by default).
+Systemd cannot start another scan while the previous scan runs.
+A slow owner can delay the next scan.
+The scan limits normal work to one interval.
+After two intervals, it reports unfinished owners and exits.
+The next scan uses the saved groups, reservations and receipts.
+Separate batch timers still schedule the first release and retry a pending release.
 Each owner checks saved conversations in sent order.
 The release checks current staff ownership and the live process before it sends.
 An earlier pending group delays a later group for the same owner.
@@ -453,8 +458,7 @@ The scan uses the retirement journal and staff receipt to recover groups for ret
 A busy lock, a pending receipt or an unreadable file keeps the timer active.
 The first busy attempt prints one line to stderr. The delivery prints the wait time.
 The scan reports each failed owner and continues with the others.
-Only an empty scan can stop the timer.
-The scan checks for a new arm and reads the group files again under the timer lock before it stops.
+The scan reports a missing retirement receipt on each attempt.
 A timer start failure reports an error and preserves the saved groups.
 A normal send checks for a due group before it saves the new message.
 

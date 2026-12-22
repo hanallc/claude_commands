@@ -47,7 +47,7 @@ class FakeProducerTimers:
         script = (
             f"#!{sys.executable}\n"
             + """\
-import json, sys
+import json, shlex, sys
 from pathlib import Path
 
 root = Path.home()
@@ -60,7 +60,7 @@ if command == "systemd-run":
         print("Fixture cannot start the timer.", file=sys.stderr)
         sys.exit(1)
     unit = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--unit="))
-    if (root / (unit + ".timer")).exists():
+    if unit.startswith("director-group-scan-") and (root / (unit + ".timer")).exists():
         sys.exit(1)
     (root / (unit + ".timer")).write_text(" ".join(args))
     start = next(index for index, arg in enumerate(args) if not arg.startswith("--"))
@@ -76,8 +76,10 @@ else:
             unit = path.parent.name.removesuffix(".timer.d")
             interval = path.read_text().split("OnUnitActiveSec=")[1].splitlines()[0]
             (root / (unit + ".timer")).write_text(f"--on-unit-active={interval} --on-unit-inactive={interval}")
-    elif "restart" in args:
-        sys.exit(0 if timer.is_file() else 1)
+            service = root / "systemd/user" / (unit + ".service.d/scan.conf")
+            if service.exists():
+                argv = shlex.split(service.read_text().split("ExecStart=")[-1])
+                (root / (unit + ".service")).write_text(" ".join(argv))
     elif "stop" in args:
         timer.unlink(missing_ok=True)
     elif "is-active" in args:
@@ -195,7 +197,8 @@ class ProducerBatchTests(unittest.TestCase):
         binaries.mkdir()
         FakeProducerTimers(self.root).install(binaries)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root), "XDG_STATE_HOME": str(self.root / "state"), "CONF_DIR": str(config), "USER_ZONE": "UTC",
+            "HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+            "CONF_DIR": str(config), "USER_ZONE": "UTC",
             "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
         })))
         _ = self.enterContext(use_local_timer())
@@ -579,12 +582,11 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         retry_command = (self.root / f"{retry}.service").read_text()
         self.assertTrue(retry_command.startswith("/old/python "))
         self.assertTrue((self.root / f"{retry}.timer").exists())
-        callback, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
-        self.assertEqual(callback.unit, scan)
-        self.assertEqual(callback.callback, ["_scan-director-groups"])
         shell = Path(review_hold.__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-        self.assertEqual(callback.arguments[-2:], [str(shell), "--scan"])
-        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
+        self.assertEqual((self.root / f"{scan}.service").read_text(), f"{shell} --scan")
+        active = (self.root / f"{scan}.timer").read_text().split()
+        self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", active)
+        self.assertIn(f"--on-unit-active={review_hold.batch_retry_seconds()}s", active)
 
 
 class ClearReviewHoldTests(StaffTestCase):
