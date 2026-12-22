@@ -2891,6 +2891,11 @@ def _guest_slot_name(assignment: placement.PlacementAssignment, request: wire.Pl
     return f"{project}: {step}" if project else step
 
 
+def _estimate_time(request: wire.PlacementRequest) -> float:
+    profile = request.profile
+    return profile.sizing.estimated_at if isinstance(profile, records.ProgramProfile) else profile.estimated_at
+
+
 def _with_estimate_time(request: wire.PlacementRequest, estimated_at: float) -> wire.PlacementRequest:
     profile = request.profile
     if isinstance(profile, records.ProgramProfile):
@@ -3791,7 +3796,12 @@ class AdmissionServer:
         return {key: slot for key, state in self.slots.items()
                 if isinstance((slot := gate.between_steps(state)).lifetime, records.PlannedHold)}
 
-    def persist(self) -> None:
+    def persist(self, *, before_reload: bool = False) -> None:
+        """Write state.json when a value that a restart needs changed.
+
+        A caller's version and a waiting request's newer estimate time start no write (List 203): the next send of
+        that caller gives both again. They go to disk with the next write, and always before a reload.
+        """
         if self.stopped:
             return
         pending_alerts: list[SourceAlertJob] = []
@@ -3848,7 +3858,7 @@ class AdmissionServer:
             nonlocal changed
             previous = self.durable_encodings.get((name, key))
             if previous is None or previous.value != value:
-                changed = True
+                changed = changed or not self._next_send_restores(name, key, previous, value)
                 previous = DurableRecordEncoding(durable_copy(value), wire.encode_record(value),
                     previous.key if previous is not None else json.dumps(key, ensure_ascii=False))
             encodings[name, key] = previous
@@ -3873,8 +3883,9 @@ class AdmissionServer:
             else:
                 encoded_value = encoded_record(member.name, "", value).encoded
             parts.append((member.name, encoded_value))
-        changed = changed or encodings.keys() != self.durable_encodings.keys()
-        if changed or self._guest_reconcile_starts_pending:
+        # A caller that ended takes only its version away.
+        changed = changed or any(name != "caller_versions" for name, _ in encodings.keys() ^ self.durable_encodings.keys())
+        if changed or before_reload or self._guest_reconcile_starts_pending:
             prefix = '{"kind":"ServiceState",' + ",".join(json.dumps(name) + ":" + value for name, value in parts)
             with self.state_write_lock:
                 self.guest_reconcile_starts = {
@@ -3887,6 +3898,18 @@ class AdmissionServer:
         self._write_episode_files()
         self._submit_source_alert_jobs()
         self._drain_lifecycle()
+
+    def _next_send_restores(self, name: str, key: str, previous: DurableRecordEncoding | None, value: object) -> bool:
+        """True when a crash may lose this change, because the caller's next send brings the value again (List 203)."""
+        if name == "caller_versions":
+            return True
+        if previous is None or key in self.current_assignments:
+            return False
+        if name == "placement_request_digests":
+            # A request that changed in more than its estimate time starts the write itself.
+            return True
+        return (isinstance(value, wire.PlacementRequest) and isinstance(previous.value, wire.PlacementRequest)
+                and _with_estimate_time(previous.value, _estimate_time(value)) == value)
 
     def _write_episode_files(self) -> None:
         """Keep one line in admission/episodes/<episode> for each placement request (L3203).
@@ -12526,7 +12549,7 @@ done
 
     def _stop_to_reload(self, line: Callable[[str], str]) -> None:
         """Save the state and stop; under systemd the process then runs the new code with the same socket."""
-        self.persist()
+        self.persist(before_reload=True)
         self.replace_in_place = self.inherited_listener
         action = "reload" if self.replace_in_place else "stop"
         print("memory admission: " + line(action), file=sys.stderr)

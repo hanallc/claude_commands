@@ -7589,6 +7589,8 @@ class RunnerAuthorizationTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.BuildHistoryReply)
             start = records.process_start_time(os.getpid())
             self.assertEqual(fixture.server.caller_versions[records.run_owner(os.getpid(), str(start))], "allowed-version")
+            # A version alone starts no write (List 203); the save before a reload has it.
+            fixture.server.persist(before_reload=True)
             self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions, fixture.server.caller_versions)
 
     def test_ci_estimates_reject_incomplete_label_templates(self) -> None:
@@ -18053,7 +18055,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
             write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
             _ = fixture.server.run_pass()
             with mock.patch.object(fixture.proc, "owner_start", side_effect=current_start):
-                fixture.server.persist()
+                fixture.server.persist(before_reload=True)
             self.assertFalse(fixture.server.reservations)
             self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions,
                              {f"{live.owner.pid}-{live.owner.start_time}": live.code_version})
