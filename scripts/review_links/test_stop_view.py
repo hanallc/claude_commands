@@ -16,7 +16,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy.manifest import Store
 from scripts.list_stop import admission, backup, list_stop
 from scripts.production import list_records, list_settings, obsolete_records, record_store, staff, the_list, update_registration
-from scripts.review_links import list_page, question_record, review_items, review_page, review_submissions, send_hold, serve, studio_page
+from scripts.review_links import change_page, list_page, question_record, review_items, review_page, review_submissions, send_hold, serve, studio_page
 from scripts.review_links.server_test_support import ReviewLinksTestServer
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 
@@ -238,8 +238,15 @@ class StopViewTests(ReviewLinksServerFixture):
         question = case.file_refusal(case.fixture.unit)
         key = review_items.question_record_key(question)
         link = update_registration.question_link(question)
+        sent = threading.Event()
+
+        def capture(recipient: str, sender: str, message: str, **options: str) -> None:
+            case.fixture.capture_message(recipient, sender, message, **options)
+            sent.set()
+
         with (patch.object(self.server, "root", case.root), patch.object(self.server, "delivery_status", case.status),
-              patch.object(self.server.review_cache, "root", case.root)):
+              patch.object(self.server.review_cache, "root", case.root),
+              patch.object(change_page, "send_message", side_effect=capture)):
             with list_stop.list_stop("Question") as stop:
                 stop.back_up()
                 self.addCleanup(backup.remove, stop.record.backup)
@@ -268,7 +275,7 @@ class StopViewTests(ReviewLinksServerFixture):
             _ = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
             self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
             self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
-            self.assertTrue(case.fixture.delivery_done.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(len(case.fixture.messages), 1)
 
     def test_delivered_keeps_drafts_for_an_unreadable_record(self) -> None:
