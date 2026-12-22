@@ -395,7 +395,10 @@ The unit starts its opening prompt after the move deadline scope ends.
 The native identity check and the first submission share `opening_prompt_seconds`.
 An earlier deadline in the member thread shortens this window.
 If Herdr reports `not_sent` or `unknown`, the move sends the message once through `_deliver_move_prompt`.
-The move does not read the transcript again.
+After submission, the move allows up to `opening_prompt_seconds` for a real answer or the start of compaction.
+The move deadline can shorten this wait.
+The move checks the destination session's compaction marker and transcript immediately and then once each second.
+Compaction that starts after launch counts immediately, even if submission has not yet returned.
 The row records whether the relay sent or queued the message or could not confirm delivery.
 If delivery remains unconfirmed, the move prints the manual `send.py` command to stderr.
 The row keeps the manual `send.py` command in `resume_command` while delivery is pending or unconfirmed.
