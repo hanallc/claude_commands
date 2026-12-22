@@ -184,38 +184,23 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/happy.md and do its ste
 
 ### Phase 6 — The approval of a Plan (step 22B, service)  · status: todo
 
-**Depends on:** Phase 3, Phase 5. Outside this plan: the List functions of step 22A, and `scripts/direct/plan_sequence.py` of step 26A, on main.
+**Depends on:** Phase 3, Phase 5. Outside this plan: the List functions of step 22A, and `scripts/direct/plan_sequence.py` of step 26A with the owner of each line, on main.
 
 #### Work Order
-
-**Pending decision: the owner of an item that the approval makes**
-
-Actual problem:
-`the_list.add` needs an owner for each new item. The lines of the plan document name none.
-
-What exists now:
-- `plan_sequence.read` gives the number, the title and the "after" links of each line.
-- `ItemOwner` also accepts `UnassignedOwner`. Such an item shows "No owner", and no button starts it.
-
-What should change:
-- Each new line of the plan document names its owner, and `plan_sequence.read` gives it.
-
-Recommendation:
-Put the owner in the line. The other answer is that the producer of the Plan is the first owner and gives the item to a unit later.
 
 **Goal:** one operation approves a revision of a plan document, makes the missing items and applies nate's button to each line.
 
 **Spec:**
 Make `scripts/production/plan_approval.py` with `approve(keeper, identity, text, button, request) -> PlanApprovalResult`. `button` is "Work on now" or "Add to queue".
 
-1. `plan_sequence.read(text)` gives the lines, the numbers, the lines with no number, the repeated numbers and the revision. The revision is the SHA-256 of the text.
+1. `plan_sequence.read(text)` gives the lines, the numbers, the lines with no number, the repeated numbers, the owner of each line and the revision. The revision is the SHA-256 of the text.
 2. Use this order:
    1. Save a copy of the text under the revision.
    2. Make each missing item. Its first log entry names the revision, so a second run knows the items that this approval made.
    3. Write the "after item N" links. A line can follow a later line, so each item exists before the first link.
    4. Do the button on each line, in the order of the lines.
    5. Write `PlanApproved(revision, button)` in the log of the Plan. A stop before this write leaves the revision not approved, so the buttons stay.
-3. Make a missing item with `the_list.add(..., number=ReservedNumber(N))`: Queued, and `part_of` the Plan.
+3. Make a missing item with `the_list.add(..., number=ReservedNumber(N))`: Queued, and `part_of` the Plan. Its owner is the owner that its line names. A line with no owner makes an item with `UnassignedOwner`.
 4. Start an item with `the_list.start_item`. Change a queue place with `queue_order` under the lock of its owner. Lock order: the queue file, the List admission, one record.
 5. The result has one entry for each line: made, started, moved, no change with the reason, or the error. It lists the lines of cases 9 and 10 for the producer.
 6. The operation never removes a mark and never takes back started work. A second run gives the same result.
@@ -256,7 +241,7 @@ The contract of the approval:
 
 **Files:**
 - `scripts/production/plan_approval.py` — new module
-- `scripts/production/test_plan_approval.py` — the 11 cases, each button row with both buttons, a line that follows a later line, and a stop after each write
+- `scripts/production/test_plan_approval.py` — the 11 cases, each button row with both buttons, a line that follows a later line, a line with no owner, and a stop after each write
 - `scripts/production/queue_order.py` — one operation that puts several items on top in their order
 
 **Workers:** 1 writer + 1 tester — split by file.
@@ -318,7 +303,7 @@ The contract of the approval:
    Add `part_of`, "was delivered" and "approved" to `ListSummary` in the List projection. Then `counted` calculates from the summaries at each page build, and a page build reads no item log. A changed item needs no write to its Plan.
 4. The press shows at once that the approval runs. The page then shows the result of each line. On a failure, it shows the lines that are done and the error. nate presses the button again.
 5. `serve.py` gets one route. The route calls `plan_approval.approve` with the text of the revision that the page showed, and it uses the request id of the page for a repeat. The route follows the List stop, as each other List action does.
-6. The page never decides a state or a result.
+6. The page never decides a state or a result. An item with no owner shows the reason "No owner".
 7. The producer of the Plan gets one message that lists the lines with no number and the repeated numbers of the approval. Use the List delivery that exists. A repeated request sends no second message.
 
 **Files:**
