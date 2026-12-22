@@ -32,7 +32,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cargo_box, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cargo_box, cloud_gate, cloud_gate_run, gate_box, gate_source, ledger, style_tools
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
@@ -283,7 +283,7 @@ class GuestTests(unittest.TestCase):
             suite = repo / 'scripts' / 'fixture'
             suite.mkdir(parents=True)
             copy_startup(repo)
-            links = {'step': 'size', 'commit': 'fixture-head', 'source': 'https://fixture.invalid/source',
+            links = {'step': 'size', 'commit': 'fixture-head', 'style': 'fixture', 'source': 'https://fixture.invalid/source',
                      'log': 'https://fixture.invalid/log', 'result': 'https://fixture.invalid/result',
                      'module_seconds': 'https://fixture.invalid/module_seconds'}
             _ = (root / 'links.json').write_text(json.dumps({**links, 'module_time_limit_s': module_limit_s}))
@@ -347,6 +347,7 @@ class GuestTests(unittest.TestCase):
             original_run = gate.run_suites
             def run_suites(repo: Path, *, full: bool, machine: gate.WholeMachine,
                            suite_location: gate.GateSuiteLocation, module_time_limit_s: float) -> gate.GateRun:
+                self.assertEqual(os.environ['PATH'].split(os.pathsep)[0], str(root / 'style'))
                 self.assertEqual(machine.module_seconds, timings)
                 # The box suites go under the configured gate root, not the box disk.
                 self.assertEqual(suite_location, gate.GateBoxParent(gate_root))
@@ -450,6 +451,13 @@ class PairedTrialTests(CostFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        def fixture_pack(state: Path, commit: str) -> Path:
+            path = style_tools.path(state, commit)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_bytes(b'fixture')
+            return path
+
+        _ = self.enterContext(mock.patch('scripts.aws_target.style_tools.pack', side_effect=fixture_pack))
         _ = self.settings.write_text(self.settings.read_text().replace('region=us-east-1', 'region=us-east-2'))
         _ = self.enterContext(mock.patch.object(trial, 'account_settings_path', return_value=self.settings))
         record = self.root / 'staff.json'
@@ -464,7 +472,7 @@ class PairedTrialTests(CostFixture):
         for args in (('init', '-q'), ('config', 'user.name', 'Fixture'), ('config', 'user.email', 'fixture@example.invalid')):
             _ = trial.checked_git(self.repo, *args)
         copy_test_runner(self.repo)
-        for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py',
+        for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py', 'scripts/aws_target/style_tools.py',
                          'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
                          'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
                          'scripts/lib/copy_record.py',
@@ -492,6 +500,7 @@ class Sample(unittest.TestCase):
         pathlib.Path('generated').touch()
         with open(os.environ['PAIRED_TRACE'], 'a') as trace:
             trace.write(json.dumps(dict(pid=os.getpid(), cwd=os.getcwd(), home=os.environ['HOME'],
+                                       style=os.environ['PATH'].split(os.pathsep)[0],
                                        temporary=os.environ['TMPDIR'], config=os.environ['CONF_DIR'])) + '\\n')
 ''')
         _ = trial.checked_git(self.repo, 'add', '.')
@@ -1164,6 +1173,7 @@ else:
         request['module_time_limit_s'] = guest_deadline_s if limit is None else limit
         links: dict[str, object] = {'production': True, 'step': 'size', 'log': 'log', 'result': 'result',
                                     'instance_type': 'm7a.8xlarge'}
+        links.update(style='changed pack', style_base='base pack')
         if private:
             request.update(source_form=gate_source.SOURCE_FORM, origin_main=self.base,
                            origin_main_tree=gate_source.git(self.repo, 'rev-parse', self.base + '^{tree}'),
@@ -1463,6 +1473,9 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
         self.assertEqual(len({row['temporary'] for row in traces}), 8)
         self.assertEqual(len({row['home'] for row in traces}), 8)
         self.assertEqual(len({row['cwd'] for row in traces}), 2)
+        for row in traces:
+            name = 'style_base' if Path(str(row['cwd'])).name == 'base' else 'style'
+            self.assertEqual(row['style'], str(self.root / 'box' / name))
         self.assertTrue(all(row['tests'] == 1 and row['status'] == 0 for row in runs))
         self.assertTrue(all(isinstance(row['cpu_s'], float) and isinstance(row['peak_mib'], float) for row in runs))
         self.assertTrue((self.root / 'box/measure').exists())

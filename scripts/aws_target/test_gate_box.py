@@ -155,8 +155,8 @@ subprocess.run = check_transfer
         fixture = trial_tests.PairedTrialTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        guest = gate_box.GUEST.replace('        entry(root, links, result)\n',
-                                      '        candidate.log_box_end = lambda root: None\n        entry(root, links, result)\n')
+        guest = gate_box.GUEST.replace('                entry(root, links, result)\n',
+                                      '                candidate.log_box_end = lambda root: None\n                entry(root, links, result)\n')
         with mock.patch.object(gate_box, 'GUEST', guest):
             reply, _ = fixture.guest()
         self.assertEqual(reply['verdict'], 'pass', reply)
@@ -593,6 +593,7 @@ curl() {
         self.assertIn('stage=bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial', script)
         objects = {
             'source': 'source/' + 'a' * 64 + '.bundle',
+            'style': 'source/attempt.style.tar.gz',
             'guest': 'requests/attempt.guest.py',
             'request': 'requests/attempt.json',
             'log': 'artifacts/attempt/gate.log',
@@ -609,10 +610,13 @@ curl() {
                 full = {**links, **signed, 'attempt': 'a' * 32, 'region': 'us-west-2', 'mode': 'gate',
                         'commit': 'a' * 40, 'tree': 'b' * 40, 'instance_type': 'c7a.4xlarge',
                         'origin': 'https://example.invalid/team/project.git'}
+                full['style_sha256'] = 'b' * 64
                 parallel = gate_box.user_data(full, 'f' * 40, 20, 5, 1800)
                 self.assertLessEqual(len(parallel.encode()), 16384)
                 _, parallel = unpack_boot_script(parallel)
                 self.assertIn('gate_profile() {', trial_tests.boot_session(parallel))
+                self.assertIn('nix-store --import', parallel)
+                self.assertNotIn('PATH="$box_dir/style:', parallel)
                 self.assertIn('sys.exit(boot_with_source(bootstrap, image_tools=False))', parallel)
                 serial = gate_box.user_data({**full, 'paired': 'true'}, 'f' * 40, 20, 5, 1800)
                 self.assertLessEqual(len(serial.encode()), 16384)

@@ -2481,3 +2481,22 @@ The queue gets a settled refusal only after the exact claim is free.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 A pinned call prints the refusal reason and exits with status 2.
 
+
+## cargo-style for Python tests
+
+Each revision selects a cargo-liner commit in `config/style_reader.conf` with `cargo_style_commit`.
+Older revisions use the controller setting.
+Before AWS placement, the first Python gate for a commit builds cargo-style and its ticket extension through the natedev queue.
+A trial prepares both packs before it sets the expiry time.
+The scratch task expires if the build stops.
+A lock protects the build until the controller publishes the compressed pack under `cargo-style/` in the AWS target state folder.
+The controller refuses a new Python launch without the pin or its pack.
+Only a saved launch can continue without the pin.
+The pack includes the Nix closure for both files.
+
+The controller uploads one pack per distinct commit under the attempt's source prefix.
+The box downloads each pack while it prepares the guest.
+Root checks the SHA-256 digest and imports the closure before the test user starts.
+Only the Python tests receive the tool folder on PATH.
+Each side of a paired trial uses its own selection.
+Cargo and Hana boxes receive no pack.

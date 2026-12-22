@@ -11,6 +11,7 @@ from typing import cast
 import unittest
 from unittest import mock
 
+from scripts.aws_target import style_tools
 from scripts.build_hold import build_hold
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue import admission_records as records, execution_identity, memory_feed, queue_place
@@ -69,10 +70,30 @@ def gate_source(fixture: PlacementFixture, repository: str, *, enabled: str = "o
                      "commit", "-q", "--allow-empty", "-m", "fixture")):
         _ = subprocess.run(("git", "-C", str(source), *command), capture_output=True,
                            check=True, timeout=TEST_HANG_GUARD_SECS)
+    if repository == 'claude_commands':
+        state = target_config.ssh_target_state_directory('aws')
+        pack = style_tools.path(state, conf.read_or_repository('style_reader').text(style_tools.KEY))
+        assert pack.resolve().is_relative_to(fixture.root.resolve())
+        pack.parent.mkdir(parents=True, exist_ok=True)
+        _ = pack.write_bytes(b'fixture pack')
     return source
 
 
 class FirstStepTests(unittest.TestCase):
+    def test_style_build_failure_stops_placement(self) -> None:
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, 'claude_commands')
+            cloud = register_scaler(fixture)
+            with (mock.patch.object(gate_targets, 'scaler_gate_exclusion', return_value=''),
+                  mock.patch.object(style_tools, 'pack', side_effect=ValueError('cargo-style build failed: fixture')) as build,
+                  mock.patch.object(first_step, '_placement_grant') as place,
+                  self.assertRaisesRegex(first_step.FirstStepRefused, 'cargo-style build failed: fixture') as refused,
+                  first_step.admitted_run(GATE_COMMAND, source, targets=gate_names((cloud.destination.target,)))):
+                self.fail('The gate ran without its pack')
+            self.assertEqual(refused.exception.exit_code, 1)
+            build.assert_called_once()
+            place.assert_not_called()
+
     def test_late_settlement_reply_uses_placement_control(self) -> None:
         with PlacementFixture() as fixture:
             request = placement_request(fixture)

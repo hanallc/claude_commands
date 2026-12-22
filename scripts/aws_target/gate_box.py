@@ -17,6 +17,7 @@ import math
 import re
 import subprocess
 
+from scripts.aws_target import style_tools
 from scripts.lib.process_group import process_group_signal_source
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as python_startup
 from scripts.production.gate_routes import GateJobKind, GateJobResult, GateRun, SuiteMode
@@ -107,7 +108,7 @@ def validate_cargo_result(row: dict[str, object], task: dict[str, object]) -> No
 
 
 # The candidate supplies the supervisor for both tested trees.
-PAIRED_GUEST = r'''from pathlib import Path
+PAIRED_GUEST = f'STYLE, STYLE_BASE = {style_tools.NAMES!r}\n' + r'''from pathlib import Path
 import math, signal, tempfile
 from scripts.production.gate import process_memory_mib, test_module_environment
 
@@ -150,6 +151,9 @@ def paired_trial():
                     with tempfile.TemporaryDirectory(dir=root) as temporary:
                         work = Path(temporary)
                         environment = test_module_environment(work, dict(os.environ))
+                        if STYLE in links:
+                            name = STYLE_BASE if variant == 'base' and STYLE_BASE in links else STYLE
+                            environment['PATH'] = str(root / name) + os.pathsep + environment['PATH']
                         if warming:
                             environment.pop('TEST_TIMES_OUT', None)
                         environment['CONF_DIR'] = str(repo / 'config')
@@ -1088,7 +1092,7 @@ def wait_for_metadata(root: Path) -> None:
 
 
 # The live bootstrap verifies the tree before it calls the candidate entry point.
-GUEST = (_SOURCE_COPY_SUPERVISOR + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
+GUEST = (_SOURCE_COPY_SUPERVISOR + f'STYLE = {style_tools.STYLE!r}\n' + r'''import concurrent.futures, datetime, importlib, json, os, pathlib, sqlite3, subprocess, sys, time, traceback, zlib
 root = pathlib.Path(os.environ.pop('GATE_BOX_DIR', '/var/lib/gate-trial'))
 os.environ.pop('box_dir', None)
 links = json.loads((root / 'links.json').read_text())
@@ -1226,7 +1230,13 @@ try:
             from scripts.aws_target import cargo_box
             result.update(cargo_box.run_guest(root, gate_request, links, get))
         else:
-            entry(root, links, result)
+            original_path = os.environ['PATH']
+            try:
+                if STYLE in links and gate_request.get("task") != "paired":
+                    os.environ["PATH"] = str(root / STYLE) + os.pathsep + original_path
+                entry(root, links, result)
+            finally:
+                os.environ["PATH"] = original_path
 except Exception as error:
     source_copy_reply(cancel=True)
     timing_transfer.close()
@@ -1450,6 +1460,14 @@ trap boot_failed EXIT
 GATE_IMAGE_OWNER_TAG = 'cloud-claude-gate-image'
 
 
+STYLE_INSTALL = r"""
+printf '%s  %s\n' "$2" "$1" | sha256sum -c - || { echo "cargo-style sha256 failed" >&2; exit 21; }
+mkdir "$3" && tar -xzf "$1" -C "$3" || exit 22
+nix-store --import < "$3/closure" >/dev/null || exit 23
+rm "$3/closure" "$1"
+"""
+
+
 def user_data(links: dict[str, str], revision: str, lifetime_minutes: int, log_push_s: float,
               module_time_limit_s: float, *, tool_paths: tuple[str, ...] = ()) -> str:
     """Run directly in amazon-init on each boot."""
@@ -1473,7 +1491,7 @@ fi
         cold = warm = 'boot_error' if 'boot_error' in links else 'result'
     else:
         cold, warm = 'ready-cold', 'ready-warm'
-    shell_links = {'log', 'guest', 'request', cold, warm}
+    shell_links = {'log', 'guest', 'request', *style_tools.NAMES, cold, warm}
     signed = set(signed_urls(links))
     link_rows = '\n'.join(
         f'{json.dumps(key)}\t{int(key in shell_links)}\t{int(value in signed)}\t{json.dumps(value)}'
@@ -1481,6 +1499,30 @@ fi
     def download(key: str, name: str) -> str:
         return (f"gate_curl 'GET {key}' --config \"$box_dir/{key}.curl\" {shlex.join(BOX_CURL_RETRY)} "
                 f'--max-time 60 -o "$box_dir/{name}"\n')
+    starts = ends = ''
+    for name in style_tools.NAMES:
+        if name not in links:
+            continue
+        archive = name + '.tar.gz'
+        digest = shlex.quote(links[name + '_sha256'])
+        starts += f'''(
+{download(name, archive).rstrip()} || exit 20
+bash -ec {shlex.quote(STYLE_INSTALL)} install "$box_dir/{archive}" {digest} "$box_dir/{name}"
+) &
+{name}_pid=$!
+'''
+        ends += f'''wait "${name}_pid" || {{
+    case $? in
+        20) cause=download ;;
+        21) cause=sha256 ;;
+        22) cause=unpack ;;
+        23) cause=import ;;
+        *) cause=setup ;;
+    esac
+    echo "$(date --utc +%FT%TZ) stage=cargo-style $cause failed"
+    exit 1
+}}
+'''
     downloads = download('guest', 'guest.py')
     if 'request' in links:
         downloads = (downloads.rstrip() + ' &\nguest_pid=$!\nrequest_status=0\n'
@@ -1506,10 +1548,10 @@ fi
     cpu_work_unavailable = shlex.join(f'box_start {key}=unavailable' for key in BOX_CPU_WORK_FIELDS)
     session = '''set +x +v
 umask 022
-''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+''' + SHELL_CURL + starts + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 ''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
-''' + box_metadata_log() + downloads
+''' + box_metadata_log() + downloads + ends
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
 tool_folders=
 tool_outputs=$(readlink -f /etc/gate-tools/profile) || tool_outputs=
