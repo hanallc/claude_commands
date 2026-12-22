@@ -812,6 +812,85 @@ class TheListTests(unittest.TestCase):
         the_list._save(store, replace(current, parked_until=moment + timedelta(days=1)))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(the_list.due_question_reminders(store, moment), [])
 
+    def change_question(self, *, verdict: str = "", kind: str = "") -> list_records.ListItem:
+        """List 2495: write one open change of OWNER with a question of nate and no answer."""
+        item = self.add("Check the change")
+        the_list.save_item(list_records.item_store(MORTY.id), replace(item, producer=BOB.id))
+        lists, reviews = self.root / "change-review", self.root / "reviews"
+        lists.mkdir()
+        reviews.mkdir()
+        self.enterContext(patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(lists)}))
+        path = lists / "change-review - runner.md"
+        _ = path.write_text("## To review\n\n| # | Change | Verdict | Producer | Production | Item |\n"
+                            + "| --- | --- | --- | --- | --- | --- |\n"
+                            + f"| C11 | A change | {verdict} | {OWNER.id} | {RUNNER.id} | {item.id} |\n")
+        question = {"question_id": "14ea165c", "text": "What no longer applies?", "delivery": None}
+        _ = change_routing.delivery_path(reviews, path, "C11").write_text(json.dumps(
+            {"handed_at": START.isoformat(), "question": question | ({"kind": kind} if kind else {})}))
+        return item
+
+    def test_unanswered_question_on_a_change_orders_the_unit_then_the_producer(self) -> None:
+        item = self.change_question()
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        owner_wait, producer_wait = the_list.question_wait_minutes()
+        sent: list[staff.StaffId] = []
+
+        def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(urgent and once_key)
+            self.assertTrue(text.startswith(f"URGENT: nate asked a question on change runner/C11 (List item {item.number}) at "))
+            self.assertIn("change_page.py answer-question --item runner/C11 --question 14ea165c", text)
+            self.assertTrue(text.endswith("nate's question: What no longer applies?"))
+            sent.append(recipient.id)
+
+        with patch.object(the_list, "_send_assignment_notice", side_effect=record):
+            for minutes, expected in ((owner_wait - 1, []), (owner_wait, [OWNER.id]),
+                                      (owner_wait + producer_wait - 1, [OWNER.id]),
+                                      (owner_wait + producer_wait, [OWNER.id, BOB.id]),
+                                      (owner_wait + 3 * producer_wait, [OWNER.id, BOB.id])):
+                with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                    the_list.remind_unanswered_questions(store, members)
+                self.assertEqual(sent, expected, minutes)
+            # List 1103: the move puts the same question id on the item. The receipts stop a second order.
+            current = list_records.load(MORTY.id, item.id)
+            moved = question_record.Question("14ea165c", START.isoformat(), "What no longer applies?")
+            the_list.save_item(store, replace(current, questions=(moved,)))
+            list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+            with patch.object(the_list, "now", return_value=START + timedelta(days=1)):
+                the_list.remind_unanswered_questions(store, members)
+            self.assertEqual(sent, [OWNER.id, BOB.id])
+
+    def test_question_on_a_change_of_a_gone_unit_goes_to_its_showrunner(self) -> None:
+        _ = self.change_question()
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        exited = replace(OWNER, exited=staff.Exited("2026-11-16T12:00:00-05:00", str(MORTY.id), "The work ended."))
+        retired = replace(OWNER, worktree=staff.RemovedWorktree(local_machine(), self.root))
+        others = tuple(row for row in members.rows if row.id != OWNER.id)
+        moment = START + timedelta(hours=1)
+        for name, rows, owner in (("active", members.rows, OWNER.id), ("exited", (*others, exited), RUNNER.id),
+                                  ("retired", (*others, retired), RUNNER.id), ("removed", others, RUNNER.id)):
+            with self.subTest(name=name):
+                orders = the_list.due_change_question_orders(store, replace(members, rows=rows), moment)
+                self.assertEqual([order.owner for order in orders], [owner])
+
+    def test_question_on_a_change_with_a_verdict_gets_no_order(self) -> None:
+        _ = self.change_question(verdict=change_review.WITHDRAWN)
+        self.assertEqual(the_list.due_change_question_orders(
+            list_records.item_store(MORTY.id), staff.snapshot(), START + timedelta(days=1)), [])
+
+    def test_feedback_on_a_change_gets_no_order(self) -> None:
+        _ = self.change_question(kind="feedback")
+        self.assertEqual(the_list.due_change_question_orders(
+            list_records.item_store(MORTY.id), staff.snapshot(), START + timedelta(days=1)), [])
+
+    def test_question_on_a_change_with_a_parked_item_gets_no_order(self) -> None:
+        item = self.change_question()
+        store = list_records.item_store(MORTY.id)
+        current = list_records.load(MORTY.id, item.id)
+        the_list._save(store, replace(current, parked_until=START + timedelta(days=2)))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(the_list.due_change_question_orders(store, staff.snapshot(), START + timedelta(days=1)), [])
+
     def old_record(self, title: str = "Deliver the page", *,
                    changes: the_list.ItemChanges | None = None) -> list_records.ListItem:
         """Item 753: only a record from before the type field has no type, in its fields or in its log."""
