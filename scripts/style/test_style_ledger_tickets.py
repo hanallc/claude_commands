@@ -95,6 +95,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_different_builds(self) -> None:
+        self._use_reader_protocol()
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
         extension = Path(os.environ["STYLE_READER_BINARY"]).resolve().with_name("libcargo_style_ticket" + suffix)
         program = Path(os.environ["STYLE_READER_BINARY"])
@@ -110,6 +111,25 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(reason, result.stderr)
                 self.assertFalse((self.root / "absent").exists())
+                with (_rule_request.session(), self.assertRaisesRegex(style_reader.ReaderError, reason),
+                      _rule_request.session((program, requirements))):
+                    self.fail("the plain session accepted incompatible requirements")
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            _ = style_reader.TicketWriter(db)
+            build, = cast(tuple[str], db.execute("SELECT style_ticket_protocol('version')").fetchone())
+        checked: dict[str, object] = {"protocol": 1, "ticket": 1, "minimum": [0, 0, 0], "build": build}
+
+        def catalog() -> dict[str, object]:
+            return _rule_request.read("rule_catalog", global_root=str(self.rule_dir), names=["missing"])
+
+        expected = catalog()
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("reader restarted")):
+            for _ in range(2):
+                with _rule_request.session((program.resolve(), checked)):
+                    self.assertEqual(catalog(), expected)
+                self.assertEqual(catalog(), expected)
+
         binary = self._ticket_program(1)
         binary.with_name(extension.name).symlink_to(extension)
         with closing(sqlite3.connect(":memory:")) as db, mock.patch.object(subprocess, "run") as start:
@@ -2507,7 +2527,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def refresh(copy: style_ledger.Ledger) -> None:
             actor = style_ledger.WaiveByPerson("ana")
-            self.assertIsInstance(copy.decline_findings(ids[:1], "Keep", actor)[ids[0]], style_ledger.CellStillHeld)
+            shared = style_config.ticket_source() is style_config.ReaderSource.RUST
+            with _rule_request.session() if shared else nullcontext():
+                self.assertIsInstance(copy.decline_findings(ids[:1], "Keep", actor)[ids[0]], style_ledger.CellStillHeld)
             copy.set_tip(changed)
             self.assertIsInstance(copy.decline_findings(ids[1:], "Keep", actor)[ids[1]], style_ledger.InputChangedSinceJudged)
             copy.set_tip(self.initial_tip)

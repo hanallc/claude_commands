@@ -4980,20 +4980,21 @@ class Ledger:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
-            request = json.dumps({"operation": operation, **inputs})
+            request: dict[str, object] = {"operation": operation, **inputs}
             if (operation == "recheck_merged" or (operation == "rename_proofs" and "applied_only" in inputs)
                     or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
             else:
                 if self._ticket_writer is not None and operation in ("build_proof", "yield_path"):
                     binary, requirements = _requirements(self._ticket_writer)
-                    request = json.dumps({"operation": "checked_read", "requirements": requirements, "request": request})
+                    request = {"operation": "checked_read", "requirements": requirements, "request": request}
                 else:
                     binary = style_reader.reader_binary(use="ticket")
                 result = subprocess.run([binary, "ticket", action, "--repo", self.repo,
-                                         "--ledger", self.database], input=request,
+                                         "--ledger", self.database], input=json.dumps(request),
                                         text=True, capture_output=True, check=False)
                 if result.returncode:
+                    # Remove this check when the minimum reader version supports checked reads.
                     if "checked_read" in result.stderr:
                         raise LedgerError(f"{binary} does not support checked ticket reads. Update cargo-style.")
                     raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
