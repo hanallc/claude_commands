@@ -11,6 +11,7 @@ import json
 import io
 import os
 import re
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import redirect_stderr
 from dataclasses import dataclass, replace
@@ -44,7 +45,7 @@ from scripts.build_queue.scope_activity import (
     RunningServiceJob, LiveBuildRun, NoLiveBuildRun, ScopeProcess, ScopeProcesses,
 )
 from scripts.lint import test_memory_admit as memory_tests
-from scripts.lib import atomic_file, conf, process_start, test_hang_guard
+from scripts.lib import atomic_file, background_read, conf, process_start, test_hang_guard
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.review_links import console_theme
@@ -213,6 +214,7 @@ class MemoryFeedFixture(unittest.TestCase):
     root: Path = Path()
     output: Path = Path()
     configuration: Path = Path()
+    viewer: mock.Mock = mock.Mock()
 
     @functools.cached_property
     def merge_archive(self) -> memory_feed.MergeArchive:
@@ -295,6 +297,18 @@ class MemoryFeedFixture(unittest.TestCase):
                                                return_value={"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}))
         _ = self.enterContext(mock.patch.object(scheduled_runs, "start_refresh",
                                                side_effect=self.finished_schedule_refresh))
+        _ = self.enterContext(mock.patch.object(background_read, "start", new=self.finished_read))
+        # A page stays open in each test that does not read the real mark.
+        self.viewer = self.enterContext(mock.patch.object(memory_feed, "viewer_present", return_value=True))
+
+    @staticmethod
+    def finished_read[T](read: Callable[[], T], _name: str) -> Future[T]:
+        future: Future[T] = Future()
+        try:
+            future.set_result(read())
+        except Exception as error:
+            future.set_exception(error)
+        return future
 
     @staticmethod
     def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,

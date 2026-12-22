@@ -23,12 +23,13 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import closing, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
 from enum import Enum, auto
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, assert_never, cast, final, overload
 
@@ -87,7 +88,7 @@ from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, comm
                                            public_queue_text, recorded_step, verify_value_options)
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, NotServiceSlice, ScopeProcesses
 from scripts.build_queue import admission_records, target_availability
-from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
+from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder, viewer_present
 from scripts.build_targets import target_config
 from scripts.copies import remote_copy_records
 from scripts.herdr import pane_reader
@@ -97,7 +98,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
-from scripts.lib import agent_program, code_version, conf, process_start, showrunner_state, waits
+from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -2690,6 +2691,7 @@ class ReportSections:
 
 # The page reads report.json only when this version in memory.json changes.
 REPORT_NAME = "report.json"
+VIEWER_POLL_SECONDS = 0.25
 REPORT_VERSION_LENGTH = 16
 REPORT_REFRESH_REQUEST = ".report-refresh"
 

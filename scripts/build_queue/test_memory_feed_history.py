@@ -29,6 +29,7 @@ import subprocess
 import sys
 import textwrap
 import tempfile
+import threading
 import time
 import weakref
 from types import SimpleNamespace
@@ -51,7 +52,7 @@ from scripts.build_queue import (
     progress_profile, queue_lines, queue_view, queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
-from scripts.build_queue import kill_action, scheduled_runs
+from scripts.build_queue import kill_action, memory_files, scheduled_runs
 from scripts.build_queue.test_scheduled_runs import READ_AT, SYNC, TimerFixture
 from scripts.build_queue.test_queue_view import cloud_reading
 from scripts.build_queue.queue_wait import NoNamedStep, recorded_step
@@ -365,6 +366,77 @@ class MemoryFeedTests(MemoryFeedFixture):
                         _ = memory_feed.main([])
                 self.assertEqual(published, expected)
                 self.assertEqual(clock.call_count, 11)
+
+    def test_with_no_open_page_the_feed_makes_no_reading_and_the_mac_alerts_continue(self) -> None:
+        self.viewer.side_effect = memory_files.viewer_present
+        _ = write_config_fixture(self.configuration, "mac_activity_refresh_seconds=30\n")
+        clock = [0.0]
+        checks: list[float] = []
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+            if clock[0] > 65:
+                raise FeedStopped
+
+        def check(_reading: queue_view.MacBuildReading) -> None:
+            checks.append(clock[0])
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot") as queue,
+              mock.patch.object(charts, "page_data") as report,
+              mock.patch.object(aws_costs, "read_saved_costs") as costs,
+              mock.patch.object(memory_feed, "notify_unplaced_mac_runs") as unplaced,
+              mock.patch.object(memory_feed, "notify_mac_script_sources", side_effect=check),
+              mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(time, "sleep", side_effect=advance),
+              self.assertRaises(FeedStopped)):
+            _ = memory_feed.main([])
+        self.assertEqual(checks, [0.0, 30.0, 60.0])
+        self.assertEqual(unplaced.call_count, 3)
+        for read in (queue, report, costs):
+            read.assert_not_called()
+        self.assertFalse((self.output / memory_files.DATA_NAME).exists())
+
+    def test_the_first_view_after_a_pause_shows_fresh_numbers_within_five_seconds(self) -> None:
+        self.viewer.side_effect = memory_files.viewer_present
+        self.output.mkdir()
+        data = self.output / memory_files.DATA_NAME
+        _ = data.write_text(json.dumps({"ok": True, "read_at": 1.0}))
+        os.utime(data, (1.0, 1.0))
+        stop = threading.Event()
+        paused = threading.Event()
+        wait = memory_feed.wait_for_viewer
+
+        def pause(configuration: memory_feed.FeedConfiguration) -> None:
+            paused.set()
+            wait(configuration)
+
+        def view(_folder: Path) -> queue_snapshot.PublishedView:
+            return fixture_published_view(captured_reading())
+
+        def version(_root: Path) -> str:
+            return "stopped" if stop.is_set() else memory_feed.LOADED_FEED_CODE_VERSION
+
+        with (mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                side_effect=view),
+              mock.patch.object(memory_feed, "wait_for_viewer", new=pause),
+              mock.patch.object(memory_feed, "installed_feed_code_version", new=version),
+              redirect_stderr(io.StringIO())):
+            feed = threading.Thread(target=memory_feed.main, args=([],), daemon=True)
+            feed.start()
+            try:
+                self.assertTrue(paused.wait(test_hang_guard.TEST_HANG_GUARD_SECS))
+                self.assertEqual(json.loads(data.read_text()), {"ok": True, "read_at": 1.0})
+                opened, started = time.time(), time.monotonic()
+                memory_files.mark_view(self.output, 0.125)
+                waited = time.monotonic() - started
+                page = cast(dict[str, object], json.loads(data.read_text()))
+            finally:
+                stop.set()
+                feed.join(test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertFalse(feed.is_alive())
+        self.assertLess(waited, memory_files.FIRST_READING_SECONDS)
+        self.assertIs(page["ok"], True)
+        self.assertGreaterEqual(data.stat().st_mtime, opened - 0.1)
 
     def test_token_dump_requests_keep_the_interval_after_slow_reads(self) -> None:
         clock = [0.0]
