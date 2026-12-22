@@ -1717,7 +1717,7 @@ def check_numbered_checkout(path: Path, location: Path,
         if isinstance(reason, checkout_safety.CheckedRetiredHead):
             return reason
     if reason is not None:
-        if retired or reason in PERSON_KEEP_REASONS:
+        if reason in PERSON_KEEP_REASONS or (retired and reason is not checkout_safety.WorktreeKeepReason.IN_USE):
             on_kept(path, reason)
         raise CopyCheckoutKept(reason.value)
     return None

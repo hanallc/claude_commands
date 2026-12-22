@@ -362,7 +362,8 @@ It shows the allocated bytes and the reason each stage stays. It does not follow
 
 On natedev, the unused-folder sweep reads completed retirements. The Mac skips this rule. It excludes names that staff or an open retirement still uses.
 A pause or exit does not retire a unit.
-The sweep lists the build folders of retired units under a separate rule at any age.
+The sweep lists retired unit folders under a separate rule at any age.
+The approval text reads "build folders of retired units, with a hidden copy of commits that are not on main".
 Removal needs remove mode, proof from three lists and nate's approval of the rule.
 
 The sweep checks the name again under the removal locks.

@@ -6283,7 +6283,7 @@ class SweepNotices:
         rows: list[tuple[Path, str]] = []
         digest = hashlib.sha256()
         told: dict[Path, str] = {}
-        for path in sorted(self.observed):
+        for path in sorted(self.observed | self.kept_checkouts.keys()):
             marker = folder / hashlib.sha256(os.fsencode(path)).hexdigest()
             try:
                 failure = self.failures.get(path)
@@ -6855,9 +6855,9 @@ class RetiredBuildSweep:
         ref = worktrees.discarded_ref(branch, head.commit)
         try:
             worktrees.require_complete_store(repo)
-            _ = worktrees.git(repo, "check-ref-format", ref)
-            titles = worktrees.git(repo, "--no-replace-objects", "--no-lazy-fetch", "log", "--format=%h %s",
-                                   f"refs/remotes/origin/main..{head.commit}", "--").stdout.rstrip()
+            _ = worktrees.rescue_git(repo, "check-ref-format", ref)
+            titles = worktrees.rescue_git(repo, "log", "--format=%h %s",
+                                          f"refs/remotes/origin/main..{head.commit}", "--").stdout.rstrip()
             notice = RescueNotice(str(path), path.parent.name, str(repo), ref, head.commit, titles)
             if preview:
                 count = len(titles.splitlines())

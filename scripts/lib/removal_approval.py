@@ -52,7 +52,7 @@ class RemovalKind(Enum):
 
 KIND_WORDS = {
     RemovalKind.BUILD_OUTPUT: "old build output on the build disk",
-    RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units",
+    RemovalKind.RETIRED_UNIT_BUILD: "build folders of retired units, with a hidden copy of commits that are not on main",
     RemovalKind.FINISHED_WORKTREE: "finished worktrees",
     RemovalKind.IDLE_COPY: "idle build copies",
     RemovalKind.SESSION: "ended session folders",

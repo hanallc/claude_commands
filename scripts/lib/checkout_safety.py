@@ -199,11 +199,15 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
             command = ["git", "--no-optional-locks"]
             timeout = repository_git_timeout()
             with child.checked():
-                if retired:
+
+                def read_head() -> str:
                     result = subprocess.run([*command, "rev-parse", "--verify", "HEAD^{commit}"],
                                             cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                             capture_output=True, timeout=timeout, check=True)
-                    head = result.stdout.decode("ascii").strip()
+                    return result.stdout.decode("ascii").strip()
+
+                if retired:
+                    head = read_head()
                     common = git_files.directory_path(checkout.common)
                     repository = common.parent
                     if checkout.registration == checkout.common or common.name != ".git" or common.is_relative_to(path):
@@ -221,6 +225,8 @@ def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, gene
                                          "--untracked-files=all", "--ignore-submodules=none"],
                                         cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                         capture_output=True, timeout=timeout, check=False)
+                if retired and read_head() != head:
+                    return WorktreeKeepReason.HEAD_CHANGED
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return failure
     if status.returncode or status.stderr:

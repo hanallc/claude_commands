@@ -1327,6 +1327,22 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 self.assertEqual(send.call_count, expected, printed)
         send.assert_called_once_with(((path, str(refusal)),), mock.ANY)
 
+        with self.subTest(recovery="unit name in use"):
+            inbox = self.notice_inbox()
+            staged = self.idle_copy(2)
+            stage = interrupt_copy_after_staging(staged)
+            notices = sweep.SweepNotices()
+            recovery = sweep.RetiredBuildSweep(build_folders.build_root(), retired.names, notices)
+            parent = fixture_member("showrunner", name="studio")
+            _ = fixture_member("unit", name=staged.parent.name, parent=parent.id)
+            with redirect_stdout(io.StringIO()) as output:
+                status = recovery.remove_one(staged, sweep.RetiredBuildStep.COPY, guard)
+            self.assertEqual(status, 0, output.getvalue())
+            self.assertIn("unit is no longer free", output.getvalue())
+            self.assertEqual((stage / "source.txt").read_text(), CANARY)
+            notices.publish()
+            self.assertIn(f"{staged}: unit is no longer free", inbox.read_text())
+
     def test_remove_mode_gives_a_removed_copy_no_kept_verdict_and_no_manual_row(self) -> None:
         path = self.idle_copy(1)
         status, printed = self.run_sweep("remove")
@@ -1454,13 +1470,16 @@ sys.exit(int(Path.home().joinpath("status").read_text()))
                     _ = finished_output.check_numbered_checkout(
                         path, path, observed.__setitem__, delete_started=False, retired=True,
                         read_directories=lambda: checkout_safety.ProcessDirectoriesRead((Path.cwd(),)))
-                self.assertEqual(observed[path], reason)
+                if reason is reasons.IN_USE:
+                    self.assertNotIn(path, observed)
+                else:
+                    self.assertEqual(observed[path], reason)
                 self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), tip)
                 self.assertEqual(worktrees.git(self.source, "for-each-ref", "refs/rescue").stdout, "")
 
     def test_retired_copy_survives_failed_write_wrong_ref_and_changed_head(self) -> None:
         inbox = self.notice_inbox()
-        for number, case in enumerate(("write", "wrong ref", "changed HEAD"), 1):
+        for number, case in enumerate(("write", "wrong ref", "changed HEAD", "during status"), 1):
             with self.subTest(case=case):
                 path, tip = self.unpublished_copy(number)
                 ref = worktrees.discarded_ref(f"unit-{number}", tip)
@@ -1482,7 +1501,22 @@ sys.exit(int(Path.home().joinpath("status").read_text()))
                     if case == "changed HEAD":
                         _ = worktrees.git(path, "reset", "--hard", self.commit)
 
-                with redirect_stdout(io.StringIO()) as output:
+                with ExitStack() as stack, redirect_stdout(io.StringIO()) as output:
+                    if case == "during status":
+                        # Switch HEAD just before the second inspection runs the real status command.
+                        git = shutil.which("git")
+                        assert git is not None
+                        wrapper = self.root / "git"
+                        _ = wrapper.write_text("""#!/bin/sh
+if [ "$1" = "--no-optional-locks" ] && [ "$2" = status ] && [ -f "$saved" ]; then
+    "$real_git" reset --hard "$other_tip" >/dev/null || exit 1
+fi
+exec "$real_git" "$@"
+""")
+                        wrapper.chmod(0o700)
+                        _ = cast(object, stack.enter_context(mock.patch.dict(
+                            os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}", real_git=git,
+                            saved=str(self.source / ".git" / ref), other_tip=self.commit)))
                     _ = finished_output.remove_finished_numbered_copy(
                         finished_output.FinishedNumberedCopy(path), cutoff="any age",
                         on_kept=notices.kept_checkouts.__setitem__, save_retired=save, require_retirement=lambda: None)
@@ -1494,20 +1528,28 @@ sys.exit(int(Path.home().joinpath("status").read_text()))
                 if case == "write":
                     self.assertEqual(list(sweep.rescue_directory().glob("*.json")), [])
                 self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(),
-                                 self.commit if case == "changed HEAD" else tip)
+                                 self.commit if case in ("changed HEAD", "during status") else tip)
 
     def test_stopped_sweep_retries_one_message_for_all_new_folders_and_refs(self) -> None:
         inbox = self.notice_inbox()
         stopped = sweep.RetiredBuildSweep(build_folders.build_root(), frozenset({"unit"}), sweep.SweepNotices())
+        other = self.root / "other.git"
+        _ = worktrees.git(self.root, "init", "--bare", str(other))
         for number in (1, 2):
             path, tip = self.unpublished_copy(number)
-            stopped.rescue(path, checkout_safety.CheckedRetiredHead(tip, self.source, True), preview=False)
+            _ = worktrees.git(other, "fetch", str(self.source), tip)
+            ref = worktrees.discarded_ref(f"unit-{number}", tip)
+            with mock.patch.dict(os.environ, GIT_DIR=str(other)):
+                stopped.rescue(path, checkout_safety.CheckedRetiredHead(tip, self.source, True), preview=False)
+            self.assertEqual(worktrees.git(self.source, "rev-parse", ref).stdout.strip(), tip)
+            self.assertEqual(worktrees.git(other, "for-each-ref", ref).stdout, "")
         kept = {self.idle_copy(3): checkout_safety.WorktreeKeepReason.DIRTY,
                 self.idle_copy(4): checkout_safety.WorktreeKeepReason.IGNORED_FILES}
         for status, count in ((2, 1), (1, 2), (0, 2)):
             with self.subTest(status=status), redirect_stderr(io.StringIO()) as errors:
                 _ = (self.root / "status").write_text(str(status))
-                sweep.SweepNotices(observed=set(kept), kept_checkouts=kept).publish()
+                with mock.patch.dict(os.environ, GIT_DIR=str(other)):
+                    sweep.SweepNotices(observed=set(kept), kept_checkouts=kept).publish()
                 messages = inbox.read_text().splitlines()
                 self.assertEqual(len(messages), count, errors.getvalue())
                 self.assertEqual(messages[0], messages[-1])
