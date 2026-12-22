@@ -4592,7 +4592,8 @@ class MovedInvestigations:
             item = list_records.with_report(item, report)
         saved = item.filed_exchanges
         if self.unread:
-            item = _with_filed_exchanges(item, self.unread, QuestionFiling.INVESTIGATION_MOVE)
+            # This filing changes only the log. The model selects states of question items.
+            item = _with_filed_exchanges(item, self.unread, QuestionFiling.INVESTIGATION_MOVE, model=list_settings.Model.OLD)
         return replace(item, record_details={**item.record_details, **self.details},
                        filed_exchanges=(*saved, *self.exchanges))
 
