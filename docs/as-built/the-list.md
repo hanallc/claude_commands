@@ -357,6 +357,28 @@ If the live file is missing, the reader uses the repository file.
 If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
 
+## Owner report
+
+Run `~/.claude/scripts/lib/py scripts/production/owner_report.py` from the repository root.
+The report reads the List and the staff file. It changes no records and proposes no owner.
+It counts each open item once. It excludes Delivered and Closed items.
+
+| Unit value | Count | Show the item |
+| --- | --- | --- |
+| Blank | empty | No |
+| The owner's staff ID or current name | owner | No |
+| A unit whose parent is the owner | own production | Yes |
+| Another staff ID or a unit outside the owner's production | other unit | Yes |
+| No unique match | not resolved | Yes |
+
+The report tries the staff ID first, then the owner's current name, then the current name of a unit.
+A unit name takes precedence over a worker name in the unit search.
+If several units share a name, exactly one must have the owner as its parent for a match.
+
+After the counts, the report groups items by producer and sorts each group by item number.
+Each entry shows the title, owner, Unit value, match and Next step.
+The producer reads the Next step to decide who does the work.
+
 ## List record format
 
 The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
@@ -584,6 +606,7 @@ It raises `ListError` for other states. No production code calls it yet.
 Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
 Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
 Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+For a question with fixed answers, name the answers with `ask --kind choice`.
 Blocked requires `--blocked-by`.
 An unread reply to nate marks the item New answer until Mark read.
 The record and its log save the `marks` field. Answered is a state of Question items.
@@ -651,6 +674,17 @@ Only `done` and `refused` store `result` and `result_at`.
 
 ### Commands and callers
 
+- `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
+  The owner, the item producer and the List producer can open a choice.
+  `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
+  Give each label and the next action on one line.
+  The first label names the primary button.
+  `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
+  The current owner can withdraw any choice on the item.
+  The State column shows each open choice with its answers. The item log keeps the selected answer.
+  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
+  A different sentence keeps the Needs me mark after a choice.
+  A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.

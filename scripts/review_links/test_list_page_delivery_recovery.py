@@ -84,7 +84,7 @@ class ListPageDeliveryTests(ListPageFixture):
                     try:
                         self.open_not_fixed_probe(origin, item, show="delivered")
                         self.studio_click("repairButton()")
-                        # The row shows Working at Undo end; the pending status follows with the server reply.
+                        # The row shows Working at the press; the pending status follows with the server reply.
                         pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                         self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                         self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"),
@@ -115,11 +115,11 @@ class ListPageDeliveryTests(ListPageFixture):
             try:
                 self.open_not_fixed_probe(origin, item, show="delivered")
                 self.studio_click("repairButton()")
-                self.studio_wait("repairRow().hasAttribute('data-send-held')")
+                self.studio_wait("repairRow().dataset.state==='Working'")
                 self.studio_click(other_toggle)
                 self.assertIs(self.studio_evaluate(f"{other_toggle}.getAttribute('aria-expanded')==='true' && "
-                                                   + "repairRow().hasAttribute('data-send-held')"), True)
-                # The row shows Working at Undo end; the pending status follows with the server reply.
+                                                   + "repairRow().dataset.state==='Working'"), True)
+                # The row shows Working at the press; the pending status follows with the server reply.
                 pending = json.dumps(f"Item #{item.number}: Saved. Delivery is pending.")
                 self.studio_wait(f"!{status}.hidden && {status}.textContent==={pending}")
                 self.assertIs(self.studio_evaluate("repairRow().dataset.state==='Working' && repairRow().hidden"), True)

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -98,7 +99,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if cast(str, options.command) == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
                                   check=False).returncode
-        return 0 if prove(copy, settings, cast(Path, options.report)) else 1
+        return 0 if prove(copy, replace(settings, stores=copy.stores), cast(Path, options.report)) else 1
 
 
 if __name__ == "__main__":
