@@ -15,6 +15,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from textwrap import wrap
 from types import SimpleNamespace
@@ -28,7 +29,7 @@ from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
 from scripts.herdr import pane_reader, herdr, herdr_types
-from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer
+from scripts.lib import conf_fixture, models_registry, nix_env, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
@@ -1472,6 +1473,44 @@ unit.director=flex
         assert isinstance(owner, staff.StaffOwner), owner
         self.assertEqual((owner.native_session, owner.family, owner.generation), (member.current_session, family, 2))
         self.assertEqual(registry_rows.rows(self.registry.read_text()), original)
+
+    def test_a_claude_switch_start_finds_the_worker_in_a_folder_of_its_unit(self) -> None:
+        start_agent = herdr.Herdr.start_agent  # The client of the fixture replaces it.
+        stack = self.enterContext(ExitStack())
+        fixture, member = self.profile_switch_member("worker", stack)
+        machine = remote.local_machine()
+        unit = staff.authority_snapshot().unit_by_worktree(machine, fixture.root)
+        assert unit is not None
+        self.assertEqual(member.parent, staff.ReportsTo(unit.id))
+        _ = write_registry(self.registry, {"roles": {f"unit.{unit.name}": "codex:sol:high", f"worker.{member.id}": "claude:opus:high"}},
+                           base_text=REGISTRY + conf_fixture.APPROVED_MODEL_PROFILES)
+        set_fixture_test_route(fixture.root, claude="claude3", codex="codex1")
+        session = str(uuid4())
+        configured = member_launch.configured_launch(member.id, worker_family="claude")
+        commands: list[list[str]] = []
+
+        def start(_name: str, _pane: str, _kind: str, _terminal: str, command: list[str], *_: object) -> None:
+            commands.append(command)
+
+        client = fixture.client
+        place = herdr.ProfileSwitchPaneLaunch("w1:p2", "terminal-w1:p2")
+        missing = herdr_types.HerdrFailure("no agent", "agent_not_found")
+        with (patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(client, "start_agent", new=partial(start_agent, client)), patch.object(client, "run_in_pane"),
+              patch.object(client, "result", side_effect=missing),
+              patch.object(client, "_start_in_shell", side_effect=start)):
+            launched = herdr.launch_prepared_agent(client.session, place, herdr.PreparedAgentEnvironment(fixture.root, {}), "claude",
+                ["--session-id", session], herdr.NoOpeningPrompt(), 1000, agent=member.id, client=client, configured=configured)
+        self.assertEqual(len(commands), 1, launched)
+        command = commands[0][1:]
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(fixture.root)
+        with patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute, self.assertRaises(SystemExit):
+            _ = nix_env.main(command)
+        arguments = cast(list[str], execute.call_args.args[1])
+        self.assertEqual(arguments[arguments.index("--session-id") + 1], session)
+        self.assertEqual(arguments[arguments.index("--model") + 1], configured.model)
 
     def test_next_set_model_completes_the_switch_claim_after_host_loss(self) -> None:
         fixture = test_stop_resume.StopResumeTests(configuration=test_stop_resume.profile_switch_configuration())
