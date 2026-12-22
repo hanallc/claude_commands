@@ -409,6 +409,7 @@ class SendTests(SendFixture):
         at = self.director_batch()
         self.session("owner", "Owner")
         self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        before_retirement = staff.snapshot()
         retired = self.staff_rows.pop("gone").id
         target = send.staff_queue_key(retired)
         queue = send.queue_path(target)
@@ -426,7 +427,8 @@ class SendTests(SendFixture):
             _ = errors.truncate()
             send.enqueue(send.Message(target, "send.py", "Grouped messages", "Retired report.",
                                       "producer-batch:gone", once_per_key=True, review_batch=True),
-                         "busy", at, recipient=send.StableRecipient(target), kept_after_busy=True)
+                         "busy", at, recipient=send.StableRecipient(target), membership=before_retirement,
+                         kept_after_busy=True)
             key = review_hold.BatchRecipientKey.director("lost-session")
             _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), "Lost report."),
                                                   urgent=False, wait=review_hold.BatchWait.DIRECTOR)
