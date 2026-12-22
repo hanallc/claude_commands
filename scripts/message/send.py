@@ -10974,7 +10974,7 @@ def release_retired_director_groups(row: staff.StaffRow) -> None:
     conversations = scan.conversations_for(row.id, current)
     if not (conversations or scan.unreadable or scan.directory_error is not None or path.exists()):
         return
-    review_hold.arm_director_group_retry(row.id)
+    review_hold.arm_director_group_retry()
     with review_hold.try_director_release_locks(), review_hold.pause_lock(row.id, timeout=0):
         scan = review_hold.scan_director_batches()
         scan.require_complete()
@@ -11253,13 +11253,7 @@ def recover_director_groups(row: staff.StaffRow) -> Result:
     scan = review_hold.scan_director_batches()
     scan.require_complete()
     conversations = scan.conversations_for(row.id, current)
-    result = release_director_conversations(conversations, schedule=False)
-    if result.outcome in ("sent", "queued", "kept", "skipped"):
-        scan = review_hold.scan_director_batches()
-        scan.require_complete()
-        if not scan.conversations_for(row.id, current):
-            review_hold.stop_director_group_retry(row.id)
-    return result
+    return release_director_conversations(conversations, schedule=False)
 
 
 def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False) -> None:

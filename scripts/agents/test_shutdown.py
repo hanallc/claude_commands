@@ -60,16 +60,39 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         python = lib / "py"
         _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
         python.chmod(0o755)
-        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg"),
+                                          SHUTDOWN_STATE_DIR=str(self.root / "shutdown")))
         return [str(launcher), "director"]
 
-    def test_no_saved_group_starts_no_python(self) -> None:
+    def test_idle_scan_starts_recovery_only_for_work_or_uncertainty(self) -> None:
+        command = [self.recovery_command()[0], "--retry"]
+        path = review_hold.BatchRecipientKey.director("idle").state_path
+        path.parent.mkdir(parents=True)
+        review_hold._write_state(path, review_hold.RecipientBatchState())
+        calls = self.root / "calls"
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertFalse(calls.exists())
+        for value in ("{", '{"messages":[],"paused":[]}', '{"unknown":1}', '{"messages":[{}]}', '{"paused":[{}]}', '{"releasing":{"id":"saved"}}'):
+            with self.subTest(value=value):
+                _ = path.write_text(value)
+                _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
+                calls.unlink()
+        path.unlink()
+        journal = shutdown.retirement_journal_folder() / "retired.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
+
+    def test_empty_legacy_timer_still_hands_off_to_the_scan(self) -> None:
         result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
                                 check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
-        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"])
 
-    def test_each_timer_tick_finds_new_groups_and_the_staff_mailbox(self) -> None:
+    def test_scan_and_legacy_ticks_route_saved_groups_and_mailboxes(self) -> None:
         command = self.recovery_command()
         groups = self.root / ".local/state/adhoc_review/.batches"
         groups.mkdir(parents=True)
@@ -85,14 +108,26 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         mailbox.parent.mkdir(parents=True)
         mailbox.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([command[0], "--scan"], check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([command[0], "--retry"], check=True, timeout=TEST_HANG_GUARD_SECS)
+        program = str(self.root / "agents/shutdown.py")
         self.assertEqual((self.root / "calls").read_text().splitlines(),
-                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"] * 3)
+                         [program, "_recover-director-groups", "director"] * 3
+                         + [program, "_scan-director-groups", program, "_retry-director-groups"])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:
         command = self.recovery_command()
-        # Keep this shell open after the empty check so the test can measure it.
-        with subprocess.Popen(["/bin/sh", "-c", '. "$0"; printf "ready\\n"; read -r _', *command],
+        # Pause the shell at the handoff to Python so the test measures only the launcher.
+        pause = """handoff() {
+    printf 'ready\n'
+    read -r reply
+    command exec "$@"
+}
+alias exec=handoff
+. "$0"
+"""
+        with subprocess.Popen(["/bin/sh", "-c", pause, *command],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
             assert process.stdout is not None
             try:
@@ -107,6 +142,8 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
                 self.assertFalse((self.root / "calls").exists())
             finally:
                 _ = process.communicate("\n", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"])
 
 
 def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
