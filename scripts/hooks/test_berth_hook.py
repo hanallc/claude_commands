@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from collections.abc import Callable, Mapping
@@ -596,17 +597,55 @@ class BerthHookTests(unittest.TestCase):
         # List 5974: a read-only command in a worktree with changed files. The board read claims no path.
         self.assert_silent_success_claims_nothing(board_envelope())
 
-    def test_a_silent_success_does_not_claim_a_released_file_again(self) -> None:
-        # List 5974: this worktree's own reservation left the file changed. Its holder root is a symlink to the root.
+    def own_board(self, lifecycle: dict[str, object], last_activity: str) -> dict[str, object]:
+        """This worktree holds src. The holder root is a symlink to the worktree root."""
         alias = self.root / "alias"
-        alias.symlink_to(self.repo)
-        text = json.dumps(board_envelope()).replace("/tmp/worker", str(alias)).replace("src/module", "src")
-        self.assert_silent_success_claims_nothing(cast(dict[str, object], json.loads(text)))
+        if not alias.is_symlink():
+            alias.symlink_to(self.repo)
+        text = json.dumps(board_envelope(lifecycle=lifecycle)).replace("/tmp/worker", str(alias)).replace("src/module", "src")
+        text = text.replace('"source": ', f'"freshness": {{"status": "fresh", "last_activity_at": "{last_activity}"}}, "source": ')
+        return cast(dict[str, object], json.loads(text))
 
-    def assert_silent_success_claims_nothing(self, board: dict[str, object]) -> None:
+    def released_now(self) -> dict[str, object]:
+        """This worktree released src after the last change of src/lib.rs, which is still not committed."""
+        changed = (self.repo / "src" / "lib.rs").lstat().st_ctime_ns
+        release = datetime.fromtimestamp(0, UTC) + timedelta(microseconds=changed // 1000 + 1)
+        return self.own_board({"stage": "outstanding", "protected_tip": HEAD}, release.isoformat())
+
+    def test_a_silent_success_does_not_claim_a_file_that_this_worktree_holds(self) -> None:
+        self.assert_silent_success_claims_nothing(self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z"))
+
+    def test_a_silent_success_claims_a_released_file_only_after_a_later_write(self) -> None:
+        # List 5974: a read claims nothing. cargo-berth says nothing for a write to a file of a released reservation.
+        lib = self.repo / "src" / "lib.rs"
+        _ = lib.write_text("fn b() {}\n")
+        self.assert_silent_success_claims_nothing(self.released_now(), write=False)
+        for change in ("write", "delete"):
+            with self.subTest(change=change):
+                _ = lib.write_text("fn c() {}\n") if change == "write" else lib.unlink()
+                result = self.shell_hook()
+                self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+                self.assertEqual([call["argv"] for call in self.berth_calls()][-3:-1],
+                                 [["hook", "post-tool-use"], ["board", "--json"]])
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+                before = len(self.berth_calls())
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:], [["hook", "post-tool-use"]])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
+    def forget_checked_files(self) -> None:
+        """Start as a new Codex session, which has no record."""
+        git_dir = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--absolute-git-dir"],
+                                 check=True, capture_output=True, text=True).stdout.strip()
+        for record in Path(git_dir).glob("berth-shell-checked-*.json"):
+            record.unlink()
+
+    def assert_silent_success_claims_nothing(self, board: dict[str, object], *, write: bool = True) -> None:
         _ = (self.root / "answer.json.board").write_text(json.dumps(board))
         self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        if write:
+            _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
         for calls in ([["hook", "post-tool-use"], ["board", "--json"]], [["hook", "post-tool-use"]]):
             with self.subTest(calls=calls):
                 before = len(self.berth_calls())

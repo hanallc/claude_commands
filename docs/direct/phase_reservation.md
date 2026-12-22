@@ -195,10 +195,11 @@ Do not dispatch until this contract reaches one of its four persisted states.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
-   When cargo-berth exits 0 and prints nothing, the hook claims nothing.
+   When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.
    One example is a path that no files list covers.
-   It reads the board, and only a path that another worktree blocks goes to `cargo-berth check`.
+   It reads the board. A path that another worktree blocks goes to `cargo-berth check`.
+   A path that this worktree released and then wrote again also goes there, and the check claims it.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn.
    The shell hook needs separate registration.

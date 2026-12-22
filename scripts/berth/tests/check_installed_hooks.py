@@ -109,6 +109,12 @@ class HookWrapperTests(InstalledFrontEndFixture):
             _ = self.engine_command(repository, ["release", reservation, "--json"], session_id="fixture-worker")
         released = reservations()
         self.assertEqual((after_command(), reservations()), ({}, released))
+        # A write after the release is claimed again, also when a read came first.
+        _ = (repository / "src/lib.rs").write_text("pub fn changed_again() {}\n", encoding="utf-8")
+        self.assertEqual(after_command(), {})
+        claimed_again = reservations()
+        self.assertEqual(len(cast(list[object], claimed_again)), 2)
+        self.assertEqual((after_command(), reservations()), ({}, claimed_again))
 
         holder = self.fixture_root / "holder"
         _ = self.git_command(repository, ["worktree", "add", "--quiet", "-b", "holder", str(holder)])

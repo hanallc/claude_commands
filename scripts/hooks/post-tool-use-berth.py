@@ -13,14 +13,16 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
 3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
    stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
    context, and the turn continues.
-4. When cargo-berth exits 0 and prints nothing, the hook claims nothing. It gives the new changed paths to the
+4. When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read. It gives the new changed paths to the
    earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
-   It reads the board, which claims no path. Only a path that a reservation of another worktree blocks goes to
-   `cargo-berth check`, whose refusal stops the worker's turn.
+   It reads the board, which claims no path. Two kinds of path go to `cargo-berth check`: a path that a reservation
+   of another worktree blocks, whose refusal stops the worker's turn, and a path that this worktree released
+   and then wrote again, which the check claims. A released path with no later write is not claimed.
 5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
    readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
-   The checked paths are recorded in a file in the worktree's git directory.
+   The checked paths are recorded in a file in the worktree's git directory. A released path is recorded with its
+   change time, so a later write makes the hook check it again.
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
 """
@@ -42,6 +44,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from subprocess import CompletedProcess
 
+# The recorded change time of a path that needs no second check in this Codex session.
+CHECKED = 0
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
@@ -94,15 +98,30 @@ def checked_record(git_dir: str, session: str) -> Path:
     return Path(git_dir) / (CHECKED_PREFIX + hashlib.sha256(session.encode()).hexdigest()[:16] + ".json")
 
 
-def read_checked(record: Path) -> set[str]:
+def read_checked(record: Path) -> dict[str, int]:
+    """Read the checked paths, each with CHECKED or the change time of a released path."""
     import json
     from typing import cast
 
     try:
         value = cast(object, json.loads(record.read_text(encoding="utf-8")))
     except (OSError, ValueError):
-        return set()
-    return {path for path in cast(list[object], value) if isinstance(path, str)} if isinstance(value, list) else set()
+        return {}
+    if isinstance(value, list):  # The record of an earlier hook has the paths only.
+        return {path: CHECKED for path in cast(list[object], value) if isinstance(path, str)}
+    if not isinstance(value, dict):
+        return {}
+    return {path: time for path, time in cast(dict[str, object], value).items() if isinstance(time, int)}
+
+
+def change_time(root: str, path: str) -> int:
+    """The time in ns of the last change of the path; for a deleted path, of the nearest folder that exists."""
+    place = os.path.join(root, path)
+    while True:
+        try:
+            return os.lstat(place).st_ctime_ns
+        except (FileNotFoundError, NotADirectoryError):
+            place = os.path.dirname(place)
 
 
 def _legacy_stop(reason: str) -> None:
@@ -113,11 +132,12 @@ def _legacy_stop(reason: str) -> None:
     print(json.dumps({"continue": False, "stopReason": text, "decision": "block", "reason": text}))
 
 
-def _blocked_paths(root: str, paths: list[str]) -> list[str] | None:
-    """Keep the paths that a reservation of another worktree blocks, from the board, which claims no path.
+def _paths_to_check(root: str, paths: list[str]) -> tuple[list[str], dict[str, int]] | None:
+    """Read the board, which claims no path, and find the paths that cargo-berth must check.
 
-    A reservation of this worktree never counts: after its release at a checkpoint, the earlier check claims
-    its path again. None without a board.
+    These are the paths that a reservation of another worktree blocks, and the paths that this worktree
+    released and then wrote again. The second value has each released path with no later write, and its change
+    time. None without a board.
     """
     from pathlib import Path
 
@@ -127,16 +147,33 @@ def _blocked_paths(root: str, paths: list[str]) -> list[str] | None:
     if isinstance(board, berth_board.BoardUnavailable):
         return None
     home = Path(root).resolve()
-    return [path for path in paths
-            if any(entry.holder_worktree_root.resolve() != home and entry.blocks_foreign(path)
-                   for entry in board.reservations())]
+    own: list[berth_board.Reservation] = []
+    foreign: list[berth_board.Reservation] = []
+    for entry in board.reservations():
+        (own if entry.holder_worktree_root.resolve() == home else foreign).append(entry)
+    asked: list[str] = []
+    released: dict[str, int] = {}
+    for path in paths:
+        if any(entry.blocks_foreign(path) for entry in foreign):
+            asked.append(path)
+            continue
+        holders = [entry for entry in own if entry.blocks(path)]
+        if not holders or any(entry.lifecycle != "outstanding" for entry in holders):
+            continue
+        changed = change_time(root, path)
+        releases = [entry.last_activity_ns for entry in holders if entry.last_activity_ns is not None]
+        if releases and changed > max(releases):
+            asked.append(path)
+        else:
+            released[path] = changed
+    return asked, released
 
 
-def _legacy_check(fields: dict[str, object], cwd: str, *, only_blocked: bool = False) -> None:
+def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) -> None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
-    `check_edit` claims a path that no reservation has. With `only_blocked`, it claims nothing: only the paths that
-    another worktree blocks go to cargo-berth, and every path gets the other refusals.
+    `check_edit` claims a path that no reservation has. With `silent`, only the paths of `_paths_to_check`
+    go to cargo-berth, and every path gets the other refusals.
     """
     import json
     from pathlib import Path
@@ -150,8 +187,9 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, only_blocked: bool = F
     root, git_dir = places
     changed = changed_paths(root)
     record = checked_record(git_dir, session)
-    checked = read_checked(record) & changed
-    new = sorted(changed - checked)
+    checked = {path: time for path, time in read_checked(record).items()
+               if path in changed and (time == CHECKED or time == change_time(root, path))}
+    new = sorted(changed - checked.keys())
     if not new:
         return
     from scripts.hooks import berth_edit_check
@@ -160,19 +198,19 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, only_blocked: bool = F
     def absolute(paths: list[str]) -> list[str]:
         return [str(Path(root) / path) for path in paths]
 
-    blocked = _blocked_paths(root, new) if only_blocked else new
-    answer = berth_edit_check.check_edit(fields, root, absolute(new),
-                                         asked=absolute(blocked or []) if only_blocked else None)
+    found = _paths_to_check(root, new) if silent else (new, dict[str, int]())
+    asked, released = found or (list[str](), dict[str, int]())
+    answer = berth_edit_check.check_edit(fields, root, absolute(new), asked=absolute(asked) if silent else None)
     if answer.reason:
         _legacy_stop(answer.reason)
         return
-    if blocked is None and os.environ.get(berth_bound.BOUND_PHASE_ENVIRONMENT) == "1":
+    if found is None and os.environ.get(berth_bound.BOUND_PHASE_ENVIRONMENT) == "1":
         _legacy_stop(berth_edit_check.BOUND_LEDGER_UNREADABLE + ".")
         return
-    if blocked is None or answer.ledger_unread:
+    if found is None or answer.ledger_unread:
         return
     try:
-        write_text_atomic(record, json.dumps(sorted(checked | set(new))))
+        write_text_atomic(record, json.dumps({**checked, **dict.fromkeys(new, CHECKED), **released}, sort_keys=True))
     except OSError:
         pass
 
@@ -262,7 +300,7 @@ def decide(raw: str) -> int:
     identity = os.environ.get(BERTH_SESSION_ENV)
     result = _run_berth_hook({**fields, "session_id": identity} if identity else fields, cwd)
     if _found_no_change(result):
-        _legacy_check(fields, cwd, only_blocked=True)
+        _legacy_check(fields, cwd, silent=True)
         return 0
     answer = _berth_answer(result)
     stop = _stated_stop(answer)
