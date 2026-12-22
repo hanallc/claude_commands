@@ -4004,6 +4004,8 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
         with build_copies.take_copy(source, "HEAD", showrunner="maker", unit="demo", work="test",
                                    purpose="test lease") as copy:
             pass
+        lease = build_folders.lease_path(copy.path)
+        saved = lease.read_bytes()
         staged = copy.path.with_name(".removing-staged")
         with ExitStack() as held:
             # A remover holds the lock and has moved the folder away; the lease goes last.
@@ -4023,6 +4025,16 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
             self.assertIsInstance(unknown, scratch.Unknown)
             assert isinstance(unknown, scratch.Unknown)
             self.assertIn("cannot check numbered copy source", unknown.reason)
+
+        _ = lease.write_bytes(saved)
+        record = build_folders.numbered_copy_record(copy.path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(copy.path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(copy.path)
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertEqual(scratch.numbered_source_lifetime(source),
+                         scratch.Live(f"borrowed: {copy.path} still uses its Git source"))
 
     def test_task_end_keeps_a_managed_checkout(self) -> None:
         workspace = build_folders.worktree_path("hana", "demo", "edit")

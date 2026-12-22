@@ -129,9 +129,13 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
   A resume can use the staff worktree or follow the move journal to the new path.
   The move renames the Claude transcript and session temp folders to the project name for the new checkout.
   It refuses an occupied project destination unless it is a link to the source.
+  A unit rename keeps both folders if the old and new paths both contain real project or temp folders.
   It leaves previous links at the source in place.
   It refuses a live session that can use a project folder.
-  It also refuses a working directory or an open file in an old session temp folder.
+  A unit rename lets the live director keep its project and temp folders at their old paths.
+  Another live session can still prevent the move.
+  The move refuses a working directory or an open file in an old session temp folder.
+  A unit rename skips this check for temp folders that it keeps in place.
   A failed publication restores the project folders and replaced links.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
@@ -326,12 +330,33 @@ The Cargo seed is absent. The first test build of a new Hana worktree takes abou
 `tool_folder(..., detached_removal=True)` hands the delete of a finished tool folder to a removal service (List 2858).
 Only the `copies-source` snapshot of `copies.py` uses it, so the run ends without a wait on a large delete.
 1. Cleanup renames the folder to its `.removing-<pid>-<hex>` stage and keeps the stage record in the lease.
-2. After all locks and names are free, it starts one unit: `systemd-run --user --collect --no-block -- build_folders.py remove-stage <source> <stage> <device> <inode>`.
-3. `remove-stage` removes only the stage with that name, device and inode beside the source. It takes no list and no pattern.
-4. It refuses another inode, a held stage lock and a path outside the build root. It prints `kept <stage>: ...` and exits 1.
-5. If the unit does not start, cleanup prints `build folders: the removal service for <stage> did not start (<detail>); removing it here` and removes the stage itself.
-Off Linux and in a test run, the delete runs in the process.
-`RemoveStageTests` proves the removal and the three refusals in bubblewrap.
+2. Cleanup releases all locks and names before it starts one user service with `systemd-run --user --collect --no-block`.
+3. The service runs `~/.claude/scripts/lib/build_folders.py remove-stage <source> <stage> <device> <inode>`.
+   The live checkout supplies the script and its configuration even after Verify removes its script copy and worktree.
+4. The service removes only the matching stage beside the source. It accepts no list or pattern.
+   On refusal, it prints `kept <stage>: <reason>` and exits 1.
+5. If the live script is missing or the service fails to start, cleanup prints the reason and removes the stage in the same process.
+   If a check prevents removal, cleanup names the failed check.
+
+On other platforms and in test runs, the caller removes the folder in its own process.
+`RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
+
+On Linux, the full unused-folder sweep checks unfinished removals in the build root and one folder below it.
+It lists each ready stage before it removes anything.
+In remove mode, it checks each stage again under its lock and completes one removal at a time.
+A stop request leaves the remaining stages for the next sweep.
+
+The stage needs a free, marked lock and a valid lease with the device and inode of the folder.
+A keep file, a protected folder, an unsafe mount or a busy child lease prevents removal.
+If the folder is gone, the same lock and lease checks protect removal of its metadata.
+The sweep never creates a missing lease for these stages.
+An empty stage lease protects that stage only.
+The sweep records the folder size when it removes the folder.
+If metadata cleanup fails, the sweep reports the reason and returns an error.
+A later sweep can remove the metadata without a second removal record.
+
+Run `scripts/lib/py scripts/lib/build_folders.py unfinished-removals` for a read-only list.
+It shows the allocated bytes and the reason each stage stays. It does not follow symbolic links.
 
 ## Build folders of retired units
 

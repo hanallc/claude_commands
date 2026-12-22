@@ -1223,6 +1223,9 @@ An unknown ACCOUNT prints one error and returns status 2 before any stop.
 Without ACCOUNT, the existing selection and role accounts apply.
 
 `--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+`--only` without `--all` starts a stopped session and restarts no live one.
+For a live session that is not a worker, the report says that the command did not restart it.
+The report then gives the `--all --only` command and does not count that session as back.
 An `--only` run observes only the requested rows as restart candidates.
 It judges workers only for selected worker rows and their parents.
 It retains incomplete evidence and anomaly lines for a selected worker.
@@ -1272,6 +1275,7 @@ If the command needs to detach, the report gives the repair for the log error.
 For an unknown log error, Nate sends the error to the top-level showrunner.
 The report counts confirmed sessions out of the total, including workers.
 Restart counts sessions that resumed and sessions that already run.
+`--only` without `--all` does not count a live session that is not a worker.
 Dry runs show the count and list sessions without making changes.
 Each unresolved session gets one line with its name, the reason, and who does the next step.
 A worker line also names its owner.
@@ -1470,7 +1474,9 @@ The command shares pane replies until it sends the stop signal.
 A full shell scan uses the Herdr socket and reads each missing reply through the command line.
 The command reads the source pane again for each idle check.
 It checks the process, conversation, idle state, and empty composer again before the signal.
-After the signal, it reads fresh pane data.
+At the signal, the command discards the shared replies.
+When the new agent’s composer is ready, the command starts a new snapshot for the other panes.
+It reads the source pane and the pane and agent lists again for each check.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.

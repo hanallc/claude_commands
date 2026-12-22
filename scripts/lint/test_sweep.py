@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from scripts.lib import scratch
     from scripts.message import process_table, sessions
     from scripts.notify import review
-    from scripts.notify.push_texts import catalog, render, render_entry
+    from scripts.notify.push_texts import render
     from scripts.notify.user_action import ActionRequired
 else:
     from scripts.copies import copies
@@ -85,7 +85,7 @@ else:
     from scripts.message import process_table
     from scripts.message import sessions
     from scripts.notify import review
-    from scripts.notify.push_texts import catalog, render, render_entry
+    from scripts.notify.push_texts import render
     from scripts.notify.user_action import ActionRequired
 
 GIB = 1 << 30
@@ -6432,13 +6432,13 @@ raise SystemExit(int(os.environ[variable]))
               mock.patch.dict(os.environ, {"SWEEP_NATEDEV_EXIT": "1", "SWEEP_USER_EXIT": "0"}),
               redirect_stdout(output), redirect_stderr(errors)):
             self.assertEqual(sweep.send_floor_alert("disk notice"), sweep.FloorChannelOutcome.QUEUED)
-            self.assertEqual(sweep.send_phone_push(render("nixos.disk_low", free="9", shortfall="1")),
+            self.assertEqual(sweep.send_phone_push(sweep.disk_floor_push(9 * GIB, 10 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES)),
                              sweep.FloorChannelOutcome.DELIVERED)
         self.assertEqual(run.call_count, 2)
         commands = [cast(list[str], call.args[0]) for call in run.call_args_list]
         self.assertEqual([command[command.index("--to") + 1] for command in commands], [FLOOR_ADDRESS, "user"])
-        self.assertEqual(commands[1][commands[1].index("--text-id") + 1], "nixos.disk_low")
-        self.assertIn("shortfall=1", commands[1])
+        self.assertEqual(commands[1][commands[1].index("--text-id") + 1], "sweep.disk_floor")
+        self.assertIn("floor=10.0 GiB", commands[1])
         self.assertEqual(run.call_args_list[0].kwargs["input"], "disk notice")
         self.assertIsNone(cast(object, run.call_args_list[1].kwargs["input"]))
         self.assertIn(f"message to {FLOOR_ADDRESS} queued", output.getvalue())
@@ -6449,14 +6449,14 @@ raise SystemExit(int(os.environ[variable]))
               mock.patch.dict(os.environ, {"SWEEP_NATEDEV_EXIT": "0", "SWEEP_USER_EXIT": "3"}),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             self.assertEqual(sweep.send_floor_alert("disk notice"), sweep.FloorChannelOutcome.DELIVERED)
-            self.assertEqual(sweep.send_phone_push(render("nixos.disk_low", free="9", shortfall="1")),
+            self.assertEqual(sweep.send_phone_push(sweep.disk_floor_push(9 * GIB, 10 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES)),
                              sweep.FloorChannelOutcome.FAILED)
         with (mock.patch.object(session_send, "SEND_SCRIPT", sender),
               fake_sender_process(sender),
               mock.patch.dict(os.environ, {"SWEEP_NATEDEV_EXIT": "3", "SWEEP_USER_EXIT": "3"}),
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             self.assertEqual(sweep.send_floor_alert("disk notice"), sweep.FloorChannelOutcome.FAILED)
-            self.assertEqual(sweep.send_phone_push(render("nixos.disk_low", free="9", shortfall="1")),
+            self.assertEqual(sweep.send_phone_push(sweep.disk_floor_push(9 * GIB, 10 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES)),
                              sweep.FloorChannelOutcome.FAILED)
 
     def test_phone_alert_wait_covers_configured_review_while_session_wait_stays_short(self) -> None:
@@ -6464,7 +6464,7 @@ raise SystemExit(int(os.environ[variable]))
         with (mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
               redirect_stdout(io.StringIO())):
             self.assertEqual(sweep.send_floor_alert("disk notice"), sweep.FloorChannelOutcome.DELIVERED)
-            self.assertEqual(sweep.send_phone_push(render("nixos.disk_low", free="9", shortfall="1")),
+            self.assertEqual(sweep.send_phone_push(sweep.disk_floor_push(9 * GIB, 10 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES)),
                              sweep.FloorChannelOutcome.DELIVERED)
             expected_timeouts = [send_budget.seconds(conf.read("lint").number("sweep_sender_timeout_seconds")),
                                  send_budget.user_seconds(review.user_send_seconds())]
@@ -6478,13 +6478,13 @@ raise SystemExit(int(os.environ[variable]))
         with (mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
               redirect_stdout(io.StringIO())):
             self.assertEqual(sweep.send_floor_alert(text), sweep.FloorChannelOutcome.DELIVERED)
-            self.assertEqual(sweep.send_phone_push(render("nixos.disk_low", free="9", shortfall="1")),
+            self.assertEqual(sweep.send_phone_push(sweep.disk_floor_push(9 * GIB, 10 * GIB, sweep.UNAVAILABLE_FOLDER_CHOICES)),
                              sweep.FloorChannelOutcome.DELIVERED)
         self.assertEqual(run.call_args_list[0].kwargs["input"], text)
         command = cast(list[str], run.call_args_list[1].args[0])
-        self.assertEqual(command[command.index("--text-id") + 1], "nixos.disk_low")
-        self.assertIn("shortfall=1", command)
-        self.assertIn("free=9", command)
+        self.assertEqual(command[command.index("--text-id") + 1], "sweep.disk_floor")
+        self.assertIn("floor=10.0 GiB", command)
+        self.assertIn("free=9.0 GiB", command)
         self.assertNotIn("measurement unavailable", " ".join(command))
 
     def test_low_space_alert_stays_in_natedev_after_the_phone_review_fails(self) -> None:
@@ -6506,21 +6506,6 @@ raise SystemExit(int(os.environ[variable]))
         self.assertIn("140.0 GiB", message)
         self.assertIn("150.0 GiB", message)
         self.assertIn(f"{folder.path}: holds 26.0 GiB.", message)
-
-    def test_nixos_disk_action_states_the_space_needed_to_restore_the_build_floor(self) -> None:
-        for free in (149, 0, 290):
-            with self.subTest(free=free):
-                shortfall = str(300 - free)
-                push = render("nixos.disk_low", free=str(free), shortfall=shortfall)
-                assert isinstance(push.action, ActionRequired)
-                self.assertIn(f"delete {shortfall} GiB", push.action.text)
-        entry = next(entry for entry in catalog() if entry.id == "nixos.disk_low")
-        for example in entry.examples:
-            push = render_entry(entry, example.values)
-            assert isinstance(push.action, ActionRequired)
-            self.assertEqual(int(example.values["shortfall"]), 300 - int(example.values["free"]))
-            self.assertIn(example.values["shortfall"] + " GiB", push.action.text)
-
 
     def test_natedev_only_channel_never_calls_phone(self) -> None:
         result = subprocess.CompletedProcess([], 1, "", "")
