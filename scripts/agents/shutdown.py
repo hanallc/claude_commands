@@ -155,7 +155,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.session_staff import production_merge_git
-from scripts.production.unit_move import RenameRefused, read_json, write_json
+from scripts.production.unit_move import RenameRefused, read_json, rename_notice_path as rename_notice_path, write_json
 from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
@@ -5507,26 +5507,33 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         except (OSError, ValueError, herdr_types.HerdrFailure) as error:
             print(f"anomaly: display: {error}", file=sys.stderr)
             changed = True
-        changed = rename_notify_unit(row) or changed
-        if pending is None and isinstance(request.move, UnitBranchMove):
-            if not isinstance(row.worktree, staff.WorktreeUnfilled):
-                changed = unit_move.move_idle_folder(row.id, row.worktree.path, branch=request.move.branch) or changed
-        if pending is not None:
-            changed = unit_move.continue_rename(row, pending) or changed
-            pending = unit_move.pending_rename(row.id)
+
+        def notify_after_move() -> bool:
+            if (saved_move := unit_move.pending_rename(row.id)) is not None:
+                _ = unit_move.record_live_move(row, saved_move)
+            return rename_notify_unit(row)
+
+        try:
+            if pending is None and isinstance(request.move, UnitBranchMove):
+                if not isinstance(row.worktree, staff.WorktreeUnfilled):
+                    changed = unit_move.move_idle_folder(row.id, row.worktree.path, branch=request.move.branch) or changed
+            if pending is not None:
+                changed = unit_move.continue_rename(row, pending) or changed
+        except Exception:
+            try:
+                _ = notify_after_move()
+            except Exception as error:
+                detail = " ".join(str(error).splitlines())
+                print(f"anomaly: rename notice: {detail}", file=sys.stderr)
+            raise
+        changed = notify_after_move() or changed
         notice = rename_notice_path(row.id)
-        if notice.exists() and pending is None:
+        if notice.exists() and unit_move.pending_rename(row.id) is None:
             fields = unit_move.json_object(read_json(notice))
             if not fields.get("pending"):
                 notice.unlink()
         print("done" if changed or worker_names_changed or replaced_pending else "unchanged")
         return request
-
-
-def rename_notice_path(identity: staff.StaffId) -> Path:
-    """Select the delivery state for one unit."""
-    root = Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
-    return root / identity / "rename-notices.json"
 
 
 def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
@@ -5605,7 +5612,7 @@ def rename_notify_unit(row: staff.StaffRow) -> bool:
     if not path.exists():
         return False
     saved = unit_move.json_object(read_json(path))
-    fields = {key: saved[key] for key in ("key", "pending", "old_name", "name") if key in saved}
+    fields = {key: saved[key] for key in ("key", "pending", "old_name", "name", "moved_text") if key in saved}
     changed = fields != saved
     if changed:
         write_json(path, fields)
@@ -5613,7 +5620,9 @@ def rename_notify_unit(row: staff.StaffRow) -> bool:
     if not isinstance(pending, list):
         return False
     recipients = [recipient for recipient in cast(list[object], pending) if isinstance(recipient, str)]
-    text = f"The unit director is now named {row.name}. Continue the current work."
+    text = fields.get("moved_text")
+    if not isinstance(text, str):
+        text = f"The unit director is now named {row.name}. Continue the current work."
     for recipient in recipients.copy():
         try:
             rename_send_notice(recipient, str(fields["key"]), text)
