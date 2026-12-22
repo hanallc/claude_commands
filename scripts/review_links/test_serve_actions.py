@@ -41,7 +41,7 @@ from scripts.build_queue import memory_feed
 from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
-from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
+from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome, write_workflow_fixture
 from scripts.production.production_doc import read_new_production
 from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.rebuild import need
@@ -3084,6 +3084,7 @@ const until=async(test,message)=>{
         action = ActionStore().add(title="Restore access", command="github-warmup", machine="mac",
                                    cwd="/fixture", requested_by="staff-fixture", reason="Access is required.",
                                    waits="Release", concerns="console", dedupe_key="restore-access")
+        write_workflow_fixture(config.parent)
         with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Fixture staff failure.")),
               patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command."))):
             reply = self.request("/console/for-you.json")

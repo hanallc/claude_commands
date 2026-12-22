@@ -104,19 +104,11 @@ and its worker profiles are in `[roles]`. Use `--skill unit-history` for this st
 
 ## Reading
 
-- **Compare agent:effort with `stages --group stage,task,agent`.** `called_agent`
-  and `called_task` are stamped on every pass event, so the grouping reads the
-  assignment off the data instead of reconstructing it.
-- **`task` and `stage` say the same thing for a worker pass**, so group on one
-  or the other, not both, unless a second skill is in the window. Worker tasks
-  are the four kinds — `impl`, `test`, `fix`, `review` — and `models.conf` holds
-  one row per kind. It used to hold five keys where three (`architect`,
-  `mechanical`, `escalation`) named an agent tier rather than a job, and on
-  2026-08-30 the tier axis was removed and 6141 stored events were rewritten to
-  the kind each pass had actually run under. **Nothing is translated at read
-  time**, so a query over any window returns the four; the pre-migration logs
-  are kept at `~/.local/state/unit-history/backup-runs-2026-08-30-four-kinds`
-  and are the only place escalated work is separable from ordinary work.
+- Use `stages --group stage,task,agent` to compare agents and efforts.
+  Each pass records the agent in `called_agent` and the settings name in `called_task`.
+- Use `--group task` to group records by role.
+  The report uses `recorded_role_name` to group old names such as `direct.impl` with `worker.implement`.
+  It leaves stored records and unknown names unchanged.
 - **Stage totals are agent time, not elapsed.** The footer prints both and their
   ratio (about 1.7x parallel); summed stage seconds exceed the elapsed union.
 - **A cell needs roughly 80 samples** before a difference under 1.5x separates from

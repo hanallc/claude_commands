@@ -1724,6 +1724,37 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  check(!copy() && words()?.value===expected,'The editable panel uses the draft after the reply.');
 """, add_item=False, reduced_motion=True, markup=markup)
 
+        _ = the_list.add_ask(MORTY.id, "L1", kind=list_records.AskKind.CHOICE, target=OWNER.id,
+            what="Which total?", why="Select a total.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("First", "Last"), "The team updates the totals."))
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        self.browser_action_sequence(r"""
+ const words=form.elements.words;
+ words.value='Keep the first total.';
+ words.dispatchEvent(new Event('input'));
+ const original=submit('tell');
+ check(words.getClientRects().length>0,'Keep the draft visible during Send.');
+ finishPost({words_receipt:true,delivery:'check'});
+ await flush();
+ check(words.value==='Keep the first total.','Keep the draft until delivery.');
+ finishWordsStatus({words_receipt:true,words_delivery:'unconfirmed',send_failure:'The sender has not confirmed delivery.'});
+ await flush();
+ check(!row.querySelector('[data-choice-failure]') && words.value==='Keep the first total.','A held message has no failure.');
+ const again=submit('tell');
+ check(again.id===original.id && requests.at(-1).get('action')==='retry-words','Send retries the saved words.');
+ finishPost({words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: sdlc',
+  words_retry_preview:{words:words.value,recipients:['sdlc']}});
+ await flush();
+ const lines=()=>[...document.querySelectorAll('[data-choice-failure],[data-choice-alert]')].filter(line=>line.getClientRects().length);
+ check(words.value==='Keep the first total.' && lines().length===1 && lines()[0].textContent.includes('sdlc'),
+  'Keep the words and name the missing recipient once.');
+ const retry=submit('tell');
+ check(retry.id===original.id && requests.at(-1).get('action')==='retry-words','Send reuses the failed request.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});
+ await flush();
+ check(!words.value && !lines().length,'Delivery clears the draft and the failure.');
+""", add_item=False, reduced_motion=True, markup=markup)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_shows_saved_actions_and_refreshes_until_delivery_ends(self) -> None:
         item = self.add("Own actions", number=1)

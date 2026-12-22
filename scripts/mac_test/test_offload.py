@@ -1,7 +1,7 @@
 """Offload routing and command arguments."""
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Buffer, Generator, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack, chdir, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -684,8 +685,54 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
         self.assertEqual(output.getvalue().splitlines(), [
             "mac_test: full nextest log: nextest.fixture", first, "  stderr ───", "",
             "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:", "    assertion failed: decoded",
-            second, "  stdout ───", "    other panic text", summary,
+            second, "  stdout ───", "    other panic text", summary, first, second,
         ])
+
+    def test_tail_sends_the_summary_once_and_keeps_only_whole_final_rows(self) -> None:
+        failed = "        FAIL [   0.010s] (1/1) alpha known"
+        summary = "     Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped"
+        log = io.BytesIO(f"{failed}\n  stderr ───\n    panic\n────────────\n{summary}\n{failed}\nerror: test run failed\n".encode())
+        for limit in (1024, len(summary) + 8):
+            with self.subTest(limit=limit):
+                wire = io.BytesIO()
+                nextest_log.replay_log(log, Path("nextest.fixture"), 100, nextest_log.NextestOutputLimits(1024, limit), wire)
+                lines = wire.getvalue().decode().splitlines()
+                self.assertEqual(lines.count(summary), 1)
+                self.assertEqual(lines[lines.index(summary) + 1:], [failed] if limit == 1024 else [])
+
+    def test_captured_summary_keeps_the_next_panic(self) -> None:
+        first = " FAIL [   0.010s] (1/2) alpha first"
+        second = " FAIL [   0.020s] (2/2) alpha second"
+        captured = "    Summary [   0.010s] 1 test run: 1 passed, 0 skipped"
+        summary = " Summary [   0.030s] 2 tests run: 0 passed, 2 failed, 0 skipped"
+        log = io.BytesIO("\n".join([first, "  stdout ───", captured, second, "  stderr ───", "    second panic",
+                                   "────────────", summary, first, second, "error: test run failed"]).encode())
+        wire = io.BytesIO()
+        nextest_log.replay_failures(log, nextest_log.NextestOutputLimits(32, 1024), wire)
+        self.assertIn("    second panic", wire.getvalue().decode().splitlines())
+
+    def test_tail_boundaries_keep_one_readable_summary_and_failure(self) -> None:
+        failed = " FAIL [   0.010s] (1/1) alpha known"
+        summary = " Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped"
+        final = f"{failed}\nerror: test run failed\n"
+        block = f"{summary}\n{final}"
+        for tail in (final, block):
+            with self.subTest(tail=tail):
+                wire = io.BytesIO()
+                log = io.BytesIO(f"{failed}\n────────────\n{block}".encode())
+                nextest_log.replay_failures(log, nextest_log.NextestOutputLimits(len(tail), 1024), wire)
+                lines = wire.getvalue().decode().splitlines()
+                self.assertEqual(lines.count(summary), 1)
+                self.assertEqual(lines.count(failed), 1)
+                self.assertEqual(lines[lines.index(summary) + 1], failed)
+                self.assertIn("error: test run failed", lines)
+
+    def test_tail_keeps_the_error_after_a_zero_test_summary(self) -> None:
+        error = "error: no tests to run (hint: use --no-tests to customize)"
+        log = io.BytesIO(f" Summary [   0.010s] 0 tests run: 0 passed, 0 skipped\n{error}\n".encode())
+        wire = io.BytesIO()
+        nextest_log.replay_failures(log, nextest_log.NextestOutputLimits(65536, 64), wire)
+        self.assertIn(error, wire.getvalue().decode().splitlines())
 
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"
@@ -1163,7 +1210,7 @@ print("build_folder_cleared", flush=True)
         def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, stderr: int | IO[bytes],
                          text: bool) -> subprocess.Popen[bytes]:
             self.assertEqual(arguments[0], "ssh")
-            self.assertEqual(shlex.split(arguments[-1])[2:5], ["hold-offload-folder", "mac", "hana"])
+            self.assertEqual(shlex.split(arguments[-1])[3:6], ["hold-offload-folder", "mac", "hana"])
             self.assertFalse(text)
             return START_SUBPROCESS([sys.executable, "-I", "-S", "-c", holder, str(checkout)],
                                     cwd=self.root, stdin=stdin, stdout=stdout, stderr=stderr)
@@ -1703,13 +1750,14 @@ class FixedFolderRouteTests(unittest.TestCase):
                 self.assertEqual(coordinator.path, f"{root}/hana")
                 self.assertEqual(transfer.path, str(self.checkout))
 
-    def test_normal_holder_clears_without_importing_offload(self) -> None:
+    def fixed_holder_command(self, platform: str, state: Path, *, check: str = "") -> list[str]:
+        """Run the real Mac holder with a private process list."""
         proc = self.root / "proc"
-        proc.mkdir()
+        proc.mkdir(exist_ok=True)
         program = """
 import sys
 from pathlib import Path
-source, platform, proc = sys.argv[1:]
+source, platform, proc, state = sys.argv[1:]
 sys.path.insert(0, source)
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker, offload_folder_record, slot_processes
@@ -1721,22 +1769,106 @@ def private_selector(**options):
     return ("from pathlib import Path; from scripts.mac_test import slot_processes; "
             f"slot_processes.PROC_ROOT = Path({proc!r}); " + selector(**options))
 slot_processes.slot_selector_program = private_selector
-status = mac_queue_worker.main(["hold-offload-folder", "mac", "hana", "demo", "state/attempt.folder"])
+status = mac_queue_worker.main(["hold-offload-folder", "mac", "hana", "demo", state])
+""" + check + "sys.exit(status)\n"
+        source = Path(mac_queue_worker.__file__).resolve().parents[2]
+        return [sys.executable, "-I", "-B", "-c", program, str(source), platform, str(proc), str(state)]
+
+    def test_normal_holder_clears_without_importing_offload(self) -> None:
+        check = """
 if "scripts.mac_test.offload" in sys.modules:
     sys.exit("The holder imported offload.")
-sys.exit(status)
 """
-        source = Path(mac_queue_worker.__file__).resolve().parents[2]
         for platform in ("linux", "darwin"):
-            with self.subTest(platform=platform):
-                result = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(source), platform, str(proc)],
-                                        cwd=self.root, input="+\n", capture_output=True, text=True,
-                                        timeout=TEST_HANG_GUARD_SECS, check=False)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), [
-                    "build_folder=" + json.dumps(str(self.checkout)), "build_folder_confirmed", "build_folder_cleared"])
-                self.assertFalse((Path.home() / "state/attempt.folder").exists())
-                self.assertFalse(build_folders.copy_keep_file(self.checkout).exists())
+            for wait, orders, confirmed in (("", "+\n", "build_folder_confirmed"),
+                                            (str(TEST_HANG_GUARD_SECS), "+..\n", "build_folder_confirmed caller_wait")):
+                with self.subTest(platform=platform, wait=wait):
+                    environment = {**os.environ}
+                    if wait:
+                        environment[offload_folder_record.CALLER_WAIT_ENVIRONMENT] = wait
+                    result = subprocess.run(
+                        self.fixed_holder_command(platform, Path("state/attempt.folder"), check=check), cwd=self.root,
+                        env=environment, input=orders, capture_output=True, text=True,
+                        timeout=TEST_HANG_GUARD_SECS, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "build_folder=" + json.dumps(str(self.checkout)), confirmed, "build_folder_cleared"])
+                    self.assertFalse((Path.home() / "state/attempt.folder").exists())
+                    self.assertFalse(build_folders.copy_keep_file(self.checkout).exists())
+
+    def test_holder_of_a_lost_connection_ends_and_the_next_step_gets_the_folder(self) -> None:
+        records = [offload.fixed_folder_record(claim_state.ClaimIdentity(name, "episode", "attempt"), "mac", "scope").path
+                   for name in ("lost", "next")]
+        lost, following = (self.fixed_holder_command("linux", record) for record in records)
+
+        def next_step() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(following, cwd=self.root, input="+\n", capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS, check=False)
+
+        environment = {**os.environ, offload_folder_record.CALLER_WAIT_ENVIRONMENT: "0.1"}
+        with subprocess.Popen(lost, cwd=self.root, env=environment, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as holder:
+            assert holder.stdin is not None
+            _ = holder.stdin.write("+")
+            holder.stdin.flush()
+            # The input stays open, as after a lost network.
+            try:
+                self.assertEqual(holder.wait(timeout=TEST_HANG_GUARD_SECS), 1)
+            finally:
+                holder.kill()
+        fence = (Path.home() / records[0]).with_suffix(".lock")
+        with fence.open("r") as remote_work:
+            fcntl.flock(remote_work, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            refused = next_step()
+            self.assertEqual(refused.returncode, os.EX_TEMPFAIL, refused.stdout + refused.stderr)
+            self.assertTrue(refused.stdout.startswith("build_folder_held="), refused.stdout)
+            self.assertTrue((Path.home() / records[0]).exists())
+        taken = next_step()
+        self.assertEqual(taken.returncode, 0, taken.stdout + taken.stderr)
+        self.assertEqual(taken.stdout.splitlines()[-1], "build_folder_cleared")
+        self.assertFalse(fence.exists())
+
+    def test_caller_sends_signs_of_life_only_to_a_holder_that_reads_them(self) -> None:
+        config = eligibility.read_config(self.root / "mac_test.conf")
+        request = offload.OffloadRequest(self.root, "hana", "signs", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        for confirmation, signs in ((offload_folder_record.FOLDER_CONFIRMED_WITH_CALLER_WAIT, True),
+                                    (offload_folder_record.FOLDER_CONFIRMED, False)):
+            with self.subTest(confirmation=confirmation):
+                controller = offload.ProcessController()
+                controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+                sent = threading.Event()
+
+                class Orders(io.BytesIO):
+                    @override
+                    def write(self, buffer: Buffer, /) -> int:
+                        if bytes(buffer) == offload_folder_record.CALLER_ALIVE:
+                            sent.set()
+                        return super().write(buffer)
+
+                    @override
+                    def close(self) -> None:
+                        pass
+
+                orders = Orders()
+                read_descriptor, write_descriptor = os.pipe()
+                with os.fdopen(read_descriptor, "rb") as replies:
+                    with os.fdopen(write_descriptor, "wb") as writer:
+                        _ = writer.write(b"build_folder=" + json.dumps(str(self.checkout)).encode() + b"\n" + confirmation)
+                    holder = SimpleNamespace(stdin=orders, stdout=replies, wait=mock.Mock(return_value=1), kill=mock.Mock())
+                    with (mock.patch.object(subprocess, "Popen", return_value=nullcontext(holder)) as start,
+                          mock.patch.object(eligibility, "SERVER_ALIVE_INTERVAL_SECONDS", 0.001),
+                          mock.patch.object(copies, "record_remote_holder"),
+                          mock.patch.object(copies, "unregister_remote"),
+                          mock.patch.object(offload, "caller_signs_of_life", wraps=offload.caller_signs_of_life) as sender,
+                          offload.remote_fixed_folder(controller, config, request, eligibility.KnownRepository("hana"))):
+                        if signs:
+                            self.assertTrue(sent.wait(TEST_HANG_GUARD_SECS))
+                self.assertEqual(sender.called, signs)
+                self.assertEqual(orders.getvalue().strip(offload_folder_record.CALLER_ALIVE), b"+")
+                command = cast(list[str], start.call_args.args[0])[-1]
+                self.assertTrue(command.startswith(
+                    f"{offload_folder_record.CALLER_WAIT_ENVIRONMENT}={config.unreachable_wait_s} "), command)
 
     def test_fixed_holder_reserves_the_checkout_before_the_legacy_lease(self) -> None:
         names = build_folders.path_change_names((self.checkout,))
