@@ -261,6 +261,7 @@ Lost claim retirement also checks the saved owner's start time and the mirror fe
 A claim writer can finish a saved retirement under `state.lock` after the saved owner exits.
 The native Mac fence keeps the mirror protected after retirement.
 The watcher clears it after it confirms the exact run ended on the saved Mac.
+While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once for each change of the reason.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
