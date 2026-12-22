@@ -3909,6 +3909,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_widen_cli(self) -> None:
         seed, _ = self.widen_ticket()
+        (self.repo / "outside").symlink_to(self.root, target_is_directory=True)
         other = self.sources[1]
         rule = self.rule("queued")
         seed.ticket_add("2", ticket_owner_id("proposal"), "read", "names", "crates/alpha", [other], [rule])
@@ -3916,6 +3917,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         def exercise(copy: style_ledger.Ledger) -> None:
             extra = "crates/alpha/src/extra.rs"
+            for path, why, actor, error in (
+                (extra, " ", "worker", "requires a reason"), (extra, "move", " ", "requires --by"),
+                ("../x", "move", "worker", "must be relative"),
+                ("outside/x", "move", "worker", "invalid authorized path"),
+                ("a\nb", "move", "worker", "invalid authorized path"),
+            ):
+                with self.assertRaisesRegex(style_ledger.LedgerError, error):
+                    _ = copy.ticket_widen("1", (path,), why, actor, frozenset[str])
             self._check_writer_rollback(copy, "INSERT ON ticket_widened_paths",
                                         lambda: copy.ticket_widen("1", (extra,), "move", "worker", frozenset[str]))
             location = style_ledger.LedgerLocation(self.repo, copy.database)

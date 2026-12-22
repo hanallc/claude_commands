@@ -5809,6 +5809,12 @@ class Ledger:
         raises when the decision is not approved. A path widened again with the same reason changes nothing.
         """
         reason, by = reason.strip(), by.strip()
+        if self._ticket_writer is not None:
+            normalized = tuple(cast(list[str], _decision(self._ticket_writer, "reservation-authorize",
+                                                         id, paths, reason, by)))
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                return self._rust_widen(self._ticket_writer, id, normalized, reason, by, approved)
         if not reason:
             raise LedgerError(f"{id}: widen requires a reason")
         if not by:
@@ -5820,8 +5826,6 @@ class Ledger:
                 raise LedgerError(f"{id}: invalid authorized path: {path!r}")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            if self._ticket_writer is not None:
-                return self._rust_widen(self._ticket_writer, id, normalized, reason, by, approved)
             ticket = self._ticket(id)
             self._check_publication_mutation(id)
             if ticket["kind"] != "proposal":
@@ -5857,16 +5861,17 @@ class Ledger:
 
     def _rust_widen(self, writer: style_reader.TicketWriter, identity: str, paths: tuple[str, ...], reason: str,
                     by: str, approved: Callable[[], frozenset[str]]) -> tuple[WidenedPath, ...]:
-        revision, unit, rows, added, plan, overlap = cast(
-            tuple[int, str, list[tuple[str, str, str, str]], list[str], dict[str, object] | None, object],
-            _decision(writer, "reservation-widen", identity, paths, reason))
+        root = self.repo.resolve()
+        resolved = [(path, str((root / path).resolve()), repr(path)) for path in paths]
+        revision, unit, rows, added = cast(
+            tuple[int, str, list[tuple[str, str, str, str]], list[str]],
+            _decision(writer, "reservation-widen", identity, resolved, reason, str(root)))
         current = [WidenedPath(path=path, reason=why, widened_by=actor, widened_at=at) for path, why, actor, at in rows]
         if not added:
             return tuple(current)
         allowed = approved()
-        for path in added:
-            if path in allowed:
-                raise LedgerError(f"{identity}: {path} is already allowed by the approved findings")
+        plan, overlap = cast(tuple[dict[str, object] | None, object],
+                             _decision(writer, "reservation-approved", identity, added, sorted(allowed)))
         if overlap == "queued":
             reply = self._ticket_read("widen_overlap", locked=True, id=identity, paths=added)
             if reply["revision"] != {"revision": revision}:
