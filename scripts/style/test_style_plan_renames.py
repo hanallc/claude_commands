@@ -889,15 +889,23 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(record["rule_blobs"], {second: kept.rule_blob})
         self.assertEqual(ledger.named_held((kept.finding_id,))[0].build_ticket, style_ledger.BuildTicket(ticket))
 
-    def split_rename_ticket(self, *, approved: bool = True) -> str:
+    def split_rename_ticket(self, *, approved: bool = True, imports: bool = False) -> str:
         rename = self.rule("name-submodules-after-anchor-types")
         split = self.rule("when-to-split-a-module")
         old = "crates/alpha/src/metadata_store.rs"
         destination = "crates/alpha/src/workspace_metadata.rs"
         moved = "/// Metadata.\n#[derive(Debug)]\npub struct WorkspaceMetadata;\n"
         kept = "pub struct WorkspaceMetadataStore;\n"
+        before = ""
+        after = ""
+        if imports:
+            before = "use std::path::PathBuf;\nuse std::path::Path;\n"
+            moved += "pub struct PackageRecord(PathBuf);\n"
+            kept = "pub struct WorkspaceMetadataStore(WorkspaceMetadata, PackageRecord);\n"
+            kept += "#[cfg(test)]\nmod tests {\n    use super::*;\n}\n"
+            after = "use super::workspace_metadata::PackageRecord;\nuse super::workspace_metadata::WorkspaceMetadata;\n"
         decision = self.file_rename_decision(
-            rename, ((old, "Rename metadata_store.rs to workspace_metadata_store.rs."),), ((old, moved + kept),))
+            rename, ((old, "Rename metadata_store.rs to workspace_metadata_store.rs."),), ((old, before + moved + kept),))
         ledger = self.ledger()
         findings = ledger.proposal_findings(decision)
         proposals: tuple[Path, ...] = ()
@@ -917,12 +925,45 @@ class StylePlanTests(StylePlanFixture):
         if not approved:
             self.widen_for_pipeline(ticket, destination)
         (self.repo / old).unlink()
-        self.write("crates/alpha/src/workspace_metadata_store.rs", kept)
-        self.write(destination, moved)
+        self.write("crates/alpha/src/workspace_metadata_store.rs", after + kept)
+        self.write(destination, ("use std::path::PathBuf;\n" if imports else "") + moved)
         return ticket
 
     def test_gate_accepts_approved_rename_and_split(self) -> None:
         self.assertEqual(self.reference_gate(self.split_rename_ticket()), (0, "approved proposal\n"))
+
+    def test_gate_accepts_imports_of_moved_items_after_rename_and_split(self) -> None:
+        self.assertEqual(self.reference_gate(self.split_rename_ticket(imports=True)), (0, "approved proposal\n"))
+
+    def test_gate_accepts_test_imports_of_moved_and_previously_imported_names(self) -> None:
+        ticket = self.split_rename_ticket(imports=True)
+        path = "crates/alpha/src/workspace_metadata_store.rs"
+        kept = (self.repo / path).read_text()
+        for line in ("use crate::project::PackageRecord;", "use std::path::PathBuf;"):
+            with self.subTest(line=line):
+                self.write(path, kept.replace("use super::*;", f"use super::*;\n    {line}"))
+                self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+
+    def test_gate_refuses_unrelated_test_import_after_rename_and_split(self) -> None:
+        ticket = self.split_rename_ticket(imports=True)
+        path = "crates/alpha/src/workspace_metadata_store.rs"
+        kept = (self.repo / path).read_text()
+        self.write(path, kept.replace("use super::*;", "use super::*;\n    use crate::project::Other;"))
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn("change is not only the rename", output)
+
+    def test_gate_refuses_unrelated_additions_after_rename_and_split(self) -> None:
+        ticket = self.split_rename_ticket(imports=True)
+        path = "crates/alpha/src/workspace_metadata_store.rs"
+        kept = (self.repo / path).read_text()
+        for line in ("use super::other::Other;", "use super::workspace_metadata::Other;",
+                     "mod workspace_metadata;"):
+            with self.subTest(line=line):
+                self.write(path, line + "\n" + kept)
+                result, output = self.reference_gate(ticket)
+                self.assertEqual(result, 1, output)
+                self.assertIn("change is not only the rename", output)
 
     def test_gate_refuses_extra_edit_after_rename_and_split(self) -> None:
         ticket = self.split_rename_ticket()
