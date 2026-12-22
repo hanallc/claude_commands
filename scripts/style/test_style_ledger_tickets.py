@@ -1853,10 +1853,32 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_follow(self) -> None:
         ledger = self.ledger()
         identity = self.renamed_parent(ledger)
-        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+        initial = ledger.synced_commit()
+        moved = self.commit_tip(ledger, {PARENT_FILE: None, MOVED_FILE: PARENT})
+        removed = self.commit_tip(ledger, {MOVED_FILE: None})
+        outside = self.commit_tip(ledger, {MOVED_FILE: PARENT.replace("Parent", "External")})
+        renamed = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed"), MOVED_FILE: None})
+        comparisons: list[list[style_ledger.DeclarationReading]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            comparisons.append([])
             with copy.selection_write(), copy.selection_effect():
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = db.execute("SAVEPOINT follow_inputs")
+                for target, before, after, expected_type in (
+                        (initial, "Parent", "Other", style_ledger.DeclarationInPlace),
+                        (moved, "Parent", "Other", style_ledger.DeclarationMoved),
+                        (removed, "a.rs", "Rename a.rs to quotas.rs.", style_ledger.DeclarationRemoved),
+                        (outside, "Parent", "Other", style_ledger.DeclarationMoved),
+                        (renamed, "Parent", " Renamed ", style_ledger.DeclarationRenamed)):
+                    _ = db.execute("UPDATE sync SET tip=? WHERE id=1", (target,))
+                    _ = db.execute("UPDATE held_findings SET before=?,after=? WHERE finding_id=?", (before, after, identity))
+                    result = copy.declaration_reading([identity], lambda _: True)
+                    self.assertIsInstance(result.outcomes[0], expected_type)
+                    comparisons[-1].append(result)
+                _ = db.execute("ROLLBACK TO follow_inputs")
+                _ = db.execute("RELEASE follow_inputs")
+                self.assertEqual(copy.named_held((identity,))[0].after, "Renamed")
                 for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
                                            (True, style_ledger.DeclarationRenamed)):
                     reading = copy.declaration_reading([identity], lambda _: approved)
@@ -1869,6 +1891,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(self.built_time(copy, identity), first)
 
         self.compare_ticket_writers(ledger, ("follow",), exercise)
+        self.assertEqual(comparisons[0], comparisons[1])
 
     def _held_output(self, copy: style_ledger.Ledger) -> tuple[int, str, str]:
         location = style_ledger.LedgerLocation(self.repo, copy.database)
@@ -2198,6 +2221,15 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             with copy.selection_write(), copy.selection_effect():
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = db.execute("SAVEPOINT inactive_site")
+                _ = db.execute("UPDATE judgments SET generation=generation+1 WHERE ticket=?", (finding.ticket,))
+                _ = db.execute("UPDATE held_findings SET after='changed' WHERE finding_id=?", (finding.finding_id,))
+                changed, = copy.named_held((finding.finding_id,))
+                self.assertEqual(copy.finding_site(changed, tip),
+                                 style_ledger.NeedsJudgment("judgment belongs to an inactive rule generation"))
+                _ = db.execute("ROLLBACK TO inactive_site")
+                _ = db.execute("RELEASE inactive_site")
                 for requested in ((finding,), (finding, finding)):
                     site = copy.finding_sites(requested, tip)[finding.finding_id]
                     assert isinstance(site, style_ledger.UnchangedSite)

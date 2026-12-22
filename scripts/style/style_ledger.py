@@ -9570,8 +9570,7 @@ class Ledger:
                 tip = self._tip(commit)
                 resolved = tip.commit
                 if self._ticket_writer is not None:
-                    entries = [(path, entry.mode, files == "custom" and any(
-                        fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs)) for path, entry in tip.entries.items()]
+                    entries = [(path, entry.mode) for path, entry in tip.entries.items()]
                     for path in cast(list[str], _decision(self._ticket_writer, "search-paths", files, entries)):
                         paths.setdefault(tip.entries[path].object, []).append(path)
                 else:
@@ -10084,36 +10083,12 @@ class Ledger:
     def _trait_identity(self, left: TraitMembership, left_commit: str, left_path: str,
                         right: TraitMembership, right_commit: str, right_path: str) -> TraitIdentity:
         """Prove trait equality or difference; missing name evidence keeps the finding."""
-        if self._ticket_writer is not None:
-            def membership(value: TraitMembership) -> str:
-                if isinstance(value, UnreadableImplementedTrait):
-                    return "unknown"
-                return "none" if isinstance(value, NoImplementedTrait) else "implemented"
-
-            status = _decision(self._ticket_writer, "search-membership", membership(left), membership(right))
-            if status != "imports":
-                return TraitIdentity(status)
-            assert isinstance(left, ImplementedTrait) and isinstance(right, ImplementedTrait)
-        else:
-            if isinstance(left, UnreadableImplementedTrait) or isinstance(right, UnreadableImplementedTrait):
-                return TraitIdentity.UNCERTAIN
-            if isinstance(left, NoImplementedTrait) or isinstance(right, NoImplementedTrait):
-                return TraitIdentity.SAME if left == right else TraitIdentity.DIFFERENT
+        if isinstance(left, UnreadableImplementedTrait) or isinstance(right, UnreadableImplementedTrait):
+            return TraitIdentity.UNCERTAIN
+        if isinstance(left, NoImplementedTrait) or isinstance(right, NoImplementedTrait):
+            return TraitIdentity.SAME if left == right else TraitIdentity.DIFFERENT
         left_import = self._trait_import_path(left_commit, left_path, left.path, left.position)
         right_import = self._trait_import_path(right_commit, right_path, right.path, right.position)
-        if self._ticket_writer is not None:
-            left_words = () if isinstance(left_import, UnresolvedTraitPath) else left_import.path
-            right_words = () if isinstance(right_import, UnresolvedTraitPath) else right_import.path
-            result = _decision(self._ticket_writer, "search-traits", (left_words, right_words),
-                               (left.arguments, right.arguments))
-            if result != "modules":
-                return TraitIdentity(result)
-            left_home = self._trait_module(left_commit, left_path, left_words)
-            right_home = self._trait_module(right_commit, right_path, right_words)
-            return TraitIdentity(_decision(
-                self._ticket_writer, "search-modules",
-                (left_home.module, left_home.declarations) if isinstance(left_home, ResolvedTraitModule) else ("", -1),
-                (right_home.module, right_home.declarations) if isinstance(right_home, ResolvedTraitModule) else ("", -1)))
         if isinstance(left_import, UnresolvedTraitPath) or isinstance(right_import, UnresolvedTraitPath):
             return TraitIdentity.UNCERTAIN
         left_words, right_words = left_import.path, right_import.path
@@ -10150,7 +10125,7 @@ class Ledger:
 
     def _matches_declaration(self, item: DeclaredItem, declaration: Declaration, requirement: TraitRequirement,
                              commit: str, path: str) -> TraitIdentity:
-        if self._ticket_writer is None and item.declaration != declaration:
+        if item.declaration != declaration:
             return TraitIdentity.DIFFERENT
         if isinstance(requirement, UnrestrictedTraitMembership):
             return TraitIdentity.SAME
@@ -10160,12 +10135,7 @@ class Ledger:
     def _matching_items(self, finding: HeldFinding, declaration: Declaration, requirement: TraitRequirement,
                         commit: str, path: str) -> tuple[DeclaredItem, ...] | TraitIdentityUncertain:
         matches: list[DeclaredItem] = []
-        items = self._file_items(commit, path)
-        if self._ticket_writer is not None:
-            indices = cast(list[int], _decision(self._ticket_writer, "search-declarations", asdict(declaration),
-                                                 [asdict(item.declaration) for item in items]))
-            items = tuple(items[index] for index in indices)
-        for item in items:
+        for item in self._file_items(commit, path):
             identity = self._matches_declaration(item, declaration, requirement, commit, path)
             if identity == TraitIdentity.UNCERTAIN:
                 return TraitIdentityUncertain(finding, declaration)
@@ -10231,21 +10201,6 @@ class Ledger:
             old_body = self._follow_item_body((immutable[0], immutable[1]), read, old_path, old)
             body = self._follow_item_body((immutable[2], immutable[3]), commit, path, item)
         count = len(old_body.lines) if isinstance(old_body, declarations.ReadableBody) else 0
-        if self._ticket_writer is not None:
-            lines = body.lines if isinstance(body, declarations.ReadableBody) else ()
-            source: list[str] = []
-            if count and lines and isinstance(old_body, declarations.ReadableBody):
-                sites = self._old_name_sites(read, old_path, old, old_body)
-                if isinstance(sites, declarations.NameSites):
-                    fragments: list[str] = []
-                    cursor = 0
-                    for start, end in sites.sites:
-                        fragments.extend((sites.source[cursor:start], item.declaration.name))
-                        cursor = end
-                    fragments.append(sites.source[cursor:])
-                    source = "".join(fragments).splitlines()
-            unchanged, failure = cast(tuple[int, str], _decision(self._ticket_writer, "search-body", count, source, lines))
-            return unchanged, count, (OutsideFailure(failure),) if failure else ()
         if (not count or not isinstance(old_body, declarations.ReadableBody)
                 or not isinstance(body, declarations.ReadableBody) or not body.lines):
             return 0, count, (OutsideFailure.BODY_UNREADABLE,)
@@ -10470,28 +10425,17 @@ class Ledger:
             if tip.crate(path) != crate:
                 continue
             prior: set[Declaration] | None = None
-            items = self._file_items(tip.commit, path)
-            choices: list[tuple[int, str]]
-            if self._ticket_writer is not None:
-                choices = cast(list[tuple[int, str]], _decision(self._ticket_writer, "search-candidates",
-                               asdict(target), asdict(old.declaration), [asdict(item.declaration) for item in items]))
-            else:
-                choices = []
-                for number, item in enumerate(items):
-                    if item.declaration.keyword != target.keyword:
-                        continue
-                    if item.declaration.owner not in (target.owner, old.declaration.owner):
-                        continue
-                    if item.declaration.name == old.declaration.name:
-                        continue
-                    step = "type" if target.owner == old.declaration.owner else "trait"
-                    choices.append((number, "wrong" if item.declaration.owner != target.owner else step))
-            for number, step in choices:
-                item = items[number]
+            for number, item in enumerate(self._file_items(tip.commit, path)):
+                if item.declaration.keyword != target.keyword:
+                    continue
+                if item.declaration.owner not in (target.owner, old.declaration.owner):
+                    continue
+                if item.declaration.name == old.declaration.name:
+                    continue
                 checks: list[OutsideFailure] = []
-                if step == "wrong":
+                if item.declaration.owner != target.owner:
                     checks.append(OutsideFailure.WRONG_OWNER)
-                if step == "type":
+                if not checks and target.owner == old.declaration.owner:
                     owner_identity = self._outside_type_identity(old, read, finding.path, item, tip.commit, path)
                     if owner_identity != TraitIdentity.SAME:
                         checks.append(OutsideFailure.WRONG_OWNER)
@@ -10516,20 +10460,14 @@ class Ledger:
         examined.sort(key=lambda item: (item.path, item.declaration.keyword, item.declaration.name, item.line))
         candidates: NoOutsideCandidates | OutsideCandidates = (OutsideCandidates(tuple(examined)) if examined
                                                                else NoOutsideCandidates())
-        if self._ticket_writer is not None:
-            refused = cast(list[str], _decision(self._ticket_writer, "search-outside", [path for path, _ in passing],
-                                                 [candidate.checks for candidate in examined]))
-            if refused:
-                return OutsideRenameNotProven(mapped, candidates, tuple(map(OutsideFailure, refused)))
-        else:
-            paths = {entry[0] for entry in passing}
-            if len(paths) > 1:
-                return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.SEVERAL_FILES,))
-            if len(passing) > 1:
-                return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.AMBIGUOUS_ITEMS,))
-            if not passing:
-                failures = tuple(dict.fromkeys(check for candidate in examined for check in candidate.checks))
-                return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.NO_PASSING_FILES, *failures))
+        paths = {entry[0] for entry in passing}
+        if len(paths) > 1:
+            return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.SEVERAL_FILES,))
+        if len(passing) > 1:
+            return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.AMBIGUOUS_ITEMS,))
+        if not passing:
+            failures = tuple(dict.fromkeys(check for candidate in examined for check in candidate.checks))
+            return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.NO_PASSING_FILES, *failures))
         path, item = passing[0]
         proof: MappedSiteProof | GainedFileProof
         if path == finding.path:
@@ -10553,11 +10491,8 @@ class Ledger:
 
     def _outside_refusal_evidence(self, finding: HeldFinding, read: str, old_file: DeclaredFile, old: DeclaredItem,
                                   tip: RepositoryTip, changed: frozenset[str],
-                                  proof: OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence | None,
                                   ) -> OutsideRenameNotProven:
-        if isinstance(proof, NoOutsideEvidence):
-            raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
-        evidence = proof or self._outside_rename(finding, read, old_file, old, tip, changed)
+        evidence = self._outside_rename(finding, read, old_file, old, tip, changed)
         if isinstance(evidence, OutsideRenameNotProven):
             return evidence
         return OutsideRenameNotProven(self._outside_mapping(read, tip.commit, finding.path, finding.line),
@@ -10616,14 +10551,9 @@ class Ledger:
             return self._outside_trait_rename(finding, read, old_file, old, tip, changed)
         owner: DeclaredItem | declarations.NoDeclarationAtLine = declarations.NoDeclarationAtLine()
         if isinstance(declaration.owner, ImplOrTraitItem):
-            if self._ticket_writer is not None:
-                selected = cast(int | None, _decision(self._ticket_writer, "search-owner", declaration.owner.name,
-                                [(item.declaration.keyword, item.declaration.name) for item in old_file.declared_items]))
-                owners = [] if selected is None else [old_file.declared_items[selected]]
-            else:
-                owners = [item for item in old_file.declared_items
-                          if item.declaration.name == declaration.owner.name
-                          and item.declaration.keyword in ("struct", "enum", "union", "trait")]
+            owners = [item for item in old_file.declared_items
+                      if item.declaration.name == declaration.owner.name
+                      and item.declaration.keyword in ("struct", "enum", "union", "trait")]
             if len(owners) == 1 and not self._crate_declares(tip, tip.crate(finding.path), declaration.owner.name):
                 owner = owners[0]
         if not isinstance(owner, DeclaredItem):
@@ -10685,16 +10615,9 @@ class Ledger:
             owners = [item for item in destination.declared_items if item.declaration == proof.declaration]
             bindings = [child for item in owners for child in declarations.local_bindings(destination, item)
                         if child.name == binding.name]
-            if self._ticket_writer is not None:
-                original = (asdict(binding.closure), len(binding.scope), old_file.binding_scope(old, binding))
-                sites = [(asdict(child.closure), len(child.scope), destination.binding_scope(owners[0], child))
-                         for child in bindings] if len(owners) == 1 else []
-                retained = bool(_decision(self._ticket_writer, "search-binding", len(owners), original, sites))
-            else:
-                retained = (len(bindings) == 1 and len(owners) == 1 and bindings[0].closure == binding.closure
-                            and len(bindings[0].scope) == len(binding.scope)
-                            and old_file.binding_scope(old, binding) == destination.binding_scope(owners[0], bindings[0]))
-            if not retained:
+            if (len(bindings) != 1 or len(owners) != 1 or bindings[0].closure != binding.closure
+                    or len(bindings[0].scope) != len(binding.scope)
+                    or old_file.binding_scope(old, binding) != destination.binding_scope(owners[0], bindings[0])):
                 return OutsideRenameNotProven(self._outside_mapping(read, tip.commit, finding.path, finding.line),
                                              NoOutsideCandidates(), (OutsideFailure.CHILD_UNPROVED,))
             return replace(proof, line=bindings[0].line)
@@ -10884,36 +10807,23 @@ class Ledger:
     def _original_site_inputs(self, finding: HeldFinding, read: RepositoryTip, tip: RepositoryTip,
                               *, line_local: bool = False) -> bool | NeedsJudgment:
         """Retain the original judgment's scope even when today's rule has narrowed it."""
-        if self._ticket_writer is not None:
-            rows = self._site_holding_rows.get((finding.rule, finding.ticket), ())
-            mode, index, comparison, valid = cast(tuple[str, int, str, bool], _decision(
-                self._ticket_writer, "search-scope", finding.rule, finding.path,
-                (finding.rule, finding.ticket) in self._inactive_site_holders, line_local,
-                [(path, row.declared_scope, row.input_scope) for path, row in rows]))
-            if mode == "missing":
-                return valid
-            path, row = rows[index]
-            scope = CellInputScope(comparison)
-            whole_inputs = mode == "whole"
-        else:
-            candidates = [(path, row) for path, row in self._site_holding_rows.get((finding.rule, finding.ticket), ())
-                          if _under(finding.path, path)]
-            contextual = finding.rule in {
-                "global:rust/no-duplicate-implementations.md", "global:rust/one-mechanism-per-behavior.md",
-                "global:rust/crate-apis-expose-behavior.md", "global:rust/behavior-lives-in-its-most-cohesive-crate.md",
-            }
-            if not candidates:
-                return (finding.rule, finding.ticket) not in self._inactive_site_holders and line_local and not contextual
-            longest = max(len(path) for path, _ in candidates)
-            path, row = next((path, row) for path, row in candidates if len(path) == longest)
-            scope = _comparison_scope(row.declared_scope, row.input_scope)
-            whole_inputs = contextual or row.input_scope in (CellInputScope.CRATE, CellInputScope.MANIFEST)
-            mode = "line" if line_local and not whole_inputs else "context"
+        candidates = [(path, row) for path, row in self._site_holding_rows.get((finding.rule, finding.ticket), ())
+                      if _under(finding.path, path)]
+        contextual = finding.rule in {
+            "global:rust/no-duplicate-implementations.md", "global:rust/one-mechanism-per-behavior.md",
+            "global:rust/crate-apis-expose-behavior.md", "global:rust/behavior-lives-in-its-most-cohesive-crate.md",
+        }
+        if not candidates:
+            return (finding.rule, finding.ticket) not in self._inactive_site_holders and line_local and not contextual
+        longest = max(len(path) for path, _ in candidates)
+        path, row = next((path, row) for path, row in candidates if len(path) == longest)
         if (not self._finding_rule_matches(row.rule_blob, self._component_rule(finding.rule),
                                                            compared_blob=finding.rule_blob) or not self._is_ancestor(row.commit, tip.commit)
                 or row not in self._rows_after_removals(self._site_rows[(finding.rule, path)], tip.commit)):
             return False
-        if mode == "line":
+        scope = _comparison_scope(row.declared_scope, row.input_scope)
+        whole_inputs = contextual or row.input_scope in (CellInputScope.CRATE, CellInputScope.MANIFEST)
+        if line_local and not whole_inputs:
             return True
         original = self._tip(row.commit)
         if not self._judgment_inputs_match(row, original, scope, path, None):
@@ -10933,11 +10843,6 @@ class Ledger:
             new = self._scope_inputs(tip, scope, path)
             if quiet is not None:
                 quiet.scope = (scope, path)
-        if self._ticket_writer is not None:
-            same = _decision(self._ticket_writer, "search-context", mode, finding.path,
-                             {name: (entry.mode, entry.kind, entry.object) for name, entry in old.items()},
-                             {name: (entry.mode, entry.kind, entry.object) for name, entry in new.items()})
-            return bool(same) and self._is_ancestor(row.commit, read.commit)
         if whole_inputs:
             return old == new and self._is_ancestor(row.commit, read.commit)
         # A prior follow is site provenance, not authority to reset broader input evidence.
@@ -10975,11 +10880,8 @@ class Ledger:
         requested = tuple(findings)
         if not requested:
             return {}
-        reader = self._finding_source == style_config.ReaderSource.RUST
-        if self._ticket_writer is not None:
-            reader = bool(_decision(self._ticket_writer, "search-reader", "sites", self._connection.in_transaction,
-                                    self._publishing_selection, reader, self._maintaining_findings, self._git_operation_depth))
-        if reader:
+        if (self._finding_source == style_config.ReaderSource.RUST
+                and (self._ticket_writer is None or self._ticket_snapshot_available())):
             return retry_on_change(lambda: self._rust_finding_sites(requested, at))
         self._refresh_site_rows()
         with self.on_demand_tip_facts():
@@ -11018,18 +10920,11 @@ class Ledger:
         return self._site_evidence[key]
 
     def _finding_site(self, finding: HeldFinding, tip: RepositoryTip) -> SiteEvidence:
-        if self._ticket_writer is not None:
-            holder = (finding.rule, finding.ticket)
-            refusal = text(_decision(self._ticket_writer, "search-open", type(finding.state).__name__, finding.path,
-                                     holder in self._inactive_site_holders, bool(self._site_holding_rows.get(holder))))
-            if refusal:
-                return NeedsJudgment(refusal)
-        else:
-            if not isinstance(finding.state, (Unfiled, Filed)) or not finding.path.endswith(".rs"):
-                return NeedsJudgment("not an open Rust finding")
-            if ((finding.rule, finding.ticket) in self._inactive_site_holders
-                    and not self._site_holding_rows.get((finding.rule, finding.ticket))):
-                return NeedsJudgment("judgment belongs to an inactive rule generation")
+        if not isinstance(finding.state, (Unfiled, Filed)) or not finding.path.endswith(".rs"):
+            return NeedsJudgment("not an open Rust finding")
+        if ((finding.rule, finding.ticket) in self._inactive_site_holders
+                and not self._site_holding_rows.get((finding.rule, finding.ticket))):
+            return NeedsJudgment("judgment belongs to an inactive rule generation")
         anchor = self.finding_anchor(finding)
         if isinstance(anchor, NeedsJudgment):
             return anchor
@@ -11046,13 +10941,9 @@ class Ledger:
         if isinstance(original, NoJudgedCommit):
             return NeedsJudgment("no original judgment commit")
         original_row = replace(site_row, commit=original.commit)
-        original_ok = self._is_ancestor(original.commit, read)
-        current_ok = original_ok and self._is_ancestor(read, tip.commit)
-        active = site_row in eligible
-        retained = current_ok and active and original_row in self._rows_after_removals((original_row, *rows), tip.commit)
-        if self._ticket_writer is not None:
-            retained = bool(_decision(self._ticket_writer, "search-ancestry", original_ok, current_ok, active, retained))
-        if not retained:
+        if (not self._is_ancestor(original.commit, read) or not self._is_ancestor(read, tip.commit)
+                or site_row not in eligible
+                or original_row not in self._rows_after_removals((original_row, *rows), tip.commit)):
             return NeedsJudgment("judgment crossed ancestry or removal boundary")
         before = self._tip(read)
         definition = next((rule for rule in self._catalog
@@ -11060,21 +10951,13 @@ class Ledger:
         family = self._site_rule_families.get(finding.rule_blob, "")
         if not family and definition is not None and self._finding_rule_matches(finding.rule_blob, definition):
             family = definition.family or ""
-        if self._ticket_writer is not None:
-            modes = [tree.entries[finding.path].mode for tree in (before, tip) if finding.path in tree.entries]
-            check = text(_decision(self._ticket_writer, "search-family", family, modes))
-            if check not in ("line", "item"):
-                return NeedsJudgment(check)
-            line_local = check == "line"
-        else:
-            for tree in (before, tip):
-                entry = tree.entries.get(finding.path)
-                if entry is not None and entry.mode not in REGULAR_FILE_MODES:
-                    return NeedsJudgment("not a regular source file")
-            if family not in ("names", "values", "types", "modules"):
-                return NeedsJudgment("pinned rule family unreadable")
-            line_local = family in ("names", "values")
-        original_inputs = self._original_site_inputs(finding, before, tip, line_local=line_local)
+        for tree in (before, tip):
+            entry = tree.entries.get(finding.path)
+            if entry is not None and entry.mode not in REGULAR_FILE_MODES:
+                return NeedsJudgment("not a regular source file")
+        if family not in ("names", "values", "types", "modules"):
+            return NeedsJudgment("pinned rule family unreadable")
+        original_inputs = self._original_site_inputs(finding, before, tip, line_local=family in ("names", "values"))
         if isinstance(original_inputs, NeedsJudgment):
             return original_inputs
         if not original_inputs:
@@ -11088,25 +10971,6 @@ class Ledger:
         except finding_sites.UnreadableSourceItems:
             # These checks read only the anchored coordinate and the two source blobs.
             return NeedsJudgment("source or input proof unreadable")
-        if self._ticket_writer is not None:
-            lines = old.lines
-            line = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else ""
-            check = text(_decision(self._ticket_writer, "search-line",
-                                   (before.blobs.get(finding.path, ""), tip.blobs.get(finding.path, "")),
-                                   finding.line, len(lines), line.strip(), finding.text.strip(), finding.kind))
-            if check == "unchanged":
-                return UnchangedSite(finding.path, finding.line, anchor)
-            if check not in ("subject", "map"):
-                return NeedsJudgment(check)
-            if check == "subject" and not old.locates_subject(finding.line, finding.before):
-                return NeedsJudgment("proposed type subject is not located in its original item")
-            mapped = self._unchanged_site_lines(read, tip.commit, finding.path).get(finding.line, 0)
-            targets = new.lines
-            target = targets[mapped - 1] if 1 <= mapped <= len(targets) else ""
-            owner = line == target and old.same_owner(finding.line, new, mapped)
-            item = owner and not line_local and old.same_item(finding.line, new, mapped)
-            result = text(_decision(self._ticket_writer, "search-mapped", line, target, owner, line_local, item))
-            return UnchangedSite(finding.path, mapped, anchor) if result == "unchanged" else NeedsJudgment(result)
         if before.blobs.get(finding.path) == tip.blobs.get(finding.path) and finding.path in tip.blobs:
             return UnchangedSite(finding.path, finding.line, anchor)
         if not (1 <= finding.line <= len(old.lines)):
@@ -11137,9 +11001,7 @@ class Ledger:
     def _kept_for_open_build(self, finding: HeldFinding) -> KeptForOpenBuild | None:
         if isinstance(finding.build_ticket, BuildTicket):
             ticket = self._ticket(finding.build_ticket.ticket)
-            active = (bool(_decision(self._ticket_writer, "search-build", ticket["state"]))
-                      if self._ticket_writer is not None else ticket["state"] not in FINAL_TICKET_STATES)
-            if active:
+            if ticket["state"] not in FINAL_TICKET_STATES:
                 return KeptForOpenBuild(finding, ticket["id"])
         return None
 
@@ -11150,17 +11012,11 @@ class Ledger:
         return approved_renames.file_rename_sources(judged_path, finding.before, finding.after)
 
     def _missing_file_rename_source(self, finding: HeldFinding, tip: RepositoryTip) -> str | None:
-        if self._ticket_writer is not None:
-            return cast(str | None, _decision(self._ticket_writer, "search-source", finding.kind,
-                        [(path, path in tip.blobs) for path in self._file_rename_sources(finding)]))
         if finding.kind != "rename":
             return None
         return next((path for path in self._file_rename_sources(finding) if path not in tip.blobs), None)
 
     def _declaration_unread(self, finding: HeldFinding) -> bool:
-        if self._ticket_writer is not None:
-            return bool(_decision(self._ticket_writer, "search-unread", type(finding.state).__name__,
-                                  finding.path, finding.ticket))
         if not isinstance(finding.state, (Unfiled, Filed)) or PurePosixPath(finding.path).suffix != ".rs":
             return True
         if isinstance(finding.state, Unfiled):
@@ -11172,7 +11028,6 @@ class Ledger:
     def _declaration_outcome(self, finding: HeldFinding, tip: RepositoryTip, rust_files: frozenset[str],
                              approved: Callable[[Path], bool], renames: tuple[BuiltRename, ...],
                              built_findings: tuple[HeldFinding, ...],
-                             proof: OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence | None = None,
                              ) -> DeclarationOutcome:
         if self._declaration_unread(finding):
             return DeclarationNotRead(finding)
@@ -11206,13 +11061,9 @@ class Ledger:
             return self._site_after_refusal(DeclarationInPlace(finding), tip)
         # A destination must gain the same member, including its proved trait identity.
         found: dict[str, tuple[DeclaredItem, ...]] = {}
-        paths = self.files_naming(tip.commit, declaration.name)
-        if self._ticket_writer is not None:
-            paths = tuple(cast(list[str], _decision(self._ticket_writer, "search-destinations", finding.path, False,
-                               [(path, path in rust_files, path in changed) for path in paths])))
-        else:
-            paths = tuple(path for path in paths if path != finding.path and path in rust_files and path in changed)
-        for path in paths:
+        for path in self.files_naming(tip.commit, declaration.name):
+            if path == finding.path or path not in rust_files or path not in changed:
+                continue
             prior = self._matching_items(finding, declaration, requirement, read, path)
             items = self._matching_items(finding, declaration, requirement, tip.commit, path)
             if isinstance(prior, TraitIdentityUncertain):
@@ -11221,17 +11072,17 @@ class Ledger:
                 return items
             if items and not prior:
                 found[path] = items
-        gain = self._declaration_gain(finding, tip, found)
-        if gain == "several":
+        if len(found) > 1 or any(len(items) != 1 for items in found.values()):
             return DeclaredInSeveralFiles(finding, declaration, tuple(sorted(found)),
-                                          self._outside_refusal_evidence(finding, read, old_file, old, tip, changed, proof))
-        if gain == "crate":
-            return DeclaredInAnotherCrate(finding, declaration, next(iter(found)),
-                                          self._outside_refusal_evidence(finding, read, old_file, old, tip, changed, proof))
+                                          self._outside_refusal_evidence(finding, read, old_file, old, tip, changed))
+        for path in found:
+            if isinstance(finding.state, Filed) and tip.crate(path) != tip.crate(finding.path):
+                return DeclaredInAnotherCrate(finding, declaration, path,
+                                              self._outside_refusal_evidence(finding, read, old_file, old, tip, changed))
         # The open build holds the finding whatever the rename check would find, so the check does not run.
         if (kept := self._kept_for_open_build(finding)) is not None:
             return kept
-        if gain == "moved":
+        if found:
             path, items = next(iter(found.items()))
             item, = items
             return self._moved_site(finding, old_file, old, declaration, tip, path, item)
@@ -11245,23 +11096,6 @@ class Ledger:
             followed = self._followed_rename(finding, read, old_file, old, after_builds, tip, rust_files, changed)
             if not isinstance(followed, NoRenamedSite):
                 return followed
-        if self._ticket_writer is not None:
-            invalid = [(head[1], head[2]) for built in built_findings
-                       if built.path == finding.path and built.kind == "type"
-                       and not isinstance(_item_rename(built.kind, built.before, built.after), ItemRename)
-                       and (head := _ITEM_HEAD.fullmatch(built.before.strip()))]
-            step = text(_decision(self._ticket_writer, "search-after-build", isinstance(finding.state, Filed),
-                                  finding.path in tip.blobs, finding.path in rust_files, type(after_builds).__name__,
-                                  (declaration.keyword, declaration.name), invalid, isinstance(proof, NoOutsideEvidence)))
-            if step == "gone":
-                return DeclarationGoneFromFile(finding, declaration)
-            if step == "removed":
-                return DeclarationRemoved(finding, declaration)
-            if step == "missing":
-                raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
-            assert not isinstance(proof, NoOutsideEvidence)
-            decision = proof or self._outside_rename(finding, read, old_file, old, tip, changed)
-            return self._outside_outcome(finding, old, tip, decision, renames, approved)
         if isinstance(finding.state, Filed) and finding.path in tip.blobs and finding.path not in rust_files:
             return DeclarationGoneFromFile(finding, declaration)
         # A refused subject question keeps the established transition, without a ledger-wide name veto.
@@ -11273,9 +11107,7 @@ class Ledger:
             if isinstance(finding.state, Filed) and finding.path in tip.blobs:
                 return DeclarationGoneFromFile(finding, declaration)
             return DeclarationRemoved(finding, declaration)
-        if isinstance(proof, NoOutsideEvidence):
-            raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
-        outside = proof or self._outside_rename(finding, read, old_file, old, tip, changed)
+        outside = self._outside_rename(finding, read, old_file, old, tip, changed)
         # Search first. A scoped built pair that also names a gained candidate keeps the prior filed refusal.
         # This is no authority to follow or withdraw an unfiled row, and an old spelling alone is insufficient.
         if isinstance(finding.state, Filed) and finding.path in tip.blobs:
@@ -11312,53 +11144,6 @@ class Ledger:
             return DeclarationGoneFromFile(finding, declaration, outside)
         return DeclarationRemoved(finding, declaration, outside)
 
-    def _outside_outcome(self, finding: HeldFinding, old: DeclaredItem, tip: RepositoryTip,
-                         outside: OutsideRenameProven | OutsideRenameNotProven, renames: tuple[BuiltRename, ...],
-                         approved: Callable[[Path], bool]) -> DeclarationOutcome:
-        assert self._ticket_writer is not None
-        targets: list[tuple[dict[str, object], tuple[OutsideFailure, ...]]] = []
-        if isinstance(outside, OutsideRenameProven):
-            targets.append((asdict(outside.declaration), ()))
-        elif isinstance(outside.candidates, OutsideCandidates):
-            targets.extend((asdict(item.declaration), item.checks) for item in outside.candidates.items)
-        declaration = old.declaration
-        trait = old.implemented_trait
-        step, approvals = cast(tuple[str, list[tuple[int, bool]]], _decision(self._ticket_writer, "search-outcome", {
-            "filed": isinstance(finding.state, Filed), "present": finding.path in tip.blobs,
-            "home": tip.crate(finding.path), "module": _module_name(finding.path),
-            "membership": trait.path[-1] if isinstance(trait, ImplementedTrait) else "",
-            "declaration": asdict(declaration), "targets": targets,
-            "renames": [(tip.crate(item.path), item.rename.old, item.rename.new, asdict(item.rename.scope))
-                        for item in renames],
-            "proven": isinstance(outside, OutsideRenameProven),
-            "reasons": outside.reasons if isinstance(outside, OutsideRenameNotProven) else (),
-        }))
-        for index, competes in approvals:
-            if approved(renames[index].proposal) and competes:
-                return DeclarationGoneFromFile(finding, declaration)
-        if step == "moved":
-            assert isinstance(outside, OutsideRenameProven)
-            return DeclarationMoved(finding, outside.declaration, outside.path, outside.line)
-        assert isinstance(outside, OutsideRenameNotProven)
-        if step == "unresolved":
-            return OutsideRenameUnresolved(finding, declaration, outside)
-        if step == "gone":
-            return DeclarationGoneFromFile(finding, declaration, outside)
-        return DeclarationRemoved(finding, declaration, outside)
-
-    def _declaration_gain(self, finding: HeldFinding, tip: RepositoryTip,
-                          found: dict[str, tuple[DeclaredItem, ...]]) -> str:
-        if self._ticket_writer is not None:
-            gain = text(_decision(self._ticket_writer, "search-gained", isinstance(finding.state, Filed),
-                                  tip.crate(finding.path), [(tip.crate(path), len(items)) for path, items in found.items()]))
-        elif len(found) > 1 or any(len(items) != 1 for items in found.values()):
-            gain = "several"
-        elif isinstance(finding.state, Filed) and any(tip.crate(path) != tip.crate(finding.path) for path in found):
-            gain = "crate"
-        else:
-            gain = "moved" if found else "rename"
-        return gain
-
     def _renamed_site(self, finding: HeldFinding, read: str, old_file: DeclaredFile, old: DeclaredItem,
                       after_builds: BuiltRenaming, tip: RepositoryTip, rust_files: frozenset[str], changed: frozenset[str],
                       approved: Callable[[Path], bool],
@@ -11376,13 +11161,8 @@ class Ledger:
         old_name = finding.before.strip().split("::")[-1]
         new_name = finding.after.strip().split("::")[-1]
         # A variant or field line reads as its enum or struct, so its before name is not the declaration's name.
-        if self._ticket_writer is not None:
-            if not _decision(self._ticket_writer, "search-filed", isinstance(state, Filed), finding.kind,
-                             old_name, new_name, declaration.name):
-                return NoRenamedSite()
-            assert isinstance(state, Filed)
-        elif (not isinstance(state, Filed) or finding.kind != "rename" or old_name != declaration.name
-              or new_name == old_name or not style_footprint.IDENTIFIER.fullmatch(new_name)):
+        if (not isinstance(state, Filed) or finding.kind != "rename" or old_name != declaration.name
+                or new_name == old_name or not style_footprint.IDENTIFIER.fullmatch(new_name)):
             return NoRenamedSite()
         renamed = Declaration(declaration.keyword, new_name, declaration.owner)
         requirement = _trait_requirement(old, read, finding.path)
@@ -11398,14 +11178,13 @@ class Ledger:
             found = self._gaining_files(finding, read, renamed, after_builds.trait_requirement, tip, rust_files, changed)
             if isinstance(found, TraitIdentityUncertain):
                 return found
-        gain = self._declaration_gain(finding, tip, found)
-        if gain == "several":
+        if len(found) > 1 or any(len(items) != 1 for items in found.values()):
             return DeclaredInSeveralFiles(finding, renamed, tuple(sorted(found)))
-        if gain == "rename":
+        if not found:
             return NoRenamedSite()
         path, items = next(iter(found.items()))
         item, = items
-        if gain == "crate":
+        if tip.crate(path) != tip.crate(finding.path):
             return DeclaredInAnotherCrate(finding, renamed, path)
         if isinstance(applied_check(finding.kind, finding.before, finding.after, path,
                                     lambda read_path: self._commit_file(tip.commit, read_path)), RenameNotApplied):
@@ -11447,17 +11226,10 @@ class Ledger:
             if isinstance(own, ItemRename) and own.old == name:
                 return names
             while questions:
-                if self._ticket_writer is not None:
-                    proposals = [built.rename.new for built in questions if approved(built.proposal)]
-                    following = cast(str | None, _decision(self._ticket_writer, "search-chain", names, proposals))
-                    if following is None:
-                        return names
-                    names = (*names, following)
-                else:
-                    new = {built.rename.new for built in questions if approved(built.proposal)}
-                    if not new or len(new) > 1 or not new.isdisjoint(names):
-                        return names
-                    names = (*names, *new)
+                new = {built.rename.new for built in questions if approved(built.proposal)}
+                if not new or len(new) > 1 or not new.isdisjoint(names):
+                    return names
+                names = (*names, *new)
                 questions = tuple(built for built in in_crate if built.rename.old == names[-1])
                 questions = tuple(built for built in questions if holds_item(built))
                 examined.update(questions)
@@ -11465,9 +11237,6 @@ class Ledger:
 
         def module_item(built: BuiltRename) -> bool:
             scope = built.rename.scope
-            if self._ticket_writer is not None:
-                return bool(_decision(self._ticket_writer, "search-qualifier", type(scope).__name__,
-                                      scope.module if isinstance(scope, ModuleQualified) else "", module))
             return isinstance(scope, UnqualifiedName) or (isinstance(scope, ModuleQualified) and scope.module == module)
 
         owner = declaration.owner
@@ -11578,14 +11347,13 @@ class Ledger:
         found = self._gaining_files(finding, read, renamed, after_builds.trait_requirement, tip, rust_files, changed)
         if isinstance(found, TraitIdentityUncertain):
             return found
-        gain = self._declaration_gain(finding, tip, found)
-        if gain == "several":
+        if len(found) > 1 or any(len(items) != 1 for items in found.values()):
             return DeclaredInSeveralFiles(finding, renamed, tuple(sorted(found)))
-        if gain == "rename":
+        if not found:
             return NoRenamedSite()
         path, items = next(iter(found.items()))
         item, = items
-        if gain == "crate":
+        if isinstance(finding.state, Filed) and tip.crate(path) != tip.crate(finding.path):
             return DeclaredInAnotherCrate(finding, renamed, path)
         return self._moved_site(finding, old_file, old, renamed, tip, path, item)
 
@@ -11609,13 +11377,9 @@ class Ledger:
                        ) -> dict[str, tuple[DeclaredItem, ...]] | TraitIdentityUncertain:
         """Find gained members; an uncertain source or destination keeps the finding."""
         found: dict[str, tuple[DeclaredItem, ...]] = {}
-        paths = (finding.path, *self.files_naming(tip.commit, renamed.name))
-        if self._ticket_writer is not None:
-            paths = tuple(cast(list[str], _decision(self._ticket_writer, "search-destinations", finding.path, True,
-                               [(path, path in rust_files, path in changed) for path in paths])))
-        else:
-            paths = tuple(path for path in paths if path == finding.path or (path in rust_files and path in changed))
-        for path in paths:
+        for path in (finding.path, *self.files_naming(tip.commit, renamed.name)):
+            if path != finding.path and (path not in rust_files or path not in changed):
+                continue
             prior = self._matching_items(finding, renamed, requirement, read, path)
             current = self._matching_items(finding, renamed, requirement, tip.commit, path)
             if isinstance(prior, TraitIdentityUncertain):
@@ -12093,12 +11857,23 @@ class Ledger:
                                     approved: Callable[[Path], bool],
                                     publish: Callable[[DeclarationOutcome], None] = lambda _: None) -> DeclarationReading:
         findings = self._requested_findings(finding_ids)
-        proofs: dict[str, OutsideRenameProven | OutsideRenameNotProven | NoOutsideEvidence] = {}
-        if findings and self._ticket_writer is not None and _decision(
-                self._ticket_writer, "search-reader", "outside", self._connection.in_transaction,
-                self._publishing_selection, False, self._maintaining_findings, self._git_operation_depth):
-            rows = self._rust_follow_rows(findings, tip.commit, self.selection_revision(), approved, outside=True)
-            proofs = {text(row["id"]): _rust_outside(row["outside_rename"]) for row in rows}
+        if findings and self._ticket_writer is not None and not self._maintaining_findings:
+            rows = self._rust_follow_rows(findings, tip.commit, self.selection_revision(), approved)
+            answers: list[DeclarationOutcome] = []
+            try:
+                for finding, row in zip(findings, rows, strict=True):
+                    declaration = json_object(row["declaration"])
+                    if declaration.get("evidence") == "outside_rename_not_proven" and not self._follow_outcomes_only:
+                        if ("outside_rename" not in row
+                                or isinstance(_rust_outside(row["outside_rename"]), NoOutsideEvidence)):
+                            raise LedgerError(f"{finding.finding_id}: missing outside rename evidence")
+                    answer = _rust_declaration_outcome(finding, row)
+                    answers.append(_follow_outcome_summary(answer) if self._follow_outcomes_only else answer)
+                    self._follow_evidence[(finding, tip.commit)] = _rust_site_evidence(row["site_evidence"])
+            except (KeyError, ValueError, style_reader.ReaderError) as error:
+                raise LedgerError(f"cannot decode cargo style finding declaration proofs: {error}") from error
+            return DeclarationReading(tip.commit, tuple(answers))
+        # A maintained read must also publish the per-finding object and search dependencies.
         self._prepare_sites(findings, tip)
         rust_files = frozenset(tip.rust_files)
         built = self._built_renames(tip)
@@ -12117,51 +11892,28 @@ class Ledger:
                     for index, finding in members:
                         with self._finding_calculation(finding, tip):
                             outcome = self._declaration_outcome(self._held(finding.finding_id), tip, rust_files, approved,
-                                                                built.renames, built.findings, proofs.get(finding.finding_id))
+                                                                built.renames, built.findings)
                             outcomes[index] = _follow_outcome_summary(outcome) if self._follow_outcomes_only else outcome
                             finding = outcome.finding
-                            if self._ticket_writer is not None:
-                                history = (isinstance(outcome, DeclarationNotRead) and not self._follow_outcomes_only
-                                           and bool(self._finding_history(finding).judging))
-                                step = text(_decision(self._ticket_writer, "search-evidence", type(outcome).__name__,
-                                                      self._follow_outcomes_only, history))
-                                if step == "publish":
-                                    publish(outcome)
-                                    continue
-                                if step == "site":
-                                    assert isinstance(outcome, FindingSite)
-                                    evidence = outcome.evidence
-                                elif step == "moved":
-                                    assert isinstance(outcome, DeclarationMoved)
-                                    anchor = self.finding_anchor(finding)
-                                    evidence = (UnchangedSite(outcome.path, outcome.line, anchor)
-                                                if isinstance(anchor, FindingAnchor) else anchor)
-                                elif step == "filing":
-                                    evidence = FilingEligibleWithoutHistory(finding.path, finding.line)
-                                elif step == "proof":
-                                    evidence = self._site_proof(finding, tip.commit)
-                                else:
-                                    evidence = NeedsJudgment(step)
+                            if (self._follow_outcomes_only
+                                    and isinstance(outcome, DeclarationInPlace | DeclarationNotRead)):
+                                publish(outcome)
+                                continue
+                            if isinstance(outcome, FindingSite):
+                                evidence = outcome.evidence
+                            elif isinstance(outcome, DeclarationMoved):
+                                anchor = self.finding_anchor(finding)
+                                evidence = (UnchangedSite(outcome.path, outcome.line, anchor)
+                                            if isinstance(anchor, FindingAnchor) else anchor)
+                            elif isinstance(outcome, DeclarationRemoved):
+                                evidence = NeedsJudgment("no source site after proved declaration removal")
+                            elif isinstance(outcome, DeclarationNotRead) and not self._finding_history(finding).judging:
+                                # Existing untracked findings remain eligible for filing without historical carry.
+                                evidence = FilingEligibleWithoutHistory(finding.path, finding.line)
+                            elif isinstance(outcome, (DeclarationInPlace, DeclarationNotRead)):
+                                evidence = self._site_proof(finding, tip.commit)
                             else:
-                                if (self._follow_outcomes_only
-                                        and isinstance(outcome, DeclarationInPlace | DeclarationNotRead)):
-                                    publish(outcome)
-                                    continue
-                                if isinstance(outcome, FindingSite):
-                                    evidence = outcome.evidence
-                                elif isinstance(outcome, DeclarationMoved):
-                                    anchor = self.finding_anchor(finding)
-                                    evidence = (UnchangedSite(outcome.path, outcome.line, anchor)
-                                                if isinstance(anchor, FindingAnchor) else anchor)
-                                elif isinstance(outcome, DeclarationRemoved):
-                                    evidence = NeedsJudgment("no source site after proved declaration removal")
-                                elif isinstance(outcome, DeclarationNotRead) and not self._finding_history(finding).judging:
-                                    # Existing untracked findings remain eligible for filing without historical carry.
-                                    evidence = FilingEligibleWithoutHistory(finding.path, finding.line)
-                                elif isinstance(outcome, (DeclarationInPlace, DeclarationNotRead)):
-                                    evidence = self._site_proof(finding, tip.commit)
-                                else:
-                                    evidence = NeedsJudgment("existing declaration proof refused this transition")
+                                evidence = NeedsJudgment("existing declaration proof refused this transition")
                             self._follow_evidence[(finding, tip.commit)] = evidence
                             publish(outcome)
             if isinstance(commit, str) and commit != tip.commit:
@@ -12229,14 +11981,15 @@ class Ledger:
             return self._declaration_reading(ids, self._synced_tip(), approved)
 
     def _use_finding_reader(self) -> bool:
-        reader = self._finding_source == style_config.ReaderSource.RUST
-        if self._ticket_writer is not None:
-            return bool(_decision(self._ticket_writer, "search-reader", "follow", self._connection.in_transaction,
-                                  self._publishing_selection, reader, self._maintain_findings, self._git_operation_depth))
-        return not self._publishing_selection and not self._connection.in_transaction and reader
+        # Selection effects can read changes in their open transaction.
+        # The first Python read records dependencies for the next refill.
+        maintain = self._maintain_findings and not self._git_operation_depth
+        return (not self._publishing_selection and not self._connection.in_transaction
+                and (self._finding_source == style_config.ReaderSource.RUST
+                     or self._ticket_writer is not None and not maintain))
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
-                          approved: Callable[[Path], bool], *, outside: bool = False,
+                          approved: Callable[[Path], bool], *,
                           recheck: tuple[Path, ...] = (),
                           changes: dict[str, object] | None = None) -> tuple[dict[str, object], ...]:
         ids = tuple(finding.finding_id for finding in findings)
@@ -12249,11 +12002,24 @@ class Ledger:
         ).fetchall()):
             pins[base_rule(rule)].add(pin)
 
+        locked = self._connection.in_transaction
+        source = (_decision(self._ticket_writer, "search-follow", ids)
+                  if locked and self._ticket_writer is not None else None)
+
         def follow(rules: Path, approvals: Path) -> dict[str, object]:
-            locked = self._connection.in_transaction
-            reply = self._ticket_read("follow", locked=locked, revalidate=locked,
-                                      ids=ids, tip=at, rules=str(rules),
-                                      approvals=str(approvals), outcomes_only=self._follow_outcomes_only)
+            request: dict[str, object] = {
+                "operation": "follow", "ids": ids, "tip": at, "rules": str(rules),
+                "approvals": str(approvals), "outcomes_only": self._follow_outcomes_only, "revalidate": locked,
+            }
+            if source is not None:
+                request["source"] = {"transaction": source}
+            try:
+                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
+                                           request=json.dumps(request))
+            except OSError as error:
+                raise LedgerError(str(error)) from error
+            if reply.get("status") == "changed":
+                raise ChangedBeforeLock(text(reply["message"]))
             if changes is not None:
                 for key in ("moves", "renames", "removals", "reservations"):
                     changes[key] = reply[key]
@@ -12261,8 +12027,7 @@ class Ledger:
 
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                recheck=recheck, outside=self._ticket_read if outside else None,
-                                                follow=follow if not outside and self._ticket_writer is not None else None)
+                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None)
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:
