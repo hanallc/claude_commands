@@ -3635,6 +3635,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 copy.ticket_drop_batch("1", style_ledger.BatchOwner("other"))
             copy.ticket_assign("1", "main")
             copy.ticket_assign("1", "main")
+            copy.ticket_assign("1", "refs/heads/main")
             with self.assertRaisesRegex(style_ledger.LedgerError, "assigned to branch refs/heads/main"):
                 copy.ticket_assign("1", "other")
             self.assertEqual(copy.ticket_base("1"), self.initial_tip)

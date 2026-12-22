@@ -6203,28 +6203,43 @@ class Ledger:
 
     def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
         """Capture local work only for a branch that the unit has checked out."""
-        from scripts.agents import remote
-
         if "git" in pair:
             raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], pair["git"])),
                                 cast(int, pair["status"]), str(pair["stderr"]))
         if "failure" in pair:
             raise LedgerError(str(pair["failure"]))
         for work in cast(list[dict[str, object]], pair["tickets"]):
-            if not work["assigned"]:
+            selected = work.get("tree")
+            if selected is None:
                 continue
-            location = self.unit_row(text(work["unit"])).worktree
-            tree = (location.path if isinstance(location, staff.PresentWorktree)
-                    and location.machine == remote.local_machine() else self.repo)
-            if tree.is_dir() and _git(tree, "rev-parse", "--symbolic-full-name", "HEAD") == work["branch"]:
-                plan = self._decode_reservation(json_object(work["plan"]))
-                paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
-                work["end"] = style_footprint.worktree_commit(tree, style_footprint.TicketSourcePaths(tuple(sorted(paths))))
+            if isinstance(selected, dict):
+                result = json_object(selected)
+                failure = json_object(result["failure"])
+                raise GitReadFailed(("git", "-C", text(result["repo"]), *cast(list[str], failure["git"])),
+                                    number(failure["status"]), text(failure["stderr"]))
+            plan = self._decode_reservation(json_object(work["plan"]))
+            paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
+            work["end"] = style_footprint.worktree_commit(Path(text(selected)), style_footprint.TicketSourcePaths(tuple(sorted(paths))))
 
     def _check_ticket_pipelines(self, unit: str = "", *, resume: str = "") -> None:
         """Check each peer pair with an open ticket under the caller's write lock."""
         if self._ticket_writer is not None:
             rows = cast(list[dict[str, object]], _decision(self._ticket_writer, "pipeline-pairs", str(self.repo), unit, resume))
+            from scripts.agents import remote
+
+            worktrees = [work for pair in rows for work in cast(list[dict[str, object]], pair.get("tickets", []))
+                         if work.get("snapshot") is not None]
+            if worktrees:
+                branches = [cast(tuple[str, str], work["snapshot"]) for work in worktrees]
+                locations: dict[str, tuple[str, str]] = {}
+                for name in dict.fromkeys(name for name, _ in branches):
+                    location = self.unit_row(name).worktree
+                    if isinstance(location, staff.PresentWorktree):
+                        locations[name] = (str(location.machine), str(location.path))
+                trees = json_list(_decision(self._ticket_writer, "pipeline-snapshots", str(self.repo),
+                                            str(remote.local_machine()), locations, branches))
+                for work, tree in zip(worktrees, trees, strict=True):
+                    work["tree"] = tree
             batch: list[dict[str, object]] = []
 
             def check_prepared() -> None:
@@ -6797,6 +6812,8 @@ class Ledger:
                 raise LedgerError(f"{ticket['id']}: unit {ticket['unit']} already has {held['id']} in state {held['state']}")
         if target == "merged":
             waiting = self._ticket_merge_predecessors(ticket)
+            if self._ticket_writer is not None:
+                return bool(_decision(self._ticket_writer, "pipeline-predecessors", ticket["id"], waiting))
             if waiting:
                 raise LedgerError(f"{ticket['id']}: waiting for predecessor {waiting[0]} to merge")
         return False
@@ -6805,17 +6822,24 @@ class Ledger:
         """Read the assigned-ticket limit from the unit's production document."""
         row = self.unit_row(unit)
         parent = self.staff_resolver().record.parent_of(row)
+        if self._ticket_writer is not None:
+            path = str(parent.doc.path) if parent is not None and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)) else None
+            result = json_object(_decision(self._ticket_writer, "pipeline-capacity", row.name, path))
+            if "error" in result:
+                raise style_config.StyleConfigError(text(result["error"]))
+            return style_config.read_config(Path(text(result["path"]))).assignment(row.name).open_tickets
         if parent is None or not isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)):
             raise style_config.StyleConfigError(f"{row.name}: no parent production document")
         return style_config.read_config(parent.doc.path).assignment(row.name).open_tickets
 
     def _ticket_merge_predecessors(self, ticket: TicketRecord) -> tuple[str, ...]:
         """Return waiting checkpoints that the ticket's checkpoint contains."""
+        if self._ticket_writer is not None:
+            showrunner = bool(ticket["checkpoint"]) and self.unit_row(ticket["unit"]).kind == "showrunner"
+            candidates = _decision(self._ticket_writer, "pipeline-merge", ticket["unit"], ticket["id"], ticket["checkpoint"], showrunner)
+            return tuple(cast(list[str], self._pipeline_history(predecessors=candidates))) if candidates else ()
         if not ticket["checkpoint"] or self.unit_row(ticket["unit"]).kind == "showrunner":
             return ()
-        if self._ticket_writer is not None:
-            candidates = _decision(self._ticket_writer, "pipeline-merge", ticket["unit"], ticket["id"], ticket["checkpoint"])
-            return tuple(cast(list[str], self._pipeline_history(predecessors=candidates))) if candidates else ()
         peers = cast(list[tuple[str, str]], self._connection.execute(
             "SELECT id,checkpoint FROM tickets WHERE unit=? AND id<>? AND state='checkpointed' ORDER BY length(id),id",
             (ticket["unit"], ticket["id"]),
