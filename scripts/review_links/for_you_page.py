@@ -21,6 +21,10 @@ from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, Refus
 
 PAGE_PATH = "/console/for-you.html"
 CLEAR_PATH = "/console/for-you-clear"
+# This address holds the rows for the Studio script. A window that opens it shows the Studio Needs me list, which has their
+# style and controls. The Studio script parses the page and runs no script in it.
+OPEN_NEEDS_ME = ('<script>document.documentElement.hidden=true;location.replace("' + page_frame.STUDIO_PAGE_PATH
+                 + '#show=needs-me");</script>')
 READ_ERROR = "Some actions could not be read."
 PARTIAL_READ = "At least one record could not be read."
 REFUSAL_HEADING = re.compile(r"(?m)^(Why the unit ran the command|Answers)$")
@@ -396,7 +400,7 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             cards = ''.join(card(row, names=names, targets=targets, requesters=requesters, zone=zone, today=today,
                                  go_fields=go_fields.get(row.key, "")) for row in ordered)
     source_notice = f"Unavailable sources · {', '.join(sources)}." if sources else ""
-    body = (f'<div data-for-you-cards data-clear-token="{html.escape(clear_token, quote=True)}"{count_attr}>'
+    body = (OPEN_NEEDS_ME + f'<div data-for-you-cards data-clear-token="{html.escape(clear_token, quote=True)}"{count_attr}>'
             + f'<p data-for-you-partial{"" if show_partial else " hidden"}>{PARTIAL_READ}</p>'
             + f'<p data-for-you-sources{"" if source_notice else " hidden"}>{html.escape(source_notice)}</p>'
             + cards + '</div>')

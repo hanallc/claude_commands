@@ -2,7 +2,7 @@
 
 ## What it is
 
-The build log records how long each build step waited on memory. A machine-wide sampler also records the same counters for the whole machine once a minute, with the machine's CPU and IO stall counters, its CPU idle and iowait ticks and its power profile, and the daily `buildlog report` shows them. The CPU and IO readings let the history say whether natedev was CPU bound or disk bound, not only memory bound. Before this feature, the report showed only `peak_mem_bytes` for each step. That figure counts page cache, so it runs above what the step's processes used, and because it is per step it cannot show many steps running at once and competing for the same RAM. Memory stall time is the kernel's own count of time tasks spent waiting for memory. A step with stall time was held back by memory, not by CPU.
+The build log records how long each build step waits for memory. The sampler records machine and slice counters and the power profile once a minute. The daily `buildlog report` shows machine memory and CPU pressure, build IO pressure and CPU idle time. Memory stall time measures how long tasks wait for memory. The peak memory of a step includes page cache and cannot show competition between steps.
 
 ## How it works
 
@@ -82,12 +82,24 @@ The index maps each former step and call field name in `index.FORMER_FIELDS` to 
 
 ### Machine samples: `buildlog sample` → monthly JSONL → `samples`
 
-1. `sample()` checks that `/proc/meminfo`, `/proc/pressure/memory` and `/proc/sys/kernel/random/boot_id` exist. It parses all three, reads `/proc/pressure/cpu`, `/proc/pressure/io` and `/proc/stat` once each, reads the slice counters and the power profile, and appends one line to `store.sample_file(host, now)` through `store.append_line`, which first cuts an unfinished tail back to the last newline, then writes one line under the same flock with `O_APPEND`:
+1. `sample()` checks and reads `/proc/meminfo`, `/proc/pressure/memory` and `/proc/sys/kernel/random/boot_id`.
+   It reads `/proc/pressure/cpu`, `/proc/pressure/io` and `/proc/stat` once each.
+   It also reads the slice counters and the power profile.
+   `store.append_line` removes any incomplete last line from `store.sample_file(host, now)`.
+   It appends one sample with `O_APPEND` under the same file lock.
+
    `{"kind":"sample","host":…,"at":<UTC ISO ms Z>,"boot_id":…,"mem_used_bytes":…,"swap_used_bytes":…,"builds_anon_bytes":…,"sccache_in_service":…,"ci_anon_bytes":…,"stall_some_us":…,"stall_full_us":…,"cpu_stall_some_us":…,"cpu_stall_full_us":…,"io_stall_some_us":…,"io_stall_full_us":…,"cpu_idle_ticks":…,"cpu_iowait_ticks":…,"cpu_total_ticks":…,"power_profile":…,"power_profile_since":…,"slices":…,"filesystem":…,"jobserver":…,"zram":…}`
    - `mem_used_bytes` is MemTotal minus MemAvailable.
    - `swap_used_bytes` is SwapTotal minus SwapFree.
-   - The stall fields are the raw counters since boot, in microseconds.
-   - `cpu_stall_some_us`, `cpu_stall_full_us`, `io_stall_some_us` and `io_stall_full_us` are optional PSI counters since boot, in microseconds, from `/proc/pressure/cpu` and `/proc/pressure/io` (`read_pressure(path) -> PartialStallTotals`). A missing file or a malformed counter makes only that counter `null`, and the sample is still written; CPU kernels may omit `full`.
+   - Machine stall counters measure microseconds since boot.
+     `read_pressure` reads `cpu_stall_some_us` and `cpu_stall_full_us` from `/proc/pressure/cpu`.
+     It reads the machine counters `io_stall_some_us` and `io_stall_full_us` from `/proc/pressure/io`.
+     The sample stores `null` for each missing or invalid machine counter.
+     Some kernels omit CPU `full`.
+   - `read_cgroup` reads `io.pressure` once for each present slice.
+     Each slice in the `slices` JSON stores `io_stall_some_us` and `io_stall_full_us` in microseconds.
+     Each missing or invalid counter has the value `unavailable`.
+
    - `cpu_idle_ticks`, `cpu_iowait_ticks` and `cpu_total_ticks` come from the aggregate `cpu ` line in `/proc/stat`, in USER_HZ ticks.
      `parse_cpu_ticks(text)` returns `CpuTicks` with the `user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`, and `steal` counters.
      The `total` property sums those counters. The `user` and `nice` counters already include the guest ticks.
@@ -297,8 +309,21 @@ The section always has its heading `### Memory pressure`, then `Source: 60 s mac
 
 ### CPU and disk pressure
 
-`### CPU and disk pressure` follows Memory pressure, with `Source: 60 s machine samples (/proc/pressure/cpu, /proc/pressure/io, /proc/stat).`
-Each host with a counted pair gets one line, `<host>: CPU some X%, full Y%; IO some X%, full Y%; CPU idle X%, iowait Y% (of <duration> sampled)`, each share to one decimal place. PSI divides counter deltas by wall time for that counter's counted pairs. Idle and iowait divide tick deltas by total-tick deltas from the same pairs. A share without a denominator is `—`. The sampled duration is the union of counted PSI intervals, formatted with the report's `seconds()` function; tick-only samples have zero sampled PSI time. With no counted host, the section says `CPU and IO samples: none.`
+The report shows CPU and disk pressure after memory pressure.
+The CPU counters cover the machine. The IO counters cover only `builds.slice`.
+The kernel counts idle `io_uring` waits in machine IO pressure and iowait ticks, even when no disk work occurs.
+The report excludes machine IO pressure and counts iowait ticks as idle time.
+
+Each host with a valid pair has one line.
+
+`<host>: CPU some X%, full Y%; builds.slice IO some X%, full Y%; CPU idle X% (of <duration> sampled)`
+
+The report divides each pressure counter increase by the elapsed time of its valid pairs.
+Build IO pairs require the same boot and slice inode. Samples without slice IO counters give `—` for IO.
+The report adds idle and iowait tick increases and divides the sum by the total tick increase.
+Only pairs with all three tick increases count for CPU idle.
+The report shows each share to one decimal place and uses `—` for a missing or zero denominator.
+It shows `CPU and IO samples: none.` when no host has a valid pair.
 
 ### Tests (what is pinned)
 
@@ -317,10 +342,17 @@ Each host with a counted pair gets one line, `<host>: CPU some X%, full Y%; IO s
   - A file with only some counters gives `some` and a `null` `full`.
   - A peak-only file still records the peak, with null stalls.
 - `test_index.py`: schema 5 or higher; the stall columns ingest, as null when absent; sample rows ingest; a second `update()` reads 0 lines; `buildlog schema` lists `samples` and both stall columns; the profile columns index from new lines and stay NULL for old ones, and an index at the previous schema rebuilds them from the JSON lines.
-- `test_sample.py` (CPU and IO): `parse_cpu_ticks` reads the aggregate line without guest fields and refuses a missing, short or malformed one; a sample records the seven fields; CPU pressure without `full` keeps `some` and the other readings; a missing optional reading makes only its own counters `null`; malformed optional readings still write the memory sample.
+- `test_sample.py` checks the seven machine fields and excludes guest ticks from the total.
+  It checks missing and invalid counters and CPU pressure without `full`.
+  It checks one read of `io.pressure` per slice and both totals.
+  Missing slice IO pressure leaves other readings intact.
 - `test_memory_records.py`: its subprocess fixture points `CPU_PRESSURE`, `IO_PRESSURE` and `STAT` at scratch files.
 - `test_index.py` (schema 23): the seven columns index new counters and stay NULL for old lines, and an index at schema 22 rebuilds them from the JSON lines.
-- `test_report.py` (CPU and disk section): it follows Memory pressure with one line per host; reboot counters are unknown; a long gap is not sampled time, while the maximum gap and the previous day's baseline count; a NULL pair does not dilute the other shares; empty, old-only and single samples give `CPU and IO samples: none.`; a host with ticks and no PSI still gets its line, with `—` PSI shares and `0.0 s` sampled.
+- `test_report.py` checks section order and the CPU and disk pressure lines for two hosts.
+  It checks high machine IO with low build IO and counts iowait as idle time.
+  A change of slice identity excludes IO and preserves CPU shares.
+  Tests cover reboots, long gaps, the maximum gap, a baseline before midnight and incomplete pairs.
+  They also cover empty, old, single and tick-only samples.
 - `test_report.py` (memory section):
   - The top five ranking, with "at once" counted on the same host only.
   - The section placed after the kind sections.
@@ -421,7 +453,8 @@ Missing records remain unknown.
 - **The profile read costs 21.9 µs** per call (natedev). The state file holds 168 bytes on natedev.
 - **`power_profile_since` is the last write, not the last switch.** The daemon can rewrite its file with the same profile and a newer mtime. The report counts a change only when the profile name differs from the previous profiled sample.
 - **A subprocess test reads live `/proc` unless told otherwise.** A test that runs `sample()` in a subprocess must point `CPU_PRESSURE`, `IO_PRESSURE` and `STAT` at scratch paths, as `test_memory_records.py` does.
-- **The `(of …)` duration counts PSI pairs only.** It is the time of pairs where any PSI counter counted, so a host with only tick readings shows `0.0 s` sampled beside valid idle and iowait shares.
+- **The `(of …)` duration counts pressure intervals only.** The report counts each interval once if any machine CPU or build IO pressure pair qualifies.
+  A host with only tick readings shows `0.0 s` sampled beside its CPU idle share.
 - **A `SCHEMA_VERSION` raise changes `test_index.py`'s schema expectation.**
 - **The cgroup path assumes cgroup v2.** The scope string reads the unified `0::` line of `/proc/self/cgroup`.
 - **basedpyright** exits 0 when clean. Its summary reads `0 errors, 0 warnings, 0 notes`.

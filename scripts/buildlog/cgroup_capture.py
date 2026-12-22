@@ -123,6 +123,8 @@ class SlicePresent(TypedDict):
     max_bytes: int | Literal["max", "unavailable"]
     swap_max: int | Literal["max", "unavailable"]
     stall_some_us: int | Unavailable
+    io_stall_some_us: int | Unavailable
+    io_stall_full_us: int | Unavailable
     cpu: CpuMeasured | ReadingUnavailable
     io: IoMeasured | ReadingUnavailable
 
@@ -240,6 +242,7 @@ def read_cgroup(path: Path) -> SlicePresent | SliceAbsent:
     events = named_counters(path / "memory.events")
     stat = {key: value for key, value in named_counters(path / "memory.stat").items() if key in STAT_FIELDS}
     pressure = read_pressure(path / "memory.pressure").some_us
+    io = read_pressure(path / "io.pressure")
     maximum = limit_file(path / "memory.max")
     return {"state": "present", "identity": identity,
             "events": {"high": events.get("high", UNAVAILABLE), "max": events.get("max", UNAVAILABLE),
@@ -251,6 +254,8 @@ def read_cgroup(path: Path) -> SlicePresent | SliceAbsent:
             "high": limit_file(path / "memory.high"), "max": maximum, "max_bytes": maximum,
             "swap_max": limit_file(path / "memory.swap.max"),
             "stall_some_us": pressure if isinstance(pressure, int) else UNAVAILABLE,
+            "io_stall_some_us": io.some_us if isinstance(io.some_us, int) else UNAVAILABLE,
+            "io_stall_full_us": io.full_us if isinstance(io.full_us, int) else UNAVAILABLE,
             "cpu": read_cpu(path / "cpu.stat"), "io": read_io(path / "io.stat")}
 
 

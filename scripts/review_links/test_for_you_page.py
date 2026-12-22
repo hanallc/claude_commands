@@ -834,6 +834,27 @@ return {
                                            ["#1", page_frame.STUDIO_PAGE_PATH]],
                 })
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the row style test.")
+    def test_each_page_with_the_rows_shows_them_in_the_studio_style(self) -> None:
+        # List 5905: an old console tab opened the row data as a page with no style.
+        item = self.add("Merge the needsme unit", number=1)
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
+                             why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        with (patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(list_page, "counts_strip", return_value=""), self.studio_review_server() as origin):
+            browser = self.firefox()
+            for path in (for_you_page.PAGE_PATH, page_frame.STUDIO_PAGE_PATH + "#show=needs-me",
+                         page_frame.STUDIO_PAGE_PATH + "#go-requests"):
+                with self.subTest(path=path), browser.single_origin_page(origin + path, 1440, 900, dark=True,
+                                                                         reduced_motion=True):
+                    browser.wait_for_load(origin + page_frame.STUDIO_PAGE_PATH)
+                    wait_for_stop_rows(browser)
+                    self.assertEqual(browser.script("""
+const row=document.querySelector('[data-stops-now] .stop-row');
+const [go,no]=['go','no'].map(kind=>row.querySelector('[data-go-box-form="'+kind+'"] button').getBoundingClientRect());
+return [location.pathname,new URLSearchParams(location.hash.slice(1)).get('show'),getComputedStyle(row).display,Math.abs(go.top-no.top)<2 && go.right<no.left];
+""", []), [page_frame.STUDIO_PAGE_PATH, "needs-me", "grid", True])
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
         unit, draft = self.refusal_draft()
