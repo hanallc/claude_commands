@@ -478,26 +478,34 @@ Repeated preparation steps add their times.
 | `admission_to_stop` | Batch admission until the stop thread starts work for this member |
 | `delivery_lock_wait` | Acquisition of the director message lock before the stop |
 | `exit_to_submit` | Confirmed exit until the client calls Herdr with `pane run` |
-| `director_release` | Release of pending director messages |
+| `exit_to_submit_gap` | Seconds between exit and submission that no step measures |
+| `director_release` | Release of pending director messages and the delivery lock |
+| `prompt_retire` | Retirement of the previous prompt |
+| `resume_setup` | Selection of the resume policy and checks of the group owner and restart method |
+| `shutdown_config_read` | Read and check the time limits for the resume and launch |
 | `progress_lock_wait`, `progress_file_lock_wait` | Acquisition of the batch lock and the file lock for the stop report |
 | `progress_publish` | Publication of the stop report, excluding both lock waits |
 | `resume_claim_lock_wait`, `resume_reserve` | Acquisition of the group claim lock and the work inside it |
 | `reboot_lock_wait`, `resume_row_lock_wait` | Acquisition of the Herdr reboot lock and the staff row lock |
-| `pane_read` | Check for a copied conversation and read the saved pane |
+| `pane_read` | Find the pane, check for a copied conversation and read the saved pane |
+| `pane_open` | Open and find a replacement tab when the saved pane is absent |
 | `pane_lock_wait` | Acquisition of the explicit pane lock for a resume in the same pane |
 | `pane_write` | Write the pane record before launch |
-| `registry_read` | Check live sessions and unit ownership before launch |
+| `registry_read` | Check Codex conversation release, live sessions and unit ownership before launch |
 | `conversation_place` | Find and place the conversation |
-| `launch_selection` | Read staff, models and account settings for the launch |
+| `launch_selection` | Read staff, models and account settings and prepare the launch folder and environment |
 | `retitle` | Change the pane and tab titles, including the Herdr layout lock |
 | `worker_recovery`, `opening_build` | Recover worker state and build the opening message |
+| `command_build` | Build the pane command and environment, excluding Code Mode |
 | `code_mode` | Select Code Mode and apply its settings |
 | `transcript_offsets` | Find the end of existing transcript turns |
+| `pane_proof` | Check the shell and prepare the Herdr call before submission |
 | `pane_restore` | Complete publication of the saved pane after launch |
 
 Pane reads, writes and restores include the locks that the shared publication functions take internally.
 The `exit_to_submit` interval includes shell proof and excludes command execution and work after launch.
-The member also records source exit, prompt retirement, shell proof, command submission and native start.
+The gap subtracts only the time that the steps accumulate during this interval. Its minimum is zero.
+The member also records source exit, command submission and native start.
 The `native_proof` time measures the interval from command submission until the registry confirms the live process.
 The count time starts when the batch begins its member work.
 It ends when the member thread records the successful move.

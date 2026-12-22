@@ -83,6 +83,7 @@ from scripts.lib.test_models_registry import claude_catalog_environment, write_r
 from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_transcript
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
+HERDR_CLIENT = herdr.Herdr
 RUN_IN_PANE = herdr.Herdr.run_in_pane
 ROLE_ACCOUNT = accounts.role_account
 CHECK_MOVE_TARGET = accounts.check_move_target
@@ -8919,11 +8920,13 @@ class StopResumeTests(unittest.TestCase):
             selected_home = Path(prepared.env["CLAUDE_CONFIG_DIR"])
             transcript = herdr.SessionTranscript(selected_home, replacement)
             _ = notice.before_prompt(transcript)
+            self.advance(1.0)
             self.launched.add(replacement)
             return herdr.AgentLaunched(pane, self.client.submit_opening_prompt(
                 pane, notice, datetime.now(timezone.utc), timeout))
 
         with (patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
+              patch.object(moves, "time", Mock(wraps=time, monotonic=lambda: self.clock.elapsed)),
               patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
               patch.object(herdr, "launch_prepared_agent", side_effect=launch) as started,
               patch.object(self.client, "remember_row_tab"),
@@ -8932,6 +8935,8 @@ class StopResumeTests(unittest.TestCase):
             result = stop_resume.move(row.id, "claude4", why="account move")
         self.assertEqual(result, stop_resume.ClaudeUp(replacement, pane, "claude4"), repr(result))
         started.assert_called_once()
+        member, = saved_move_progress().members
+        self.assertEqual(member.step_times[moves.MoveStep.RESUME_SETUP], 0.0)
         [(opened, confirmed)] = self.client.prompts
         self.assertEqual(opened, pane)
         self.assertEqual(confirmed.text, opening.text)
@@ -9520,6 +9525,69 @@ class StopResumeTests(unittest.TestCase):
 
         self.assertEqual(result, "")
         self.assertEqual(self.clock.elapsed, began + stay_seconds)
+
+    def test_unit_move_accounts_for_the_time_from_exit_to_submit(self) -> None:
+        self._check_exit_to_submit(0.0)
+
+    def test_unit_move_records_a_pause_after_exit_before_release(self) -> None:
+        self._check_exit_to_submit(7.0)
+
+    def _check_exit_to_submit(self, pause: float) -> None:
+        identity = self.entry["session_id"]
+        parent = fixture_member("showrunner", name="linus")
+        _ = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=identity,
+                           worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        pane_record.write("agents", self.entry)
+
+        def live(*_args: object) -> sessions.SessionNotLive | sessions.LiveSessionProcess:
+            return sessions.SessionNotLive() if self.kill.called else sessions.LiveSessionProcess(123)
+
+        self.live.side_effect = live
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        step = moves.MoveStep
+        reads = 0
+
+        def step_clock() -> float:
+            nonlocal reads
+            times = moves.member_step_times.get()
+            if isinstance(times, dict) and step.CONFIRMED_EXIT in times:
+                # Pause before the first step. Each pair of clock reads then takes one second.
+                if not reads:
+                    self.advance(pause)
+                reads += 1
+                if reads % 2 == 0:
+                    self.advance(1.0)
+            return self.clock.elapsed
+
+        def run(*arguments: str, deadline: float = math.inf) -> str:
+            del deadline
+            self.advance(2.0 if arguments[:2] == ("pane", "run") else 0.125)
+            return self.pane_run(*arguments)
+
+        with (patch.object(moves, "time", Mock(wraps=time, monotonic=step_clock)),
+              patch.object(unit_lookup, "every_labeled_session", return_value=unit_lookup.LabeledProductions({})),
+              patch.object(herdr, "check_native_target", return_value=True),
+              patch.object(stop_resume, "_move_launch_client", new=stop_resume.MoveLaunchClient),
+              patch.object(pane_reader, "herdr_binary", return_value="fixture"),
+              patch.object(HERDR_CLIENT, "run", side_effect=run),
+              patch.object(HERDR_CLIENT, "result", side_effect=self.pane_result),
+              patch.object(HERDR_CLIENT, "read", return_value="fixture% "),
+              patch.object(HERDR_CLIENT, "submit_opening_prompt", side_effect=self.client.submit_opening_prompt),
+              patch.object(stop_resume, "wait_for_native_session", return_value=identity)):
+            result, = stop_resume.move_sessions([identity], "claude4", why="fixture")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        member, = saved_move_progress().members
+        times = member.step_times
+        inside = (step.DIRECTOR_RELEASE, step.PROGRESS_LOCK_WAIT, step.PROGRESS_FILE_LOCK_WAIT,
+                  step.PROGRESS_PUBLISH, step.PROMPT_RETIRE, step.RESUME_SETUP, step.REBOOT_LOCK_WAIT,
+                  step.SHUTDOWN_CONFIG_READ, step.RESUME_ROW_LOCK_WAIT, step.PANE_READ, step.REGISTRY_READ,
+                  step.CONVERSATION_PLACE, step.LAUNCH_SELECTION, step.RETITLE, step.WORKER_RECOVERY,
+                  step.OPENING_BUILD, step.COMMAND_BUILD, step.CODE_MODE, step.TRANSCRIPT_OFFSETS, step.PANE_PROOF)
+        for key in (step.RESUME_SETUP, step.COMMAND_BUILD, step.PANE_PROOF):
+            self.assertGreater(times[key], 0.0, key.value)
+        self.assertEqual(times[step.COMMAND_SUBMIT], 2.0)
+        self.assertEqual(times[step.EXIT_TO_SUBMIT_GAP], pause)
+        self.assertEqual(sum(times[key] for key in inside) + pause, times[step.EXIT_TO_SUBMIT])
 
     def test_a_live_move_keeps_its_result_after_the_start_window(self) -> None:
         from scripts.message import review_hold
