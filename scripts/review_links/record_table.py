@@ -2016,8 +2016,6 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   dateBox.setAttribute('aria-expanded','true');
   focusCalendar();
  };
- // The date button controls the popover, so a press on it does not dismiss the calendar before the click.
- dateBox.popoverTargetElement=calendar;
  dateBox.onclick=event=>{
   event.preventDefault();
   if(calendar.matches(':popover-open')) closeCalendar();
@@ -2184,6 +2182,8 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   closeCalendar();showTimes(false);
   dateBox.hidden=zoneLabel.hidden=!enabled;
   timeChoices.hidden=enabled;
+  // The date button controls the popover, so a press on it does not dismiss the calendar before the click.
+  dateBox.popoverTargetElement=enabled ? calendar : null;
   // The compact layout hides the Time label.
   if(enabled) time.setAttribute('aria-label','Start time');
   else time.removeAttribute('aria-label');
