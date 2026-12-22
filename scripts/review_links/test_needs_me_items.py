@@ -8,14 +8,16 @@ from contextlib import redirect_stdout
 import re
 import shutil
 import unittest
+from dataclasses import replace
 from datetime import timedelta
+from typing import cast
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode
 
-from scripts.production import list_destination, list_exchange, list_records, staff, the_list
+from scripts.production import list_destination, list_exchange, list_records, list_settings, staff, the_list
 from scripts.review_links import change_page, go_ledger, list_page, needs_me_items, staff_names
 from scripts.review_links.browser_test_support import firefox_probe_results
-from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
+from scripts.review_links.list_page_test_support import DWIGHT, ListPageFixture, MORTY, NOW, OTHER, OWNER
 
 
 class NeedsMeItemsTests(ListPageFixture):
@@ -99,25 +101,34 @@ class NeedsMeItemsTests(ListPageFixture):
                 self.assertEqual(row.count(title), 1)
                 rows.remove(row)
 
-    def choice(self, number: int, question: str = "Check the totals.") -> list_records.Ask:
+    def choice(self, number: int, question: str = "Check the totals.", *, requester: staff.StaffRow = OWNER) -> list_records.Ask:
         return the_list.add_ask(MORTY.id, f"L{number}", kind=list_records.AskKind.CHOICE, target=OWNER.id,
-            what=question, why="The report needs a check.", config=False, requester=OWNER.id,
-            source=OWNER.name, details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+            what=question, why="The report needs a check.", config=False, requester=requester.id,
+            source=requester.name, details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
 
     def test_choice_keeps_only_unanswered_sentences(self) -> None:
         names = staff_names.StaffNames(staff.snapshot())
         cases: tuple[tuple[int, str, bool, bool, list[str]], ...] = (
             (1, "Which date?", False, False, ["Which date?"]),
             (2, "Check the totals.", True, False, []),
-            (3, "Check the totals.", False, True, ["Check the totals."]),
+            (3, "Check the totals.", False, True, []),
             (4, "Check the totals.", False, False, []),
+            (5, "Check   the totals.", False, False, []),
+            (6, "Check the totals.", False, False, ["Check the totals."]),
+            (7, "Which date?", False, True, ["Which date?"]),
         )
         for number, sentence, another, withdrawn, expected in cases:
             with self.subTest(number=number):
                 item = self.add("Review totals", number=number)
-                _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
-                    "needs_me_sentence": sentence}, source=OWNER.name)
+                self.mark(number)
+                if number == 1:
+                    with self.assertRaisesRegex(list_records.ListError, "Check the totals.*--what.*update"):
+                        _ = self.choice(number, "Which date?")
+                if number == 5:
+                    _ = the_list.update(MORTY.id, item.id, {"needs_me_sentence": sentence}, source=OWNER.name)
                 ask = self.choice(number)
+                if number in (1, 7):
+                    _ = the_list.update(MORTY.id, item.id, {"needs_me_sentence": sentence}, source=OWNER.name)
                 if another:
                     _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
                         what="Which date?", why="The report needs a date.", config=False, requester=OWNER.id,
@@ -126,12 +137,33 @@ class NeedsMeItemsTests(ListPageFixture):
                     the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "The report changed.", caller=OWNER)
                 else:
                     _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "a"*32, source="nate", answer="Keep")
+                if number == 6:
+                    self.mark(number)
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertEqual(list_records.ItemMark.NEEDS_ME in saved.marks, bool(expected) or another)
                 waits = needs_me_items.decisions(MORTY.id, saved, names)
                 self.assertEqual([w.sentence for w in waits if isinstance(w, needs_me_items.YourAnswer)], expected)
                 if not withdrawn:
                     self.assertNotIn("Keep / Undo", the_list.table(MORTY.id))
+
+                if another:
+                    the_list.withdraw_ask(MORTY.id, item.id, "A2", "Already settled.", caller=OWNER)
+                    self.assertNotIn(list_records.ItemMark.NEEDS_ME, list_records.load(MORTY.id, item.id).marks)
+
+        item = self.add("Check the report", number=8)
+        self.mark(8)
+        _ = self.choice(8)
+        self.write_members(MORTY, OTHER)
+        names = staff_names.StaffNames(staff.snapshot())
+        waits = needs_me_items.decisions(MORTY.id, list_records.load(MORTY.id, item.id), names)
+        self.assertEqual([w.sentence for w in waits if isinstance(w, needs_me_items.YourAnswer)], ["Check the totals."])
+        with self.assertRaisesRegex(list_records.ListError, "Check the totals.*--what"):
+            _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OTHER.id,
+                what="Which date?", why="Set a date.", config=False, requester=MORTY.id, source=MORTY.name,
+                details=list_records.ChoiceDetails(("Today", "Tomorrow"), "We set the date."))
+
+    def write_members(self, *members: staff.StaffRow) -> None:
+        _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [row.to_json() for row in members]}))
 
     def test_choice_delivery_replay_and_recovery(self) -> None:
         root = self.root / "reviews"
@@ -168,10 +200,22 @@ class NeedsMeItemsTests(ListPageFixture):
         with patch("sys.stdin", io.StringIO('[["Totals"],["Report"]]')), redirect_stdout(output):
             _ = runpy.run_module("scripts.review_links.public_item_approvals", run_name="__main__")
         self.assertEqual(output.getvalue().strip(), '["Report"]')
-        with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+        delivery_keys: dict[staff.StaffId, str] = {}
+
+        def partial(identity: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryConfirmed:
+            self.assertEqual(sender, change_page.SENDER)
+            delivery_keys[identity] = key
+            self.assertIn("nate answered Keep", message)
+            if identity == OWNER.id:
+                raise OSError("offline")
+            return change_page.DeliveryConfirmed()
+
+        with (patch.object(change_page, "send_to_staff", side_effect=partial) as initial,
               patch.object(change_page, "alert_delivery_failures") as alert):
             self.assertIsInstance(list_page.deliver_go(root, receipt), change_page.FailedDelivery)
             self.assertEqual(alert.call_args.kwargs["title"], "List answer needs attention")
+            self.assertCountEqual([(call.args[0], call.args[2]) for call in initial.call_args_list],
+                [(person, "nate answered Keep on item 5.\nQuestion: Check `Totals`.") for person in (OWNER.id, MORTY.id)])
         with self.subTest("failed answer"):
             failure = list_page.go_words_status(root, receipt)
             assert isinstance(failure, change_page.FailedDelivery)
@@ -187,7 +231,124 @@ class NeedsMeItemsTests(ListPageFixture):
             _ = list_page.deliver_go(root, receipt)
             sent.assert_called_once()
             self.assertEqual(sent.call_args.args[0], OWNER.id)
+            self.assertEqual(sent.call_args.kwargs["key"], delivery_keys[OWNER.id])
             self.assertEqual(sent.call_args.args[2], "nate answered Keep on item 5.\nQuestion: Check `Totals`.")
+
+    def test_words_with_an_open_choice_reach_the_owner_and_producer(self) -> None:
+        words = "Use the original totals."
+        cases = ("tell", "read", "top", "park", "unpause", "not works", "same", "withdrawn", "no staff owner")
+        for number, action in enumerate(cases, 1):
+            with self.subTest(action=action):
+                owner = (MORTY.id if action == "same" else list_records.UnassignedOwner.NATE
+                         if action == "no staff owner" else OWNER.id)
+                marks = frozenset({list_records.ItemMark.PAUSED}) if action == "unpause" else list_records.NO_ITEM_MARKS
+                kind = list_records.ItemType.BUG if action == "not works" else list_records.ItemType.TASK
+                item = self.add("Check totals", owner=owner, number=number, marks=marks, item_type=kind)
+                ask = self.choice(number, requester=MORTY)
+                if action == "withdrawn":
+                    the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "Already settled.", caller=MORTY)
+                item = list_records.load(MORTY.id, item.id)
+                button = "tell" if action in ("same", "withdrawn", "no staff owner") else action
+                messages = self.page_action_messages(item, button, words=words, until="delivered" if action == "park" else "")
+                if action == "withdrawn":
+                    self.assertEqual(messages, [(MORTY.id, f"Studio: nate's words for item {number}\n{words}")])
+                    continue
+                expected = [MORTY.id] if action in ("same", "no staff owner") else [MORTY.id, OWNER.id]
+                self.assertCountEqual([pair[0] for pair in messages], expected)
+                for recipient, message in messages:
+                    self.assertIn(words, message, recipient)
+                    self.assertIn(ask.what, message)
+                    self.assertIn(f'the_list.py withdraw-ask {item.id} --ask {ask.ask_id} --reason "nate answered in words."', message)
+                    self.assertIn("Until then, nate sees the question in Needs me.", message)
+
+        item = self.add("Check totals", number=10)
+        _ = self.choice(10)
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source=MORTY.name)
+        notice = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("b"*32, words))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
+        self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OWNER.id])
+
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for number, typed in enumerate(("", words), 11):
+            item = self.add("Start report", number=number, state=list_records.ItemState.QUEUED, item_type=list_records.ItemType.BUG)
+            _ = self.choice(number)
+            messages = self.page_action_messages(list_records.load(MORTY.id, item.id), "top", words=typed)
+            starts = [pair for pair in messages if "nate started" in pair[1]]
+            self.assertEqual([pair[0] for pair in starts], [OWNER.id])
+            self.assertNotIn("withdraw-ask", starts[0][1])
+            self.assertCountEqual([pair[0] for pair in messages if "withdraw-ask" in pair[1]],
+                                  [MORTY.id, OWNER.id] if typed else [])
+
+        item = self.add("Try again", number=13, item_type=list_records.ItemType.BUG)
+        _ = self.choice(13)
+        self.write_members(MORTY, OTHER, DWIGHT)
+        messages = self.page_action_messages(list_records.load(MORTY.id, item.id), "not works", words=words)
+        self.assertEqual([pair[0] for pair in messages], [MORTY.id])
+
+    def test_choice_words_retry_preserves_the_delivery_key(self) -> None:
+        for number, withdraw in enumerate((False, True), 1):
+            with self.subTest(withdraw=withdraw):
+                self.check_choice_words_retry(number, withdraw)
+
+    def check_choice_words_retry(self, number: int, withdraw: bool) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check totals", number=number)
+        ask = self.choice(number)
+        body = urlencode(self.fields(item, "tell", words="Keep both."))
+        accepted: set[tuple[staff.StaffId, str]] = set()
+        offline = True
+
+        def send(recipient: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryConfirmed:
+            self.assertEqual(sender, change_page.SENDER)
+            self.assertIn("Keep both.", message)
+            if offline or not withdraw:
+                self.assertIn(f"withdraw-ask {item.id} --ask A1", message)
+            else:
+                self.assertNotIn("withdraw-ask", message)
+            if offline and recipient == OWNER.id:
+                raise OSError("Offline")
+            previous = (recipient, key) in accepted
+            accepted.add((recipient, key))
+            return change_page.DeliveryConfirmed(previous)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as transport,
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            self.assertIsInstance(list_page.deliver_with_outcome(list_page.submit(root, body)), change_page.FailedDelivery)
+            self.assertEqual([pair[0] for pair in accepted], [MORTY.id])
+            if withdraw:
+                the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "Answered in words.", caller=MORTY)
+            offline = False
+            list_page.recover_pending(root)
+            attempts = transport.call_count
+            list_page.deliver(list_page.submit(root, body))
+            self.assertEqual(transport.call_count, attempts)
+            self.assertCountEqual([pair[0] for pair in accepted], [MORTY.id, OWNER.id])
+
+    def test_choice_combines_the_producer_notice_with_the_answer(self) -> None:
+        root = self.root / "reviews"
+        self.write_members(replace(MORTY, duties=()), replace(DWIGHT, duties=(staff.Duty.GO_COPIES,)), OWNER, OTHER)
+        for number, owner in enumerate((OTHER.id, list_records.UnassignedOwner.NATE), 1):
+            with self.subTest(owner=owner):
+                item = self.add("Review totals", number=number, owner=owner)
+                self.mark(number)
+                ask = self.choice(number, requester=MORTY)
+                token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+                body = urlencode(dict(keeper=MORTY.id, id=item.id, ask=ask.ask_id, token=token,
+                                      page=list_page.PAGE_PATH, answer="Undo"))
+                markup = self.render_card_fixture(root, include_counts=False).decode()
+                names = [OWNER.name, MORTY.name] if number == 2 else [OWNER.name, OTHER.name, MORTY.name]
+                self.assertIn("Your answer goes to " + ", ".join(names) + ".", re.sub("<[^>]+>", "", markup))
+                receipt, _ = list_page.save_go(root, root, body, "192.0.2.2")
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                    list_page.recover_goes(root)
+                    _ = list_page.deliver_go(root, receipt)
+                targets = [OWNER.id, MORTY.id] if number == 2 else [OWNER.id, OTHER.id, MORTY.id]
+                self.assertCountEqual([call.args[0] for call in sent.call_args_list], targets)
+                for call in sent.call_args_list:
+                    message = cast(str, call.args[2])
+                    self.assertIn(f"nate answered Undo on item {number}.\nQuestion: Check the totals.", message)
+                    self.assertEqual("Write its next step" in message, call.args[0] == MORTY.id)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox checks both choice forms.")
     def test_press_choice_in_row_and_card(self) -> None:
@@ -237,6 +398,8 @@ class NeedsMeItemsTests(ListPageFixture):
         _ = self.choice(1)
         _ = self.request(1)
         _ = self.choice(1)
+        _ = self.choice(1)
+        _ = self.choice(1)
         script = list_page.SCRIPT.removesuffix("})();") + r"""
 window.openChoice=key=>showListCard(key,'Review totals',{restore:()=>{}});
 window.refreshChoice=snapshot=>{
@@ -280,10 +443,24 @@ window.refreshChoice=snapshot=>{
  await refreshChoice(incoming);
  check(!dialog.querySelector('[data-ask="A2"]') && dialog.querySelector('[data-ask="A3"]'),'Refresh the asks.');
  check(draft().value==='Unsent draft','Keep the draft.');
- draft().value='';draft().dispatchEvent(new Event('input'));
+ await press(fresh.querySelector('.wait-item '+undo),{saved_answer:'Undo',words_receipt:true,delivery:'wide'});
+ check(draft().value==='Unsent draft' && !dialog.innerText.includes('You answered Undo.'),'Keep words until delivery.');
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(requests.at(-1).get('words')==='Unsent draft' && draft().value==='','Send and clear the dialog draft.');
  await press(dialog.querySelector('[data-ask="A4"] '+undo),{saved_answer:'Undo'});
  check(dialog.innerText.includes('You answered Undo.') && !dialog.querySelector('.go-failure'),'Show saved answer in dialog.');
+ dialog.querySelector('[data-ask="A5"] '+undo).click();
+ const acceptEarlier=finishPost;
+ await press(dialog.querySelector('[data-ask="A6"] '+undo),{reason:'Later refusal.'});
+ acceptEarlier({saved_answer:'Undo'});await flush();await flush();
+ check(dialog.innerText.includes('Later refusal.') && !dialog.innerText.includes('You answered Undo.'),'Keep the later failure.');
  await press(dialog.querySelector('[data-ask="A3"] button'),{send_failure:'Offline.'});
+ check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
+ draft().value='Keep these words';draft().dispatchEvent(new Event('input'));
+ await press(dialog.querySelector('[data-ask="A6"] '+undo),{saved_answer:'Undo',words_receipt:true,delivery:'card'});
+ check(!dialog.innerText.includes('You answered Undo.'),'Do not show success before delivery.');
+ finishPost({words_receipt:true,send_failure:'Offline.'});await flush();await flush();
+ check(draft().value==='Keep these words' && !dialog.innerText.includes('You answered Undo.'),'Keep the failed draft.');
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
 """, add_item=False, reduced_motion=True)
 
@@ -486,6 +663,7 @@ window.refreshChoice=snapshot=>{
  words.value='Keep this draft.';words.dispatchEvent(new Event('input'));
  const first=wide()[0],copy=card()[0];
  first.click();
+ check(requests.at(-1).get('words')==='Keep this draft.','Send the open card words from the row.');
  check(!usable(copy),'The card cannot send a pending wide approval.');
  finishPost({reason:'Try again.'});await flush();
  check(usable(first) && usable(copy),'Both forms return after refusal.');
@@ -508,8 +686,13 @@ window.refreshChoice=snapshot=>{
  row.querySelector('[data-wait-title]').click();await flush();
  check(recordDetails(row).querySelector('textarea[name=words]').value==='Keep this draft.','Keep the closed draft.');
  row.querySelector('[data-wait-title]').click();await flush();
- last.click();show('all');
+ last.click();show('parked');
  finishPost({reason:'Choice expired.'});await flush();
+ const failuresAbove=()=>[...document.querySelectorAll('.go-failure[role=alert]')].filter(line=>!line.closest('[data-list]'));
+ check(row.hidden && failuresAbove().some(line=>line.innerText.includes('Choice expired.') && line.innerText.includes('(item 1)')),
+  'Show the failure above the filtered list.');
+ show('all');await flush();
+ check(!failuresAbove().length,'Move the failure back to the visible row.');
  check(document.body.innerText.includes('Choice expired.'),'Show the refusal after All.');
  show('needs-me');
  const oldest=document.querySelector('[data-number="3"] .wait-item button[type=submit]');
@@ -518,9 +701,17 @@ window.refreshChoice=snapshot=>{
  check(document.querySelector('[data-number="3"]').hidden,'The approval that clears the mark removes the sentence.');
  check(document.activeElement===document.querySelector('[data-number="2"] [data-wait-title]'),'Focus the next oldest wait.');
  const second=document.querySelector('[data-number="2"]');
+ const next=new DOMParser().parseFromString(listSnapshot(),'text/html');
+ next.querySelector('[data-number="2"]').remove();
+ refreshMarkup=studioFixtureMarkup(next.documentElement);
  second.querySelector('.wait-item button[type=submit]').click();
- finishPost({detail_unavailable:true});await flush();
+ finishPost({detail_unavailable:true,send_failure:'Agent offline.'});await flush();
+ check(failuresAbove().some(line=>line.innerText==='Not sent: Agent offline. (item 2)'),'Keep a saved approval failure.');
  check(second.hidden && !visible(second.querySelector('.list-toggle')),'A saved approval without detail leaves Needs me.');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();await flush();
+ check(!document.querySelector('tbody[data-number="2"]') &&
+  failuresAbove().filter(line=>line.innerText.includes('(item 2)')).length===1,'Keep one failure after removal.');
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the order and the visible controls.")

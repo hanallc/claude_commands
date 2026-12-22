@@ -3337,9 +3337,21 @@ The wide row and the open card show the same buttons.
 The Then line tells nate what happens next.
 A refresh keeps a draft and shows the current choices and approvals.
 A failed save returns focus to the button that nate pressed.
-The item keeps a refusal until the next press or until the row disappears.
+The target, owner and item producer each receive the selected answer once if they belong to staff.
+A choice sends no `go-copies` message. When the answer clears Needs me, the producer also gets the next step in that message.
+Approved and named answers include the words in the open card, including a dialog, even when nate presses the wide row.
+A closed card keeps its draft and sends no words. A successful send clears the submitted words. A failure keeps them.
+The row shows a save or delivery failure once. An open dialog shows it there.
+When the row disappears, the failure appears above the list with the item number.
+Filters and refreshes move the failure. The next press for that item clears it.
+When a choice stays open, Tell, Mark read, Make top priority, Park, Unpause and Not fixed send a reminder with nate's words.
+The usual recipient and the staff owner each receive the words once. A person with both roles receives one message.
+The reminder names each open question and gives its withdrawal command.
+Ask question starts a separate question. Close item and Works make the choice inactive.
 A repeated press shows the saved answer and retries delivery only for recipients who still need it.
-The server refuses a different answer. Withdraw the old choice before you ask a new question.
+The server refuses a different answer to an answered choice.
+You can open another choice while the first stays open.
+Withdraw an open choice only when nate no longer needs to answer it.
 
 #### Asks for nate's Go
 

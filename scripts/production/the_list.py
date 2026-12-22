@@ -10286,6 +10286,10 @@ def add_ask(keeper: staff.StaffId, identity: str, *, kind: AskKind, target: staf
             if kind is AskKind.CHOICE:
                 raise ListError("only the owner, item producer or List producer can open a choice")
             raise ListError("only the item's producer or the List producer can open an ask")
+        if kind is AskKind.CHOICE and ItemMark.NEEDS_ME in item.marks:
+            sentence = separate_needs_me_sentence(item, staff.snapshot())
+            if sentence and not _same_question(sentence, what):
+                raise ListError(f"Needs me says “{sentence}”. Use the same words in --what or first change the sentence with update.")
         ask = Ask(f"A{len(item.asks) + 1}", kind, what, why, target, config, moment, details)
         return replace(item, asks=(*item.asks, ask))
     return _change(keeper, identity, edit, lambda changed: AskOpened(changed.asks[-1]), source).item.asks[-1]
@@ -10303,8 +10307,8 @@ def withdraw_ask(keeper: staff.StaffId, identity: str, ask_id: str, reason: str,
                 raise ListError("only the item's producer or the List producer can withdraw an ask")
         if not any(ask.ask_id == ask_id for ask in open_asks(item)):
             raise ListError(f"{identity} has no open ask {ask_id}")
-        return replace(item, asks=tuple(replace(ask, status=AskWithdrawnState(moment)) if ask.ask_id == ask_id else ask
-                                        for ask in item.asks))
+        ask = replace(_item_ask(item, ask_id), status=AskWithdrawnState(moment))
+        return _close_choice(item, ask) if ask.kind is AskKind.CHOICE else _replace_ask(item, ask)
 
     def event(changed: ListItem) -> AskWithdrawn:
         return AskWithdrawn(next(ask for ask in changed.asks if ask.ask_id == ask_id), reason)
@@ -10323,11 +10327,48 @@ def _replace_ask(item: ListItem, changed: Ask) -> ListItem:
     return replace(item, asks=tuple(changed if ask.ask_id == changed.ask_id else ask for ask in item.asks))
 
 
-def separate_needs_me_sentence(item: ListItem) -> str:
-    """Return the sentence only when no current or answered choice covers it."""
+def _same_question(sentence: str, what: str) -> bool:
+    return sentence.split() == what.split()
+
+
+def _close_choice(item: ListItem, ask: Ask) -> ListItem:
+    closed = _replace_ask(item, ask)
+    if _same_question(closed.needs_me_sentence, ask.what):
+        closed = replace(closed, needs_me_sentence="")
+    if (closed.needs_me_sentence or answerable_asks(closed, staff.snapshot())
+            or has_open_question(closed) or has_open_question_to_nate(closed)):
+        return closed
+    return with_marks(closed, closed.marks - {ItemMark.NEEDS_ME})
+
+
+def choice_feedback_note(item: ListItem, feedback: PageFeedback) -> str:
+    """Give the withdrawal command for each choice that still needs an answer."""
+    if item.state is ItemState.CLOSED or feedback.origin is PageNoticeOrigin.CLI:
+        return ""
+    if feedback.action == "action-words":
+        request = _page_requests(item).get(feedback.request.removesuffix("-words"))
+        if isinstance(request, PageRequest) and request.action == "work-on-now":
+            return ""
+    if feedback.action in ("tell", ReportVerdict.NOT_FIXED):
+        words = feedback.words
+    elif feedback.action in ("action-words", "read", "unpause") or feedback.carries_action_words:
+        words = feedback.form_words
+    else:
+        return ""
+    if not words.strip():
+        return ""
+    return "\n\n".join(
+        f"A choice is still open on item {item.number}: {ask.what}\n"
+        + "If nate's words answer it, withdraw it with this command.\n"
+        + f'{_LAUNCHER} withdraw-ask {item.id} --ask {ask.ask_id} --reason "nate answered in words."\n'
+        + "Until then, nate sees the question in Needs me."
+        for ask in open_asks(item) if ask.kind is AskKind.CHOICE)
+
+
+def separate_needs_me_sentence(item: ListItem, members: staff.StaffSnapshot) -> str:
+    """Show the sentence unless nate can answer the same question in a choice."""
     sentence = item.needs_me_sentence.strip()
-    if sentence and any(ask.kind is AskKind.CHOICE and not ask.withdrawn and ask.what.strip() == sentence
-                        for ask in item.asks):
+    if any(ask.kind is AskKind.CHOICE and _same_question(sentence, ask.what) for ask in answerable_asks(item, members)):
         return ""
     return sentence
 
@@ -10353,9 +10394,10 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
             raise ListError("Only a choice takes an answer.")
         else:
             status = AskGiven(moment, go_id)
-        closed = _replace_ask(item, replace(ask, status=status))
-        if answer and separate_needs_me_sentence(closed):
-            return closed
+        finished = replace(ask, status=status)
+        if answer:
+            return _close_choice(item, finished)
+        closed = _replace_ask(item, finished)
         return with_marks(closed, closed.marks - {ItemMark.NEEDS_ME}) if _waits_for_nate(closed, moment) else closed
 
     def event(changed: ListItem) -> GoGiven:
@@ -10370,6 +10412,8 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def working(item: ListItem, changed: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         if not _cleared_needs_me(item, changed):
+            return ()
+        if answer and staff.snapshot().by_id(changed.producer) is None:
             return ()
         # As with Mark read, the read comes after the state change, so a later unread walk stops before it.
         read = () if stays_unread(changed) else (ItemChange(moment, MarkedRead(), PAGE_SOURCE),)
@@ -11412,7 +11456,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                 or (words_retry and feedback.action_words_unconfirmed)):
             return
         result = send(item, feedback)
-        if result == feedback or result.state == "pending":
+        if result == feedback or (result.state == "pending" and result.additional_recipient == feedback.additional_recipient):
             return
         with store.locked():
             current = list_records.load(keeper, identity)
@@ -11428,7 +11472,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                 return
             result = replace(result, words=latest.words, form_words=latest.form_words)
             moment = now()
-            if latest.action in (ReportVerdict.NOT_FIXED, "unpause") or latest.studio_save_notice:
+            if result.state == "pending" or latest.action in (ReportVerdict.NOT_FIXED, "unpause") or latest.studio_save_notice:
                 log = tuple(replace(entry, what=result) if entry.what == latest else entry for entry in current.log)
             else:
                 log = (*current.log, ItemChange(moment, result, PAGE_SOURCE))

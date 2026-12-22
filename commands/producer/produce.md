@@ -121,7 +121,7 @@ Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.
 Give a new ETA with `--clear-mark Paused` if you know the date.
 For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
-For a question with fixed answers, name the answers with `ask --kind choice`.
+For fixed answers, see the choice command below.
 For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
 An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
@@ -169,8 +169,11 @@ Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
-For fixed answers, use `ask --kind choice` with `--then` and repeated `--answer` options.
-The item owner can open this ask too.
+The item owner, item producer or List producer can open a choice. A choice grants no permission.
+Give the target, question, reason, next step and two to four different answers.
+Use the Needs me sentence in `--what` if no choice that nate can answer covers it.
+
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
 
 For an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
