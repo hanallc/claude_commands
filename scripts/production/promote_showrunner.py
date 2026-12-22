@@ -361,6 +361,7 @@ def stop_director(name: str, marked: unit_lookup.LabeledSession, native: Directo
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
                 print(f"anomaly: {worker_name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
         try:
+            client.wait_for_shell_after_stop(place.pane)
             if not client.close_tab_confirmed(place.pane, target=native.session_id):
                 print(f"anomaly: {name}: old director tab close failed", file=sys.stderr)
         except (OSError, ValueError, herdr_types.HerdrFailure) as error:

@@ -46,7 +46,7 @@ from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
-from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
+from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve, studio_cache
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
@@ -6290,7 +6290,11 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         def account_home(label: str) -> Path:
             return home / f".{accounts.numbered_account_label(label, 'claude').label}"
 
+        def no_studio_inputs() -> studio_cache.StudioInputs:
+            raise AssertionError("The Accounts route must not read the Studio.")
+
         class AccountsPostServer(ThreadingHTTPServer):
+            studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
             bound_address: str = "127.0.0.1"
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()

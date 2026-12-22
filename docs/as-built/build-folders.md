@@ -745,11 +745,18 @@ Without sudo, the command checks the processes of the caller only. The kernel hi
 The parent starts only `setpriv`. The SSH child reads the time limit after it changes to the caller's user.
 The child uses `SUDO_UID` and `SUDO_GID` for all writes and removals.
 It starts with no supplementary groups or capabilities. The command refuses a root run without the sudo identity.
-The sudo list shows each gate folder that would move to disk. It shows the count and size of those folders.
-Review the list. When it has approved moves, it ends with three lines.
-The first gives the count and size of the folders that would move, for example `5 folders, 0.07 GiB, would move from memory to disk.`
-Then it prints `To move these folders, run:` and the complete sudo command.
-Copy the command to move the approved folders.
+The first line gives the count and total size of the folders to move or remove.
+The total includes known sizes only. The line gives the count of unknown sizes.
+The list uses GiB when the total reaches 0.01 GiB. Otherwise it uses MiB.
+The next line counts the folders that stay, if any.
+`Programs checked` identifies the users in the local scan.
+The table has four columns called `Machine`, `Place`, `Size` and `Result`.
+Each folder that stays shows `stays:` and the reason.
+A program use shows the program name, PID and action.
+If the tool cannot read the program name, it shows `<command unavailable>`.
+The sudo list shows the new place for each gate folder that can move.
+If any folder can move, the last line gives the full sudo command with `--go`.
+Review the list. Run that command and type `yes` at the terminal to confirm the move.
 Use the standard cleanup command for other removal rows.
 The command reads the configured places from `config/disks.conf`.
 The standard list approves removal only for places named by the cleanup settings and their side files.
@@ -784,7 +791,7 @@ The next process’s first socket allocation sweeps unlocked entries in `test-so
 
 The command lists each direct entry under `roots.gate`.
 The list shows `t-` and `targeted-test-` rows first.
-A row includes its lock and lease files and shows its kind, size, newest modification time, lease state, and live use.
+A gate row includes its lock and lease files. It shows the age in days when available and names any ended lease.
 The newest time includes the lock and lease files.
 If the command cannot read the gate root, it shows one kept row for that root and lists the other places.
 The standard list keeps a gate row that contains a `.git` file or folder at any depth.
@@ -826,10 +833,7 @@ If it finds a reference to the gate filesystem through a path outside the gate r
 The list shows `gate root open through another path; live use not provable`.
 The command keeps a row if any entry belongs to another user.
 It also keeps a row if the lease start identity is invalid.
-A folder that passes the checks shows `would remove if named` when `cleanup.dead` does not name it.
-The summary first shows the combined count and GiB of `t-` and `targeted-test-` rows that would remove if named.
-It then shows the count and GiB by kind and result.
-It also shows the count and GiB for each reason it keeps a row.
+A gate folder that passes the checks shows `stays: the cleanup settings do not name it` if `cleanup.dead` omits it.
 
 On natedev, the list finds `.saved-target-*` folders directly in `~/rust`.
 It also checks `~/worktrees` and its subfolders to a depth of three for saved targets.
@@ -861,8 +865,7 @@ For other real folders, it shows the Git branch, dirty file count, and unpushed 
 The list checks each path, its identity, and mounts. It keeps model folders for known repositories and their parents.
 The list keeps folders with open files, a live lease, or a held lock. It also checks leases in child folders.
 The command reads `/proc` when it is available. Otherwise it uses `lsof`.
-Each machine checks processes of the user that runs the command.
-The list header names the local user and says it does not check other users' processes.
+Without sudo, each machine checks only the programs of the user who runs the command.
 An incomplete process scan keeps configured folders, worktree links, and orphan side files.
 Missing file descriptor or environment data keeps the scan incomplete while the process still exists.
 The list header and keep reason name each unreadable process by PID and command.
@@ -898,7 +901,10 @@ Both sweeps keep entries when the process scan is incomplete.
 The temporary sweep reads only the processes of its own user. A process that the kernel hides does not count.
 If another process of this user cannot be read, the temporary sweep repeats the scan once.
 If the second scan is also incomplete, the sweep keeps every entry. The reason names the process and the failed read.
-The parent calls the Mac over SSH, checks the digest, and prints the list.
+The standard natedev list includes the Mac folders unless the caller specifies `--host-list` or the Mac does not answer.
+If any folder qualifies for removal, the last line gives the full command with `--go` and the digest.
+`--host-list --json` gives the digest of the local list.
+The digest of the default natedev list also covers the Mac response or the absence of a response.
 The table quotes folder paths, sidecar names, and Git paths. A list-only row also shows any scan error.
 Only Nate runs the command with `--go <digest>` by hand. Use sudo on natedev for the gate moves.
 No timer, service, hook, or session runs it.

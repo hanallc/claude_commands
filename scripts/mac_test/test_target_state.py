@@ -164,11 +164,8 @@ class IsolatedTargetState(unittest.TestCase):
         return next(target for target in targets.read_targets() if target.name == name)
 
     def invoke_mac(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
-        from scripts.build_hold.build_hold_test_support import fixture_words_patch, hold_cli_arguments
-
         output, errors = io.StringIO(), io.StringIO()
-        with fixture_words_patch(), \
-                mock.patch.object(sys, "argv", [str(SCRIPTS / "mac_test/mac_test.py"), *hold_cli_arguments(arguments)]), \
+        with mock.patch.object(sys, "argv", [str(SCRIPTS / "mac_test/mac_test.py"), *arguments]), \
                 redirect_stdout(output), redirect_stderr(errors):
             try:
                 status = mac_test.main()

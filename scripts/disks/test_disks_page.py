@@ -240,11 +240,11 @@ window.fetch = async (url, options) => {
 (async () => {
   const failures = [], check = (passed, label) => { if (!passed) failures.push(label); };
   const showReport = async name => { reportName = name; await pageRefresh.refresh(true); };
-  const state = () => document.querySelector("#drives .root-state").textContent;
+  const state = () => document.querySelector("#drives > .card:first-child .root-state")?.textContent;
   const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells].map(cell => cell.textContent.trim());
   try {
     await showReport("first-walk");
-    check(state() === "walking" && cells("/build").slice(1, 3).join("|") === "not measured yet|",
+    check(state() === "Folder sizes are being measured now." && cells("/build").slice(1, 3).join("|") === "not measured yet|",
           "The first walk shows an unread root.");
     check(document.querySelector(".free").textContent.includes("390 GiB free"), "Capacity comes from disks.json.");
     await showReport("ready");
@@ -265,27 +265,43 @@ window.fetch = async (url, options) => {
     slider.dispatchEvent(new Event("input"));
     check(cells("/build/awaiting").slice(1, 3).join("|") === "not measured yet|", "An unread folder has no age.");
     check(cells("/build/empty").slice(1, 3).join("|") === "0 MiB|2 minutes ago", "A measured zero has an age.");
+    // A narrow card hides the entire column. Measure both fills in a wide card.
+    const card = slider.closest(".card");
+    card.style.width = "60rem";
+    const shareWidth = path => document.querySelector(`td[title="${path}"]`).parentElement
+      .querySelector(".seg")?.getBoundingClientRect().width ?? 0;
+    check(shareWidth("/build/empty") === 0 && shareWidth("/build/cargo") > 0,
+          "Only a folder with a positive size has a fill.");
+    const small = document.createElement("div");
+    small.style.width = "40px";
+    small.innerHTML = walk({depth: 1, parentStart: 195, parentSize: 5, start: 195, size: 5}, 200);
+    card.append(small);
+    const [outline, fill] = [".span", ".seg"].map(part => small.querySelector(part).getBoundingClientRect());
+    check(Math.min(fill.right, outline.right - 1) - Math.max(fill.left, outline.left + 1) >= 1
+          && outline.right <= small.getBoundingClientRect().right, "A small folder at the end of the bar keeps a visible fill.");
+    small.remove();
+    card.style.removeProperty("width");
     check(cells("/build/removed")[1] === "1.0 GiB", "The old folder is present.");
     await showReport("heartbeat");
     check(button.disabled && measuring.request.pending.size === 2, "A new report time does not complete either walk.");
     await showReport("rewalk");
-    check(state() === "walking" && button.disabled && cells("/build/cargo").join("|") === original.join("|"),
+    check(state() === "Folder sizes are being measured now." && button.disabled && cells("/build/cargo").join("|") === original.join("|"),
           "Walking keeps the last size and age.");
     check(!document.querySelector('td[title="/build/new"]'), "A new partial sample does not add a row.");
     check(!measuring.request.pending.has("/archive") && measuring.request.pending.has("/build"),
           "A new attempt ID completes the failed root while the other root walks.");
     await showReport("completed");
-    check(state() === "ready" && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
+    check(state() === undefined && !button.disabled && cells("/build/cargo")[1] === "265 GiB", "A later walk finishes the request.");
     check(button.textContent.trim() === "Measure now" && getComputedStyle(button.querySelector("svg")).animationName === "none",
           "The button stops when the walk ends.");
     check(!document.querySelector('td[title="/build/removed"]'), "A folder absent from the report loses its row.");
     check([...document.querySelectorAll(".root-state")].some(node =>
-          node.textContent === "error · The filesystem does not support file handles."), "The bad root shows its cause.");
+          node.textContent === "Folder sizes are not available on this drive. Cause: The filesystem does not support file handles."), "The bad root shows its cause.");
     check(cells("/session/report")[1] === "25 GiB", "An independent session root shows its size.");
     document.querySelector('tr[data-path="/build/cargo"]').click();
     check(cells("/build/cargo/target")[0] === "target", "A tracked child remains under its tracked parent.");
     await showReport("additive-fields");
-    check(state() === "ready" && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
+    check(state() === undefined && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
   } catch (error) {
     failures.push(String(error));
   }
@@ -325,6 +341,29 @@ window.fetch = async (url, options) => {
         self.assertEqual(result, ["1.5 GiB", "734 GiB", "2.6 TiB", "300 MiB", "<1%", "less than a minute ago",
                                   "1 minute ago", "2 hours ago", "Cleanup starts below 300 GiB free (20%).",
                                   "The cleanup floor is unknown."])
+
+    def test_drive_state_explains_whether_sizes_are_available(self) -> None:
+        unavailable = "Folder sizes are not available on this drive."
+        older = "The last measure failed. The sizes below are from an earlier measure."
+        unread: dict[str, object] = {"/build": {"bytes": 0, "measured_at": None}}
+        measured: dict[str, object] = {**unread, "/build/empty": {"bytes": 0, "measured_at": NOW}}
+        cases: tuple[tuple[str, dict[str, object], str | None, str | None], ...] = (
+            ("ready", measured, None, None),
+            ("walking", unread, None, "Folder sizes are being measured now."),
+            ("error", {}, None, unavailable),
+            ("error", unread, "Lost <file> & path...\nDetails", unavailable + " Cause: Lost <file> & path."),
+            ("error", measured, None, older),
+            ("error", measured, "Access denied", older + " Cause: Access denied."),
+        )
+        rendered = cast(list[str], self.run_drive("""
+            result = input.cases.map(([state, folders, error]) => headHtml({
+                mount: "/build", state, error, tree: sampleTree({path: "/build", folders})
+            }));
+        """, extra={"cases": cases}))
+        for (state, folders, cause, expected), markup in zip(cases, rendered, strict=True):
+            with self.subTest(state=state, folders=folders, cause=cause):
+                card = ElementTree.fromstring(f"<section>{markup}</section>")
+                self.assertEqual(card.findtext("p[@class='root-state']"), expected)
 
     def test_the_drive_bar_leaves_only_free_space_empty_and_meets_the_cleanup_mark(self) -> None:
         rendered = cast(list[str], self.run_drive("""

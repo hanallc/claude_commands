@@ -2384,7 +2384,7 @@ class MemoryFeedTests(MemoryFeedFixture):
                    + "idle 10 min; /build:mac unblock clears it.")
         cases = (
             ("idle", 0, words, blocked + " | " + hold_words.words_line(words)),
-            ("idle", 0, UNRECORDED_WORDS, blocked + " | nate's words: not recorded"),
+            ("idle", 0, UNRECORDED_WORDS, blocked),
             ("busy", 0, UNRECORDED_WORDS, ""),
             ("unreachable", 0, UNRECORDED_WORDS, "MAC UNREACHABLE until 07:38: 7 steps wait for the Mac."),
             ("unreadable", 0, UNRECORDED_WORDS, "MAC IDLE WATCH: Mac state unreadable: P15 F11 L0 run."),

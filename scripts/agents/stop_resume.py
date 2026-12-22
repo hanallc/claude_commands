@@ -1063,6 +1063,7 @@ def _stop_producer_for_family_change(change: ProducerFamilyChange) -> None:
     pane = change.pane["pane_id"]
     pane_record.end(change.client.session, pane, change.session)
     terminal = pane_reader.json_text(change.pane.get("terminal_id"), "old producer terminal")
+    change.client.wait_for_shell_after_stop(pane)
     if not terminal or not change.client.close_tab_confirmed(pane, terminal=terminal):
         raise ValueError(f"{change.session}: the old producer pane {pane} did not close")
 

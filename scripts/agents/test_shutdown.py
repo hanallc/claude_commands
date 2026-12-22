@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 
 NATIVE_PROCESS = pane_reader.native_process
+PANE_ACTIVITY = herdr.Herdr.pane_activity
 
 
 class DirectorGroupRecoveryShellTests(StaffTestCase):
@@ -60,16 +61,39 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         python = lib / "py"
         _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
         python.chmod(0o755)
-        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg"),
+                                          SHUTDOWN_STATE_DIR=str(self.root / "shutdown")))
         return [str(launcher), "director"]
 
-    def test_no_saved_group_starts_no_python(self) -> None:
+    def test_idle_scan_starts_recovery_only_for_work_or_uncertainty(self) -> None:
+        command = [self.recovery_command()[0], "--retry"]
+        path = review_hold.BatchRecipientKey.director("idle").state_path
+        path.parent.mkdir(parents=True)
+        review_hold._write_state(path, review_hold.RecipientBatchState())
+        calls = self.root / "calls"
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertFalse(calls.exists())
+        for value in ("{", '{"messages":[],"paused":[]}', '{"unknown":1}', '{"messages":[{}]}', '{"paused":[{}]}', '{"releasing":{"id":"saved"}}'):
+            with self.subTest(value=value):
+                _ = path.write_text(value)
+                _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
+                calls.unlink()
+        path.unlink()
+        journal = shutdown.retirement_journal_folder() / "retired.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_retry-director-groups"])
+
+    def test_empty_legacy_timer_still_hands_off_to_the_scan(self) -> None:
         result = subprocess.run(self.recovery_command(), capture_output=True, text=True,
                                 check=False, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
-        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"])
 
-    def test_each_timer_tick_finds_new_groups_and_the_staff_mailbox(self) -> None:
+    def test_scan_and_legacy_ticks_route_saved_groups_and_mailboxes(self) -> None:
         command = self.recovery_command()
         groups = self.root / ".local/state/adhoc_review/.batches"
         groups.mkdir(parents=True)
@@ -85,14 +109,26 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         mailbox.parent.mkdir(parents=True)
         mailbox.touch()
         _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([command[0], "--scan"], check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([command[0], "--retry"], check=True, timeout=TEST_HANG_GUARD_SECS)
+        program = str(self.root / "agents/shutdown.py")
         self.assertEqual((self.root / "calls").read_text().splitlines(),
-                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"] * 3)
+                         [program, "_recover-director-groups", "director"] * 3
+                         + [program, "_scan-director-groups", program, "_retry-director-groups"])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux memory accounting")
     def test_empty_recovery_tick_shell_memory_stays_below_the_limit(self) -> None:
         command = self.recovery_command()
-        # Keep this shell open after the empty check so the test can measure it.
-        with subprocess.Popen(["/bin/sh", "-c", '. "$0"; printf "ready\\n"; read -r _', *command],
+        # Pause the shell at the handoff to Python so the test measures only the launcher.
+        pause = """handoff() {
+    printf 'ready\n'
+    read -r reply
+    command exec "$@"
+}
+alias exec=handoff
+. "$0"
+"""
+        with subprocess.Popen(["/bin/sh", "-c", pause, *command],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
             assert process.stdout is not None
             try:
@@ -107,6 +143,8 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
                 self.assertFalse((self.root / "calls").exists())
             finally:
                 _ = process.communicate("\n", timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual((self.root / "calls").read_text().splitlines(),
+                         [str(self.root / "agents/shutdown.py"), "_recover-director-groups", "director"])
 
 
 def local_unit(name: str, parent: staff.StaffId) -> staff.StaffRow:
@@ -1133,7 +1171,7 @@ class ProducerCommandsTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         return case
 
-    def register(self, case: test_stop_resume.StopResumeTests) -> str:
+    def register(self, case: test_stop_resume.StopResumeTests, *, wrapper_reads: int = 0) -> str:
         identity = case.entry["session_id"]
         directory = case.root / "sessions"
         directory.mkdir(exist_ok=True)
@@ -1158,12 +1196,17 @@ class ProducerCommandsTests(unittest.TestCase):
         original = case.client.result
 
         def process_info(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            nonlocal wrapper_reads
             if arguments == ("pane", "process-info", "--pane", "w1:p9"):
                 return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 999,
                     "foreground_processes": [{"pid": 999, "name": "codex", "argv": ["codex"]}]}}
             if arguments == ("pane", "process-info", "--pane", "w1:p2") and (directory / "123.json").is_file():
                 return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 123,
                     "foreground_processes": [{"pid": 123, "name": "claude", "argv": ["claude"]}]}}
+            if arguments == ("pane", "process-info", "--pane", "w1:p2") and wrapper_reads:
+                wrapper_reads -= 1
+                return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 122,
+                    "foreground_processes": [{"pid": 122, "name": "python3", "argv": ["python3", "relaunch.py"]}]}}
             return original(*arguments, deadline=deadline)
 
         _ = case.enterContext(patch.object(case.client, "result", side_effect=process_info))
@@ -1310,14 +1353,19 @@ class ProducerCommandsTests(unittest.TestCase):
         self.assertEqual(client.closed, [])
 
     def test_remove_stray_preserves_the_real_producer_and_completes_a_rerun(self) -> None:
-        for target, failure_step in (("stray", ""), ("current", ""), ("split", ""), ("pane-admission", ""),
+        for target, failure_step in (("stray", ""), ("wrapper", ""), ("current", ""), ("split", ""), ("pane-admission", ""),
                 ("other-admission", ""), ("foreign-session-on-pane", ""), ("no-row", ""), ("unrelated-unproved", ""),
-                ("unretained-admission", ""),
+                ("unretained-admission", ""), ("wrapper-timeout", "shell"),
                 ("transcript-failure", "transcript"), ("pane-failure", "pane"),
                 ("stop-progress-failure", "stop-progress"), ("transcripts-only", "")):
             with self.subTest(target=target):
                 case = self.world()
-                identity = self.register(case)
+                identity = self.register(case, wrapper_reads=1 if target == "wrapper" else 0)
+                if target == "wrapper":
+                    _ = case.enterContext(patch.object(type(case.client), "pane_activity", PANE_ACTIVITY))
+                if target == "wrapper" or failure_step == "shell":
+                    clock = SimpleNamespace(monotonic=lambda: case.clock.elapsed, sleep=case.advance)
+                    _ = case.enterContext(patch.object(herdr, "time", clock))
                 current = identity if target == "current" else fixture_runtime_id("real-alpha")
                 expected = (() if target == "no-row" else
                             (fixture_member("producer", name="alpha", runtime_id=current),))
@@ -1373,6 +1421,9 @@ class ProducerCommandsTests(unittest.TestCase):
                         with ExitStack() as failure:
                             if failure_step == "transcript":
                                 _ = failure.enter_context(patch.object(Path, "unlink", new=fail_transcript))
+                            elif failure_step == "shell":
+                                _ = failure.enter_context(patch.object(case.client, "pane_activity",
+                                                                       return_value=herdr.PaneRunning(("python3",))))
                             elif failure_step == "stop-progress":
                                 _ = failure.enter_context(patch.object(shutdown, "write_text_atomic", new=fail_stop_progress))
                             else:
@@ -1381,12 +1432,20 @@ class ProducerCommandsTests(unittest.TestCase):
                         self.assertNotEqual(failed, 0)
                         pending = pane_reader.json_object(cast(object, json.loads(
                             (receipt.parent / f".producer-cleanup-alpha-{identity}").read_text())), "pending cleanup")
+                        if failure_step == "shell":
+                            self.assertEqual(pending["step"], "panes")
+                            self.assertEqual(case.client.closed, [])
+                            self.assertTrue(all(path.exists() for path in transcripts))
                         self.assertEqual(pending["session"], identity)
                         self.assertEqual(pending["processes"], [{"pid": 123, "started": "generation-1", "kind": "claude"}])
                         self.assertEqual(pending["panes"], [{"pane": "w1:p2", "tab": "w1:t9", "terminal": "w1:p2-terminal"}])
                         self.assertEqual(pending["admission"], saved)
                         self.assertTrue(pending["admission_matches"])
-                    status = shutdown.main(["remove-stray", "alpha", identity])
+                    with redirect_stderr(io.StringIO()) as errors:
+                        status = shutdown.main(["remove-stray", "alpha", identity])
+                    if target == "wrapper":
+                        self.assertEqual(status, 0, errors.getvalue())
+                        self.assertIn(f"{identity}: removed stray", output.getvalue())
                     if failure_step:
                         self.assertIn(f"{identity}: removed stray", output.getvalue())
                     if target != "current":

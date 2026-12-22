@@ -17,6 +17,7 @@ from scripts.statusline import render_cache
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import TypedDict, cast
 
     class FooterPayload(TypedDict):
@@ -321,7 +322,8 @@ class FooterRefresh:
     render must not hold the reply. A read gets the newest footer of its reader; a failed render keeps that footer.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, render: Callable[[dict[str, object]], dict[str, object]]) -> None:
+        self.render: Callable[[dict[str, object]], dict[str, object]] = render
         self.changed: threading.Condition = threading.Condition()
         self.pending: tuple[int, dict[str, object], Waits] | None = None
         self.asked: int = 0
@@ -368,7 +370,7 @@ class FooterRefresh:
         while True:
             ticket, state, waits = self.next_state()
             try:
-                tree: dict[str, object] | None = render(state)
+                tree: dict[str, object] | None = self.render(state)
             except (OSError, ValueError, RenderFailed):
                 tree = None
             with self.changed:
@@ -381,7 +383,7 @@ class FooterRefresh:
                 self.changed.notify_all()
 
 
-FOOTERS = FooterRefresh()
+FOOTERS = FooterRefresh(render)
 
 
 def respond(method: str, params: dict[str, object]) -> dict[str, object]:
