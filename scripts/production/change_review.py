@@ -2039,7 +2039,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 readiness: _ReadinessCommits | None = None, bind_items: bool = False, request_id: str = "",
                 automatic_image: str = "", requested_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED,
                 requester: staff.StaffId | list_exchange.Nate | RoutedChangeRequester = RoutedChangeRequester.OWNER,
-                rehearsal: ListRehearsal | None = None, settled: list[PublicationChange] | None = None) -> list[str]:
+                rehearsal: ListRehearsal | None = None, settled: list[PublicationChange] | None = None,
+                before_push: bool = False) -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
@@ -2191,7 +2192,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 raise ChangeReviewError(f"{held} already holds that change from merge {merged}; no row added")
             saved = item_changes.publish_rows(path, production, record, items, row_images, identities, producer_cells,
                 merged, added, request_id, rank, None if requester is RoutedChangeRequester.OWNER else requester,
-                rehearsal is not None, _print_warning)
+                rehearsal is not None, _print_warning, before_push=before_push)
             return [_join_cells(_cell(value) for value in row.values()) for row in saved]
         if rank:
             _add_column(path, lines, SECTION, URGENCY)
@@ -7263,7 +7264,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                               on_hold=note if isinstance(selection, ReadinessScan) else None,
                                               merge_changes=merge_changes[path], added_at=stamp,
                                               on_image_problem=image_problem, readiness=commit_report, bind_items=True,
-                                              rehearsal=rehearsal, settled=settled)
+                                              rehearsal=rehearsal, settled=settled, before_push=adding)
                 except ReviewListDurabilityUnconfirmed as error:
                     raise ReviewListDurabilityUnconfirmed(path, [*rows, *error.written_rows], error) from error
                 except (ChangeReviewError, OSError, UnicodeError, list_records.ListError) as error:
@@ -7279,6 +7280,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                                        recorded_producers=producers, checkpoint_items=checkpoint_items)
 
         settled = write_changes(changes_of(valid_commits))
+        if not adding and item_changes.moved():
+            item_changes.on_main(merge, now(), preview=rehearsal is not None)
         if isinstance(selection, AddBeforePush) and (fills := _entry_fills(merge, selection.fills, write_commits)):
             # The entries are on their items now, so the unit's lines fill them in a second write.
             filling = changes_of(fills)

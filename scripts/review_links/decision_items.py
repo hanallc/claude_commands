@@ -26,7 +26,7 @@ from pathlib import Path
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records, new_records
+from scripts.production import list_records, list_settings, new_records
 from scripts.console_text import check as console_text
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
@@ -144,6 +144,12 @@ def file_new_decision(filing: proposal_issue.NewProposal | NewEfficiency, member
             review_submissions.SubmissionKind.PROPOSAL, filing.owner, path.stem, submission.request_id)
         report = list_records.ListReport(decision.report, key, filing.words, scope)
         reserved = new_records.ReservedRecord(destination, {key: filing.details})
+        if submission is None and list_settings.read_model(path.parent) is list_settings.Model.NEW:
+            maker = (proposal_issue.proposal_proposer(Issue(path, filing.details["fields"]), members)
+                     if proposal else staff.StaffId(filing.details["source_unit"]))
+            member = members.by_id(maker) or members.by_current_session(staff.caller_identity())
+            requester = member.id if member is not None else filing.owner or route.producer
+            reserved = the_list.TypedRecord(destination, reserved.details, list_records.ItemType.ENHANCEMENT)
         state = list_records.ItemState.WORKING if proposal and filing.approved else list_records.ItemState.NEW
         with (filing.publication(path) if proposal else nullcontext()):
             _ = the_list.file_report(destination.keeper, report, filing.title, owner=owner, producer=route.producer,
