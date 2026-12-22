@@ -205,6 +205,13 @@ def _bump_gate_child() -> int:
         return Context().run(bump_gate.main)
 
 
+def fork_bump_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:
+    with open(os.devnull) as empty:
+        streams = GroupStreams(empty, output, output, (), start_new_session=True)
+        leader = forked_main(_bump_gate_child, [*_BUMP_GATE[1:], str(record)], environment, folder, group=streams)
+    return ForkedCheck(leader.pid, leader.args)
+
+
 class _CheckpointProcesses:
     """Fork the ordinary publisher and the bump gates that the case selects."""
 
@@ -216,12 +223,8 @@ class _CheckpointProcesses:
         if _fork_gate.get() and len(command) == 4 and command[:3] == _BUMP_GATE:
             assert options["start_new_session"] is True
             assert options["stdin"] == subprocess.DEVNULL and options["stderr"] == subprocess.STDOUT
-            output = cast(TextIO, options["stdout"])
-            environment = cast(Mapping[str, str], options["env"])
-            with open(os.devnull) as empty:
-                streams = GroupStreams(empty, output, output, (), start_new_session=True)
-                return forked_main(_bump_gate_child, command[1:], environment, cast(Path, options["cwd"]),
-                                   group=streams)
+            return fork_bump_gate(Path(command[3]), cast(Mapping[str, str], options["env"]),
+                                  cast(Path, options["cwd"]), cast(TextIO, options["stdout"]))
         if command[:len(_PUBLISHER)] != _PUBLISHER:
             return cast(Callable[..., object], subprocess.Popen)(command, **options)
         assert options["start_new_session"] is True and options["text"] is True
