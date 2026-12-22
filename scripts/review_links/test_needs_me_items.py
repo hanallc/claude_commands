@@ -106,6 +106,36 @@ class NeedsMeItemsTests(ListPageFixture):
             what=question, why="The report needs a check.", config=False, requester=requester.id,
             source=requester.name, details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report.")).ask
 
+    def test_parked_asks_keep_the_mark_without_a_next_step(self) -> None:
+        mark = list_records.ItemMark.NEEDS_ME
+        for number, action in enumerate(("go", "answer", "no", "withdraw"), 1):
+            with self.subTest(action=action):
+                item = self.add("Review totals", number=number)
+                if action in ("answer", "withdraw"):
+                    self.mark(number)
+                    ask = self.choice(number)
+                else:
+                    _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({mark})}, source=MORTY.name)
+                    ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                        what="Publish.", why="The report is ready.", config=False, requester=MORTY.id, source=MORTY.name)
+                _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="nate")
+                if action == "withdraw":
+                    the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "No longer needed.", caller=MORTY)
+                elif action == "no":
+                    _ = the_list.close_go_no(MORTY.id, item.id, ask.ask_id, source="nate")
+                else:
+                    _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "a" * 32, source="nate",
+                                         answer="Keep" if action == "answer" else "")
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIn(mark, saved.marks)
+                self.assertFalse(the_list.feedback_requests(saved))
+                if action in ("answer", "withdraw"):
+                    shown = the_list.settled_item(replace(saved, needs_me_sentence=ask.what))
+                    self.assertEqual(shown.needs_me_sentence, "")
+                    self.assertIn(mark, shown.marks)
+                    later = the_list.update(MORTY.id, item.id, {"needs_me_sentence": ask.what}, source=MORTY.name)
+                    self.assertEqual(the_list.separate_needs_me_sentence(later, staff.snapshot()), ask.what)
+
     def test_choice_keeps_only_unanswered_sentences(self) -> None:
         names = staff_names.StaffNames(staff.snapshot())
         cases: tuple[tuple[int, str, bool, bool, list[str]], ...] = (
