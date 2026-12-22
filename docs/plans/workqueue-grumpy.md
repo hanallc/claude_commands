@@ -8,7 +8,7 @@
 
 2026-12-22 16:47 +07
 
-Read /home/natepiano/rust/hanadocs/showrunners/workqueue/grumpy.md and do its steps in order.
+Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-grumpy.md and do its steps in order.
 
 ## Delegation Context
 
@@ -70,35 +70,28 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/grumpy.md and do its st
 
 ### Phase 2 — The page server gives its loaded revision  · status: done
 
-**Depends on:** nothing
+#### As-built
 
-#### Work Order
+`loaded_revision.read(checkout: Path, started_ns: int) -> LoadedRevision` reads the commit of the checkout one time, when `serve.py` is imported and before the server accepts a request. `serve.py` keeps it as `LOADED_REVISION`. A restart starts a new process image, so it reads the commit again.
 
-**Goal:** A read of the page server gives the commit that its process loaded.
-
-**Spec:** Put the code in a new module `scripts/review_links/loaded_revision.py`. At process start, before the server accepts a request, read the commit of the checkout that holds the code. Keep it for the life of the process. Add the GET path `/console/loaded-revision`. Its JSON answer has these fields:
+The read-only GET path `/console/loaded-revision` gives JSON with these fields:
 
 - `revision`: the full commit, or `null`
 - `reason`: empty, or the cause when `revision` is `null`
 - `started`: the start time of the process, ISO 8601 with its zone
-- `files_changed`: true when a loaded module file differs now from its stamp at load (`loaded_module_stamps`, `serve.py:1658`)
+- `files_changed`: true when a loaded module file differs from its stamp at load
 
-A Git failure gives `null` and a reason. It does not stop the server. The restart (`serve.py:1701`) starts a new process image, so it reads the commit again. The path is read only and adds no refusal. It uses the address check of the other GET paths.
+A Git failure gives `null` and a reason, and the server continues. `first_changed_module(stamps, recorded)` decides `files_changed`, and the restart check of the server uses the same function. The path uses the address check of the other GET paths.
 
 **Files:**
-- `scripts/review_links/loaded_revision.py` — new: read, keep and format
-- `scripts/review_links/serve.py` — the GET route and the start call
-- `scripts/review_links/test_loaded_revision.py` — new tests
+- `scripts/review_links/loaded_revision.py` — `GitFailure`, `LoadedRevision`, `read`
+- `scripts/review_links/serve.py` — `LOADED_REVISION`, `ModuleStamp`, `first_changed_module`, the route
+- `scripts/review_links/test_loaded_revision.py` — tests
 - `docs/as-built/review-links.md` — the path and its fields
 
-**Workers:** 1 writer. The route needs the module.
-- `impl` — all files
+**Binds later work:** `/console/loaded-revision` gives the commit that the process loaded, not the present commit of the checkout.
 
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** Tests prove a normal answer, a Git failure, a moved checkout that keeps the old commit in the answer, and a changed module file. The module tests and `scripts.review_links.test_serve` pass.
+**Gotchas:** The Git call has a 5 second limit and uses `checkout_git_environment()`, so `GIT_DIR` in the environment does not change the repository.
 
 ### Phase 3 — Each held action has a receipt  · status: todo
 
@@ -113,7 +106,7 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 1. Make a new module `scripts/review_links/save_receipts.py`. It answers one question for a stored request: `Done` (with its response), `NotDone`, or `Partly` (the record changed, and a later step such as the message is missing).
 2. List every action of `HELD_SEND_PATHS`, `QUEUE_MOVE_PATH`, the Go and No answers (`go_post` `serve.py:5653`, `go_no_post` 5710), and the List actions (`_list_action` 5420). For each one, name the record that holds its request id today. Put this table in `docs/as-built/review-links.md`.
 3. Use a receipt that exists. Examples: `PageFeedback.request`, the Go ledger, `ReviewSaveAttempts`, the New item request.
-4. Queue moves have no receipt today: `org_chart.save` (`org_chart.py:341`) for `queue-move`, `queue-top` and `queue-bottom`. Save the request id in the same List write transaction as the move, with the receipt form of the List store ("List request receipt: ", `list_records.py`). Do not add a record field. If a field is necessary, stop and tell workqueue.
+4. Queue moves have no receipt today: `org_chart.save` (`org_chart.py:341`) for `queue-move`, `queue-top` and `queue-bottom`. Write the order first and the request id last, with the receipt form of the List store ("List request receipt: ", `list_records.py`). Do not add a record field. If a field is necessary, stop and tell workqueue. A move, a top priority, a tag or a setting sets a value, so a repeat gives the same value while no later request ran. Phase 4 point 4 keeps that order, and these actions need no more proof than the present value.
 5. `queue-start` changes the item first and saves the feedback second. A repeat after the first write must complete the feedback and must not start the item again.
 6. The save of an item and its owner message are two steps (steps 19 and 20 of sdlc). If the program stops between them, the message is lost today. Give `Partly` for this state of each action that sends an owner message. Phase 4 completes the message.
 
@@ -152,7 +145,7 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 1. The store is `send_hold.Holds` with the folder `.review-link-holds` (agreed with code-off, Dec 22). Do not make a second store.
 2. `hold_post` (`serve.py:6095`) stores the request before `validate_list`, the scheduled item check and each other check of the text or the item. The address check, the page token check and the size limit stay before the store. A stale token from another server start does not occur (`38bfb5d2af`).
 3. `_send` (`send_hold.py`) writes `REPLAY_GUARD_RESPONSE` over the request before the replay today. Replace this. Write a new state `applying` that keeps the path, headers, body, request id and due time. Write the result only after the action is recorded.
-4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. The missing part includes the owner message of steps 19 and 20 of sdlc. It is sent one time. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
+4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. The missing part includes the owner message of steps 19 and 20 of sdlc. It is sent one time. `recover()` settles every `applying` file before the server applies any other request of any item: some receipts are the present value, and a later request must not run before the repeat. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
 5. Order: requests of one item apply in the order of their due times. `_drain_list` keeps its order after a List stop. A path in `OTHER_POST_PATHS` takes no List admission.
 6. The same request id with other words: keep the first request and store the other words as a second request with a derived id. Both sets of words are kept.
 7. A result stays until the page confirms that it has it. A result that no page confirms stays for `save.result_keep_days` (new key in `config/review_links.conf`, value 30). It replaces `RESULT_KEEP_SECONDS`.
@@ -169,23 +162,25 @@ A Git failure gives `null` and a reason. It does not stop the server. The restar
 - `scripts/production/the_list.py`, `scripts/production/list_records.py`, `scripts/review_links/new_item.py` — the saved messages of `add`, `update` and a Scheduled item
 - `scripts/review_links/list_page.py` — `recover_pending` sends them again
 - `scripts/production/test_assignment_messages.py` — new: tests of gaps B, C and D
-- `scripts/review_links/send_hold.py` — states, store, recovery, result time
+- `scripts/review_links/send_hold.py` — states, store, recovery, result time, and the receipt types `Done`, `NotDone`, `Partly`
+- `scripts/review_links/save_receipts.py` — uses the receipt types of `send_hold.py`
 - `scripts/review_links/save_log.py` — new: the record of each request
 - `scripts/review_links/serve.py` — `hold_post`, `save_for_list_release`, `hold_admission_refusal`, `hold_result`, `held_response`, start recovery
 - `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the new key
+- `scripts/review_links/images.py`, `review_page.py`, `test_images.py`, `test_serve_studio.py`, `review_links_test_support.py` — remove the uses of `MAY_HAVE_LEFT` and the old guard names
 - `scripts/review_links/test_send_hold.py`, `scripts/review_links/test_serve_actions.py` — tests
 - `docs/as-built/review-links.md` — the states of a stored request
 
 **Workers:** 3 writers
 - `impl` — `send_hold.py`, `save_log.py`, `test_send_hold.py`, config and its test; hub: `send_hold.py`
-- `test` — opens as impl: `serve.py`, `test_serve_actions.py`, the as-built text
+- `test` — opens as impl after Phase 3 is in the tree: `serve.py`, `save_receipts.py`, `images.py`, `review_page.py`, their tests, `test_serve_actions.py`, the as-built text; removes the text alias `MAY_HAVE_LEFT` last
 - `impl2` — points 11 and 12: `the_list.py`, `list_records.py`, `new_item.py`, `list_page.py`, `test_assignment_messages.py`
 
 **State:** request files, result files, the save record, and the assignment messages in the List records
 
 **Constraints from prior phases:** `save_receipts` gives `Done`, `NotDone` or `Partly` for each action.
 
-**Acceptance gate:** A test ends the server with SIGKILL at each step: after the store, in `applying`, after the List write, before the message, and before the result write. After each restart, each set of words is present once and each action is done once. Tests cover ways 1, 2, 4, 9 and 10, an old guard file, and an Undo before the action. For each of gaps B, C and D, a test stops the command after the save, runs the start recovery two times, and finds each message sent one time. The changed test files pass.
+**Acceptance gate:** A test ends the server with SIGKILL at each step: after the store, in `applying`, after the List write, before the message, and before the result write. After each restart, each set of words is present once and each action is done once. Tests cover ways 1, 2, 4, 9 and 10, an old guard file, an Undo before the action, and a queue move that stops before its receipt while a second move waits: the second move is last. For each of gaps B, C and D, a test stops the command after the save, runs the start recovery two times, and finds each message sent one time. The changed test files pass.
 
 ### Phase 5 — An action that no longer fits keeps its words  · status: todo
 
