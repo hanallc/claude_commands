@@ -30,7 +30,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, override
 from importlib import import_module
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
@@ -281,6 +281,13 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
         shutdown_record.update(started=[], pending=[published.id])
 
 
+def profile_session_id(operation: str, member: staff.StaffId, *, resume_source: bool) -> UUID:
+    """Make the session ID that this switch gives to a new Claude conversation."""
+    # A repeat of the switch must give the same ID. The staff record keeps UUID version 5 for fixtures.
+    source = uuid5(NAMESPACE_URL, f"account-profile-switch:{operation}:{member}:{resume_source}")
+    return UUID(bytes=source.bytes, version=4)
+
+
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
                            resume_source: bool = False,
@@ -344,7 +351,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                              "--settings", '{"disableAgentView": true}']
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
-    operation_member = uuid5(NAMESPACE_URL, f"account-profile-switch:{operation}:{row.id}:{resume_source}")
+    operation_member = profile_session_id(operation, row.id, resume_source=resume_source)
     if settings.kind == "claude" and not resume_source:
         arguments = ["--session-id", str(operation_member), *arguments]
     environment = configuration.environment(environment)

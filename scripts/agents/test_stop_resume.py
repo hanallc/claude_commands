@@ -101,6 +101,7 @@ PROFILE_SWITCH_TESTS = frozenset({
     "test_a_failed_profile_switch_keeps_the_old_pane",
     "test_profile_switch_rolls_back_when_an_unbound_pane_is_missing",
     "test_profile_switch_settles_an_old_reservation_without_a_destination",
+    "test_a_switch_to_claude_publishes_its_session_id_in_the_real_staff_record",
     "test_peer_restore_refusal_keeps_the_proved_switch_fenced_until_retry",
     "test_profile_destination_requires_director_permissions_and_the_visible_profile",
     "test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal",
@@ -5337,6 +5338,29 @@ class StopResumeTests(unittest.TestCase):
         self.assertIs(stop_resume.ProfileSwitchJournal.read(new_path, member).step,
                       stop_resume.ProfileSwitchStep.WORK_CONFIRMED)
         self.assertFalse(old_path.exists())
+
+    def test_a_switch_to_claude_publishes_its_session_id_in_the_real_staff_record(self) -> None:
+        machine = remote.local_machine()
+        source = fixture_member("test_producer", name="i1716-l6005-switch", runtime_id=str(uuid4()),
+                                worktree=staff.PresentWorktree(machine, self.root))
+        source = staff.set_home(source.id, staff.SessionHome(self.root / ".codex1"))
+        at = datetime.now(timezone.utc)
+        source = staff.publish_owner(source, source.current_session, "codex", machine, started_at=at)
+        target = models_registry.LaunchSettings("claude", "opus", "high", "")
+        account = accounts.NamedAccount("claude3", self.root / ".claude3")
+        operation = sha256(source.name.encode()).hexdigest()[:32]
+        with patch.object(accounts, "check_profile_switch_account", return_value=account):
+            launch, repeat = (restart.prepare_profile_switch(source, staff.authority_snapshot(), target, account.label, operation)
+                              for _attempt in range(2))
+        identity = staff.native_id(launch.arguments[launch.arguments.index("--session-id") + 1])
+        self.assertEqual(repeat, launch)
+        self.assertEqual(UUID(identity).version, 4)
+        self.assertIn(UUID(identity).hex[:12], launch.title)
+        with (patch.object(staff, "_default_file", return_value=staff.record_path()),
+              patch.object(staff, "_under_test_root", return_value=False)):
+            fenced = staff.fence_switch_owner(source)
+            published = staff.publish_switch_owner(fenced, identity, staff.NativeOwnerStart("claude", machine, at), home=launch.home)
+        self.assertEqual(published.current_session, identity)
 
     def test_retry_preserves_the_successor_of_a_main_profile_switch(self) -> None:
         machine = remote.local_machine()
