@@ -1153,7 +1153,7 @@ The command edits no tracked file.
 
 `enabled.claude-aws` in `build_targets.conf` controls cloud gates.
 With the scaler off, eligible gate jobs and targeted tests can use natedev.
-`enabled.hana-gpu` controls the pinned Hana GPU route.
+`enabled.hana-gpu` controls the Hana GPU route for pinned runs and for runs with no pin.
 `hana_gpu_repository` sets the repository that can use `hana-gpu`.
 A pinned run can send any step kind there. A run with no pin can send its check and clippy steps (List 132).
 The route accepts workspace tests and tests selected by package, target, or name.
