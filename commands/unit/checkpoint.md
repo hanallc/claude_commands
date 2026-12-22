@@ -304,6 +304,7 @@ Loop/verbose only:
    If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    Continue with step 9 when the command lists these files.
    If release fails, retain the record and retry this step on recovery.
+   After a new commit, retry with the current HEAD hash.
 9. Run <PushCheckpoint/>. Outside a production, report
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
