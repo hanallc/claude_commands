@@ -1576,7 +1576,7 @@ It compares the billed Spot hours with the recorded box hours for each type, reg
    If the observed termination time (`reservation.termination_observed_at`) comes first, the interval ends there.
    The check splits the interval at UTC midnight. It excludes open and absent gates.
    If the ledger records termination, the gate needs a running record or a guest boot to count.
-   The first hour is free if AWS interrupts the Spot box during that hour.
+   The first hour is free if AWS interrupts the Spot box during that hour and the termination record names that interruption.
    The hour starts at the first running record or, without that record, at guest boot.
    The check uses the first interruption time or, without that time, the observed termination time.
    An interruption at or after 3,600 seconds gives no exemption.
