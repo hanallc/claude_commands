@@ -36,7 +36,7 @@ from scripts.review_links import (
     answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
     send_hold, staff_names,
 )
-from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
+from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters, requester_chain
 from scripts.review_links.browser_test_support import MarionetteFirefox
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 from scripts.statusline import rebuild_row
@@ -73,9 +73,9 @@ class ForYouPageTests(unittest.TestCase):
         _ = write_config_fixture(settings / "producer_map.conf",
                                  f"{unit.id}={unit_producer.id}\n{lead.id}={lead_producer.id}\n")
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
-            self.assertEqual([entry.id for entry in for_you.requester_chain(unit, members)],
+            self.assertEqual([entry.id for entry in requester_chain(unit, members)],
                              [unit.id, lead.id, unit_producer.id])
-            self.assertEqual([entry.id for entry in for_you.requester_chain(lead, members)],
+            self.assertEqual([entry.id for entry in requester_chain(lead, members)],
                              [lead.id, lead_producer.id])
 
     def test_unavailable_colors_keep_cards_and_names(self) -> None:
@@ -85,7 +85,7 @@ class ForYouPageTests(unittest.TestCase):
         unit = staff.StaffRow(staff.StaffId("owner"), "unit", "Console & Studio", staff.StaffRoot(),
                               current_session=staff.StaffId("owner-session"))
         row = for_you.ForYouRow("action/fixture", "action", "Confirm the layout", "Go", "natedev", "",
-                               unit.id, "The card is ready.", "", "", "open", "manual", "")
+                               unit.id, "The card is ready.", "", "", "open", "manual")
         other = replace(row, key="action/other", title="Check the new link")
         snapshot = for_you.ForYouSnapshot((row, other), (), members=staff.StaffSnapshot((unit,)))
         with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
@@ -103,7 +103,7 @@ class ForYouPageTests(unittest.TestCase):
 
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
-                               "fixture", "The permission check refused the action.", "", "", "open", "automatic", "")
+                               "fixture", "The permission check refused the action.", "", "", "open", "automatic")
         for key, href, label in (("question/fixture", "/console/studio.html#item=fixture%2FL1", "Open question"),
                                  ("list-go/fixture/L1/A1", "/console/list.html#item=L1", "Open Go ask")):
             with self.subTest(key=key):
@@ -124,7 +124,7 @@ class ForYouPageTests(unittest.TestCase):
                   "- **Approve the move**. The draft moves to the archive.\n"
                   "- **Keep the draft**. The draft stays in its current folder.")
         row = for_you.ForYouRow("question/fixture", "action", "Build validation is stopped", "", "", "",
-                               "fixture", reason, "", "", "open", "automatic", "")
+                               "fixture", reason, "", "", "open", "automatic")
 
         markup = for_you_page.card(row)
 
@@ -151,7 +151,7 @@ class ForYouPageTests(unittest.TestCase):
                           + "Why the unit ran the command\n\nThe example needs an update.\n\nAnswers\n\n"
                           + "- **Approve**. Write the example.\n- **Keep**. Leave the example as it is.")
                 row = for_you.ForYouRow("question/fixture", "action", "Update the example", "", "", "",
-                                       "fixture", reason, "", "", "open", "automatic", "")
+                                       "fixture", reason, "", "", "open", "automatic")
 
                 markup = for_you_page.card(row)
 
@@ -163,7 +163,7 @@ class ForYouPageTests(unittest.TestCase):
     def test_refusal_does_not_open_a_block_at_an_inline_triple_backtick_span(self) -> None:
         reason = "```example``` remains in the text.\n\nAnswers\n\n```\nKeep the draft.\n```"
         row = for_you.ForYouRow("question/fixture", "action", "Check the example", "", "", "",
-                               "fixture", reason, "", "", "open", "automatic", "")
+                               "fixture", reason, "", "", "open", "automatic")
 
         markup = for_you_page.card(row)
 
@@ -173,7 +173,7 @@ class ForYouPageTests(unittest.TestCase):
 
     def test_each_kind_shows_its_close_line_in_the_facts_after_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
-                               "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
+                               "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual")
         zone = ZoneInfo("America/New_York")
         auto = for_you_page.card(replace(row, created_at="2026-11-19T01:00:00+00:00",
                                         card_kind=for_you.GITHUB_ACCESS_CARD), zone=zone)
@@ -198,7 +198,7 @@ class ForYouPageTests(unittest.TestCase):
 
     def test_wait_time_turns_gold_at_24_hours(self) -> None:
         row = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
-                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual")
         zone = ZoneInfo("America/New_York")
         boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00")
         recent = for_you_page.card(row, zone=zone, today=boundary - timedelta(minutes=1))
@@ -212,7 +212,7 @@ class ForYouPageTests(unittest.TestCase):
         _ = write_config_fixture(settings / "console.conf")
         _ = write_config_fixture(settings / "user_zone.conf", "zone=America/New_York\n")
         valid = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
-                                 "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+                                 "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual")
         for key, created_at, wait in (
             ("action/bad", "invalid", "Not recorded"),
             ("question/bad", "2026-02-30T09:00", "Not recorded"),
@@ -234,7 +234,7 @@ class ForYouPageTests(unittest.TestCase):
     def test_word_row_shows_the_decision_and_only_the_words_to_type(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "The image <fix> needs your go",
                                "go: finish <image> & run the checks", "natedev", "/fixture/repo",
-                               "fixture", "This old reason must stay hidden.", "", "", "open", "manual", "",
+                               "fixture", "This old reason must stay hidden.", "", "", "open", "manual",
                                decision=WordDecision("The team can replace <image>.",
                                                      "The team runs the checks & publishes the image.",
                                                      "The <image> change waits."),
@@ -286,7 +286,7 @@ class ForYouStudioTests(ListPageFixture):
         item = self.add("Check the report", number=3184)
         href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(MORTY.id, item.number, only_item=True)
         question = for_you.ForYouRow("question/fixture/L3184.md", "action", "Check the report?", "", "", "",
-                                     unit.name, "Check the totals.", "", "", "open", "automatic", "", question_href=href)
+                                     unit.name, "Check the totals.", "", "", "open", "automatic", question_href=href)
         refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
         action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
         target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
@@ -332,10 +332,10 @@ class ForYouStudioTests(ListPageFixture):
             self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
             self.assertIn("no List item", chain_of(card))
         with self.subTest(kind="rebuild"):
-            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
+            request = RebuildRequest("mac", "", unit.name, "", "", unit.id)
             other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
             rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
-                                       "", "open", "automatic", "", requests=(request, request, other))
+                                       "", "open", "automatic", requests=(request, request, other))
             comparison = replace(rebuild, requests=())
             self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
             card = for_you_page.card(rebuild, names=names, requesters=requesters)
@@ -462,13 +462,6 @@ return [first.top === second.top, first.right <= second.left, row.scrollWidth <=
         if filed:
             answer_sources.file_saved_question(record, staff.snapshot(), required=True)
         return record
-
-    def test_status_line_counts_an_open_refusal_question(self) -> None:
-        _ = self.refusal_card_fixture(filed=False)
-        with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
-                                     "REBUILD_NEEDS_DIR": str(self.root / "needs")}):
-            snapshot = for_you.read_for_status_line(rebuild=rebuild_row.RebuildAnswer((), False, needs=()))
-        self.assertEqual(snapshot.status_line_actions().other_count, 1)
 
     def test_close_item_saves_the_refusal_and_its_studio_item_once(self) -> None:
         for filed in (False, True):
@@ -861,7 +854,7 @@ return [location.pathname,new URLSearchParams(location.hash.slice(1)).get('show'
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
-        snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
+        snapshot = for_you.read(self.root / "config/statusline.conf", include_card_details=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
         delivered = self.watch_answer_delivery()

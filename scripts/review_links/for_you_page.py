@@ -30,23 +30,6 @@ PARTIAL_READ = "At least one record could not be read."
 REFUSAL_HEADING = re.compile(r"(?m)^(Why the unit ran the command|Answers)$")
 
 
-def requester_fields(row: ForYouRow, names: staff_names.StaffNames,
-                     targets: Mapping[int, item_links.ItemLinkTarget]) -> list[tuple[str, str]]:
-    """Render the requester roles and the link to the action's List item."""
-    fields = [('Requester', html.escape(member)) if isinstance(member, str)
-              else (member.kind.capitalize(), names.html(member.id, member.name)) for member in row.requester_chain]
-    if not fields:
-        fields.append(('Requester', html.escape(row.requested_by or 'Not recorded')))
-    if isinstance(row.item, ActionListItem):
-        label = f'#{row.item.number}'
-        target = row.question_target or targets.get(row.item.number)
-        if target is not None:
-            href = page_frame.STUDIO_PAGE_PATH + target.fragment(only_item=True)
-            label = item_links.studio_dialog_link(href, label, style=' class="list-number-reference"', review_overlay=True)
-        fields.append(('Item', label))
-    return fields
-
-
 def _item_targets(rows: tuple[ForYouRow, ...],
                   members: staff.StaffSnapshot) -> Mapping[int, item_links.ItemLinkTarget]:
     """Read only the List items that the open actions name."""
@@ -360,7 +343,7 @@ def render(*, clear_token: str = "", delivery_status: change_page.DeliveryStatus
            go_rows: Sequence[GoRow] = ()) -> bytes:
     """Render the rows that stop work now. The Studio Needs me list reads them from this page."""
     started, read_at = time.perf_counter(), time.time()
-    snapshot = for_you.read_for_console(include_running_revision=True, delivery_status=delivery_status)
+    snapshot = for_you.read_for_console(include_card_details=True, delivery_status=delivery_status)
     return _render(snapshot, started, read_at, clear_token, go_rows)
 
 

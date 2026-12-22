@@ -322,7 +322,6 @@ When you have no text for nate, end the turn with `—` alone.
 - **Open questions.** Add each new question to `open_for_user` (**Open-questions list** below).
   When nate writes, ask the first due question once in full, in the form above <Throughout/>; the List keeps the rest.
   While nate is away, the List carries the question; the turn ends with `—` alone.
-  The status line gives the count of `OUTSTANDING` items due now.
   Include steps that only the user can do.
   Count only this production's items. Child showrunners count their items (**Nested showrunners** above).
   Use the producer route in **Designs and add-ons** for design questions.
@@ -343,10 +342,8 @@ When you have no text for nate, end the turn with `—` alone.
   When the user's answer needs research before they can finish it, remove the
   item from `open_for_user` in that turn; it returns, in full, when the
   research reports (user, 2026-10-15).
-  The user sees the count at all times in the Claude Code status line's
-  `For you: …` row, under the quota row, with changes, efficiency and
-  proposals. Proposed plan-backlog lines count as proposals; accepted lines
-  do not count. Each kind is available through `/next`.
+  The user can check the console or use `/next` for questions, changes, efficiency items and proposals.
+  Proposed plan-backlog lines count as proposals. Accepted lines do not count.
   When the user asks for the next question, show only the current item
   (`/next question`).
   List the questions in full only when the user asks what they are: run
@@ -376,8 +373,7 @@ When you have no text for nate, end the turn with `—` alone.
   the command will not repeat the request. Report `none measured - requested`
   until it answers.
 - **No footer.** A reply carries no footer, no `Waiting on:` block and no
-  `For you: …` line. The user reads the counts in the status line (user,
-  2026-10-18: "i want footers gone for good").
+  `For you: …` line.
 - **Open-questions list.** When the user-facing open list changes, set
   `open_for_user` in `SHOWRUNNER_STATE` to the complete new list, starting
   from `OUTSTANDING`'s current items (`[]` clears it), and run `~/.claude/scripts/lib/py

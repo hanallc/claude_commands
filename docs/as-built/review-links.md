@@ -724,8 +724,8 @@ A failed clear restores the row and shows a notice with its title.
 With no row, the group does not show.
 
 The Studio menu entry shows one Needs me count. The phone header shows the same count as a **Needs me** link.
-The count is `count` + `go_count` + `needs_me_count` from `/console/for-you.json`.
-`needs_me_count` (`the_list.needs_me_count`) counts the open unparked items with the Needs me mark or an open approval ask.
+The Studio uses the total in `count` from `/console/for-you.json`.
+The server counts each item once, even if it also has a refusal question.
 A zero count hides the badge and the phone link. The phone link opens the Studio at `#show=needs-me`.
 The Studio sends `for-you-snapshot` with its number of held rows when its rows change. The shell subtracts the held rows and reads the count again.
 A count from an incomplete read is stale until a complete read. A failed read shows the last complete count as stale.
@@ -735,7 +735,6 @@ The Studio rows refresh at the same time, on focus and when the tab becomes visi
 A failed read keeps the rows and shows **Retry**. An unknown count shows only the Go rows.
 Refresh keeps the selection and Copy confirmation on each unchanged row.
 The JSON response uses `Cache-Control: no-store`.
-Review and For you use the same comparison results for rebuild cards.
 Each count reads the rebuild comparison from disk.
 The rebuild cache keeps each machine’s last successful running path and expected path, with a separate time for each.
 The cache records the revision for each expected path.
@@ -761,10 +760,10 @@ Lock failures include errors when the reader releases a lock.
 The reader logs the failure and keeps the count from the facts it can read.
 A refresh publishes the comparison cache before it reads or updates any observation file.
 A failed observation update leaves the published comparison available and the refresh continues with the other machine.
-Each card uses its machine’s current comparison and matching changes record for the running revision.
-A partial request read counts the readable requests for the status views and For you.
-A folder read failure can use the request records from the last complete read for those views.
-For you requires current data from both stores. It skips unreadable records and shows a warning.
+The reader uses the current comparison and matching changes record to identify the running revision.
+Needs me counts the requests that the reader can read.
+If the reader cannot read the folder, it uses the requests from the last complete read when available.
+Needs me skips unreadable records and shows a warning.
 The reader keeps the last complete action count if the action read fails.
 The count includes each machine once, even when it has an open request and a comparison shows a rebuild.
 The server marks the count stale and identifies the affected parts in `kept_parts`.
@@ -775,8 +774,7 @@ When only the rebuild comparison is stale or incomplete, the badge shows the cou
 The cache distinguishes successful, failed, and skipped probes. A skipped probe keeps the last comparison facts.
 The background refresh writes one system log entry when a probe or evaluation fails.
 A cache path failure leaves the comparison unknown and logs one entry until the path can be read again.
-If the staff read fails, Review and For you still show the action rows.
-Review shows the staff failure in its action notices.
+If the staff read fails, Needs me still shows the action rows.
 The server sends no new count if the action or request store has no usable count.
 If a request fails or gives no count, the navigation entry uses the latest complete count.
 The entry marks a retained count as stale.
@@ -794,10 +792,7 @@ Review saves the delivery recipient with each pending follow-up.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
-The status line names waiting rebuilds and counts other open actions under `For you:`.
-`assignment.py` reads both for the shared rows of all sessions, which can be some seconds old (`docs/as-built/statusline.md`).
-The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
-The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
+The New item command uses `for_you.host` in `console.conf` to find the console peer.
 `tailscale ip -4` returns the peer address.
 
 A navigation entry shows the Lucide `sparkle` icon when its page holds an item added after the user last opened that page.
@@ -899,27 +894,13 @@ The open row's log scrolls in its own area, like the List log, with the same `li
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
 The question cards show at the top of the open item, above the fields (List 1087).
 
-The For you Type chip follows All.
-It uses the same action reader as the Needs me rows that stop work now.
-That reader excludes cleared rebuild cards from the Review chip and status line counts.
-It uses Open and keeps the Owner and Search controls.
-Review excludes Done and Withdrawn actions from all views and counts.
-The first row, **Asked at**, shows the original request time in the user's time zone.
-A rebuild uses the oldest active request. If the time is missing, the row shows **Not recorded**.
-The card also shows the command, machine, working directory, requester, reason, waiting work, and completion method.
-Copy uses the shared code block. It leaves the action open.
-Open actions show Done for both manual and automatic completion.
-Review shows the same confirmation for both methods.
-Done uses the signed Review form to complete the action through the action store.
-The saved action leaves Review when the store confirms completion.
-The same signed Done request can return the saved result again.
-The console refreshes its count after the save.
+A Review link with `type=for-you` opens Review with Type All.
+Review keeps the requested state or selects Open if the link gives no state.
+It removes the unused type and any action or rebuild key from the address.
+A direct action or rebuild card link opens Needs me in the Studio.
+The Review snapshot reads the action files to report a Bug for each unreadable file.
+The Review index excludes action records. It keeps saved questions about refused actions.
 If the frame shows an error, the console reloads Review at the requested place.
-Rebuild cards show automatic completion and link to the Rebuilds details.
-Review shows source read failures in the For you view.
-The console badge can show a partial count from readable sources.
-Review requests For you rows with `for-you=1` on index requests.
-The server omits those rows from index responses to older tabs.
 
 `/console/review.html` is the Review navigation page.
 Old Questions and Investigations addresses redirect to Review with their type filter.
@@ -981,7 +962,7 @@ A decision that still requires an action stays in Open after Mark read if Later 
 The List and Review keep their existing Later storage formats.
 Review keeps native Waiting and Validating states for records that still use the native reply path.
 The count readers and `/next` use this shared reader.
-Open items count in the status line.
+The count readers include open items.
 An open investigation and a deferred efficiency item do not count.
 Questions receive a stable, shared `Q<n>` ID in their registration records.
 The native writer assigns the ID under the question owner's lock.
@@ -1036,9 +1017,11 @@ A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, For you, Investigations, Proposals and Efficiencies.
+The Type row shows All.
+A link that selects Questions, Answers or Bugs also shows that chip.
+Answers also appears when an answer waits.
 Review omits Changes from the table and its counts.
-Change links by key open standalone cards. The saved records and links remain available to For you, Studio and List items.
+Change links by key open standalone cards. The saved records and links remain available to Studio and List items.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.
 An old Question or Response filter link still selects that filter for legacy records.
 Legacy Bug records remain visible under All and in searches by ID.
@@ -1075,7 +1058,6 @@ If the fade is still in progress, the return starts at the copy's current height
 The animation updates when the user opens or closes a card during the transition.
 The status region above the table shows a failure only for the most recent submission.
 It shows that failure when the row or its details are hidden.
-It also confirms when Done completes a For you action with either completion method.
 The next save attempt or reload clears this notice.
 Filter and sort changes apply at once.
 The Age column sorts by age: the down arrow puts the largest age first, and the up arrow the smallest age first.
@@ -1097,7 +1079,6 @@ Owner names resolve against all known owners before the type and Show filters ap
 The address uses the resulting selection.
 Type and Show changes restore owners when their rows match again.
 The Show row offers All, Open, and Done below the Type row.
-The For you Type hides the Done chip.
 Old Waiting and Validating links select Open.
 Review expands legacy filter names in the query and fragment before it combines them.
 The query wins for names in LIST_QUERY_FIELDS that both sources supply.
@@ -1105,7 +1086,6 @@ The fragment wins for other names, including sort and dir.
 The Owner row follows the Show row.
 Exactly one Show chip stays selected. Pressing that chip changes nothing.
 Type and Show counts include an Owner reset if the click would return Owner to All.
-Type counts use Open when a click selects For you.
 The table and the three chip rows use the same row data and filter rules.
 The browser counts all matching rows, including rows outside the current scroll window.
 One typed `ReviewIndexEntry` record defines the row data for counts, filters and column sorting.
@@ -1128,7 +1108,7 @@ If the index changes during the request, the browser accepts only a body with th
 The refresh keeps the open form when its body has the same version as the new index.
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
-All includes active Review records and open For you actions.
+All includes active Review records.
 The Review build also retains the records that open List items need for their details.
 The build reads each Question and Investigation queue once for Review cards and List detail.
 Publication and the deferred cache send all ordered candidates to the resolver.
@@ -1382,7 +1362,7 @@ If a refresh hides the focused Owner chip, focus moves to the selected Owner chi
 All types that wait on the user have the state Open.
 The Open view shows only Open records.
 Legacy For you Show values select Open.
-The records keep their actions and their totals in /next, footer counts and the status line.
+The records keep their actions and their totals in /next and footer counts.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
 The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
@@ -1742,7 +1722,7 @@ If the assignee becomes unavailable, Assign keeps the choice and shows “not av
 Approve refuses an unavailable assignee.
 Select another option to approve.
 The Review navigation entry marks new Open items.
-Every type except For you actions can set this mark.
+Each Review type can set this mark.
 Approved and declined proposals become Done in the shared reader.
 
 Approve and Decline make a proposal or an efficiency Done at once.
@@ -3394,7 +3374,6 @@ If delivery fails, the server alerts the item owner’s showrunner unless that s
 For requests without words, the pages ask for the delivery result with `X-Review-Delivery-Result: go`.
 Requests with words keep the separate delivery check.
 The List projection keeps What and Why of an open Go request, so the rows need no full read of the record.
-`/console/for-you.json` returns the open Go count as `go_count` (`the_list.go_request_count`).
 
 ##### Row asks
 
@@ -4454,11 +4433,8 @@ The page uses WebGL and loads three.js from cdnjs.
 ### Rebuilds page
 
 `/console/rebuilds.html` lists machines that require a rebuild and shows commit details.
-The status line names each waiting rebuild in the `For you:` row.
-The same row shows the count of other open actions or `Unavailable` when the count fails.
-Each render checks whether the rebuild cache needs a refresh.
-When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
-Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
+On each machine, the status line starts one refresh when the local comparison expires.
+Studio and the Rebuilds page use that cache.
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.
@@ -5373,7 +5349,7 @@ Both machines import `/etc/nixos/modules/common/review-links.nix`. It defines th
 - The configured sweep deletes expired snapshots.
   A session end deletes nothing.
 - The skill gives a link only after `curl` on the same machine returns `200`, and only for the review-links service, never for a hand-run server.
-- Pages and messages show no I, C, Q, P or E number (List 2304). A change with a List item shows the item as `#2290`. A change with no item shows no number. The change details show `item: #2290` and the For you Item field shows `#2290`. Commands in messages keep the row and question ids, so an agent can act on them.
+- Pages and messages show no I, C, Q, P or E number (List 2304). A change with a List item shows the item as `#2290`. A change with no item shows no number. The change details show `item: #2290` and the Needs me Item field shows `#2290`. Commands in messages keep the row and question ids, so an agent can act on them.
 
 ## Gotchas
 
