@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
@@ -20,6 +20,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send
 from scripts.production import fake_unit_host, staff
 from scripts.production.staff_test_support import StaffTestCase
+from scripts.herdr import pane_reader
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
@@ -50,12 +51,40 @@ class CodexQueueDrainTests(StaffTestCase):
                                {"CODEX_HOME": os.environ["CODEX_HOME"]})
 
     def test_live_standalone_client_reads_its_messages(self) -> None:
-        fake_unit_host.process(os.environ, 1234, 1, ["codex", "--no-daemon", "resume", THREAD],
-                               {"CODEX_HOME": os.environ["CODEX_HOME"]})
+        home = os.environ["CODEX_HOME"]
+        arguments = ["codex", "--no-daemon", "resume", THREAD]
         for event in ("SessionStart", "PostToolUse"):
-            with self.subTest(event=event):
-                _ = self.keep(THREAD, "Standalone message.")
-                self.assertIn("Standalone message.", self.invoke(event))
+            for suffix in ("", "/", "/."):
+                with self.subTest(event=event, suffix=suffix):
+                    queue = self.keep(THREAD, "Standalone message.")
+                    before = queue.read_bytes()
+                    fake_unit_host.process(os.environ, 1234, 1, arguments, {"CODEX_HOME": home + "-other"})
+                    self.assertEqual(self.invoke(event), "")
+                    self.assertEqual(queue.read_bytes(), before)
+                    fake_unit_host.process(os.environ, 1234, 1, arguments, {"CODEX_HOME": home + suffix})
+                    self.assertIn("Standalone message.", self.invoke(event))
+                    self.assertEqual(send.read_queue(queue), [])
+                    self.assertEqual(self.invoke(event), "")
+
+    def test_unknown_client_keeps_hook_delivery(self) -> None:
+        for arguments, failure in (
+            (["codex"], ""),
+            (["codex", "resume", "--last"], ""),
+            (["codex"], "process_arguments"),
+            (["codex"], "process_environment"),
+            (["codex", "--no-daemon", "resume", THREAD], "process_environment"),
+        ):
+            fake_unit_host.process(os.environ, 1234, 1, arguments, {"CODEX_HOME": os.environ["CODEX_HOME"]})
+            for event in ("SessionStart", "PostToolUse"):
+                with self.subTest(event=event, arguments=arguments, failure=failure):
+                    queue = self.keep(THREAD, "Read despite uncertainty.")
+                    timeout = subprocess.TimeoutExpired("ps", 1)
+                    with (mock.patch.object(pane_reader, failure, side_effect=timeout) if failure else nullcontext(),
+                          redirect_stderr(io.StringIO()) as warnings):
+                        self.assertIn("Read despite uncertainty.", self.invoke(event))
+                    self.assertIn("timed out" if failure else "no thread claim", warnings.getvalue())
+                    self.assertEqual(send.read_queue(queue), [])
+                    self.assertEqual(self.invoke(event), "")
 
     def test_disconnect_during_queue_read_preserves_the_message(self) -> None:
         queue = self.keep(THREAD, "Read on return.")

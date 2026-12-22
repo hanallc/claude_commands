@@ -658,8 +658,7 @@ class RosterTests(unittest.TestCase):
                         link.mkdir()
                     found = roster.roster(os.environ, roster.ThisMachine())
                     entry = next(row for row in found.entries if row.thread == roster.CodexThread("stale"))
-                    expected = roster.WaitingForCodexClient if readable else roster.Messageable
-                    self.assertEqual(entry.reach, expected("codex:stale"))
+                    self.assertEqual(entry.reach, roster.Messageable("codex:stale"))
                     self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
 
     def test_other_resume_claim_does_not_open_a_stale_thread(self) -> None:

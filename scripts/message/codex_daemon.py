@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -486,22 +487,19 @@ def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False) -> 
     from scripts.herdr.herdr_types import HerdrFailure
 
     def warn(reason: str) -> None:
-        print(f"Cannot check Codex clients: {reason}", file=sys.stderr)
+        print(reason, file=sys.stderr)
 
     scan = pane_reader.codex_process_scan()
     if hook:
         try:
             if pane_reader.standalone_hook_client(scan, daemon.home, thread):
                 return True
-        except (OSError, ValueError, HerdrFailure) as error:
-            warn(str(error))
+        except (OSError, ValueError, HerdrFailure, subprocess.TimeoutExpired) as error:
+            warn(f"Cannot check Codex clients: {error}")
             return True
     by_home, errors = scan.client_claims
-    if errors:
-        warn(", ".join(errors))
-        return True
-    clients = by_home.get(daemon.home, {})
-    return thread in clients.values() or not pane_reader.client_folders_readable(clients, warn)
+    clients = pane_reader.account_clients(daemon.home, by_home.get(daemon.home, {}), errors, warn)
+    return clients.attachment(thread) is not pane_reader.CodexAttachment.ABSENT
 
 
 def queue(

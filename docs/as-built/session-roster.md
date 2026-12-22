@@ -786,8 +786,9 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
 - A loaded thread without a client has `WaitingForCodexClient` reach. Its `codex:<thread>` address stays valid.
   Send keeps the message in the existing queue. The next release after a client attaches sends the message.
 - A resume claim identifies only its own thread. A shared working folder does not identify a thread.
-  The roster warns about ambiguous claims. Threads without proof wait.
-  If the client scan cannot read the process list or working folder, it warns and keeps the daemon route.
+  Only a complete scan can prove that no client holds the thread.
+  A fresh client or `codex resume --last` can omit the thread ID. A timeout can interrupt the scan.
+  In either case, the roster, sender and hooks report the uncertainty and allow delivery.
 - Send checks the client again after daemon initialization, before the queue write.
   The Codex hook checks after it reads the queue. A live `--no-daemon` client can receive messages through its hook.
   After a disconnect, the message stays in the queue until a client returns.

@@ -1542,10 +1542,10 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
 
     @cache
     def client_claims() -> tuple[dict[Path, dict[int, str]], list[str]]:
-        claims, errors = pane_reader.codex_process_scan().client_claims
-        if errors:
-            warnings.append(CodexClientWarning("Cannot check Codex clients: " + ", ".join(errors)))
-        return claims, errors
+        return pane_reader.codex_process_scan().client_claims
+
+    def warn_client(reason: str) -> None:
+        warnings.append(CodexClientWarning(reason))
 
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
@@ -1559,9 +1559,9 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
         if not visible:
             continue
         by_home, errors = client_claims()
-        claims = ({session.thread_id for session in daemon} if errors else
-                  pane_reader.attached_codex_threads(owner.home, by_home.get(owner.home, {}), daemon,
-                                                     lambda reason: warnings.append(CodexClientWarning(reason))))
+        clients = pane_reader.account_clients(owner.home, by_home.get(owner.home, {}), errors, warn_client)
+        if clients.claims.difference(session.thread_id for session in daemon):
+            warn_client(f"A Codex client in {owner.home} claims a thread outside the loaded list")
         codex_sessions.extend(
             RosterEntry(
                 machine=machine,
@@ -1570,7 +1570,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 name=member.name if (member := membership.by_current_session(session.thread_id)) is not None else "",
                 status=session.status,
                 reach=(Messageable(f"codex:{session.thread_id}")
-                       if session.thread_id in claims
+                       if clients.attachment(session.thread_id) is not pane_reader.CodexAttachment.ABSENT
                        else WaitingForCodexClient(f"codex:{session.thread_id}")),
                 cwd=session.cwd,
                 showrunner=NoShowrunner(),

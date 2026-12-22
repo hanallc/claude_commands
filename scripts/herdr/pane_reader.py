@@ -1229,7 +1229,7 @@ class CodexProcessScan:
                 location = _client_home(process_environment(candidate))
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except (OSError, HerdrFailure, ValueError) as error:
+            except (OSError, HerdrFailure, ValueError, subprocess.TimeoutExpired) as error:
                 problems.append(str(error))
                 continue
             if not location:
@@ -1264,7 +1264,7 @@ def codex_process_scan() -> CodexProcessScan:
                         unknown.append((int(path.name), "process argv unknown"))
                 except OSError:
                     unknown.append((int(path.name), "process argv unknown"))
-    except (HerdrFailure, OSError, ValueError) as error:
+    except (HerdrFailure, OSError, ValueError, subprocess.TimeoutExpired) as error:
         unknown.append(f"Codex process list unknown: {error}")
     return CodexProcessScan(process_root, candidates, process_paths, unknown)
 
@@ -1281,30 +1281,32 @@ def use_codex_scan(scan: CodexProcessScan) -> Generator[None]:
         _codex_scan.reset(token)
 
 
-def attached_codex_threads(home: Path, clients: Mapping[int, str], sessions: list[codex_daemon.DaemonSession],
-                           warn: Callable[[str], None]) -> set[str]:
-    """A new client can share a folder with a thread that the daemon still lists."""
-    loaded = {session.thread_id for session in sessions}
-    claimed = {thread for thread in clients.values() if thread}
-    if claimed - loaded:
-        warn(f"A Codex client in {home} claims a thread outside the loaded list")
-    return claimed & loaded if client_folders_readable(clients, warn) else loaded
+class CodexAttachment(Enum):
+    ATTACHED = "attached"
+    ABSENT = "absent"
+    UNKNOWN = "unknown"
 
 
-def client_folders_readable(clients: Mapping[int, str], warn: Callable[[str], None]) -> bool:
-    """Report unclaimed clients separately from failures to read client state."""
-    for pid, thread in clients.items():
-        if thread:
-            continue
-        try:
-            folder = _client_cwd(pid)
-        except (ProcessLookupError, DarwinProcessGone):
-            continue
-        except (OSError, ValueError, HerdrFailure) as error:
-            warn(f"Cannot read the working folder of Codex client {pid}: {error}")
-            return False
-        warn(f"Codex client {pid} in {folder} has no thread claim")
-    return True
+@dataclass(frozen=True)
+class AccountClients:
+    claims: frozenset[str]
+    complete: bool
+
+    def attachment(self, thread: str) -> CodexAttachment:
+        if thread in self.claims:
+            return CodexAttachment.ATTACHED
+        return CodexAttachment.ABSENT if self.complete else CodexAttachment.UNKNOWN
+
+
+def account_clients(home: Path, clients: Mapping[int, str], errors: list[str],
+                    warn: Callable[[str], None]) -> AccountClients:
+    """Only a complete scan with explicit claims can exclude a thread."""
+    if errors:
+        warn("Cannot check Codex clients: " + ", ".join(errors))
+    claims = frozenset(clients.values())
+    if "" in claims:
+        warn(f"A Codex client in {home} has no thread claim")
+    return AccountClients(claims.difference({""}), not errors and "" not in claims)
 
 
 def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> bool:
@@ -1315,7 +1317,8 @@ def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> b
         if "--no-daemon" not in arguments or not is_codex_process(arguments):
             continue
         try:
-            if _client_home(process_environment(pid)) != str(home):
+            location = _client_home(process_environment(pid))
+            if not location or Path(location) != home:
                 continue
         except (FileNotFoundError, ProcessLookupError, DarwinProcessGone):
             continue

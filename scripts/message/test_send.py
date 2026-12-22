@@ -6038,6 +6038,41 @@ with open(sys.argv[1], "a") as log:
                 self.assertEqual(queue.call_args.args[1], thread)
                 self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
+        def accept(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            request = receive_frame(connection)
+            self.assertEqual(request["method"], "thread/queue/add")
+            reply(connection, request, {})
+
+        owner = self.daemon_owner()
+        owner.socket.parent.mkdir(exist_ok=True, parents=True)
+        for arguments, failure in (
+            (["codex"], ""),
+            (["codex", "resume", "--last"], ""),
+            (["codex"], "process_arguments"),
+            (["codex"], "process_environment"),
+        ):
+            thread = fixture_runtime_id(f"unknown-{arguments}-{failure}")
+            self.staff_member(thread, thread)
+            session = codex_daemon.DaemonSession(thread, str(self.root), "idle", user_thread=True)
+            fake_unit_host.process(environment, 1234, 1, arguments, {"CODEX_HOME": str(home)})
+            owner.socket.unlink(missing_ok=True)
+            timeout = subprocess.TimeoutExpired("ps", 1)
+            with (self.subTest(arguments=arguments, failure=failure), mock.patch.dict(os.environ, environment),
+                  mock.patch.object(roster, "roster", read_roster),
+                  mock.patch.object(codex_daemon, "loaded_sessions", return_value=[session]),
+                  mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(pane_reader, failure, side_effect=timeout) if failure else nullcontext(),
+                  redirect_stderr(io.StringIO()) as warnings, FakeDaemon(owner.socket, accept)):
+                observed = read_roster(os.environ, roster.ThisMachine())
+                entry = next(row for row in observed.entries if row.thread == roster.CodexThread(thread))
+                self.assertEqual(entry.reach, roster.Messageable(f"codex:{thread}"))
+                self.assertTrue(any(isinstance(w, roster.CodexClientWarning) for w in observed.warnings))
+                result = send.send(local_options(["--to", f"codex:{thread}", "--from", "fixture", "--text", "Report."]))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertGreaterEqual(warnings.getvalue().count("timed out" if failure else "no thread claim"), 2)
+
     def test_kept_message_uses_the_peer_when_its_roster_recovers(self) -> None:
         peer = replace(self.claude_row("recipient", "Recipient"), machine="mac")
         (self.root / "sessions/recipient.json").unlink()
