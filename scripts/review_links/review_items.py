@@ -480,6 +480,7 @@ class ColdQuestionSource:
     path: Path
     revision: record_store.FileStamp
     unowned: bool
+    origin: new_item_dialog.SubmissionOrigin
 
 
 @dataclass(frozen=True)
@@ -651,8 +652,10 @@ def source_path(item: ReviewItem) -> Path:
 
 
 def submission_origin(item: ReviewItem) -> new_item_dialog.SubmissionOrigin:
-    """Read the origin from the retained native record."""
+    """Read the submission origin without loading a cold question."""
     source = item.source
+    if isinstance(source, ColdQuestionSource):
+        return source.origin
     if isinstance(source, (QuestionSource, UnownedQuestionSource, ProposalSource, InvestigationSource)):
         return review_submissions.native_origin(source.record)
     return new_item_dialog.NoReviewSubmission()
@@ -1423,9 +1426,12 @@ def _cold_question(item: ReviewItem, stamps: Mapping[Path, record_store.FileStam
     if (item.state is ReviewState.DONE and isinstance(source, (QuestionSource, UnownedQuestionSource))
             and not question_moved(item) and (revision := stamps.get(source.record.path)) is not None
             and revision != record_store.MISSING_STAMP):
+        details = source.record.item.get("review_submission")
+        origin = new_item_dialog.read_submission(details) if details else new_item_dialog.NoReviewSubmission()
         return replace(item, title='', text='', log=(), response=None, followup_log_copies=(),
                        body_answer_events=frozenset(),
-                       source=ColdQuestionSource(source.record.path, revision, isinstance(source, UnownedQuestionSource)))
+                       source=ColdQuestionSource(source.record.path, revision,
+                                                 isinstance(source, UnownedQuestionSource), origin))
     return item
 
 

@@ -53,7 +53,7 @@ def publication_reply(arguments: list[str], machine: str, root: Path) -> SshRepl
         request = staff.PeerStaffPublication.decode(arguments[1])
         paths: object = [str(path) for path in (*request.locations, request.root, request.destination)]
     elif len(arguments) == 4 and arguments[:2] == ["publication-unmanaged", machine] and arguments[-1] == "--json":
-        paths = json.loads(arguments[2])
+        paths = cast(object, json.loads(arguments[2]))
     else:
         return SshReply(2, stderr="StaffRefused: invalid fixture publication request\n")
     if not isinstance(paths, list) or not all(

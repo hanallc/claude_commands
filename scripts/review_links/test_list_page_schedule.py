@@ -24,7 +24,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
-    list_destination, list_records, change_routing, delivery_state, investigation, list_exchange, record_store,
+    list_destination, list_records, list_settings, change_routing, delivery_state, investigation, list_exchange, record_store,
     repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
@@ -853,7 +853,35 @@ document.body.append(result);
                 self.assertTrue(markup.startswith('<p>Check the result.</p><p>Run this command:</p>'))
                 self.assertIn('<pre><code>' + html.escape(command) + '</code></pre>', markup)
                 self.assertIn(page_frame.COPY_BUTTON, markup)
-        for source in ("Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
+        for before, inline, after, below in (
+            ("Start Hana on the Mac with mac_run.sh and close it.\n\nRun this command:",
+             "grep -Fc 'Image publication failed' /tmp/mac_run_hana.log",
+             " It prints 0 after the repair.", "It prints 0 after the repair."),
+            ("Run this command:", "pwd", ".", ""),
+            ("On the Mac, run this command:", "pwd", "", ""),
+            ("(On the Mac, run this command:", "pwd", ".)", ")"),
+            ("Check `x`. Run this command:", command, ". Read `x`.", "Read `x`."),
+            ("Run this command:", "pwd", ", then open https://example.org/.", ", then open https://example.org/."),
+        ):
+            source = f"{before} `{inline}`{after}"
+            with self.subTest(source=source):
+                progress = list_page.ListProgress("", NOW, source, "")
+                block = '<div class="list-command">' + page_frame.copy_code_block(inline) + '</div>'
+                expected = list_page.item_text_html(before, paragraphs=True) + block
+                if below:
+                    expected += list_page.item_text_html(below, paragraphs=True)
+                self.assertEqual(progress.next_step_html(), expected)
+        self.assertEqual(list_page.ListProgress("", NOW, "Run this command:`pwd`", "").next_step_html(),
+                         list_page.ListProgress("", NOW, "Run this command: `pwd`", "").next_step_html())
+        for source in ("Run this command: `pwd`. Then run this command: `ls`.",
+                       "Run this command: `pwd`\n\nRun this command:",
+                       "~~~text\nRun this command: `pwd`\n~~~", "```text\nRun this command: `pwd`",
+                       "Run this command: `pwd`\n\n```text\nRun this command: `ls`\n```",
+                       "If you see `Please run this command:` press `Cancel`.",
+                       "If you see `Please run this command:`, press `Cancel`.",
+                       "Run this command: ``", "Run this command: `  `",
+                       "Run this command: `pwd\nls`", "Rerun this command: `pwd`",
+                       "Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
                        "Run this command:\n\n ", "Run this command:\n\nprintf x\n\nRead the result.",
                        "Run this command:\n\nprintf x\n\nRun this command:\n\nprintf y"):
             with self.subTest(source=source):
@@ -5203,7 +5231,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             checked.set()
             raise OSError("Producer offline")
 
-        with (patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", 0.01),
+        with (patch.object(the_list, "_list_producer_check_wait_seconds", return_value=0.01),
               patch.object(session_pane, "session_place", side_effect=slow_place) as place):
             for _ in range(2):
                 self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
@@ -5211,7 +5239,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             place.assert_called_once_with(DWIGHT.current_session)
             release.set()
             self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
-            with patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS):
+            with patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS):
                 self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
             place.assert_called_once_with(DWIGHT.current_session)
 
@@ -5632,6 +5660,65 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
    'The total counts the item once.');
  }
 """)
+
+        approval = list_records.load(MORTY.id, item.id)
+        ask = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                                    action=list_exchange.ConversationAction.ASK, request="size",
+                                    words="Will it fit?", recipient=DWIGHT.id)
+        assert ask is not None
+        reply = the_list.save_message(MORTY.id, item.id, sender=DWIGHT.id,
+                                      action=list_exchange.ConversationAction.REPLY, request="fit",
+                                      words="Yes.", reply_to=ask.message.id)
+        assert reply is not None
+        returned = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="nate")
+        self.assertTrue(list_records.unread_answer_ids(returned))
+        store = list_records.item_store(MORTY.id)
+        model = list_settings.Model
+        list_settings.write_model(store.folder(), model.NEW)
+        work = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, work.id, OWNER, "Which color?", waits=True, request="color")
+        work = list_records.load(MORTY.id, work.id)
+        native = replace(item, conversation=None)
+        conversation = the_list.message_conversation(item, MORTY.id)
+        assert conversation is not None
+        cases: tuple[tuple[str, list_settings.Model, list_records.ListItem, bool], ...] = (
+            ("work", model.NEW, work, True),
+            ("old work", model.OLD, work, False),
+            ("native", model.NEW, native, True),
+            ("parked native", model.NEW, replace(native, parked_until=returned.parked_until), False),
+            ("closed native", model.NEW, replace(native, state=list_records.ItemState.CLOSED, closed=NOW,
+                                                 closing_words="The team no longer needs a layout decision."), False),
+            ("parked approval", model.NEW, replace(approval, parked_until=returned.parked_until), True),
+            ("conversation", model.NEW, replace(item, conversation=conversation), True),
+            ("parked unread reply", model.NEW, returned, True),
+        )
+        for case, setting, record, expected in cases:
+            with self.subTest(case=case):
+                list_settings.write_model(store.folder(), setting)
+                with store.locked():
+                    the_list.save_item(store, record)
+                entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, record.id))
+                markup = list_page.render(root, include_counts=False, query="show=question").decode()
+                row = re.search(rf'<tbody data-list-item[^>]+data-number="{record.number}"[^>]*>', without_scripts(markup))
+                visible = row is not None and " hidden" not in row[0]
+                self.assertEqual(visible, expected)
+                attributes: dict[str, str] = {
+                    match[1]: match[2] for match in re.finditer(r'data-([\w-]+)="([^"]*)"', row[0] if row else "")
+                }
+                chip = list_page.ListChip(attributes.get("reply-chip", "closed") or attributes["state"].lower())
+                self.assertEqual(list_page.has_question_to_me(
+                    entry, parked=attributes.get("parked") == "true", chip=chip,
+                    open_ask=attributes.get("open-ask") == "true"), visible)
+                self.browser_actions(markup, "", """
+<script>
+document.querySelector('#filter-show-all').click();
+document.querySelector('#filter-show-question').click();
+const target=document.querySelector('[data-list-item][data-number="NUMBER"]');
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(Boolean(target && !target.hidden)===EXPECTED ? [] : ['Questions to me']);
+document.body.append(result);
+</script>""".replace("NUMBER", str(record.number)).replace("EXPECTED", json.dumps(visible)), reduced_motion=True)
 
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.

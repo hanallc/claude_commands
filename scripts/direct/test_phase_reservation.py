@@ -79,7 +79,8 @@ exit 1
 def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *,
                 configuration: Path, name: str = "reservation") -> None:
     """Record a private unit and its durable run owner."""
-    _ = test.enterContext(isolated_staff_file(run / "staff.json", {"CONF_DIR": str(configuration)}))
+    _ = test.enterContext(isolated_staff_file(
+        run / "staff.json", {"CONF_DIR": str(configuration)}, message_root=configuration.parent))
     _ = (run / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
     owner = fixture_member("showrunner", name="reservation")
     row = fixture_unit_location(owner, name, home)

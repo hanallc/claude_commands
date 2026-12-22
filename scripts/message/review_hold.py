@@ -35,6 +35,7 @@ from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
+from scripts.lib.python_startup.message_paths import MessagePaths, pause_directory
 from scripts.lib.user_zone import user_zone
 from scripts.message import repeat_guard
 
@@ -96,6 +97,7 @@ PAUSE_FOLLOWUP_NOTICE = "Read the messages that arrived while resume was pending
 class SessionMessageKind(Enum):
     ORDINARY = "ordinary message"
     USER_ANNOUNCEMENT = "user announcement"
+    ARRIVAL_WARNING = "arrival warning"
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ class ReviewMessage:
     key_recipient: str = ""
     once_per_key: bool = False
     message_id: str = field(default_factory=lambda: str(uuid4()), compare=False)
+    arrival_warning: bool = field(default=False, kw_only=True)
     release_by: float = field(default=0, kw_only=True, compare=False)
     notice_at: float = field(default=0, kw_only=True, compare=False)
 
@@ -118,7 +121,8 @@ class DirectorReviewMessage(ReviewMessage):
 
 
 def message_state_directory() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "message"
+    state = os.environ.get("XDG_STATE_HOME", "")
+    return Path(MessagePaths("" if state else str(Path.home()), state).state)
 
 
 @contextmanager
@@ -651,7 +655,7 @@ def director_batch_bytes() -> int:
 
 
 def _review_root() -> Path:
-    return Path.home() / ".local/state/adhoc_review"
+    return Path(MessagePaths(str(Path.home()), "").review)
 
 
 def _legacy_hold_directory() -> Path:
@@ -819,11 +823,12 @@ def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
         sender = item.get("sender_staff_id")
         release_by = float(item.get("release_by", 0))
         notice_at = float(item.get("notice_at", 0))
+        arrival_warning = item.get("arrival_warning") is True
         if isinstance(sender, str) and sender:
             messages.append(DirectorReviewMessage(*fields, sender_staff_id=StaffId(sender),
-                                                  release_by=release_by, notice_at=notice_at))
+                                                  release_by=release_by, notice_at=notice_at, arrival_warning=arrival_warning))
         else:
-            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at))
+            messages.append(ReviewMessage(*fields, release_by=release_by, notice_at=notice_at, arrival_warning=arrival_warning))
     return tuple(messages)
 
 
@@ -861,7 +866,7 @@ def _is_legacy_review(record: dict[str, object]) -> bool:
 def _legacy_message_fields(message: ReviewMessage) -> dict[str, object]:
     """Keep the original fields for saved receipt hashes."""
     fields: dict[str, object] = asdict(message)
-    del fields["release_by"], fields["notice_at"]
+    del fields["release_by"], fields["notice_at"], fields["arrival_warning"]
     return fields
 
 
@@ -961,7 +966,7 @@ def kept_once(key: str) -> bool:
 
 
 def _pause_root() -> Path:
-    return _review_root() / ".pause-holds"
+    return Path(pause_directory(str(_review_root())))
 
 
 def _pause_lock_path(identity: StaffId) -> Path:
@@ -1586,8 +1591,10 @@ def _timer_active(unit: str) -> bool:
     return _run_timer(["systemctl", "--user", "is-active", "--quiet", f"{unit}.timer"], report_failure=False)
 
 
-def _stop_timer(unit: str) -> bool:
-    return not _timer_active(unit) or _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
+def _stop_timer(unit: str, *, known_active: bool = False) -> bool:
+    if not known_active and not _timer_active(unit):
+        return True
+    return _run_timer(["systemctl", "--user", "stop", f"{unit}.timer"])
 
 
 def _timer_prefix(key: BatchRecipientKey) -> str:
@@ -1989,95 +1996,107 @@ def _start_release(command: list[str]) -> None:
         report_release_error("release worker", f"producer batch release: {error}")
 
 
-def director_retry_unit(identity: StaffId) -> str:
+def director_retry_unit(identity: str = "") -> str:
+    """Return the legacy unit that called the handoff."""
+    if not identity:
+        return f"director-group-scan-{sys.platform}"
     digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
     return f"director-group-recovery-{sys.platform}-{digest}"
-
-
-def _director_recovery_command(*arguments: str) -> list[str]:
-    shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-    return [sys.executable, str(shutdown), *arguments]
 
 
 def retirement_journal_folder() -> Path:
     return Path(os.environ.get("SHUTDOWN_STATE_DIR", str(Path.home() / ".local/state/shutdown"))) / "retire-worktrees"
 
 
-def _retirement_journal_waits() -> bool:
+def recovery_files(folder: Path, pattern: str) -> list[Path]:
     try:
-        return any(retirement_journal_folder().glob("*.json"))
-    except OSError:
-        return True
-
-
-def _director_group_scan_unit() -> str:
-    return f"director-group-scan-{sys.platform}"
-
-
-def _arm_director_scan_timer() -> bool:
-    return _arm_director_timer(_director_group_scan_unit(), _director_timer_command("--scan"))
+        return [path for path in folder.iterdir() if path.match(pattern)]
+    except FileNotFoundError:
+        return []
 
 
 def arm_director_group_scan() -> None:
-    """Arm the backstop scan only while a director group or a retirement journal is saved.
-
-    File reads decide, so a session start with nothing saved makes no timer call.
-    """
     scan = scan_director_batches()
-    if not scan.groups and not scan.unreadable and scan.directory_error is None and not _retirement_journal_waits():
-        return
-    if not _arm_director_scan_timer():
-        raise OSError("cannot start the director group scan timer")
+    try:
+        if not (scan.groups or scan.unreadable or scan.directory_error or recovery_files(retirement_journal_folder(), "*.json")):
+            return
+    except OSError as error:
+        print(f"director group scan: {error}", file=sys.stderr)
+    arm_director_group_retry()
 
 
-def stop_director_group_scan() -> None:
-    _ = _stop_timer(_director_group_scan_unit())
-
-
-def _director_timer_command(argument: str) -> list[str]:
+def arm_director_group_retry() -> None:
+    unit = f"director-group-retry-{sys.platform}"
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-    return [str(shell), argument]
+    command, environment = _timer_invocation([str(shell), "--retry"])
+    # The remote systemd-run resolves ssh on natedev.
+    program = "/run/current-system/sw/bin/ssh" if command[0] == "ssh" else command[0]
+    expected = f" ; argv[]={' '.join([program, *command[1:]])} ; "
+    settings = {arg.removeprefix("--setenv=") for arg in environment}
+
+    def retry_state() -> Literal["missing", "current", "busy", "stale"]:
+        output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart,Environment",
+                                f"{unit}.timer", f"{unit}.service"], report_failure=False)
+        timer, _, service = (output or "").partition("\n\n")
+        if timer.strip() in ("ActiveState=inactive", "ActiveState=failed"):
+            return "missing"
+        properties = dict(line.split("=", 1) for line in service.splitlines() if "=" in line)
+        if timer.strip() != "ActiveState=active" or not properties.get("ActiveState"):
+            raise OSError("cannot check the director group retry timer")
+        try:
+            actual = set(shlex.split(properties.get("Environment", "")))
+        except ValueError as error:
+            raise OSError("cannot read the director group retry environment") from error
+        if expected in properties.get("ExecStart", "") and actual == settings:
+            return "current"
+        if properties["ActiveState"] in ("inactive", "failed"):
+            return "stale"
+        return "busy"
+
+    try:
+        state = retry_state()
+    except OSError:
+        # A failed read cannot justify a stop. The unit name protects an existing timer.
+        state = "missing"
+    if state in ("current", "busy"):
+        return
+    if state == "stale" and not _stop_timer(unit, known_active=True):
+        # Another caller can replace the timer before the stop reaches systemd.
+        state = retry_state()
+        if state in ("current", "busy"):
+            return
+        if state == "stale":
+            raise OSError("cannot stop the old director group retry timer")
+    interval = batch_retry_seconds()
+    if not _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}", "--on-active=30.000000s",
+                       f"--on-unit-active={interval}s", f"--on-unit-inactive={interval}s",
+                       f"--property=RuntimeMaxSec={2 * interval}s", "--timer-property=AccuracySec=1ms",
+                       *environment, *command], report_failure=False) and retry_state() != "current":
+        raise OSError("cannot start the group retry timer for the director scan")
 
 
-def _director_timer_service(unit: str) -> dict[str, str]:
-    output = _timer_output(["systemctl", "--user", "show", "--property=ActiveState,ExecStart", f"{unit}.service"],
-                           report_failure=False)
-    return dict(line.split("=", 1) for line in (output or "").splitlines() if "=" in line)
-
-
-def _arm_director_timer(unit: str, invocation: list[str], *, scan_can_retry: bool = False) -> bool:
-    command, _ = _timer_invocation(invocation)
-    expected = f" ; argv[]={' '.join(command)} ; "
-    replacing = _timer_active(unit)
-    if replacing:
-        service = _director_timer_service(unit)
-        if expected in service.get("ExecStart", ""):
-            return True
-        # The scan retries migration after an active callback exits.
-        if service.get("ActiveState") not in ("inactive", "failed"):
-            return scan_can_retry and _arm_director_scan_timer()
-        if not _stop_timer(unit):
-            return False
-    if _launch_timer(unit, ProducerReleaseTime(time() + 30), invocation, report_failure=False):
-        return True
-    if _timer_active(unit) and expected in _director_timer_service(unit).get("ExecStart", ""):
-        return True
-    # A tick can start before the stop takes effect. Let the scan retry recovery migration.
-    return replacing and scan_can_retry and _arm_director_scan_timer()
-
-
-def arm_director_group_retry(identity: StaffId) -> None:
-    if not _arm_director_timer(director_retry_unit(identity), _director_timer_command(identity), scan_can_retry=True):
-        raise OSError(f"cannot start the group retry timer for staff ID {identity}")
-
-
-def stop_director_group_retry(identity: StaffId) -> None:
-    _ = _stop_timer(director_retry_unit(identity))
+def migrate_director_group_retry(unit: str, identity: str = "") -> int:
+    try:
+        arm_director_group_retry()
+        timer = f"{unit}.timer"
+        state = (_timer_output(["systemctl", "--user", "show", "--property=ActiveState", timer],
+                               report_failure=False) or "").strip()
+        if state not in ("ActiveState=active", "ActiveState=inactive", "ActiveState=failed"):
+            raise OSError("cannot check the old group retry timer")
+        if state != "ActiveState=inactive" and not _run_timer(["systemctl", "--user", "stop", timer]):
+            raise OSError("cannot stop the old group retry timer")
+        return 0
+    except OSError as error:
+        print(f"director group for {identity or unit}: {error}", file=sys.stderr)
+        return 1
 
 
 def start_director_batch_release(identity: StaffId) -> None:
-    arm_director_group_retry(identity)
-    _start_release(_director_recovery_command("_recover-director-groups", identity))
+    try:
+        arm_director_group_retry()
+    finally:
+        shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+        _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
@@ -2783,7 +2802,7 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
         if completed_pause is not None and any(completed_pause.owns_transfer(item.resume_key) for item in pending):
             if not _continuation_accepted(keys, completed_pause.continuation_key):
                 raise ValueError("the director continuation has no receipt")
-            arm_director_group_retry(completed_pause.identity)
+            arm_director_group_retry()
             if not reservations and completed_pause.owns_transfer(pending[0].resume_key):
                 transfer = pending.pop(0)
                 reservations = (ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
