@@ -525,7 +525,7 @@ class AnswerSourceTests(unittest.TestCase):
                                   ReviewLog(SECOND_ASK, "nate", "answer: Do it."))),
         }, status="closed")
         record = update_registration.read_question_record(record_store.default_question_folder(OWNER.id) / Path(key).name)
-        item = the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={})
+        item = replace(the_list.add(KEEPER.id, "Choose a runner", owner=OWNER.id, source="nate", changes={}), opened=START)
         destination = list_destination.ListDestination(KEEPER.id, item.number)
         moved = answer_sources.moved_question(record, item, destination, MEMBERS, was_open=False)
         self.assertEqual([(row.asker, row.question, row.asked_at, row.answerer) for row in moved.exchanges], [
@@ -600,7 +600,7 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual(conversation.cancelled, {list_exchange.exchange_message_id(moved.exchanges[-1])})
         link = update_registration.question_link(record)
         path = list_records.item_store(KEEPER.id).path(item.id)
-        with patch.object(record_store.NumberedRecords, "record_list_publication", side_effect=OSError("interrupted")):
+        with patch.object(record_store.NumberedRecords, "write", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 the_list.save_moved_history(KEEPER.id, item.id, moved)
         self.assertFalse(link.exists(), "A reader must never see a link to an unpublished registration.")
