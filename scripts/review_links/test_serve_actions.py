@@ -475,41 +475,55 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
     def test_first_load_after_a_quiet_period_keeps_answers_from_either_page(self) -> None:
-        case = self.review_fixture()
         now = time.monotonic()
-        for route in (review_page.PAGE_PATH, studio_page.PAGE_PATH):
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        for route in (review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH):
             with self.subTest(route=route), patch.object(time, "monotonic", side_effect=lambda: now):
-                key = case.question(f"Which layout for {route}?")
-                path = case.question_path(key)
+                case = self.review_fixture()
+                question = case.file_refusal(case.fixture.unit)
+                key = review_items.question_record_key(question)
+                target = the_list.exchange_reservation(key)
+                assert isinstance(target, the_list.ExchangeDestination)
+                keeper = target.destination.keeper
+                item = the_list.add(keeper, "Follow the question", owner=case.fixture.unit.id, source="test", changes={})
+                _ = the_list.link(keeper, item.id, (key,), source="test")
+                fragment = list_page.STUDIO_CARD_PATH + "?" + urlencode({
+                    "body": key, "item": f"{keeper}/L{target.destination.number}"})
                 cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
                 self.addCleanup(cache.close)
-                old = cache.retained()
-                form = case.card_body(old, key, "answer", "Use the wide layout.")
-
-                def render(_query: str) -> bytes:
-                    return update_registration.read_question_record(path).status.encode()
-
-                def answer(handler: serve.ReviewLinksHandler, _route: object) -> None:
-                    _ = review_page.submit(case.root, form, case.status)
-                    handler.redirect(route)
-
-                studio = studio_cache.StudioPageCache(render, self.server.studio_inputs)
+                studio = studio_cache.StudioPageCache(self.server.studio_build, self.server.studio_inputs)
                 self.addCleanup(studio.close)
                 cache.readers.studio = studio.readers.studio
                 studio.readers = cache.readers
-                with (patch.object(self.server, "studio_cache", studio),
-                      patch.object(self.server, "review_cache", cache),
-                      patch.object(serve.ReviewLinksHandler, "_post_route", answer)):
-                    self.assertEqual(studio.read("").body, b"open")
+                with (patch.object(self.server, "root", case.root), patch.object(self.server, "studio_cache", studio),
+                      patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
+                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"), capture_sender("send_to_staff")):
+                    old = cache.get()
+                    first = self.request(studio_page.PAGE_PATH, headers=navigation)
+                    self.assertEqual(first.status, 200)
+                    self.assertIn(b"1 review for you", first.body)
+                    if route == list_page.STUDIO_CARD_PATH:
+                        card = self.request(fragment)
+                        revision = re.search(rb'name="revision" value="([^"]+)"', card.body)
+                        assert revision is not None
+                        body = case.body(key, "answer", "Use the wide layout.") + "&" + urlencode({"revision": revision[1].decode()})
+                    else:
+                        body = case.refusal_answer(old, key, "Keep the draft.")
                     now += 1
-                    self.assertEqual(self.post(route, "")[0], 303)
+                    # Keep the previous publication until the worker can read the saved answer.
+                    with patch.object(cache, "publish_item", side_effect=OSError("Publication failed.")):
+                        status, reply = self.post(route, body)
+                    self.assertEqual(status, 200, reply)
+                    self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, "closed")
                     now += 600
                     other = case.question(f"Another question for {route}?")
+                    page = self.request(studio_page.PAGE_PATH, headers=navigation)
+                    self.assertEqual(page.status, 200)
+                    self.assertNotIn(b"data-page-facts data-studio-old", page.body)
+                    self.assertNotIn(b"1 review for you", page.body)
+                    links = self.request(studio_page.PAGE_PATH + "?" + list_page.LINKS_QUERY)
+                    self.assertIn(b"Reviews done", links.body)
                     cache.start()
-                    page = studio.load("")
-                    self.assertIsInstance(page, studio_cache.StudioPage)
-                    assert isinstance(page, studio_cache.StudioPage)
-                    self.assertEqual(page.body, b"closed")
                     current = cache.get()
                     self.assertNotIn(key, current.records)
                     self.assertIn(other, current.records)

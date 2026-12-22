@@ -561,12 +561,16 @@ It requests the compact index only when the version changes.
 The server starts the Review worker at startup. The worker prepares Question history before it builds a snapshot.
 Review requests use the published snapshot.
 A browser save wakes the Review worker.
-The next Review read waits for a source check that starts after the save ends.
+The server records the save before it sends the first response byte.
+It records the end of the request again to include changes from delivery.
+The next Review read waits for a source check that starts after the save.
+A read that waits for the first snapshot also checks for saves that occurred during that build.
 If the reads stay the same, the worker keeps the snapshot.
 Otherwise the read waits for publication of the changed records, including a short List handoff update when possible.
 If the check or build fails, Review returns the kept snapshot immediately.
 Later reads use that snapshot while the worker retries.
-After 15 seconds, a waiting read also returns the kept snapshot.
+After 5 seconds, a waiting read also returns the kept snapshot.
+The first snapshot has a separate 15-second limit.
 The page and version response indicate a pending check until the worker succeeds.
 This rule includes saves from Studio, Mockups and other console pages.
 Studio reads only the requested Question keys when links are missing from the snapshot.
@@ -1425,8 +1429,11 @@ The worker records file timestamps and timestamps for directories it scans befor
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
 On Linux, one inotify reader watches directories for both the Review and Studio workers.
 Each worker tracks its own readers for `page_reader_minutes` (5 minutes) after the last read.
-Review pages, cards, indexes, versions, links and attachments count as Review reads.
+Review pages, cards, indexes, versions and links count as Review reads.
+Attachment and image requests use the retained snapshot without recording a reader or waiting for a source check.
+This includes image requests from page captures.
 Studio loads, refreshes, reads and cards count for both workers because Studio shows Review records.
+This includes a Studio Question card on the Review route.
 A browser save counts for both workers.
 Startup, news, menu counts, scheduled log reads, automatic replays and server work count for neither worker.
 
@@ -1458,7 +1465,9 @@ When only List handoff inputs change, the worker reads the handoff index and its
 The worker compares those links with the last read and applies the shared handoff rules to affected Review cards.
 It keeps the other Review records and their assets. It prepares the same index and version as a full build.
 The timing line includes `list handoffs` for this update.
-A change to another source or a failed handoff read starts a full build.
+A change to another source requires a full build.
+If a List handoff read fails with a reader, the worker starts a full build immediately.
+Without a reader, it runs the full build at the next idle deadline.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
@@ -1488,6 +1497,8 @@ The browser refreshes the index and shows a conflict reason above the table.
 The refresh keeps the selected filters.
 The reason stays visible if the refresh removes the card.
 After a save, the server reads and publishes the saved record if it can.
+The server updates the matching numbered Question when it publishes an answer.
+The saved link can then open the closed Question without a full build.
 For a Question answer, the source check accounts for the files that the server read during publication.
 This includes the Question, List handoff index and exchange receipt.
 A change to another entry in the same folder still triggers a check.
@@ -2307,7 +2318,8 @@ A Python audit hook records the file stamps on the render thread.
 Studio starts no source check at or after the refresh deadline.
 A check that starts before the deadline can still accept the page after the deadline.
 Studio can skip the source checks if the render started at or after both the read start and the last completed save.
-If the page also shows the saved inputs, Studio accepts it and wakes the worker to check for later changes.
+If the page also shows the saved inputs, Studio accepts it and signals the file watch.
+Without file watches, the worker checks later writes at the next poll.
 In all other cases, Studio accepts the page if its inputs and sources are current.
 A save that leaves them unchanged requires no new render.
 
@@ -2353,12 +2365,15 @@ It keeps filter queries for `studio_cache_warm_minutes` after the last read of e
 - With no reader, Studio defers source checks until the idle deadline or the next read.
 - The Studio worker checks stamps as soon as its watch registration changes.
 - Each full or partial Review publication signals the Studio worker.
-  Studio defers linked copies until the source check ends, even if the build fails.
+  After a save, Studio reads linked records from disk until a source check that started after the save succeeds.
   The worker checks the linked copies and inline targets even when the Review version stays the same.
 - With a reader and no watch, Studio checks its sources every second.
 - With a reader, Studio updates time text at `studio_cache_clock_seconds` of page age.
   With no reader, the clock alone never starts a render.
-  A read during this render gets the kept page.
+  A direct read during this render gets the kept page.
+  A browser refresh waits for the current render up to its request limit if the kept page predates the request.
+  A retry can use a render that started after the original request, even if another render has started.
+  At the limit, the server sends HTTP 202 so the browser can continue the refresh.
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
 A clock or warm deadline can wake the worker while its file watches are quiet.

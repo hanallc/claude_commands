@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from http.server import SimpleHTTPRequestHandler
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -1439,6 +1440,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertEqual(reply.content_type, "text/html; charset=utf-8")
                     self.assertEqual(gzip.decompress(reply.body), identity.body)
 
+        self.assertFalse(self.server.review_cache.readers.review.active())
+
     def test_review_attachment_post_returns_gzip_405(self) -> None:
         path = review_page.ATTACHMENT_PATH
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -2347,6 +2350,15 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         case = self.review_fixture()
         key = case.question()
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        readers = self.server.studio_cache.readers
+        prior = readers.saves
+        sent: list[int] = []
+        flush = SimpleHTTPRequestHandler.flush_headers
+
+        def send_headers(handler: SimpleHTTPRequestHandler) -> None:
+            sent.append(readers.saves)
+            flush(handler)
+
         events: list[str] = []
         complete = threading.Event()
         respond = serve.ReviewLinksHandler.json_response
@@ -2363,11 +2375,13 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
         with patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'), patch.object(
                 self.server, 'review_cache', cache), patch.object(
                 cache, 'invalidate', side_effect=lambda: events.append('invalidate')), patch.object(
+                SimpleHTTPRequestHandler, 'flush_headers', send_headers), patch.object(
                 serve.ReviewLinksHandler, 'json_response', response), patch.object(
                 change_page, 'deliver', side_effect=deliver):
             self.assertEqual(self.post(review_page.PAGE_PATH, case.card_body(cache.get(), key, 'later')+'&later=2030-12-02T18%3A30')[0], 200)
             self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(events, ['invalidate', 'respond', 'deliver'])
+            self.assertGreater(sent[0], prior)
 
     def test_change_verdict_reply_does_not_wait_for_the_review_publication(self) -> None:
         # List 5921: the reply waited up to 46 s for the lock of a New item save.
@@ -4217,6 +4231,7 @@ frame.contentWindow.location.hash='item=rebuild/mac';""", "args": []})
             self.assertEqual(self.request(review_page.card_url(key)).status, 303)
             card = self.request(review_page.card_url(key, studio_question=True))
             self.assertEqual(card.status, 200, card.body)
+            self.assertTrue(self.server.studio_cache.readers.studio.active())
             self.assertIn(b'value="answer"', card.body)
             revision = re.search(rb'name="revision" value="([^"]+)"', card.body)
             self.assertIsNotNone(revision)

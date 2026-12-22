@@ -2229,6 +2229,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']
                                 else review_page.ReviewBodyView.TABLE)
                         if view is review_page.ReviewBodyView.CARD and fields.get('from') == ['studio-question']:
+                            server.studio_cache.readers.read_studio()
                             view = review_page.ReviewBodyView.STUDIO_QUESTION
                         try:
                             snapshot = review_page.refresh_card_owner(root, snapshot, key)
@@ -2593,6 +2594,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.flush()
 
+    _save_reply_pending: bool = False
+
+    @override
+    def flush_headers(self) -> None:
+        if self._save_reply_pending:
+            self._save_reply_pending = False
+            cast(ReviewLinksServer, self.server).studio_cache.before_save_reply()
+        super().flush_headers()
+
     def do_POST(self) -> None:
         route = urlsplit(self.path)
         request_id = ''
@@ -2609,8 +2619,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         save = nullcontext() if read else cache.record_save() if replay else cache.saving()
         try:
             with save:
+                self._save_reply_pending = not read
                 self._post_route(route)
         finally:
+            self._save_reply_pending = False
             if not read and not replay:
                 cast(ReviewLinksServer, self.server).review_cache.wake_for_check()
             if request_id:
@@ -3812,7 +3824,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
                     and self.may_open_document()
-                    and (url := server.review_cache.get().saved_item_url(fields["key"][0]))):
+                    and (url := server.review_cache.retained().saved_item_url(fields["key"][0]))):
                 if self.is_document_navigation():
                     self.redirect(url)
                 else:
@@ -3824,7 +3836,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
             key = fields["key"][0]
-            snapshot = server.review_cache.get()
+            snapshot = server.review_cache.retained()
             if "list-copy" in fields:
                 copy = fields["list-copy"][0]
                 if not re.fullmatch(r"[0-9a-f]{20}", copy):
@@ -6411,7 +6423,7 @@ class ConsoleReviewSnapshotCache(review_page.ReviewSnapshotCache):
         """Return the published records without waiting for a build."""
         with self._condition:
             snapshot = self._snapshot
-            if self._checked_saves < self.readers.saves:
+            if self._checked_saves < self.readers.saves or self._check_failed:
                 # Defer links until Review checks the sources that the save can change.
                 return list_page.LinkedReviewRead.FROM_DISK
         if isinstance(snapshot, review_page.SnapshotUnavailable):

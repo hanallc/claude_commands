@@ -2035,14 +2035,14 @@ class ReviewSnapshotCache:
         """Wait for one source check after a save. Keep the last snapshot on failure."""
         self.readers.review.read()
         with self._condition:
-            if isinstance(self._snapshot, ReviewSnapshot):
-                saves = self.readers.saves
-                if self._checked_saves < saves and self._thread.is_alive():
-                    self.wake_for_check()
-                    _ = self._condition.wait_for(
-                        lambda: self._checked_saves >= saves or self._stop.is_set(), timeout=15)
-                return self._snapshot
-        return self.retained()
+            if isinstance(self._snapshot, SnapshotUnavailable):
+                _ = self.retained()
+            saves = self.readers.saves
+            if self._checked_saves < saves and self._thread.is_alive():
+                self.wake_for_check()
+                _ = self._condition.wait_for(
+                    lambda: self._checked_saves >= saves or self._stop.is_set(), timeout=5)
+            return self.retained()
 
     def check_pending(self, snapshot: ReviewSnapshot) -> bool:
         with self._condition:
@@ -2051,14 +2051,14 @@ class ReviewSnapshotCache:
                     or reader.checked < reader.resumed or snapshot is not self._snapshot)
 
     def _finish_check(self, saves: int, resumed: int, *, failed: bool = False, published: bool = False) -> None:
-        """Release readers and deferred Studio links under the condition lock."""
-        deferred = self._checked_saves < saves
+        """Release Review readers on failure. Studio needs a successful check."""
+        deferred = self._checked_saves < saves or self._check_failed
         self._checked_saves = saves
         self._check_failed = failed
         if not failed:
             self.readers.review.checked = resumed
         self._condition.notify_all()
-        if deferred or published:
+        if published or (deferred and not failed):
             self.on_review_publication()
 
     def retained(self) -> ReviewSnapshot:
@@ -2380,6 +2380,12 @@ class ReviewSnapshotCache:
             prior_list_records = {key: selected, **prior_list_records}
             if isinstance(scope := report_review_source(selected), ListReportReview):
                 prior_list_records = {scope: selected, **prior_list_records}
+        numbered = current.numbered_reviews
+        if isinstance(item, ReviewItem) and isinstance(item.source, review_items.QuestionSource):
+            path = review_items.source_path(item)
+            saved_question = item
+            numbered = tuple(saved_question if row.key == previous_key and review_items.source_path(row) == path else row
+                             for row in numbered)
         list_records, item = saved_list_reviews(self.root, current, prior_list_records, {key, previous_key},
                                                 item, members, current.zone, sources)
         saved_list_records = {identity: list_records[identity] for identity in current.saved_list_records
@@ -2427,7 +2433,7 @@ class ReviewSnapshotCache:
             checks = saved_question_checks(checks, review_items.source_path(previous), stamps)
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
-                                      source_checks=checks,
+                                      source_checks=checks, numbered_reviews=numbered,
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
                                       submission_keys=submission_keys, partial=True, list_detail_records=list_records,
                                       saved_list_records=saved_list_records),
@@ -2574,6 +2580,9 @@ class ReviewSnapshotCache:
                     self._finish_check(checking_saves, resumed, published=True)
                 last_failure = None
             except Exception as error:
+                if retry_build and self._idle_build:
+                    # The next deadline must run the full scan that reports unreadable records.
+                    full_build_requested = True
                 with self._condition:
                     self._finish_check(checking_saves, resumed, failed=True)
                 failure = ' '.join(str(error).splitlines())

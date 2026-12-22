@@ -867,17 +867,20 @@ class PageReader:
 
     def read(self) -> None:
         with self._lock:
-            resume = not self.active()
+            window = 60 * _watch_settings().number("page_reader_minutes")
+            previous = self.last_read
+            self.last_read = time.monotonic()
+            resume = self.last_read - previous >= window
             if resume:
                 self.resumed += 1
-            self.last_read = time.monotonic()
         if resume:
             self.ready.set()
             self.wake_watch()
 
     def idle_delay(self) -> float:
-        if self.last_build == -math.inf or self.active():
-            return 0
+        with self._lock:
+            if self.last_build == -math.inf or self.active():
+                return 0
         return max(0, self.last_build + 60 * _watch_settings().number("page_idle_build_minutes") - time.monotonic())
 
     def idle_cause(self) -> str:
@@ -987,8 +990,16 @@ class StudioPageCache:
         finally:
             with self._lock:
                 self._saves -= 1
-                self.readers.saved_at = time.monotonic()
-                self.readers.saves += 1
+                self._mark_saved()
+
+    def before_save_reply(self) -> None:
+        """Include the store writes before the browser can request another page."""
+        with self._lock:
+            self._mark_saved()
+
+    def _mark_saved(self) -> None:
+        self.readers.saved_at = time.monotonic()
+        self.readers.saves += 1
 
     def load(self, query: str) -> StudioPage | OldStudioPage:
         """Return the kept page at once for a page load, also when its sources changed.
@@ -1129,7 +1140,8 @@ class StudioPageCache:
                 with self._lock:
                     includes_saves = page.rendered_at >= self.readers.saved_at
                 if includes_saves:
-                    self.wake_worker()
+                    if isinstance(self.watch, SourceWatch):
+                        self.watch.notify()
                     return True
             return time.monotonic() < deadline and self.current(page)
 
@@ -1144,7 +1156,10 @@ class StudioPageCache:
                     raise slot.failure.error
                 kept, pending = slot.page, slot.rendering
             if kept is not None and kept is not checked:
-                if acceptable(kept):
+                # The immediate browser refresh can arrive before the worker starts its clock render.
+                needs_render = (bounded and kept.rendered_at < started
+                                and (pending is not None or started > self.clock_deadline(kept, clock_seconds())))
+                if not needs_render and acceptable(kept):
                     return kept
                 checked = kept
             if self._stop.is_set():
@@ -1261,8 +1276,9 @@ class StudioPageCache:
             self._trim_slots(slots)
             self._trim_renders(limit)
             page = self._slots.get(query, slot).page or page
-        if threading.current_thread() is not self._thread:
-            self.wake_worker()
+        # Update file watches now. A polling worker checks later writes on its next poll.
+        if isinstance(self.watch, SourceWatch) and threading.current_thread() is not self._thread:
+            self.watch.notify()
         owned.set_result(page)
         return page
 

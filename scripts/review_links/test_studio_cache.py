@@ -111,6 +111,24 @@ class StudioPageCacheTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"first")
                 self.assertEqual(sources[path], record_store.file_stamp(path))
 
+    def test_read_crossing_the_reader_deadline_wakes_the_worker(self) -> None:
+        reader = studio_cache.PageReader()
+        now = 0.0
+        number = conf.ConfigRead.number
+
+        def read_number(settings: conf.ConfigRead, key: str) -> float:
+            nonlocal now
+            now = 301
+            return number(settings, key)
+
+        with patch.object(time, "monotonic", side_effect=lambda: now):
+            reader.read()
+            reader.ready.clear()
+            now = 299
+            with patch.object(conf.ConfigRead, "number", read_number):
+                reader.read()
+            self.assertTrue(reader.ready.is_set())
+
     def test_idle_studio_checks_changes_only_at_the_deadline_or_on_return(self) -> None:
         case = self.fixture()
         lines: list[str] = []
@@ -124,13 +142,22 @@ class StudioPageCacheTests(unittest.TestCase):
                     case.cache.check_once()
                     self.assertEqual(case.renderer.renders, count)
             self.assertIn("no reader, 15 minutes", lines[-1])
+            now += 450
+            write(case.record, "new")
+            case.renderer.rendered.clear()
+            case.cache.readers.studio.ready.clear()
+            case.renderer.go.clear()
+            self.addCleanup(case.renderer.go.set)
+            case.cache.start()
+            self.assertEqual(self.loaded(case.cache.load("")), (":1199:3", "old"))
+            case.renderer.go.set()
+            self.assertTrue(case.renderer.rendered.wait(1))
+            _ = case.cache.refresh("", now, now + 1)
+            self.assertEqual(self.loaded(case.cache.load("")), (":new:4", "current"))
             now += 900
             case.cache.check_once()
-            self.assertEqual(case.renderer.renders, 3)
-            write(case.record, "new")
-            self.assertEqual(self.loaded(case.cache.load("")), (":1199:3", "old"))
-            case.cache.check_once()
-            self.assertEqual(self.loaded(case.cache.load("")), (":new:4", "current"))
+            self.assertEqual(case.renderer.renders, 4)
+            case.cache.close()
 
     def test_a_second_read_serves_the_kept_page_and_its_gzip_copy(self) -> None:
         case = self.fixture()
@@ -790,6 +817,9 @@ class StudioPageCacheTests(unittest.TestCase):
             # The worker holds its clock age render of the first query until the test lets it go.
             self.assertTrue(case.renderer.started.wait(10))
             self.assertIs(case.cache.read("show=answered"), kept)
+            now = time.monotonic()
+            pending = case.cache.refresh("show=answered", now, now + 0.05)
+            self.assertIsInstance(pending, studio_cache.PendingRefresh)
             case.renderer.go.set()
             self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
