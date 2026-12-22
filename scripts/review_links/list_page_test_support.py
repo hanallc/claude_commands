@@ -285,6 +285,11 @@ class ListPageFixture(unittest.TestCase):
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
+        # The tests expect the fixed words. The saved word can have any value.
+        _ = write_config_fixture(config / "workflow.conf", "".join(
+            f"{section}.{member.name.lower()}.shown={workflow.FIXED.word(member)}\n"
+            for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
+                                     ("types", list_records.ItemType)) for member in members))
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
