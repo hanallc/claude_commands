@@ -5,17 +5,20 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from typing import cast, override
 from unittest.mock import ANY, patch
 
+from scripts.hooks import stop_failure
+from scripts.lib import main_publish
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import agent_notes_job as job
@@ -40,6 +43,43 @@ class JobTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(self.root),
             "XDG_STATE_HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True))
+
+    def test_rate_limit_starts_one_refusal_pass_while_the_job_lock_is_free(self) -> None:
+        def notify(error: str) -> None:
+            payload = json.dumps({"hook_event_name": "StopFailure", "error": error})
+            with patch.object(sys, "stdin", io.StringIO(payload)):
+                stop_failure.main()
+
+        def launch(command: list[str], **options: object) -> None:
+            self.assertEqual(command, [str(job.ROOT / "scripts/lib/py"), str(Path(job.__file__).resolve()),
+                                       "--refusals-if-idle"])
+            self.assertTrue(options["start_new_session"])
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            with patch.object(sys, "argv", command[1:]):
+                self.assertEqual(job.main(), 0)
+
+        def active(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
+            self.assertEqual(part, Part.REFUSALS)
+            self.assertEqual(run.call_count, 1)
+            notify("rate_limit")
+            return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
+
+        with (patch.object(subprocess, "Popen", side_effect=launch) as child,
+              patch.object(job, "run_part", side_effect=active) as run,
+              redirect_stdout(io.StringIO()) as output):
+            notify("authentication_failed")
+            child.assert_not_called()
+            with (patch.object(sys, "platform", "darwin"),
+                  patch.object(main_publish, "forward", return_value=0) as forward):
+                notify("rate_limit")
+                child.assert_called_once()
+                forward.assert_called_once_with("maintenance/agent_notes_job.py", ["--refusals-if-idle"],
+                                                label="agent-notes", ssh_program="ssh")
+                run.assert_not_called()
+            with patch.object(sys, "platform", "linux"):
+                notify("rate_limit")
+        run.assert_called_once_with(Part.REFUSALS, ANY, ANY)
+        self.assertIn("another pass is running", output.getvalue())
 
     def test_refusal_part_hands_moves_to_the_detached_batch_before_stopping(self) -> None:
         from scripts.accounts import refusal_watch, moves
@@ -88,9 +128,8 @@ class JobTests(unittest.TestCase):
         with (patch.dict(os.environ, {"HOME": str(self.root)}),
               patch.object(agent_accounts, "observe_workers_home"),
               patch.object(accounts, "claude_account_selection"),
-              patch.object(agent_notes, "timer_usage_signature"),
-              patch.object(usage_store, "recent_timer_usage", return_value=None),
-              patch.object(quota_alert, "codex_alert_pass", return_value=[]),
+              patch.object(agent_notes, "timer_usage_signature", return_value="fixture"),
+              patch.object(quota_alert, "codex_alert_pass", return_value=[]) as codex_pass,
               patch.object(agent_notes, "watch_usage", return_value=[]),
               patch.object(note_file, "read_notes", return_value=[]),
               patch.object(quota_alert, "alert", side_effect=quota_pass),
@@ -102,7 +141,11 @@ class JobTests(unittest.TestCase):
               patch.object(stop_resume, "_stop") as stop,
               patch.object(moves, "append_move") as append,
               redirect_stdout(output)):
+            _ = write_config_fixture(self.root / "accounts.conf", "usage_stale_minutes=10\n")
+            observed = datetime.now(timezone.utc) - timedelta(seconds=400)
+            usage_store.save_timer_usage("fixture", [agent_accounts.Report("Codex")], observed)
             self.assertEqual(job._perform(Part.QUOTA), 0)  # pyright: ignore[reportPrivateUsage]
+        codex_pass.assert_called_once_with(ANY, [ANY], observed)
         self.assertEqual(output.getvalue(), "moved\n")
         stop.assert_not_called()
         append.assert_not_called()
@@ -111,16 +154,16 @@ class JobTests(unittest.TestCase):
 
     def test_successful_parts_are_saved_and_a_rerun_retries_only_the_failure(self) -> None:
         def part(name: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
-            return job.PartResult(name, job.Outcome.FAILED if name is Part.PACER else job.Outcome.SUCCESS,
-                                  0, 1 if name is Part.PACER else 0)
+            return job.PartResult(name, job.Outcome.FAILED if name is Part.LOGINS else job.Outcome.SUCCESS,
+                                  0, 1 if name is Part.LOGINS else 0)
         with patch.object(job, "run_part", side_effect=part):
             first = job.run_job()
-        self.assertEqual([item.part for item in first if item.exit_code], [Part.PACER])
+        self.assertEqual([item.part for item in first if item.exit_code], [Part.LOGINS])
         saved = cast(dict[str, object], json.loads((self.root / "agent-notes/job/completed.json").read_text()))
-        self.assertEqual(set(saved), {part.value for part in Part if part is not Part.PACER})
-        with patch.object(job, "run_part", return_value=job.PartResult(Part.PACER, job.Outcome.SUCCESS, 0, 0)) as run:
+        self.assertEqual(set(saved), {part.value for part in Part if part is not Part.LOGINS})
+        with patch.object(job, "run_part", return_value=job.PartResult(Part.LOGINS, job.Outcome.SUCCESS, 0, 0)) as run:
             _ = job.run_job()
-            self.assertEqual(run.call_args.args[0], Part.PACER)
+            self.assertEqual(run.call_args.args[0], Part.LOGINS)
             run.assert_called_once()
         path = self.root / "agent-notes/job/completed.json"
         before = path.read_bytes(), path.stat().st_mtime_ns
@@ -133,7 +176,7 @@ class JobTests(unittest.TestCase):
         notes_done = Event()
         finished: set[Part] = set()
         def part(name: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
-            if name in (Part.QUOTA, Part.PACER):
+            if name is Part.QUOTA:
                 self.assertTrue(notes_done.is_set())
             if name is Part.VAULT:
                 self.assertEqual(finished, set(Part) - {Part.VAULT, Part.VAULT_SAVE})
@@ -167,49 +210,41 @@ class JobTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "fixture sitting reminder\nfixture safety reminder\n")
 
     def test_notes_part_prints_a_role_activity_error_and_still_succeeds(self) -> None:
-        from scripts.accounts import account_faults, accounts, forecast_log, role_activity
+        from scripts.accounts import account_faults, accounts, role_activity
         from scripts.whoami import agent_notes
 
         reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
         with (patch.object(agent_notes, "update", return_value=["fixture note"]),
               patch.object(accounts, "read_status", return_value=reading) as status,
               patch.object(role_activity, "sample", side_effect=OSError("disk\nfull")) as sample,
-              patch.object(forecast_log, "sample") as forecast,
               patch.object(account_faults, "run") as faults,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
         sample.assert_called_once_with(reading, ANY)
         status.assert_called_once_with(source=accounts.StoredUsageOnly())
-        forecast.assert_called_once_with(reading)
         faults.assert_not_called()
         self.assertEqual(output.getvalue(), "fixture note\nrole activity: disk full\n")
 
     def test_notes_part_on_natedev_passes_the_same_reading_to_the_fault_watch(self) -> None:
-        from scripts.accounts import account_faults, accounts, forecast_log, role_activity
+        from scripts.accounts import account_faults, accounts, role_activity
         from scripts.agents import remote
         from scripts.whoami import agent_notes
 
         reading = accounts.StatusReading((), ("* fixture fault",), (), timezone.utc, datetime.now(timezone.utc),
                                          hand_steps=("* fixture login",))
-        failures = (OSError("log\nfull"), KeyError("accounts"), TypeError("invalid state"),
-                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"))
-        for failure in failures:
-            with (self.subTest(failure=failure), patch.object(agent_notes, "update", return_value=[]),
-                  patch.object(accounts, "read_status", return_value=reading),
-                  patch.object(role_activity, "sample") as activity,
-                  patch.object(forecast_log, "sample", side_effect=failure) as forecast,
-                  patch.object(remote, "this_machine", return_value="natedev"),
-                  patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
-                  redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
-                activity.assert_called_once_with(reading, ANY)
-                faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
-                forecast.assert_called_once_with(reading)
-                detail = " ".join(str(failure).split())
-                self.assertEqual(output.getvalue(), f"forecast log: {detail}\naccount faults: fixture List\n")
+        with (patch.object(agent_notes, "update", return_value=[]),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(role_activity, "sample") as activity,
+              patch.object(remote, "this_machine", return_value="natedev"),
+              patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
+        activity.assert_called_once_with(reading, ANY)
+        faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
+        self.assertEqual(output.getvalue(), "account faults: fixture List\n")
 
     def test_notes_part_on_the_mac_files_no_fault_bug(self) -> None:
-        from scripts.accounts import account_faults, accounts, forecast_log, role_activity
+        from scripts.accounts import account_faults, accounts, role_activity
         from scripts.agents import remote
         from scripts.whoami import agent_notes
 
@@ -217,12 +252,10 @@ class JobTests(unittest.TestCase):
         with (patch.object(agent_notes, "update", return_value=[]),
               patch.object(accounts, "read_status", return_value=reading),
               patch.object(role_activity, "sample"),
-              patch.object(forecast_log, "sample") as forecast,
               patch.object(remote, "this_machine", return_value="mac"),
               patch.object(account_faults, "run") as faults):
             self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
         faults.assert_not_called()
-        forecast.assert_called_once_with(reading)
 
     def test_logins_part_uses_its_configured_interval_and_deadline_in_the_job(self) -> None:
         self.assertEqual(settings().parts[Part.LOGINS], Schedule(120, 45))
@@ -362,7 +395,7 @@ class JobTests(unittest.TestCase):
         cadence = Schedule(1, 0.2)
         with patch.object(job, "__file__", str(script)), ThreadPoolExecutor() as pool:
             blocked = pool.submit(job.run_part, Part.NOTES, cadence, time.monotonic() + 2)
-            healthy = pool.submit(job.run_part, Part.PACER, cadence, time.monotonic() + 2)
+            healthy = pool.submit(job.run_part, Part.LOGINS, cadence, time.monotonic() + 2)
             good, bad = healthy.result(), blocked.result()
         self.assertEqual((good.outcome, good.exit_code, good.output.strip()), (job.Outcome.SUCCESS, 0, "completed"))
         self.assertEqual((bad.outcome, bad.exit_code), (job.Outcome.TIMED_OUT, 124))

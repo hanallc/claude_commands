@@ -141,6 +141,13 @@ def main(*, budgeted: bool = False) -> None:
             conversation_pause.scheduled_senders,
             lambda: conversation_pause.read_scheduled_prompts(session_id),
         )
+        if "Shown sender: shutdown" in prompt:
+            from scripts.accounts import moves
+
+            try:
+                moves.record_resume_delivery(session_id, prompt)
+            except OSError as error:
+                print(f"Could not save resume delivery: {error}", file=sys.stderr)
         typed = source is conversation_pause.PromptSource.TYPED
         if typed:
             _record_in_ledger(session_id, prompt, payload.get("transcript_path", ""))

@@ -8,6 +8,7 @@ Make each prompt complete after compaction. Keep sections 9 and 10 inline.
 A follow-up may use the section 7 pointer.
 Review prompts include sections 7 and 9 and the <ReviewPromptContract/> opening.
 Codex review prompts also include section 3's command block.
+For a console page change, name `docs/console_pages.md` in the prompt.
 
 1. Role: instruct the worker to write code directly without questions.
    Name its slot and Work Order role under <PhaseTeam/>.
@@ -38,6 +39,7 @@ Codex review prompts also include section 3's command block.
    `copies.py run ... -- scripts/lib/py scripts/production/gate.py --tests-only --module <suite>/<file>.py`.
    Send longer test work to a worker with write access.
    From a worker with write access, start longer commands as detached runs.
+   Always run `hana_shot.py launch` and `hana_shot.py shot --launch` without `--shutdown` attached to your session.
    Use each verify.sh line as listed. It detaches itself.
    Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
@@ -58,8 +60,8 @@ Codex review prompts also include section 3's command block.
    Run `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>`.
    Use the run's `.json` file beside its log as `<record>`.
    The command checks the supervisor and command identity before it stops the command group.
-   Your pass stays active if your native session record verifies the run's owner staff ID.
-   The supervisor sends you the STOPPED result with your reason.
+   Your pass stays active even when the director stops the run.
+   You receive the STOPPED result and the reason as your next message.
    If the supervisor dies, the next start or worker restore reaps the record and delivers its result.
    To recover it directly, run
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py reap --session-dir <run>`.

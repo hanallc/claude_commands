@@ -79,8 +79,9 @@ if __name__ == "__main__":
             # A build_folders call reads its settings from an empty folder, not from the live home.
             environment["TMPDIR"] = str(temporary)
             environment["CONF_DIR"] = str(temporary)
-        fields = [str(program or self.program), str(directory or self.root), str(len(arguments)), *arguments,
-                  *(f"{name}={value}" for name, value in environment.items()), "", text, ""]
+        fields = ["", "verify-request-2", str(program or self.program), str(directory or self.root),
+                  str(len(arguments)), *arguments, text, "", *(f"{name}={value}" for name, value in environment.items()),
+                  "", "=verify-request-end 0"]
         return b"\0".join(os.fsencode(value) for value in fields) + b"\0"
 
     def request(self, process: subprocess.Popen[bytes], value: str, text: str,
@@ -274,6 +275,43 @@ exit "$status"
                 self.assertEqual(status, 0)
                 self.assertEqual((output["value"], output["stdin"], output["args"]), (value, text, [text]))
 
+        assert process.stdout is not None
+        interrupted = self.root / "interrupted.py"
+        _ = interrupted.write_text(self.program.read_text())
+        first = self.encode("first", "first-input", "first-arg", "last-arg", program=interrupted)
+        cuts = {
+            "after count": first.index(b"first-arg"),
+            "inside arguments": first.index(b"last-arg") + 2,
+            "before stdin": first.index(b"first-input"),
+            "after stdin": first.index(b"first-input") + len(b"first-input\0"),
+            "inside environment": first.index(b"VALUE=first") + len(b"VALUE=f"),
+        }
+        for cut, end in cuts.items():
+            with self.subTest(cut=cut):
+                second = self.encode("second", "second-input", "second-arg")
+                _ = process.stdin.write(first[:end] + second)
+                process.stdin.flush()
+                status, output, _ = self.reply(process)
+                self.assertEqual((status, output["pid"]), (0, process.pid))
+                self.assertEqual((output["value"], output["stdin"], output["args"]),
+                                 ("second", "second-input", ["second-arg"]))
+                self.assertFalse(interrupted.with_suffix(".imports").exists())
+
+        for count in (b"bad", b"99"):
+            with self.subTest(count=count):
+                damaged = first.replace(b"\x002\x00first-arg", b"\0" + count + b"\0first-arg")
+                _ = process.stdin.write(damaged)
+                process.stdin.flush()
+                self.assertEqual([self.read_field(cast(BinaryIO, process.stdout)) for _ in range(3)], ["fallback", "", ""])
+                self.assertEqual(self.request(process, "after", "")[1]["pid"], process.pid)
+
+        # The old form starts with the program and has no end marker.
+        _ = process.stdin.write(os.fsencode(interrupted) + b"\0/\x000\0VALUE=old\0\0\0\0")
+        process.stdin.flush()
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+        self.assertEqual(process.stdout.read(), b"fallback\0\0\0")
+        self.assertFalse(interrupted.with_suffix(".imports").exists())
+
     def test_an_exit_at_import_returns_the_fallback_and_keeps_the_helper_ready(self) -> None:
         exiting = self.root / "exit_at_import.py"
         imports = self.root / "imports"
@@ -371,27 +409,73 @@ FIXTURE_EXECUTION=next verify_helper "$3" > "$4/next-environment"
         self.assertEqual(following, helper_expected)
         self.assertEqual(self.program.with_suffix(".py.calls").read_text(), "helper\nhelper\nlocal\nnext\n")
 
+    @unittest.skipUnless(sys.platform == "linux", "The live stderr path uses /proc.")
+    def test_queue_diagnostic_reaches_stderr_during_the_request_write(self) -> None:
+        fifo = self.root / "written"
+        os.mkfifo(fifo)
+        env = self.root / "env"
+        # Finish the request here. Keep the write group open until the helper sends the diagnostic.
+        _ = env.write_text(r'''#!/bin/bash
+set -eu
+exec 3<> "$WRITTEN"
+printf 'VERIFY_HELPER_STDERR_PATH=%s\0\0=verify-request-end 0\0' "$VERIFY_HELPER_STDERR_PATH"
+read -r -t "$GUARD" <&3
+''')
+        env.chmod(0o755)
+        _ = self.program.write_text('''import os, sys
+def main():
+    print("queue diagnostic", file=sys.stderr, flush=True)
+    with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), "w") as written:
+        print("done", file=written)
+    return 0
+''')
+        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+set -eu
+VERIFY_START_DIR=$1 PY=$2 BUILDLOG_MEM_ADMIT_SCRIPT=$3
+verify_helper --start
+PATH="$4:$PATH" verify_helper --require-helper "$3" "$WRITTEN"
+'''
+        result = subprocess.run(["bash", "-c", script, "helper-test", DIRECT, sys.executable, self.program, self.root],
+                                env={**verify_test_environment(), "WRITTEN": str(fifo), "GUARD": str(TEST_HANG_GUARD_SECS)},
+                                capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "queue diagnostic\n")
+
     def test_failed_or_truncated_environment_leaves_the_helper_ready(self) -> None:
         env = self.root / "env"
-        _ = env.write_text("#!/bin/sh\nprintf 'VALUE=wrong\\000partial'\nexit \"$FIXTURE_STREAM_EXIT\"\n")
+        _ = env.write_text(r'''#!/bin/sh
+if [ "$FIXTURE_STREAM_EXIT" = empty ]; then exit 1; fi
+printf 'VALUE=wrong\000'
+if [ "$FIXTURE_STREAM_EXIT" = complete ]; then exit 1; fi
+printf partial
+exit "$FIXTURE_STREAM_EXIT"
+''')
         env.chmod(0o755)
-        script = shell_functions(DIRECT / "verify.sh", "verify_helper") + r'''
+        helper = shell_functions(DIRECT / "verify.sh", "verify_helper")
+        script = helper + r'''
 set -e
 VERIFY_START_DIR=$1; PY=$2
 verify_helper --start
 verify_helper "$3" pid
-for status in 1 0; do
+for status in 1 0 complete empty; do
     PATH="$4:$PATH" VALUE=caller FIXTURE_STREAM_EXIT="$status" verify_helper --stdin "$3" "$status" <<< 'fixture input'
 done
 verify_helper "$3" pid
 '''
+        # Send a call without the form name. The helper closes its pipe before the next call.
+        older_helper = helper.replace("verify_helper_form=verify-request-2", "verify_helper_form=")
+        script += older_helper + 'verify_helper "$3" pid\n'
+        script += helper + 'verify_helper "$3" pid\n'
         result = subprocess.run(["bash", "-c", script, "helper-test", str(DIRECT), sys.executable,
                                  str(self.program), str(self.root)], env=verify_test_environment(),
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
-        before, failed, truncated, after = result.stdout.splitlines()
+        before, failed, truncated, complete, empty, after, older, later = result.stdout.splitlines()
         self.assertEqual(before, after)
-        for status, reply in (("1", failed), ("0", truncated)):
+        self.assertNotEqual(older, before)
+        self.assertNotEqual(later, before)
+        self.assertNotEqual(older, later)
+        for status, reply in (("1", failed), ("0", truncated), ("complete", complete), ("empty", empty)):
             with self.subTest(status=status):
                 decoded = cast(dict[str, object], json.loads(reply))
                 self.assertNotEqual(decoded["pid"], int(before))
@@ -404,7 +488,15 @@ verify_helper "$3" pid
         _ = shell.write_text('#!/bin/sh\ncase "$1" in TERM|INT|HUP) kill -s "$1" "$$" ;; esac\n'
                              + 'printf "shell:%s\\n" "$1"\nexit 9\n')
         runner = self.root / "runner"
-        _ = runner.write_text(f'#!/bin/bash\nif [[ "$1" == "{shell}" ]]; then exec bash "$@"; fi\nexec "{sys.executable}" "$@"\n')
+        _ = runner.write_text(f'''#!/bin/bash
+if [[ "$1" == "{shell}" ]]; then exec bash "$@"; fi
+if [[ "$2" == recovered && -r /proc/self/status ]]; then
+    while read -r field mask; do
+        if [[ "$field" == SigIgn: ]]; then echo "$mask" > "$0.ignored"; break; fi
+    done < /proc/self/status
+fi
+exec "{sys.executable}" "$@"
+''')
         runner.chmod(0o755)
         record = self.root / "detached.json"
         started = process_start.process_start(os.getpid())
@@ -459,6 +551,9 @@ fi
                                         text=True, timeout=TEST_HANG_GUARD_SECS)
                 if mode == "death":
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    if sys.platform == "linux":
+                        ignored = int(runner.with_suffix(".ignored").read_text(), 16)
+                        self.assertEqual(ignored & (1 << (signal.SIGPIPE - 1)), 0, "fallback ignores SIGPIPE")
                     output = cast(dict[str, object], json.loads(result.stdout))
                     self.assertEqual((output["args"], output["stdin"]), (["recovered"], "restored input\n"))
                 elif mode == "parent-exit":

@@ -15,13 +15,14 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPConnection
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
     list_destination, list_records, change_routing, delivery_state, investigation, list_exchange, record_store,
     repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
@@ -34,10 +35,10 @@ from scripts.review_links import (
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
+from scripts.message import send_result
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -847,18 +848,46 @@ document.body.append(result);
         command = "  printf '%s\\n' '<tag> & value'  "
         for source in (command, f"`{command}`", f"```sh\n{command}\n```"):
             with self.subTest(source=source):
-                progress = list_page.ListProgress("", NOW, f"Check the result.\n\nRun this command:\n\n{source}", "", True)
-                markup = progress.next_step_html(link_urls=True)
+                progress = list_page.ListProgress("", NOW, f"Check the result.\n\nRun this command:\n\n{source}", "")
+                markup = progress.next_step_html()
                 self.assertTrue(markup.startswith('<p>Check the result.</p><p>Run this command:</p>'))
                 self.assertIn('<pre><code>' + html.escape(command) + '</code></pre>', markup)
                 self.assertIn(page_frame.COPY_BUTTON, markup)
-        for source in ("Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
+        for before, inline, after, below in (
+            ("Start Hana on the Mac with mac_run.sh and close it.\n\nRun this command:",
+             "grep -Fc 'Image publication failed' /tmp/mac_run_hana.log",
+             " It prints 0 after the repair.", "It prints 0 after the repair."),
+            ("Run this command:", "pwd", ".", ""),
+            ("On the Mac, run this command:", "pwd", "", ""),
+            ("(On the Mac, run this command:", "pwd", ".)", ")"),
+            ("Check `x`. Run this command:", command, ". Read `x`.", "Read `x`."),
+            ("Run this command:", "pwd", ", then open https://example.org/.", ", then open https://example.org/."),
+        ):
+            source = f"{before} `{inline}`{after}"
+            with self.subTest(source=source):
+                progress = list_page.ListProgress("", NOW, source, "")
+                block = '<div class="list-command">' + page_frame.copy_code_block(inline) + '</div>'
+                expected = list_page.item_text_html(before, paragraphs=True) + block
+                if below:
+                    expected += list_page.item_text_html(below, paragraphs=True)
+                self.assertEqual(progress.next_step_html(), expected)
+        self.assertEqual(list_page.ListProgress("", NOW, "Run this command:`pwd`", "").next_step_html(),
+                         list_page.ListProgress("", NOW, "Run this command: `pwd`", "").next_step_html())
+        for source in ("Run this command: `pwd`. Then run this command: `ls`.",
+                       "Run this command: `pwd`\n\nRun this command:",
+                       "~~~text\nRun this command: `pwd`\n~~~", "```text\nRun this command: `pwd`",
+                       "Run this command: `pwd`\n\n```text\nRun this command: `ls`\n```",
+                       "If you see `Please run this command:` press `Cancel`.",
+                       "If you see `Please run this command:`, press `Cancel`.",
+                       "Run this command: ``", "Run this command: `  `",
+                       "Run this command: `pwd\nls`", "Rerun this command: `pwd`",
+                       "Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
                        "Run this command:\n\n ", "Run this command:\n\nprintf x\n\nRead the result.",
                        "Run this command:\n\nprintf x\n\nRun this command:\n\nprintf y"):
             with self.subTest(source=source):
-                progress = list_page.ListProgress("", NOW, source, "", True)
-                self.assertEqual(progress.next_step_html(link_urls=True),
-                                 list_page.item_text_html(source, paragraphs=True, link_urls=True))
+                progress = list_page.ListProgress("", NOW, source, "")
+                self.assertEqual(progress.next_step_html(),
+                                 list_page.item_text_html(source, paragraphs=True))
 
     def test_next_step_finds_command_labels_and_paragraphs_outside_fences(self) -> None:
         example = "```text\nExample\n\nRun this command:\n\nprintf x\n```"
@@ -868,12 +897,12 @@ document.body.append(result);
                        label + "```sh\nprintf x\n```\n```sh\nprintf y\n```",
                        label + "```sh\n```\n\n```sh\nprintf x\n```"):
             with self.subTest(source=source):
-                progress = list_page.ListProgress("", NOW, source, "", True)
+                progress = list_page.ListProgress("", NOW, source, "")
                 self.assertEqual(progress.next_step_html(),
-                                 list_page.item_text_html(source, paragraphs=True, link_urls=False))
+                                 list_page.item_text_html(source, paragraphs=True))
         for source in (f"{label}```sh\n{command}\n```", f"{example}\n\n{label}~~~sh\n{command}\n~~~"):
             with self.subTest(source=source):
-                progress = list_page.ListProgress("", NOW, source, "", True)
+                progress = list_page.ListProgress("", NOW, source, "")
                 block = '<div class="list-command">' + page_frame.copy_code_block(command) + '</div>'
                 self.assertTrue(progress.next_step_html().endswith(block))
 
@@ -881,7 +910,7 @@ document.body.append(result);
         label = "Run this command:"
         for source in (label + "\r\n\r\nprintf x\rprintf y", label + "\r\r```sh\r\nprintf x\rprintf y\n```"):
             with self.subTest(source=source):
-                progress = list_page.ListProgress("", NOW, source, "", True)
+                progress = list_page.ListProgress("", NOW, source, "")
                 block = '<div class="list-command">' + page_frame.copy_code_block("printf x\nprintf y") + '</div>'
                 self.assertEqual(progress.next_step_html(), f'<p>{label}</p>' + block)
 
@@ -891,7 +920,7 @@ document.body.append(result);
         for source, markup in ((prose, expected),
                                (prose + "\rRun this command:", expected + "<p>Run this command:</p>")):
             with self.subTest(source=source):
-                progress = list_page.ListProgress("", NOW, source, "", True)
+                progress = list_page.ListProgress("", NOW, source, "")
                 self.assertEqual(progress.next_step_html(), markup)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -902,7 +931,8 @@ document.body.append(result);
         updated = command.replace("<tag>", "<new tag>")
 
         def page(words: str) -> str:
-            _ = the_list.update(MORTY.id, item.id, {"next_step": "Run this command:\n\n" + words}, source="morty")
+            step = "Read https://example.test/" + "x" * 180 + ".\n\nRun this command:\n\n" + words
+            _ = the_list.update(MORTY.id, item.id, {"next_step": step}, source="morty")
             return self.render_card_fixture(root, include_counts=False).decode()
 
         initial, fresh = page(command), page(updated)
@@ -912,8 +942,15 @@ document.body.append(result);
  const summary=()=>row.querySelector('[data-label="Next step"]');
  const detail=()=>recordDetails(row).querySelector('.list-field-next_step');
  const copy=field=>field.querySelector('[data-copy-code]');
- const oldCopy=copy(detail());
- const code=detail().querySelector('pre code');
+ check(!detail(),'The open panel has no second command.');
+ const oldCopy=copy(summary());
+ const code=summary().querySelector('pre code');
+ const link=summary().querySelector('a.item-url');
+ check(link.getClientRects().length>1 && summary().scrollWidth<=summary().clientWidth,
+  'The long link wraps inside the cell.');
+ link.addEventListener('click',event=>event.preventDefault(),{once:true});
+ link.click();
+ check(recordIsOpen(row),'A link click keeps the open row open.');
  check(innerWidth===VIEWPORT_WIDTH && document.documentElement.scrollWidth<=innerWidth,
   'The Studio fits the requested viewport.');
  code.scrollLeft=code.scrollWidth;
@@ -928,25 +965,23 @@ document.body.append(result);
  oldCopy.click();await flush();
  check(copied.length===2 && copied.every(text=>text===ORIGINAL_COMMAND),
   'Each click copies the exact original command once.');
- const focusField=FOCUS_DETAIL ? detail : summary;
- const focusedCopy=copy(focusField());
- focusedCopy.focus();
+ oldCopy.focus();
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
- const newCopy=copy(detail());
+ const newCopy=copy(summary());
+ check(!detail(),'The refreshed panel has no second command.');
  check(pageReads===1 && recordIsOpen(row) && newCopy!==oldCopy,'The refresh replaces the open command block.');
- const renewedCopy=copy(focusField());
- check(renewedCopy!==focusedCopy && document.activeElement===renewedCopy,
+ check(document.activeElement===newCopy,
   'The replacement copy button has focus in the same field.');
  newCopy.click();await flush();
  check(copied.length===3 && copied[2]===UPDATED_COMMAND,'A click after the refresh copies the new command once.');
 '''
         steps = (steps.replace("ORIGINAL_COMMAND", json.dumps(command)).replace("UPDATED_COMMAND", json.dumps(updated))
                  .replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")))
-        for width, focus_detail in ((1440, False), (390, True)):
-            with self.subTest(width=width, focus_detail=focus_detail):
-                probe = steps.replace("VIEWPORT_WIDTH", str(width)).replace("FOCUS_DETAIL", json.dumps(focus_detail))
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                probe = steps.replace("VIEWPORT_WIDTH", str(width))
                 self.browser_action_sequence(probe, markup=initial,
                                              add_item=False, reduced_motion=True, window_size=(width, 900))
 
@@ -1077,6 +1112,19 @@ document.body.append(result);
         with studio_cache.recorded_reads() as stamps:
             _ = self.render_card_fixture(root)
         self.assertEqual([path for path in stamps if path.name == console.SEEN_NAME], [])
+
+    def test_a_decoded_list_row_opens_no_file_and_stays_a_studio_source(self) -> None:
+        item = self.add("Read this row once")
+        _ = the_list.refresh_list_projections()
+        first = the_list.list_folder_projections(MORTY.id)
+        entry = list_records.list_folder_identity(MORTY.id).with_name(".list-projection") / f"{item.id}.json.z"
+        with (studio_cache.recorded_reads() as stamps,
+              patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
+            second = the_list.list_folder_projections(MORTY.id)
+        self.assertEqual(second.rows, first.rows)
+        self.assertEqual([row.summary.number for row in second.rows], [item.number])
+        self.assertIn(entry, stamps)
+        self.assertNotIn(entry, [cast(Path, call.args[0]) for call in opened.call_args_list])
 
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
@@ -1262,8 +1310,8 @@ document.body.append(result);
         delivery = self.add("Dwight's delivered task", list_records.ItemState.DELIVERED)
         for entry, producer in ((question, bob), (ask, bob), (delivery, DWIGHT)):
             _ = the_list.update(MORTY.id, entry.id, {"producer": producer.id}, source="morty")
-        _ = the_list.add_ask(MORTY.id, ask.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Check the result.",
-                             why="The result needs Nate's Go.", config=False, requester=MORTY.id, source="morty")
+        _ = the_list.add_ask(MORTY.id, ask.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Check the result.",
+                             why="The result needs Nate's approval.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         _ = list_page.submit(root, urlencode(self.fields(question, "question", words="Does the result fit?")), status)
@@ -1500,8 +1548,8 @@ const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])'
  .map(row=>Number(row.dataset.number)).sort((a,b)=>a-b);
 check(count(chips[0])===chips.slice(1).reduce((sum,button)=>sum+count(button),0),
  'The status counts sum to All.');
-check(total.textContent.endsWith(' · '+(count(chip('needs-me'))+count(chip('answered')))+' need you'),
- 'The total adds the Needs me and Answered counts and has no unread count.');
+check(total.textContent.endsWith(' · '+count(chip('needs-me'))+' need you'),
+ 'The total excludes answers that only need reading.');
 entries.forEach(([name,shown,counted],index)=>{
  const button=chips[index];
  button.click();
@@ -1727,6 +1775,7 @@ document.body.append(result);
                 setup = """<script>
 let countRequests=[],sendCounts;
 window.fetch=async (url,options)=>{
+ if(url==='/console/for-you.html') return new Promise(()=>{});
  countRequests.push([url,options.cache]);
  return new Promise(resolve=>{sendCounts=()=>resolve({headers:new Headers(),ok:true,text:async()=>MARKUP});});
 };
@@ -2032,7 +2081,7 @@ window.fetch=(url,options)=>{
                 self.assertEqual(state.get("item_marks"), "[]")
                 self.assertNotIn('value="unpause"', state.get("detail_html", ""))
                 self.assertEqual(list_page.submit(root, request), submission)
-                with patch.object(change_page, "send_with_retries", return_value=[]) as send:
+                with patch.object(change_page, "send_once", return_value=[]) as send:
                     list_page.deliver(submission)
                     list_page.deliver(list_page.submit(root, request))
                 send.assert_called_once()
@@ -2049,7 +2098,7 @@ window.fetch=(url,options)=>{
     def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:
         item = self.add("Resume the work", number=1, marks=frozenset({list_records.ItemMark.PAUSED}))
         _ = staff.set_producer_top_item(item.producer, staff.TopItem(item.number))
-        with (patch.object(change_page, "send_with_retries", return_value=[]) as send,
+        with (patch.object(change_page, "send_once", return_value=[]) as send,
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -2091,7 +2140,7 @@ window.fetch=(url,options)=>{
     def test_mark_read_alert_leaves_out_the_producer_and_keeps_morty(self) -> None:
         item, fields = self.waiting_dwight_item()
         delivery = list_page.submit(self.root / "reviews", urlencode(fields))
-        with (patch.object(change_page, "send_with_retries",
+        with (patch.object(change_page, "send_once",
                            return_value=[change_page.DeliveryFailure(DWIGHT.id, "offline")]),
               patch.object(change_page, "staff_showrunner", return_value=(DWIGHT, MORTY)),
               patch.object(change_page, "send_to_staff", return_value=None) as alert):
@@ -2117,7 +2166,6 @@ window.fetch=(url,options)=>{
         status = change_page.DeliveryStatus(self.root / "reviews")
         notice = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
         members = staff.StaffSnapshot((MORTY, OWNER, replace(DWIGHT, parent=staff.ReportsTo(OWNER.id))))
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None]) as send):
             list_page.deliver(notice)
@@ -2665,8 +2713,7 @@ window.fetch=async(_path,options={})=>{
                 pass
 
         browser = self.chrome()
-        with ThreadingHTTPServer(("127.0.0.1", 0), FixtureList) as server:
-            server.daemon_threads = False
+        with JoiningHTTPServer(("127.0.0.1", 0), FixtureList) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
@@ -3722,7 +3769,7 @@ window.scheduleChecks=(async function*(){
  check(document.activeElement===unpark,'a lost response returns focus to Unpark');
  check(submit('unpark').id===first.id,'an exact Unpark retry keeps its request ID');
  finishPost(SAVED_UNPARK);await flush();
- check(row.hidden && document.activeElement===document.querySelector('#filter-show-parked'),'focus moves to Parked');
+ check(!row.hidden && !recordIsOpen(row) && document.activeElement===document.querySelector('#filter-show-parked'),'focus moves to Parked');
  const status=document.querySelector('[data-hidden-action-status][role="status"]');
  check(!status.hidden && status.textContent==='Item #1 unparked.','Parked confirms Unpark.');
  show('all');
@@ -3776,7 +3823,7 @@ window.scheduleChecks=(async function*(){
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'expired'});
  await flush();
  const status=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && !status.hidden && status.textContent==='Item #1: Parking time already expired.',
+ check(!row.hidden && !status.hidden && status.textContent==='Item #1: Parking time already expired.',
        'Parked reports that the parking time already expired.');
  show('all');
  check(form.querySelector('[data-send-status]').textContent==='Parking time already expired',
@@ -3820,7 +3867,7 @@ window.scheduleChecks=(async function*(){
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'no_active_parking'});
  await flush();
  const status=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && !status.hidden && status.textContent==='Item #1: No active parking time to clear.',
+ check(!row.hidden && !status.hidden && status.textContent==='Item #1: No active parking time to clear.',
        'The result shows that there was no active parking time.');
  check(form.elements.until.value==='2026-12-03','The request preserves the parking draft.');
 ''', reduced_motion=True, add_item=False)
@@ -3834,27 +3881,29 @@ window.scheduleChecks=(async function*(){
  show('parked');
  const second=document.querySelector('[data-number="2"]');
  submit('unpark');
- check(row.hidden && !second.hidden,'The first press removes the first row from Parked.');
+ const visible=()=>[row,second].every(item=>item.getClientRects().length);
+ check(visible() && row.dataset.parked==='false' && second.dataset.parked==='true','Only the first row changes.');
  const finishFirst=finishPost;
  second.querySelector('.list-toggle').click();
  submit('unpark',recordDetails(second).querySelector('[data-feedback-form]'));
- check(row.hidden && second.hidden,'The second press removes the second row from Parked.');
+ check(visible() && second.dataset.parked==='false','Both rows now show their unparked state.');
  const result={item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'};
  const status=document.querySelector('[data-hidden-action-status]');
  finishFirst(result);await flush();
- check(row.hidden && second.hidden && !status.hidden && status.textContent==='Item #1 unparked.',
+ check(visible() && !status.hidden && status.textContent==='Item #1 unparked.',
        'The first request shows its result while the second request runs.');
  finishPost(result);await flush();
- check(second.hidden && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
-       'Both results stay visible after both rows leave Parked.');
+ check(visible() && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
+       'Both results stay visible after both saves.');
  show('all');
  second.querySelector('.list-toggle').click();
  check(!status.hidden && status.textContent==='Item #1 unparked.' &&
        !second.hidden && recordIsOpen(second) &&
        recordDetails(second).querySelector('[data-send-status]').textContent==='Unparked',
        'All shows the first result above the table and the second result in the visible details.');
+ second.querySelector('.list-toggle').click();
  show('parked');
- check(!status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
+ check(visible() && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
        'Parked shows both results again.');
 ''', reduced_motion=True, add_item=False)
 
@@ -3888,7 +3937,7 @@ window.scheduleChecks=(async function*(){
  const screen=JSON.stringify({innerWidth,innerHeight,scrollY,
   focus:document.activeElement.id,top:bounds.top,
   hit:hit?.outerHTML.slice(0,150),pageStatus:document.querySelector('[data-page-status]').getBoundingClientRect().height});
- check(row.hidden && document.activeElement===filter && withinViewport(filter) && filter.contains(hit),
+ check(!row.hidden && document.activeElement===filter && withinViewport(filter) && filter.contains(hit),
        'Unpark moves focus and brings the Parked filter into view. '+screen);
  check(withinViewport(status) && status.textContent==='Item #1 unparked.',
        'The Unpark confirmation is visible. '+screen);
@@ -4384,7 +4433,7 @@ observer.observe(original.parentElement,{childList:true});
 const replies=[];
 let clock=1000;
 Object.defineProperty(performance,'now',{value:()=>clock});
-window.fetch=()=>new Promise(resolve=>replies.push(resolve));
+window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replies.push(resolve);});
 </script>'''
         probe = r'''<script>
 (async()=>{
@@ -5039,24 +5088,23 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         lock_path.unlink()
         with status.locked():
             change_page.publish_question_attempt(path, replace(
-                claimed, state=delivery_state.QuestionSendState.SENDING, owner=replace(claimed.owner, job_id="damaged")))
+                claimed, owner=replace(claimed.owner, job_id="damaged")))
 
-        def send_while_locked(_recipient: staff.StaffId, _message: str, _message_id: str
-                              ) -> tuple[send_result.ConfirmedSendOutcome, str]:
+        def send_while_locked(*_args: object) -> tuple[send_result.ConfirmedSendOutcome, str]:
             with file_lock.exclusive(lock_path, wait=False) as lock:
                 self.assertIs(lock, file_lock.LockResult.BUSY)
-            return question_outcome("skipped")
+            return question_outcome()
 
         reopened = change_page.DeliveryStatus(root)
         with patch.object(change_page, "send_question", side_effect=send_while_locked) as send:
             change_page.recover_review_messages(reopened)
-        send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-        self.assertFalse(reopened.has_deferred_questions())
+        send.assert_called_once_with(claimed.recipient_id, claimed.message, claimed.message_id)
+        self.assertFalse(reopened.has_deferred_studio_notices())
         saved = change_page.read_question_attempt(path)
         self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
 
-    def test_a_failed_ask_retries_the_same_attempt(self) -> None:
+    def test_a_failed_ask_stays_failed_after_recovery(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Ask again after a failure")
@@ -5069,7 +5117,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(first)
         failed = change_page.read_question_attempt(path)
-        self.assertIs(failed.state, delivery_state.QuestionSendState.UNKNOWN)
+        self.assertIs(failed.state, delivery_state.QuestionSendState.FAILED)
         current = list_records.load(MORTY.id, item.id)
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             list_page.deliver(list_page.submit(root, urlencode(fields), change_page.DeliveryStatus(root)))
@@ -5077,12 +5125,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(change_page.read_question_attempt(path), failed)
         self.assertEqual(list_records.load(MORTY.id, item.id), current)
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
-            change_page.recover_deferred_questions(status)
-            change_page.recover_deferred_questions(status)
-        send.assert_called_once_with(MORTY.id, failed.message, failed.message_id)
-        accepted = change_page.read_question_attempt(path)
-        self.assertIs(accepted.state, delivery_state.QuestionSendState.SENT)
-        self.assertEqual(accepted.attempt_id, failed.attempt_id)
+            change_page.recover_deferred_studio_notices(status)
+            change_page.recover_deferred_studio_notices(status)
+        send.assert_not_called()
+        self.assertEqual(change_page.read_question_attempt(path), failed)
         self.assertEqual(list_records.load(MORTY.id, item.id).questions, current.questions)
 
     def test_recorded_question_failure_takes_priority_when_the_intent_clear_fails(self) -> None:
@@ -5112,7 +5158,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("Question not delivered.", markup)
         self.assertNotIn('value="resend-', markup)
 
-    def test_startup_reuses_the_list_question_key_after_a_result_write_failure(self) -> None:
+    def test_startup_sends_a_list_question_again_after_a_result_write_failure(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Check the repair")
@@ -5144,8 +5190,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(transport.calls, [sending.message_id] * 2)
         self.assertEqual(len(transport.receipts), 1)
         saved = change_page.read_question_attempt(path)
-        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
-        self.assertEqual(saved.attempt_id, sending.attempt_id)
+        self.assertEqual((saved.state, saved.recipient_id), (delivery_state.QuestionSendState.SENT, DWIGHT.id))
 
     def test_list_render_reuses_producer_availability_until_expiry_or_session_change(self) -> None:
         root = self.root / "reviews"
@@ -5174,13 +5219,37 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             self.assertEqual(place.call_count, 3)
             place.assert_called_with(moved.current_session)
 
+    def test_a_slow_producer_check_does_not_hold_the_list_page(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check a producer's work")
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        release, checked = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_place(_session: staff.StaffId) -> HerdrPlace:
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            checked.set()
+            raise OSError("Producer offline")
+
+        with (patch.object(the_list, "_list_producer_check_wait_seconds", return_value=0.01),
+              patch.object(session_pane, "session_place", side_effect=slow_place) as place):
+            for _ in range(2):
+                self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
+            self.assertFalse(checked.is_set(), "the page waited for the producer check")
+            place.assert_called_once_with(DWIGHT.current_session)
+            release.set()
+            self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
+            with patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS):
+                self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
+            place.assert_called_once_with(DWIGHT.current_session)
+
     def test_question_start_error_records_a_failure_and_logs_one_line(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Keep the failed question")
         submission = list_page.submit(root, urlencode(self.fields(item, "question", words="Which check passed?")), status)
         assert isinstance(submission, list_page.ListQuestionDelivery)
-        with (patch.object(change_page, "_authorize_question_send", side_effect=RuntimeError("Cannot verify\nsource")),
+        with (patch.object(change_page, "_lock_open_question_source", side_effect=RuntimeError("Cannot verify\nsource")),
               patch.object(change_page, "send_question") as send, redirect_stderr(io.StringIO()) as output):
             list_page.deliver(submission)
         send.assert_not_called()
@@ -5200,7 +5269,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
               patch.object(change_page, "review_alert_showrunners") as fallback,
               patch.object(time, "sleep")):
             list_page.deliver(asked)
-        self.assertEqual(send.call_count, conf.read("review_links").whole("delivery_tries"))
+        send.assert_called_once()
         self.assertTrue(all(call.args[0] == MORTY.id for call in send.call_args_list))
         alert.assert_called_once()
         self.assertEqual(alert.call_args.args[0], OTHER.id)
@@ -5210,51 +5279,31 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
     def test_question_result_write_failure_keeps_the_saved_question(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
-        first_jobs: dict[str, list_records.ListItem] = {}
-        locks: dict[str, Path] = {}
-        for number in (1, 2):
-            item = self.add(f"Recovery question {number}", number=number)
-            asked = list_page.submit(root, urlencode(self.fields(item, "question", words=f"Which check {number}?")), status)
-            assert isinstance(asked, list_page.ListQuestionDelivery)
-            delivery = asked.delivery
-            assert isinstance(delivery, change_page.PageQuestionSend)
-            assert isinstance(delivery.job, change_page.QuestionJob)
-            self.assertEqual(item.id, delivery.job.record.source.item_id)
-            first_jobs[delivery.job.record.message_id] = item
-            locks[delivery.job.record.message_id] = Path(cast(str, delivery.job.lock.name))
-            _ = delivery.job.release()
-            _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
-        recovering = change_page.DeliveryStatus(root)
+        item = self.add("Keep the question after a result write failure")
+        asked = list_page.submit(root, urlencode(self.fields(item, "question", words="Which check finished?")), status)
+        assert isinstance(asked, list_page.ListQuestionDelivery)
+        delivery = asked.delivery
+        path = status.path(delivery.page, delivery.row)
+        current = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
         transport = FakeQuestionTransport()
         publish = change_page.publish_question_attempt
-        lost: list[str] = []
 
-        def fail_first_result(path: Path, record: delivery_state.QuestionAttempt) -> None:
-            if record.state is delivery_state.QuestionSendState.SENT and not lost:
-                lost.append(record.message_id)
+        def fail_result(target: Path, record: delivery_state.QuestionAttempt) -> None:
+            if record.state is delivery_state.QuestionSendState.SENT:
                 raise OSError("Cannot save the result")
-            publish(path, record)
+            publish(target, record)
 
-        def send(recipient: staff.StaffId, message: str, message_id: str
-                 ) -> tuple[send_result.ConfirmedSendOutcome, str]:
-            if lost:
-                first = first_jobs[lost[0]]
-                self.assertEqual(list_page.saved_action_state(MORTY.id, first.id, status=recovering)["waiting_for_answer"], "false")
-                second = first_jobs[message_id]
-                self.assertEqual(list_page.saved_action_state(MORTY.id, second.id, status=recovering)["waiting_for_answer"], "true")
-                markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=recovering).decode())
-                self.assertIn('<h3>Question — waiting for an answer', markup)
-                self.assertNotIn("Question not delivered.", markup)
-                self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 2)
-            return transport.send(recipient, message, message_id)
-
-        with (patch.object(change_page, "publish_question_attempt", side_effect=fail_first_result),
-              patch.object(change_page, "send_question", side_effect=send)):
-            change_page.recover_review_messages(recovering)
-            with file_lock.exclusive(locks[lost[0]]):
-                change_page.recover_review_messages(change_page.DeliveryStatus(root))
-        self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(len(transport.receipts), 2)
+        with patch.object(change_page, "send_question", side_effect=transport.send):
+            with (patch.object(change_page, "publish_question_attempt", side_effect=fail_result),
+                  self.assertRaisesRegex(OSError, "Cannot save the result")):
+                change_page.deliver(delivery, status)
+            change_page.recover_review_messages(change_page.DeliveryStatus(root))
+        saved = change_page.read_question_attempt(path)
+        self.assertEqual(transport.calls, [saved.message_id] * 2)
+        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
+        self.assertEqual(len(transport.receipts), 1)
+        self.assertEqual(list_records.load(MORTY.id, item.id).questions, current.questions)
+        self.assertNotIn("Question not delivered.", without_scripts(self.render_card_fixture(root).decode()))
 
     def test_description_section_shows_the_ask_and_saves_an_edit(self) -> None:
         root = self.root / "reviews"
@@ -5293,15 +5342,38 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
         self.assertNotIn("data-edit-description", section(closed))
 
-    def test_restart_resends_a_ready_question_from_before_the_keeper_flag(self) -> None:
+    def test_a_question_goes_again_after_a_record_write_fails_at_startup(self) -> None:
+        root = self.root / "reviews"
+        path, attempt, _ = self.save_attempt_before_the_keeper_flag(
+            change_page.DeliveryStatus(root), delivery_state.QuestionSendState.READY,
+            delivery_state.NoQuestionSendReceipt())
+        status = change_page.DeliveryStatus(root)
+        with (patch.object(change_page, "send_question", return_value=question_outcome()) as send,
+              redirect_stderr(io.StringIO()) as errors):
+            with patch.object(change_page, "publish_question_attempt", side_effect=OSError("Cannot save the result")):
+                change_page.recover_review_messages(status)
+            send.assert_not_called()
+            for _ in range(2):
+                change_page.resend_questions(status)
+        lines = errors.getvalue().splitlines()
+        self.assertIn("Cannot save the result", lines[0])
+        self.assertEqual(len(lines), 1)
+        send.assert_called_once_with(attempt.recipient_id, attempt.message, attempt.message_id)
+        saved = change_page.read_question_attempt(path)
+        self.assertEqual((saved.state, saved.attempt_id), (delivery_state.QuestionSendState.SENT, attempt.attempt_id))
+
+    def test_restart_sends_a_ready_question_from_before_the_keeper_flag(self) -> None:
         root = self.root / "reviews"
         path, attempt, _ = self.save_attempt_before_the_keeper_flag(
             change_page.DeliveryStatus(root), delivery_state.QuestionSendState.READY,
             delivery_state.NoQuestionSendReceipt())
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             change_page.recover_review_messages(change_page.DeliveryStatus(root))
-        send.assert_called_once_with(MORTY.id, attempt.message, attempt.message_id)
-        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+            change_page.recover_review_messages(change_page.DeliveryStatus(root))
+        send.assert_called_once_with(attempt.recipient_id, attempt.message, attempt.message_id)
+        saved = change_page.read_question_attempt(path)
+        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
+        self.assertEqual(saved.message, attempt.message)
 
     def test_mixed_question_results_keep_counts_and_unread_in_agreement(self) -> None:
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "xdg-state")}))
@@ -5430,7 +5502,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         markup = without_scripts(list_page.render(root, include_counts=False, status=status,
                                                   query='type=question&show=answering').decode())
         self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="0"')
-        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
+        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
         self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
         assert row is not None
@@ -5518,8 +5590,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const item=row(1),chip=name=>document.querySelector('#filter-show-'+name);
  const answer=()=>item.querySelector('.list-row [data-new-answer]');
- check(chip('answered').dataset.filterCount==='1' && chip('needs-me').dataset.filterCount==='0',
-  'Only Answered counts the item with an open approval and an unread reply.');
+ check(chip('answered').dataset.filterCount==='1' && chip('needs-me').dataset.filterCount==='1',
+  'Answered counts the reply. Needs me counts the open approval.');
  check(item.dataset.replyPill==='needs-me' && answer()?.textContent==='New answer',
   'The New answer mark shows beside the Needs me pill.');
  chip('answered').click();await paint();
@@ -5545,7 +5617,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                              what="Use the layout.", why="Check the layout.", config=False,
                              requester=MORTY.id, source="morty")
         body = without_scripts(list_page.render(self.root / "reviews", include_counts=False).decode())
-        for chip, count in (("question", 1), ("answered", 0), ("needs-me", 0)):
+        for chip, count in (("question", 1), ("answered", 0), ("needs-me", 1)):
             self.assertRegex(body, rf'data-filter-value="{chip}"[^>]*data-filter-count="{count}"')
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
@@ -5584,7 +5656,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
   check(!row(1).hidden,'The item shows in '+name+'.');
   check(['all','needs-me','question'].every(name=>chip(name).dataset.filterCount==='1'),
    'Each chip counts the item once.');
-  check(document.querySelector('[data-list-count]').textContent.endsWith(' · 1 need you'),
+  check(document.querySelector('[data-list-count]').textContent.endsWith(name==='needs-me' ? '1 thing needs you' : ' · 1 need you'),
    'The total counts the item once.');
  }
 """)
@@ -5603,10 +5675,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
                 + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]}
 
-        self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "late": "0", "needs-me": "0", "question": "1",
+        self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "late": "0", "needs-me": "1", "question": "1",
                                      "answered": "0", "blocked": "0", "paused": "0", "delivered": "0", "closed": "0",
                                      "parked": "0", "scheduled": "0"})
-        self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
+        self.assertEqual(shown("type=question"), {"all": "1", "needs-me": "1", "question": "1", "answering": "0", "answered": "0",
                                                   "closed": "0", "parked": "0"})
 
     def test_a_scheduled_item_shows_under_the_last_show_chip(self) -> None:
@@ -5698,7 +5770,7 @@ const pills=Array.from(document.querySelectorAll('[data-list-item][data-number="
  pill=>pill.textContent);
 if(pills.join()!=='Question') failures.push('The question row shows one Question pill.');
 document.querySelector('#filter-type-question').click();
-if(shown()!=='all,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
+if(shown()!=='all,needs-me,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
 document.querySelector('#filter-type-all').click();
 if(shown()!==all) failures.push('All types again: '+shown());
 const result=document.createElement('p');
@@ -5726,14 +5798,14 @@ document.body.append(result);
             self.studio_review_check(r"""
  const show=name=>document.querySelector('#filter-show-'+name);
  const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
- check(show('question').dataset.filterCount==='1' && show('needs-me').dataset.filterCount==='1',
-  'Question and Needs me each count one item.');
+ check(show('question').dataset.filterCount==='1' && show('needs-me').dataset.filterCount==='2',
+  'Needs me counts the question and the marked item.');
  show('question').click();await paint();
  check(visible()==='1','Question shows only the open question.');
  const question=await openRow(row(1));
  check(!question.querySelector('[data-needs-me]'),'The question has no Needs me box.');
  show('needs-me').click();await paint();
- check(visible()==='2','Needs me shows only the marked work item.');
+ check(visible()==='2,1','Needs me shows the marked item and the question in order: '+visible());
  const task=await openRow(row(2));
  check(task.querySelector('[data-needs-me]')?.textContent==='You: Name the cable.','The work item shows its sentence.');
  show('all').click();await paint();
@@ -5780,6 +5852,8 @@ document.body.append(result);
                     row = replace(row, unread_since=NOW, log=(*row.log, reply))
                 rows.append(list_page.ListRecord(MORTY.id, row))
                 expected[list_page.ListChip.ALL].append(number)
+                if state is list_records.ItemState.NEW:
+                    expected[list_page.ListChip.NEEDS_ME].append(number)
                 if chip is not list_page.ListChip.ALL:
                     expected[chip].append(number)
         closed = replace(base, number=len(rows) + 1, state=list_records.ItemState.CLOSED, closed=NOW,
@@ -5876,7 +5950,9 @@ document.body.append(result);
  show('needs-me');
  input.value='Only this row';input.dispatchEvent(new Event('input'));
  await new Promise(resolve=>setTimeout(resolve,150));
- check(!row.hidden && count.textContent.startsWith('1 of 2'),'Search finds the waiting row in Needs me.');
+ const searchRows=document.querySelectorAll('[data-list-item]');
+ check(searchRows.length===2 && [...searchRows].filter(item=>!item.hidden).length===1 && !row.hidden &&
+  count.textContent==='1 thing needs you','Search finds the waiting row in Needs me.');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -5888,11 +5964,23 @@ document.body.append(result);
  const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
  check(row.dataset.replyChip==='parked' && count('parked')==='1','The question starts in Parked.');
  submit('unpark');
- check(row.hidden && row.dataset.replyChip==='answering' && count('parked')==='0' && count('answering')==='1',
+ check(!row.hidden && row.dataset.replyChip==='answering' && count('parked')==='0' && count('answering')==='1',
   'Unpark moves the question to Answering at once.');
  finishPost({reason:'Fixture refuses Unpark.'});await flush();
  check(!row.hidden && row.dataset.replyChip==='parked' && count('parked')==='1' && count('answering')==='0',
   'A refusal restores the Parked chip and its count.');
+""", reduced_motion=True, add_item=False)
+
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Use this layout.", why="Check the layout.", config=False, requester=MORTY.id, source="morty")
+        self.browser_action_sequence(r"""
+ show('parked');
+ const count=()=>document.getElementById('filter-show-needs-me').dataset.filterCount;
+ check(count()==='0','The parked approval does not count.');
+ submit('unpark');
+ check(count()==='1','The preview counts the approval immediately.');
+ finishPost({reason:'Fixture refuses Unpark.'});await flush();
+ check(count()==='0','The refusal restores the parked count.');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -5927,7 +6015,7 @@ document.body.append(result);
  submit('unpark');
  finishPost({parked:'false',parked_until:'',waiting_for_answer:'true',open_question:'true',unpark_outcome:'cleared'});
  await flush();
- check(row.hidden && chip.dataset.filterCount==='0','The waiting item leaves Parked and its count.');
+ check(!row.hidden && chip.dataset.filterCount==='0','The waiting item stays visible outside the Parked count.');
  check(document.activeElement===chip,'The Parked filter receives focus.');
  check(!document.hasFocus(),'Unpark does not activate the List tab.');
  check(!status.hidden && status.textContent==='Item #1 unparked.','Parked shows the Unpark confirmation.');
@@ -5971,7 +6059,7 @@ document.body.append(result);
  submit('unpark');
  finishPost({parked:'false',parked_until:'',waiting_for_answer:'true',open_question:'true',unpark_outcome:'cleared'});
  await flush();
- check(row.hidden && !recordIsOpen(row),'Unpark hides and closes the row.');
+ check(!row.hidden && !recordIsOpen(row),'Unpark closes the details and keeps the row visible.');
  check(document.activeElement===chip,'The Parked filter receives focus.');
 ''', reduced_motion=True, add_item=False)
 
@@ -6221,8 +6309,8 @@ document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_pending_park_and_remove_leave_needs_me_with_undo_off(self) -> None:
         item = self.add("Merge the unit", number=1)
-        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge to main.",
-                             why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Merge to main.",
+                             why="The merge needs nate's approval.", config=False, requester=MORTY.id, source="morty")
         steps = r"""
  const [action,filter,label]=PREVIEW;
  const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
@@ -6235,7 +6323,7 @@ document.body.append(result);
   await changed;
  };
  show('needs-me');
- check(!row.hidden && count('needs-me')==='1','Needs me shows the open Go ask.');
+ check(!row.hidden && count('needs-me')==='1','Needs me shows the open approval ask.');
  form.elements.until.value='2026-12-03';
  submit(action);
  check(row.hidden && count('needs-me')==='0' && count(filter)==='1','The counts update before the reply.');

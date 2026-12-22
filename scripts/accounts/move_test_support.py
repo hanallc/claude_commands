@@ -119,7 +119,7 @@ def world_home(zone: str, login: str) -> Generator[Path]:
                                  "watchdog.dispatch_seconds=5\nwatchdog.recovery_seconds=240\n"
                                  + "watchdog.pass_dispatch_seconds=30\nwatchdog.result_seconds=300\n")
         write_machine_config(configuration)
-        for name in ("send", "postmaster", "codex_daemon", "shutdown"):
+        for name in ("send", "postmaster", "codex_daemon", "shutdown", "notify"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf",
                                          configuration / f"{name}.conf")
         for folder in ("notes", ".claude", "sessions", "notifier"):
@@ -214,7 +214,6 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(stop_resume, "_signal_process", side_effect=self._signal))
         _ = self.enter_context(patch.object(stop_resume, "_resume_move", side_effect=self._resume))
         _ = self.enter_context(patch.object(stop_resume, "_send_move_push"))
-        _ = self.enter_context(patch.object(stop_resume, "_alert_pending_moves"))
         _ = self.enter_context(patch.object(pane_record, "read_strict", return_value={}))
         _ = self.enter_context(patch.object(staff, "local_snapshot", side_effect=self._staff))
         _ = self.enter_context(patch.object(staff, "snapshot", side_effect=self._staff))

@@ -15,7 +15,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.mac_test import claim_state, eligibility, leftover_alert, offload, run_token
+from scripts.mac_test import claim_state, eligibility, leftover_alert, offload, run_token, offload_folder_record
 from scripts.alerts import switch
 from scripts.production import duty_alert, staff
 from scripts.message.darwin_test_processes import ProcessIdentityInfo, ProcessStateInfo
@@ -217,7 +217,7 @@ class RunTokenScriptTests(unittest.TestCase):
         signal_mode = offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES
         script = offload.leftover_check_script(self.repository, "mac", mode=signal_mode, identity=IDENTITY)
         self.assertIn(offload.LIST_UNENDED, script)
-        self.assertLess(script.index(offload.LIST_UNENDED), script.index(offload.COUNT_LEFTOVERS))
+        self.assertLess(script.index(offload.LIST_UNENDED), script.index(offload_folder_record.COUNT_LEFTOVERS))
         observed = offload.leftover_check_script(self.repository, "mac", mode=offload.LeftoverCheckMode.OBSERVE)
         self.assertNotIn(offload.LIST_UNENDED, observed)
         sleeper = subprocess.Popen(["sleep", "30"])

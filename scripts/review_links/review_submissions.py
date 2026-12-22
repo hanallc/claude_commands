@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -25,6 +24,7 @@ from functools import cache
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
@@ -37,7 +37,7 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_events,
     review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
@@ -70,19 +70,21 @@ def is_draft_id(value: object) -> bool:
     return isinstance(value, str) and BROWSER_DRAFT_ID.fullmatch(value) is not None
 
 
-def submission_title(words: str, *, word_cut: bool = False) -> str:
-    """The title of a New item: its first line with words, at most 120 characters.
+def title_for_kind(kind: SubmissionKind, words: str) -> str:
+    if kind == SubmissionKind.QUESTION:
+        return submission_title(words, limit=conf.read_or_repository("production").whole("question_title_max_chars"))
+    return submission_title(words)
 
-    With word_cut (a Bug or an Enhancement, List 2495), a longer line is cut at its last full word
-    and ends with an ellipsis. Other kinds keep the first 120 characters.
-    """
+
+def submission_title(words: str, *, limit: int = 120) -> str:
+    """Use the first nonempty line. Include the ellipsis in the limit."""
     line = next(line.strip() for line in words.splitlines() if line.strip())
-    if len(line) <= 120 or not word_cut:
-        return line[:120].rstrip()
-    # 119 characters leave one for the ellipsis.
-    cut = line[:119] if line[119].isspace() else line[:119].rpartition(" ")[0] or line[:119]
+    if len(line) <= limit:
+        return line
+    end = limit - 1
+    cut = line[:end] if line[end].isspace() else re.sub(r"\s+\S*$", "", line[:end])
     # A cut with only punctuation keeps the characters.
-    return (cut.rstrip(" ,;:-") or line[:119].rstrip()) + "…"
+    return (cut.rstrip(" ,;:-") or line[:end].rstrip()) + "…"
 
 
 @dataclass(frozen=True)
@@ -348,7 +350,6 @@ class ListDraftSend:
     prepare: Callable[[NewItemLimits], ListDraftFiling]
     check_first_send: Callable[[], None] = lambda: None
     preview: ListPreviewRequest = NoRequestedListPreview.ABSENT
-    title_refusal: FreshTitleRefusal | None = None
     verify_author: Callable[[], staff.StaffRow] | NewItemAuthor = NewItemAuthor.DECIDING_USER
 
 
@@ -615,10 +616,6 @@ class DraftAlreadyFiled(SubmissionConflict):
 class DraftPending(SubmissionConflict):
     def __init__(self) -> None:
         super().__init__("Retry the original Send for this draft.")
-
-
-class FreshTitleRefusal(SubmissionError):
-    """Refuse a new title after checking for a saved item."""
 
 
 @dataclass(frozen=True)
@@ -2002,8 +1999,6 @@ def _file_question_for_remote_owner(recipient: staff.StaffRow, title: str, membe
                                     ) -> update_registration.QuestionRecord:
     owner = recipient.id
     folder = update_registration.QuestionFolder(record_store.default_question_folder(owner), owner)
-    limit = conf.read_or_repository("production").whole("question_title_max_chars")
-    title = title[:limit].rstrip()
     sent = datetime.now(user_zone()).strftime("%Y-%m-%dT%H:%M")
     parts = update_registration.QuestionParts(ask=title, context=outgoing.words, items=[], recommend="", choices=[])
     item = update_registration.OutstandingItem(
@@ -2018,9 +2013,10 @@ def _file_question_for_remote_owner(recipient: staff.StaffRow, title: str, membe
             record, outgoing.before_write, reply_proof=outgoing.details.reply_proof)
 
 
-def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: str, details: ReviewSubmission,
+def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
           before_write: Callable[[str, Path], None]) -> NativeSubmittedRecord:
+    title = title_for_kind(kind, words)
     why = f"{recipient.name} answers this"
     match kind:
         case SubmissionKind.QUESTION:
@@ -2271,7 +2267,7 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
 
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                          deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
-    """Retry the unconfirmed notices from the published receipt."""
+    """Send each unconfirmed notice from the published receipt once."""
     folder = _attachment_root(root) / draft_id.value
     receipt = folder / "receipt.json"
     with exclusive(folder / ".notices.lock", wait=False) as lock:
@@ -2280,20 +2276,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         saved = _read_location_hint(folder, receipt_only=True)
         if not isinstance(saved, ListItemDestination) or not saved.pending_notices:
             return
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
-        pause = settings.number("delivery_pause_seconds")
-        for attempt in range(tries):
-            if not saved.pending_notices:
-                return
-            if attempt and pause:
-                time.sleep(pause)
-            for notice in saved.pending_notices:
-                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
-                    saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
-                    _write_location(receipt, saved)
-        if saved.pending_notices:
-            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
+        for notice in saved.pending_notices:
+            if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
+                saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
+                _write_location(receipt, saved)
+        for missed in saved.pending_notices:
+            delivery_stops.record(1, f"New item notice {draft_id.value}:{missed.role}", 1)
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
@@ -2590,7 +2578,7 @@ def _submit_list_draft(send: ListDraftSend, members: staff.StaffSnapshot | None,
         if not new_item_dialog.is_list_submission_page(request.page) or request.request_id != send.request_id:
             raise SubmissionError("Invalid List draft request.")
         return _submit(request, members=members, limits=limits, screenshot=filing.screenshot,
-                       capture_requested=filing.capture_requested, refusal=filing.refusal or send.title_refusal,
+                       capture_requested=filing.capture_requested, refusal=filing.refusal,
                        capture_intent=capture_intent, capture_target=capture_target, initial_delivery=initial_delivery,
                        list_preview=send.preview)
 
@@ -2602,24 +2590,6 @@ def _legacy_list_fingerprints(legacy_id: str, request: NewItemRequest, words: st
         legacy = replace(request, notice=new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
         return exact, _legacy_draft_fingerprint(legacy_id, legacy, words, uploads)
     return (exact,)
-
-
-def may_recover_legacy_draft(request: NewItemRequest, limits: NewItemLimits) -> bool:
-    """Check for a legacy lookup path without writing any files."""
-    draft = request.request_id
-    on_list = new_item_dialog.is_list_submission_page(request.page)
-    migrated = is_draft_id(draft) and on_list
-    if not migrated and DRAFT_ID.fullmatch(draft) is None:
-        return False
-    if on_list:
-        folder = _request_folder(draft)
-        if (folder / "list-capture-target.json").is_file() or (migrated and (folder / "list-receipt-key").is_file()):
-            return True
-    words = new_item_dialog.request_words(request, limits.words_chars)
-    uploads = _decode_images(request.images, limits)
-    fingerprints = (_legacy_list_fingerprints("r2-" + draft[3:], request, words, uploads) if migrated
-                    else (_legacy_draft_fingerprint(draft, request, words, uploads),))
-    return any(_request_folder(f"r4-{fingerprint}").is_dir() for fingerprint in fingerprints)
 
 
 def _recover_pre_upgrade_native_draft(draft_folder: Path, address: SubmissionAddress, words: str,
@@ -2733,9 +2703,6 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             capture_target: ScopedSubmissionKey | new_item_dialog.NoBoundCaptureTarget,
             initial_delivery: InitialDelivery | NoInitialDelivery,
             list_preview: ListPreviewRequest = NoRequestedListPreview.ABSENT) -> SavedSubmission:
-    title_refusal = refusal if isinstance(refusal, FreshTitleRefusal) else None
-    if title_refusal is not None:
-        refusal = None
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
@@ -2785,8 +2752,6 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                                     request=request, capture_target=capture_target)
         if previous is not None:
             return previous
-        if title_refusal is not None:
-            raise title_refusal
     state = request.page_state
     missing_capture = capture_requested and isinstance(screenshot, new_item_dialog.NoPageScreenshot)
     unverified = refusal is not None or missing_capture
@@ -2884,8 +2849,6 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 return replace(completed, reused=True) if legacy_draft else completed
             if isinstance(capture_target, ScopedSubmissionKey):
                 raise SubmissionConflict("This screenshot belongs to another item.")
-            if title_refusal is not None:
-                raise title_refusal
             if refusal is not None:
                 raise refusal
             if isinstance(capture_intent, new_item_dialog.DeferredCaptureIntent) and len(uploads) >= limits.images:
@@ -2936,7 +2899,6 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
                                        reply_proof=proof, notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
-            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed == "enhancement")
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
 
@@ -2992,7 +2954,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             try:
                 if not isinstance(notice, new_item_dialog.SubmissionNotice) or not notice.from_command:
                     new_item_dialog.log_page_send(request.page, request_id)
-                record = _file(kind, recipient, title, words, details, current, destination, before_write)
+                record = _file(kind, recipient, words, details, current, destination, before_write)
             except Exception:
                 if not browser_draft or not staging_started:
                     raise
@@ -3304,7 +3266,8 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
                 save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
                 save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        with scoped_submission(scoped, members=members) as current:
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
+        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()
@@ -3491,6 +3454,7 @@ def _move_reply_proofs(discovery: staff.StaffSnapshot | LocalProofMove,
     return tuple(refusals)
 
 
+@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m scripts.review_links.review_submissions")
     commands = parser.add_subparsers(required=True)

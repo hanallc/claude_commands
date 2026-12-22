@@ -16,6 +16,7 @@ except FileNotFoundError:
 
 import sys
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production import investigation, staff, the_list
@@ -51,7 +52,7 @@ def file_item(source: review_items.InvestigationSource, members: staff.StaffSnap
     record = investigation.file_on_list(source.path, file_moved, mode=MODE, resume_move=True)
     destination = record.list_destination
     if not isinstance(destination, list_destination.ListDestination):
-        raise list_records.ListError(f"{record.id} has no List item after the move. Run the move again.")
+        raise list_records.ListError(f"{record.title} has no List item after the move. Run the move again.")
     identity = f"L{destination.number}"
     saved = list_records.load(destination.keeper, identity)
     if record.state is investigation.InvestigationState.READ and saved.state is not list_records.ItemState.CLOSED:
@@ -67,9 +68,9 @@ def apply(moving: list[review_items.InvestigationSource], members: staff.StaffSn
             destination = file_item(source, members)
         except (OSError, ValueError, list_records.ListError, list_destination.InvestigationError, staff.StaffRefused) as error:
             failed += 1
-            print(f"{source.record.owner}/{source.record.id}: not moved to the List: {error}", file=sys.stderr)
+            print(f"{source.record.display_title}: not moved to the List: {error}", file=sys.stderr)
         else:
-            print(f"{source.record.owner}/{source.record.id}: List item {destination.number}")
+            print(f"List {destination.number} · {source.record.title}")
     return 1 if failed else 0
 
 
@@ -81,6 +82,7 @@ def move(*, write: bool) -> int:
     return apply(moving, members) if write else 0
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["move"]:

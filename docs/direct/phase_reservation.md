@@ -3,12 +3,15 @@
 <PhaseReservationContract>
 Coordination applies to all unit work. Each piece of work has one name.
 New work usually uses the unit name and the UTC start time, including seconds.
-For example, `organon.2026-12-05.12:13:07` is a work name.
+For example, `<unit name>.2026-12-05.12:13:07` is a work name.
 When a name already exists, use the next free second.
 Open work with an old name keeps its session ID for the checkout.
 New phase and ad hoc work in that checkout use the same session ID and the new work ID.
 New work in another checkout uses the start time unless that checkout has open work with an old name.
 The phase directory stores the name in `berth_work_name` beside the checkout record.
+A phase that moves into a worktree keeps the name of the one live reservation that worktree holds.
+The worktree then gets no second reservation for the paths its first reservation holds.
+The paths a phase claims leave out the commits that the reservation target already has.
 A phase instance keeps its name when another instance uses the same phase label.
 Checkpoint merge and bound release use the instance in the checkpoint event.
 Each style claim keeps the name of the phase instance that acquired it.
@@ -166,6 +169,13 @@ Do not dispatch until this contract reaches one of its four persisted states.
    | `ledger_unreadable` | Stop the run; it is never opt-out. |
    | `busy` | Stop with “the ledger is busy, try again” and the exact board command to rerun; do not retry. |
 2. Run `phase_reservation.py claim --session-dir "${SESSION_DIR}" --phase <id> --repo <folder>`.
+   Use `--before <reservation id>` to integrate before a holder.
+   Use `--after <reservation id>` to integrate after a holder.
+   Repeat either option for other holders. The phase integrates after each unnamed holder by default.
+   If Berth reports `blocked_by_overlap`, the command retries only when you specify an order.
+   If Berth gives a default answer, the command retries even without these options.
+   If no holder overlaps, the phase keeps its reservation without an order.
+   For an active phase, the refusal prints the `cargo-berth` command. The phase worker runs it in its own session.
    This command saves the name and checkout before the claim.
    In the production's repository, the claim uses the production's merge branch as its target.
    In other repositories, Berth selects the target.
@@ -174,15 +184,19 @@ Do not dispatch until this contract reaches one of its four persisted states.
    When several pieces of work use the checkout, exactly one files list must cover each path.
    When the checkout has no open work, the first edit opens ad hoc work.
    The unit's next checkpoint in that checkout ends the ad hoc work.
+   When Berth released the ad hoc reservation first, `clear --released <checkpoint>` ends the record.
+   Berth's protected tip must be that checkpoint or contain it.
    The edit hook records its reservation as `Active`.
    A path a sibling phase holds can produce `left_unmapped`.
    The hook allows that edit without recording the sibling's reservation.
    A blocked check refuses the edit and keeps the state.
    The worker reports a refusal to the director for <BerthDecisions/>.
-4. The Codex shell hook checks changed paths after each Bash command.
-   It skips paths the same Codex session already checked clear.
-   It uses the same work names and refusals as the edit hook.
-   A refusal stops the turn and leaves the path unchecked.
+4. The Codex shell hook gives each Bash command to `cargo-berth hook post-tool-use`.
+   cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
+   The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
+   When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+   When the response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
+   A refusal of that check stops the turn.
    The shell hook needs separate registration.
 5. Use the checkpoint commands for full drift and release.
    These commands select the work name and the recorded reservation.

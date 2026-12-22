@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import NoReturn, TypedDict, cast
 
 from scripts.agents import worker_lifecycle
-from scripts.direct import claude_worker, phase_reservation, worker_state
+from scripts.direct import claude_worker, phase_reservation, recorder_state, worker_state
 from scripts.lib import agent_program, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import session_staff, staff, worker_admission
@@ -229,8 +229,9 @@ def _run(launch: ClaudeLaunch) -> int:
     else:
         board_log = launch.run / "board.log"
         try:
-            prefix = launch.run.name if f"worker={launch.run.name}-" in board_log.read_text() else ""
-        except OSError:
+            run_id = recorder_state.run_id(launch.run)
+            prefix = run_id if f"worker={run_id}-" in board_log.read_text() else ""
+        except (OSError, ValueError):
             prefix = ""
         name = child(["bash", str(SCRIPTS / "worker_name.sh"), str(launch.cwd), launch.slot, launch.role, prefix],
                      capture=True).stdout.strip()

@@ -280,7 +280,9 @@ class FailedProbeTests(OffloadCommandFixture):
 
     def install_script_copy_tools(self) -> None:
         holder = self.stub_directory / "fixed-folder-holder"
-        _ = holder.write_text(holder.read_text().replace('return_value=machine', 'return_value="mac"'))
+        source = holder.read_text()
+        self.assertIn("lambda: machine", source)
+        _ = holder.write_text(source.replace("lambda: machine", 'lambda: "mac"'))
         stub = self.bin_directory / "command-stub"
         source = stub.read_text().replace('command=${0##*/}',
             'command=${0##*/}\n'

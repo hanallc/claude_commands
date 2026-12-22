@@ -49,8 +49,9 @@ def admission_configuration_fixture() -> MemoryConfig:
     from unittest.mock import patch
 
     from scripts.build_queue.admission_records import read_memory_config
+    from scripts.build_targets.exempt_test_support import exempt_staff
 
-    with patch.dict(os.environ, {"CONF_DIR": str(ADMISSION_CONFIG_FIXTURE.parent)}):
+    with patch.dict(os.environ, {"CONF_DIR": str(ADMISSION_CONFIG_FIXTURE.parent)}), exempt_staff():
         return read_memory_config(report=False)
 
 

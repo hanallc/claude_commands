@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -952,7 +952,11 @@ def _current_run_events(
     runs: list[list[dict[str, object]]], record: staff.StaffSnapshot,
 ) -> tuple[list[list[dict[str, object]]], set[str]]:
     """Select the run that its owner's staff pointer names."""
-    opened = {row.run.path.name: row.run.path for row in record.rows if isinstance(row.run, staff.OpenRun)}
+    opened: dict[str, Path] = {}
+    for row in record.rows:
+        if isinstance(row.run, staff.OpenRun):
+            with suppress(OSError, ValueError, recorder_state.OldRecorderState):
+                opened[recorder_state.run_id(row.run.path)] = row.run.path
     for events in runs:
         start = next((event for event in events if event.get("event_type") == "run_started"), dict[str, object]())
         folder = opened.get(_text(start.get("run_id")))

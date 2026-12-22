@@ -5,9 +5,10 @@ Usage: add_showrunner.py --production <child staff name> [--model <id> --effort 
                          [--doc <path> [--log <relative path>]] [--resume <session id> --cwd <dir> [--account <label> | --config-dir <dir>]] [--check]
 
 A test producer starts a root showrunner. A showrunner starts a child showrunner.
-The session uses the staff name and starts in the production
-checkout with `/showrunner:produce <doc>`, or `/showrunner:produce <doc> resume` with --resume. It
-carries no unit mark. The stored kind sets the account route for a resumed showrunner.
+The session uses the staff name and starts in the production checkout.
+Claude receives `/showrunner:produce <doc>`. Codex receives `$showrunner-produce <doc>`.
+The --resume option adds ` resume` to the prompt.
+The session carries no unit mark. The stored kind sets the account route for a resumed showrunner.
 A new showrunner takes its test status from the caller.
 When a child registers an update timer, the command attaches it to the caller.
 Use --check to check the launch without starting a session.
@@ -35,11 +36,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+from scripts.claude_to_codex.sync import command_for_family
 from scripts.production import add_unit, completion_receipt, development_roles, session_staff, staff
 from scripts.herdr import herdr_types
-from scripts.lib import models_registry
+from scripts.lib import conf, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.agents.remote import local_machine
 from scripts.agents import member_launch
@@ -240,15 +242,15 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
     fields = add_unit.read_opening(path)
     if not fields:
         return pane_reader.NotInHerdr()
-    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
-            caller, resume, str(home), settings.triple.value()):
-        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
     client = herdr.Herdr(place.session)
     row = client.pane_row(place.pane)
     if isinstance(row, pane_reader.NoPane):
         path.unlink()
         return pane_reader.NotInHerdr()
+    if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
+            caller, resume, str(home), settings.triple.value()):
+        raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     previous_terminal = fields.get("terminal")
     if previous_terminal and row.get("terminal_id") != previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex terminal changed")
@@ -257,10 +259,16 @@ def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, h
         return pane_reader.NotInHerdr()
     if not previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex launch has no saved terminal ID")
-    pane = add_unit.verify_codex_director(place, home, where, settings.settings)
+    pane, _ = add_unit.complete_codex_first_turn(client, fields, home, where, settings.settings,
+                                                 conf.read("direct").number("worker_first_turn_seconds"), child.name)
     if resume and pane.transcript.session_id != resume:
         raise Refusal(f"{child.name}: the Codex pane resumed another session")
     return pane, datetime.fromisoformat(fields["started_at"]), previous_terminal
+
+
+def opening_prompt(doc: Path, family: Literal["claude", "codex"], resuming: bool) -> str:
+    command = command_for_family("/showrunner:produce", family)
+    return f"{command} {doc}" + (" resume" if resuming else "")
 
 
 def launch(child: ProductionDocument, model: str, effort: str, resume: str | None, cwd: Path,
@@ -296,7 +304,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
                 return before_prompt(observed)
             return ensure_staff_showrunner(child, runtime_id=observed.session_id)
 
-        def remember_pending(place: herdr.HerdrPlace, at: datetime) -> None:
+        def remember_pending(place: herdr.HerdrPlace, at: datetime, launch_fields: dict[str, str]) -> None:
             path = pending_codex_claim(child)
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -304,7 +312,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
             except herdr_types.HerdrFailure:
                 terminal = ""
             write_text_atomic(path, json.dumps({
-                "caller": receipt_caller or showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
+                **launch_fields, "caller": receipt_caller or showrunners.own_name(), "resume": resume or "", "home": str(selected.home),
                 "profile": profile.triple.value(), "started_at": at.isoformat(),
                 "herdr_session": place.session, "pane": place.pane,
                 "terminal": terminal,
@@ -317,7 +325,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
         if owner is not None:
             test_role = development_roles.is_test_kind(owner.kind)
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
-            f"/showrunner:produce {child.doc}" + (" resume" if resume else ""), selected.home, settings,
+            opening_prompt(child.doc, "codex", bool(resume)), selected.home, settings,
             configuration.environment(retained_environment), configured, 90_000, publish,
             resume=session_id if opening_receipt is not None else resume or "",
             remember_pending=remember_pending if test_role else None,
@@ -327,7 +335,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
         and sessions.latest_transcript(transcript.session_id, transcript.config_dir / "projects") is not None)
     if not resuming:
         transcript = herdr.SessionTranscript(selected.dir, "")
-    prompt = f"/showrunner:produce {child.doc}" + (" resume" if resuming else "")
+    prompt = opening_prompt(child.doc, "claude", resuming)
     owner = retained_owner if retained_environment else staff.initial_snapshot().by_current_session(session_id)
     configured = (member_launch.ConfiguredLaunch(accounts.numbered_account_label(selected.label, "claude"),
                     member_launch.ModelId(profile.settings.model), member_launch.Effort(profile.settings.effort), selected.dir)
@@ -509,7 +517,7 @@ def _main(argv: list[str]) -> int:
                 prompt_attempted = fields.get("prompt_attempted") is True
                 if family == "codex" and prompt_attempted and isinstance(place, pane_reader.NotInHerdr):
                     transcript = herdr.SessionTranscript(identity.config_dir, identity.session_id)
-                    prompt = f"/showrunner:produce {child.doc}" + (" resume" if resume else "")
+                    prompt = opening_prompt(child.doc, family, bool(resume))
                     receipt = add_unit.codex_opening_receipt(transcript, prompt, identity.started_at)
                     if isinstance(receipt, herdr.PromptNotSubmitted):
                         raise Refusal(f"{child.name}: the saved opening is unconfirmed. {receipt.reason}")
@@ -617,7 +625,7 @@ def _main(argv: list[str]) -> int:
                     codex_receipt = receipt
     try:
         if isinstance(place, herdr.HerdrPlace):
-            prompt = f"/showrunner:produce {child.doc}" + (" resume" if resume else "")
+            prompt = opening_prompt(child.doc, family, bool(resume))
             transcript = herdr.SessionTranscript(identity.config_dir, identity.session_id)
             if family == "codex":
                 terminal = terminal or herdr.Herdr(place.session).command_terminal(place.pane)

@@ -4,9 +4,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
-import secrets
 import sys
-import tempfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum, auto
@@ -96,6 +94,7 @@ def _flushed_temporary_file(path: Path, content: str | bytes, *, mode: int = 0o6
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     else:
         remove_dead_temporary_files(path)
+        import tempfile  # Loaded here: short commands that only read pay no tempfile import (L643).
         descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.{os.getpid()}.", suffix=".tmp", dir=path.parent)
         temporary = Path(name)
     try:
@@ -152,6 +151,7 @@ def write_locked_atomic(path: Path, content: str | bytes, *, mode: int | None = 
 
 def _default_permissions(path: Path) -> int:
     """Read kernel-selected permissions from an empty sibling without changing the process umask."""
+    import secrets  # Loaded here for the same reason as tempfile above (L643).
     while True:
         probe = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         try:

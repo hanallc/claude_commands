@@ -70,6 +70,10 @@ class GateControllerStopFailed(SliceStopFailed):
     """The stop could not confirm the end of a gate controller."""
 
 
+class GateControllerOutsideRunSlice(GateControllerStopFailed):
+    """The caller cannot start a controller for a different run slice."""
+
+
 class GateControllerBusy(GateControllerStopFailed):
     """Another caller holds the controller submission lock."""
 
@@ -173,6 +177,9 @@ def _read_cgroup_file(directory: int, name: str) -> bytes:
 
 
 DETACHED_SLICE_ENV = "DETACHED_RUN_SLICE"
+# The TMPDIR of the caller of a detached run. A process that outlives the run's command takes it back,
+# because the run removes its own TMPDIR when the command ends. An empty value means no TMPDIR.
+DETACHED_OUTER_TEMP_ENV = "DETACHED_RUN_OUTER_TMPDIR"
 RUN_SLICE_RECORD_SUFFIX = ".run-slice"
 GATE_CONTROLLER_ENV = "AWS_GATE_CONTROLLER_RECORD"
 _GATE_UNIT = re.compile(r"cloud-(?:gate|paired-trial)-[0-9a-f]{32}")
@@ -311,7 +318,7 @@ class GateController:
         if slice_name:
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
                        for parent in cgroup_path(os.getpid()).parents):
-                raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
+                raise GateControllerOutsideRunSlice(f"{unit}: the caller is outside its run slice")
         controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
         atomic_file.write_text_atomic(controller.record, json.dumps({
             "unit": unit, "timeout": timeout, "folder": str(folder), "slice": slice_name,

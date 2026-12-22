@@ -125,11 +125,11 @@ def resume_message(why: str, *, pause: staff.Paused | staff.Active = _ACTIVE,
                    own_pass: BusyPass | NoOwnPass = NO_OWN_PASS,
                    unit: staff.StaffRow | None = None, detached: str = "") -> str:
     moved = f" You were moved from {move.source} to {move.destination}." if isinstance(move, AccountMove) else ""
+    stopped = f"You were stopped and resumed because {why}." if why else "You were stopped and resumed."
     if isinstance(pause, staff.Paused):
-        stopped = f"You were stopped and resumed because {why}." if why else "You were stopped and resumed."
         return script_prompt(f"{stopped}{moved} {paused_message(pause, backend)}")
     if isinstance(own_pass, BusyPass):
-        opening = context or f"You were stopped and resumed because {why}.{moved}"
+        opening = context or f"{stopped}{moved}"
         return script_prompt(f"{opening}\nContinue pass {own_pass.dispatch_id} in this conversation. Keep the same pass id."
                              + ("\n" + detached if detached else ""))
     lines: list[str] = []

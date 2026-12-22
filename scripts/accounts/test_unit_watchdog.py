@@ -51,7 +51,7 @@ from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.message import codex_daemon, roster, send, session_records, sessions
+from scripts.message import codex_daemon, review_hold, roster, send, session_records, sessions
 from scripts.production import codex_hard_stop, session_staff, stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
@@ -480,7 +480,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             return send.EXIT[result.outcome], f"{result.outcome.upper()}: {result.detail}\n", ""
 
         first_delivery = f"{prefix}-notice-1"
-        options = send.parse(["--announcement", "--from", prefix, "--to", f"staff:{director.id}",
+        options = send.parse(["--announcement", "--from", parent.name, "--to", f"staff:{director.id}",
                               "--delivery-id", first_delivery, "--text", "Fixture notice"])
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
@@ -491,13 +491,20 @@ class QualifiedRecoveryTests(StaffTestCase):
               patch.object(send, "run", side_effect=transport)):
             self.assertEqual(send.send(options).outcome, "sent")
             self.assertTrue(staff.delivery_recorded(director.id, first_delivery))
-            for detail, result_type in (("unavailable before the first request", send.RecipientNotReached),
-                                        ("rejected on the first host", send.Result)):
-                with self.subTest(queue_failure=detail):
+            for detail in ("unavailable before the first request", "rejected on the first host"):
+                with self.subTest(queue_failure=detail), patch.object(review_hold, "start_kept_delivery") as wake:
                     failure = options._replace(delivery_id=f"{prefix}-{detail.split()[0]}",
                                                text=f"Fixture notice {detail}")
                     result = send.send(failure)
-                    self.assertEqual((type(result), result.outcome), (result_type, "failed"))
+                    self.assertEqual(result.outcome, "kept", result.detail)
+                    # The pause lock can also wake the director for an earlier retry.
+                    recipients = [call.args[0] for call in wake.call_args_list]
+                    self.assertEqual(recipients.count(parent.id), 1)
+                    self.assertEqual(set(recipients), {parent.id, director.id})
+                    originals = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+                    self.assertEqual(sum(entry["text"] == send.body_text(failure) for entry in originals), 1)
+                    notices = send.read_queue(send.queue_path(send.staff_queue_key(parent.id)))
+                    self.assertEqual(sum(send.body_text(failure) in notice["text"] for notice in notices), 1)
                     self.assertFalse(staff.delivery_recorded(director.id, failure.delivery_id))
             interrupted = options._replace(delivery_id=f"{prefix}-accepted")
             with patch.object(staff, "confirm_delivery", side_effect=OSError("receipt write interrupted")):
@@ -512,7 +519,10 @@ class QualifiedRecoveryTests(StaffTestCase):
                     _ = send.send(rejected)
             ambiguous = options._replace(delivery_id=f"{prefix}-ambiguous",
                                          text="Fixture notice unconfirmed on the first host")
-            self.assertEqual(send.send(ambiguous).outcome, "pending")
+            self.assertEqual(send.send(ambiguous).outcome, "kept")
+            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            queued, = send.read_queue(send.queue_for(f"codex:{first.current_session}"))
+            self.assertEqual((queued["key"], queued["text"]), (ambiguous.delivery_id, ambiguous.text))
             busy = options._replace(delivery_id=f"{prefix}-busy-pane", text=pane_notice)
             lock_target = send.Message(f"codex:{first.current_session}", prefix, "", pane_notice, busy.delivery_id)
             with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
@@ -551,10 +561,9 @@ class QualifiedRecoveryTests(StaffTestCase):
                     self.assertEqual(result.outcome, expected, result.detail)
                     self.assertTrue(staff.delivery_recorded(director.id, saved.delivery_id))
                     self.assertEqual(send.send(saved).outcome, "skipped")
-            unsure = send.send(ambiguous)
-            self.assertEqual(unsure.outcome, "pending")
-            self.assertIn(ambiguous.delivery_id, unsure.detail)
-            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            self.assertEqual(send.send(ambiguous).outcome, "sent")
+            self.assertTrue(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            self.assertEqual(send.send(ambiguous).outcome, "skipped")
             stale = send.parse(["--to", f"codex:{first.current_session}", "--here", "--skip-closed",
                                 "--from", prefix, "--text", "Fixture notice for the fixed address"])
             with (patch.object(roster, "roster", return_value=visible(successor, "mac")),
@@ -575,7 +584,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             self.assertEqual(send.send(second).outcome, "sent")
             self.assertTrue(staff.delivery_recorded(director.id, dispatch))
             self.assertEqual(send.send(second).outcome, "skipped")
-        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor])
+        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor, successor])
         assert isinstance(replacement.ownership, staff.RecordedOwnership)
         self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 6)
         self.assertEqual([command[2] for command in world.commands if command[:2] == ("agent", "prompt")], ["w1:p2"])
@@ -944,7 +953,7 @@ class UnitWatchdogTests(unittest.TestCase):
         notice = unit_watchdog.RestartFailureNotice(account="claude4", generation="first",
                                                     session="alpha", reference="alpha")
         outcomes: list[str] = []
-        window = conf.read("shutdown").whole("move_alert_repeat_minutes")
+        window = conf.read("accounts").whole("move.alert_repeat_minutes")
 
         def push(text: RenderedPush, key: str) -> bool:
             argv = user_send_argv(text, key=key)
@@ -1188,9 +1197,7 @@ class UnitWatchdogTests(unittest.TestCase):
                   patch.object(unit_lookup, "observed_session_labels", return_value=evidence),
                   patch.object(herdr.Herdr, "retitle", return_value=False) as retitle,
                   patch.object(staff, "initial_snapshot", return_value=record),
-                  patch.object(stop_resume, "_detach"),
-                  patch.object(herdr, "heal_claude_trust", return_value=herdr.Trusted(
-                      Path(cast(str, owner["cwd"])), config / ".claude.json", Path(cast(str, owner["cwd"]))))):
+                  patch.object(stop_resume, "_detach")):
                 result = self.shared_resume("alpha", why="maintenance complete")
                 row = record.by_current_session(owner["session_id"])
                 assert row is not None

@@ -6,6 +6,7 @@ import html
 import io
 import json
 import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -50,6 +51,7 @@ class RefusedActionFixture(unittest.TestCase):
     projects: Path = Path()
     folder: Path = Path()
     alerts: list[list[str]] = []
+    reminders: list[list[str]] = []
     alert_status: int = 0
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
     queue_decode: Callable[[Path, str, Path, float], None] = staticmethod(
@@ -79,6 +81,7 @@ class RefusedActionFixture(unittest.TestCase):
             "schema": 2, "rows": [row.to_json() for row in self.members.rows],
         }))
         self.alerts = []
+        self.reminders = []
         _ = self.enterContext(patch.object(refused_actions, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(refused_actions, "subprocess", SimpleNamespace(
             run=self.send, SubprocessError=subprocess.SubprocessError, CalledProcessError=subprocess.CalledProcessError)))
@@ -105,7 +108,10 @@ class RefusedActionFixture(unittest.TestCase):
         self.assertTrue(capture_output)
         self.assertFalse(check)
         self.assertGreater(timeout, 0)
-        self.alerts.append(command)
+        if command[command.index("--key") + 1].startswith("reminder:"):
+            self.reminders.append(command)
+        else:
+            self.alerts.append(command)
         return subprocess.CompletedProcess(command, self.alert_status)
 
     def call(self, tool_id: str, command: str | dict[str, object], at: float, *,
@@ -153,6 +159,18 @@ class RefusalWatchStartTests(RefusedActionFixture):
     def saved_state(self) -> dict[str, object]:
         return cast(dict[str, object], json.loads((self.folder / f"{UNIT.id}.json").read_text()))
 
+    def test_session_history_keeps_handoffs_when_the_state_is_missing_or_unreadable(self) -> None:
+        latest = staff.native_id(fixture_runtime_id("latest-session"))
+        member = staff.update_current_session(UNIT.current_session, latest)
+        expected = {UNIT.current_session, latest}
+        self.assertCountEqual(refused_actions.member_sessions(member), expected)
+        self.assertFalse(self.folder.exists())
+        self.folder.mkdir(parents=True)
+        path = self.folder / f"{member.id}.json"
+        _ = path.write_text("{")
+        self.assertCountEqual(refused_actions.member_sessions(member), expected)
+        self.assertEqual(path.read_text(), "{")
+
     def test_first_scan_ignores_refusals_through_the_watch_start(self) -> None:
         self.call("old", "mv old new", NOW - 60 * MINUTE)
         self.call("boundary", "mv next archive", NOW)
@@ -191,7 +209,8 @@ class RefusalWatchStartTests(RefusedActionFixture):
                 saved = self.saved_state()
                 self.assertEqual(saved["resumed_through"], NOW)
                 migrated = refused_actions.PendingRefusal(at=later["at"], tool="", text=later["label"],
-                                                           omitted=0, reason=later["reason"], notified=[UNIT.id, OWNER.id])
+                                                           omitted=0, reason=later["reason"], notified_at=NOW,
+                                                           notified=[UNIT.id, OWNER.id])
                 expected = {prefix + "later": migrated} if keep_later else {}
                 self.assertEqual(saved["refusals"], expected)
 
@@ -203,6 +222,60 @@ class RefusedActionTests(RefusedActionFixture):
         super().setUp()
         self.enterContext(accepting_console_text())
         self.scan(NOW - 61 * MINUTE)
+
+    def test_one_reminder_an_hour_after_the_first_notice(self) -> None:
+        self.call("move", "mv old new", NOW - 60 * MINUTE)
+        self.scan()
+        self.scan(NOW + 60 * MINUTE - 1)
+        self.assertEqual(self.reminders, [])
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(len(self.reminders), 2)
+        self.assertEqual({cmd[cmd.index("--to") + 1] for cmd in self.reminders},
+                         {f"staff:{UNIT.id}", f"staff:{OWNER.id}"})
+        for cmd in self.reminders:
+            self.assertIn("--once-per-key", cmd)
+            message = cmd[cmd.index("--text") + 1]
+            self.assertIn("mv old new", message)
+            self.assertIn("[Git Destructive].", message)
+            self.assertIn("One hour has passed.", message)
+            self.assertIn('The "resumed" command records that your work continued without the refused action.', message)
+            self.assertIn("It closes your own card. Review keeps the closed card.", message)
+            self.assertIn("If the permission check refuses this command, leave the card open for review. Do nothing more.", message)
+            self.assertIn(f"refused_actions resumed {self.identity('move')}", message)
+            self.assertIn(f"refused_actions file {self.identity('move')}", message)
+        self.scan(NOW + 24 * 60 * MINUTE)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(len(self.reminders), 2)
+        self.assertEqual(self.questions(), [])
+
+    def test_no_reminder_after_resume_or_filing(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.call("copy", "cp old new", NOW - MINUTE)
+        self.scan()
+        self.run_command("resumed", self.identity("move"))
+        self.file("copy")
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.assertEqual(len(self.alerts), 4)
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_old_notices_start_the_hour_once_and_keep_prior_filings(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.call("copy", "cp old new", NOW - MINUTE)
+        self.scan()
+        self.file("copy")
+        path = self.folder / f"{UNIT.id}.json"
+        saved = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))
+        for refusal in saved["refusals"].values():
+            del refusal["notified_at"]
+            _ = refusal.pop("filed", None)
+        _ = path.write_text(json.dumps(saved))
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.scan(NOW + 120 * MINUTE)
+        self.assertEqual(len(self.reminders), 2)
+        for cmd in self.reminders:
+            self.assertIn(self.identity("move"), cmd[cmd.index("--key") + 1])
 
     def test_file_reviews_the_question_context_and_each_choice(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
@@ -242,18 +315,61 @@ class RefusedActionTests(RefusedActionFixture):
         reader.assert_called_once()
         self.assertEqual(len(self.questions()), 1)
 
-    def test_refused_question_close_and_resume_send_notices_without_cards(self) -> None:
+    def test_refused_responses_keep_the_original_card_and_denial_history(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        self.file("move")
+        original, = self.questions()
+        identity = self.identity("move")
+        command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        resume = f"{command} resumed {identity}"
+        responses = (("Bash", resume), ("REPL", f"(await $`{resume}`.nothrow()).output"),
+                     ("Bash", f"{command} {shlex.join(self.file_words('move'))}"))
+        history: dict[str, object] = {}
+        for index, (tool, text) in enumerate(responses, 1):
+            key = f"response-{index}"
+            reason = "[Undermining Oversight]."
+            self.call(key, {"code": text} if tool == "REPL" else text, NOW + index, tool=tool, reason=reason)
+            self.scan(NOW + index)
+            history[self.identity(key)] = dict(at=NOW + index, tool=tool, text=text, omitted=0, reason=reason)
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.pending(), f"{identity} mv old new\n")
+        self.assertEqual(self.questions(), [original])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.reminders, [])
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual(state["refusals"][identity].get("denials"), history)
+
+    def test_refused_repl_response_stops_the_reminder(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.scan()
+        identity = self.identity("move")
+        command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+        code = f"(await $`{command} resumed {identity}`.nothrow()).output.slice(-300)"
+        self.call("response", {"code": code}, NOW + MINUTE, tool="REPL")
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(self.pending(), f"{identity} mv old new\n")
+        state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+        self.assertEqual(state["refusals"][identity].get("denials"), {
+            self.identity("response"): dict(at=NOW + MINUTE, tool="REPL", text=code, omitted=0, reason="[Git Destructive].")})
+
+    def test_unknown_response_and_unrelated_commands_keep_separate_notices(self) -> None:
         close = "scripts/lib/py -m scripts.production.update_registration withdraw Q828"
         resume = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('old')}"
-        self.call("close", close, NOW - MINUTE)
-        self.call("resume", resume, NOW - 30)
+        known = f"scripts/lib/py -m scripts.production.refused_actions resumed {self.identity('close')}"
+        commands = (("close", close), ("resume", resume), ("quoted", f"echo {known}"),
+                    ("mixed", f"{known} && echo done"))
+        for tool_id, text in commands:
+            self.call(tool_id, text, NOW - MINUTE)
         self.scan()
-        self.scan(NOW + 24 * 60 * MINUTE)
-
+        self.scan(NOW + 60 * MINUTE)
         self.assertEqual(self.questions(), [])
-        self.assertEqual(len(self.alerts), 4)
+        self.assertEqual(len(self.alerts), 2 * len(commands))
+        self.assertEqual(len(self.reminders), 2 * len(commands))
         notice_command = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
-        for tool_id, refused in (("close", close), ("resume", resume)):
+        for tool_id, refused in commands:
             identity = self.identity(tool_id)
             messages = [command for command in self.alerts
                         if command[command.index("--key") + 1].rsplit("@", 1)[0] == identity]
@@ -266,7 +382,10 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
-                self.assertIn(f"\n{notice_command} resumed {identity}\n", message)
+                resumed_lines = (f"run this command alone, in its own call, in the {UNIT.name} session.",
+                                 f"{notice_command} resumed {identity}",
+                                 'The "resumed" command records that your work continued without the refused action.')
+                self.assertIn("\n".join(resumed_lines) + "\n", message)
                 self.assertIn(f"\n{notice_command} file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
@@ -484,7 +603,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn(f"<pre><code>{text}</code></pre>", markup)
         migrated = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))["refusals"]
         self.assertEqual(migrated[identity], {"at": NOW - MINUTE, "tool": "", "text": text, "omitted": 2500,
-                                              "reason": "Refused.", "notified": [UNIT.id, OWNER.id]})
+                                              "reason": "Refused.", "notified": [UNIT.id, OWNER.id],
+                                              "notified_at": NOW, "filed": True})
         self.assertEqual(migrated[short]["omitted"], 0)
 
     def test_file_accepts_the_stopped_and_cause_names_of_an_older_notice(self) -> None:
@@ -1566,21 +1686,47 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(self.pending(), "")
 
     def test_pending_file_and_resume_keep_a_refusal_id_after_a_session_move(self) -> None:
+        project = self.path.parent
+        self.path = project / UNIT.current_session / "subagents" / "agent-helper.jsonl"
+        self.path.parent.mkdir(parents=True)
+        self.call("reset", "git reset --hard", NOW - 2 * MINUTE)
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
+        self.write_scan_config(command_chars=4000)
+        response = "refused_actions file " + self.identity("move") + " --why " + "x" * 2100
+        self.call("response", response, NOW, reason="Original reason.")
+        self.scan()
+        self.assertEqual(len(self.alerts), 4)
+        self.run_command("resumed", self.identity("reset"))
+        self.alerts.clear()
         _ = staff.record_path().write_text(json.dumps({
             "schema": 2, "rows": [OWNER.to_json(), UNIT.to_json(), PRODUCER.to_json()],
         }))
         latest = staff.StaffId(fixture_runtime_id("new-account-session"))
         _ = staff.update_current_session(UNIT.current_session, latest)
         self.members = staff.snapshot()
+        inherited = project / latest / "subagents" / self.path.name
+        inherited.parent.mkdir(parents=True)
+        self.write_scan_config(command_chars=2000)
+        _ = inherited.write_bytes(self.path.read_bytes().replace(b"Original reason.", b"Updated reason."))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
+            self.scan()
             self.assertIn(self.identity("move"), self.pending())
+            self.assertEqual(self.pending(), f"{self.identity('move')} mv old new\n")
+            self.assertEqual(self.alerts, [])
+            state = cast(refused_actions.UnitRefusals, json.loads((self.folder / f"{UNIT.id}.json").read_text()))
+            denials = state["refusals"][self.identity("move")].get("denials", {})
+            self.assertEqual({key: event["reason"] for key, event in denials.items()},
+                             {self.identity("response"): "Updated reason."})
             self.file("move")
             opened, = self.questions()
             self.assertEqual(opened.item.get("permission_refusals"), [self.identity("move")])
             self.run_command("resumed", self.identity("move"))
             self.assertEqual(self.pending(), "")
+            self.path = inherited
+            self.call("new", "mv next archive", NOW)
+            self.scan()
+            self.assertEqual(self.pending(), f"{self.identity('new', session=latest)} mv next archive\n")
         closed, = self.questions()
         self.assertEqual(closed.status, "closed")
         self.assertEqual(closed.item.get("closed_by"), UNIT.name)
@@ -1599,6 +1745,7 @@ class RefusedActionTests(RefusedActionFixture):
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": latest}):
             self.assertIn(self.identity("middle", session=middle), self.pending())
         self.assertEqual(staff.refusal_handoff_paths(UNIT.id), [])
+        self.assertIn(middle, refused_actions.member_sessions(replace(UNIT, current_session=latest)))
 
     def test_partial_archive_advances_across_scans(self) -> None:
         self.call("first", "mv old new", NOW - 59 * MINUTE)

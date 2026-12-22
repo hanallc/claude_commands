@@ -1,31 +1,27 @@
 """Shared fixtures for memory feed."""
 from __future__ import annotations
+from scripts.build_queue.test_memory_feed_render import FIXTURE_MACHINE as FIXTURE_MACHINE, node_executable as node_executable
 from scripts.build_queue import admission_state
 from scripts.build_targets import execution_transport
 from scripts.copies import remote_copy_records
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement
 from scripts.build_queue.remote_use import BoxCpu, CpuNotReported, NOT_READ, PidNotReported, RemoteUse, UnknownUse
-import ctypes
 import functools
 import json
 import io
 import os
 import re
-from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import shutil
-import signal
 import subprocess
-import sys
 import tempfile
-import threading
 import time
 import unittest
-from typing import IO, ClassVar, Literal, TypedDict, cast, override
+from typing import Literal, TypedDict, cast, override
 from unittest import mock
 from scripts.aws_target import aws_cli, gate_dispatch, ledger
 from scripts.build_hold.owning_session import NoOwningSession
@@ -51,8 +47,6 @@ from scripts.lint import test_memory_admit as memory_tests
 from scripts.lib import atomic_file, conf, process_start, test_hang_guard
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
-from scripts.lib.process_group import run_process_group
-from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.review_links import console_theme
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib.build_steps import read_step_names
@@ -85,15 +79,6 @@ FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
 
 
 UNIT_LABELS_FOR = unit_labels.unit_labels_for
-
-
-FIXTURE_MACHINE = "fixture"
-
-
-@functools.cache
-def node_executable() -> str:
-    """Find node once for the module. Each glob of /nix/store costs about 15 ms of CPU."""
-    return shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
 
 
 class FeedStopped(Exception):
@@ -1260,7 +1245,7 @@ process.stdout.write(JSON.stringify({
             fixture.configure_cloud_lanes(8)
             path = fixture.root / "build_targets.conf"
             scaler = register_scaler(fixture)
-            _ = write_config_fixture(path, "lanes.natedev.claude_commands=1\nlanes.exempt_unit=natemerge\n")
+            _ = write_config_fixture(path, "lanes.natedev.claude_commands=1\n")
             for _slot in range(8):
                 cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
                 _ = only_admitted(fixture.server.handle_request(cloud))
@@ -1751,102 +1736,6 @@ process.stdout.write(JSON.stringify({
             return memory_feed.build_tool_ram((), 0, waiters)
 
 
-def end_with_this_thread() -> Callable[[], None]:
-    """Return a fork hook that ends the child with SIGKILL when the thread that starts it ends.
-
-    PR_SET_PDEATHSIG follows the starting thread, so the caller starts the child from the main thread.
-    """
-    libc = ctypes.CDLL(None, use_errno=True)
-    parent = os.getpid()
-
-    def set_death_signal() -> None:
-        # A parent that died before prctl already gave the child to another process; the child ends at once.
-        if cast(int, libc.prctl(1, signal.SIGKILL, 0, 0, 0)) != 0 or os.getppid() != parent:
-            os._exit(1)
-
-    return set_death_signal
-
-
-def shared_chrome_debugger(case: type[unittest.TestCase]) -> str:
-    """Start one headless Chrome for the class and return its debugger address. Each proof opens its own tab.
-
-    Chrome lives no longer than the test process: it stays in the test's process group, so a group stop
-    reaches it, and its parent death signal ends it when the test process dies. Its folders stay under
-    the run's TMPDIR, so a stopped run leaves nothing outside its own folder. Only its sockets use the
-    short browser socket folder, which the next sweep removes after a stopped run.
-    """
-    names = ("google-chrome-stable", "google-chrome", "chromium")
-    executable = os.environ.get("CHROME") or next((found for name in names if (found := shutil.which(name))), "")
-    if not executable:
-        raise AssertionError("No Chrome browser found. Set CHROME or put google-chrome-stable, google-chrome, or chromium on PATH.")
-    profile = Path(case.enterClassContext(tempfile.TemporaryDirectory(prefix="builds-page-chrome-")))
-    environment = case.enterClassContext(browser_socket_environment())
-    chrome = subprocess.Popen([executable, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-                               "--no-first-run", "--disable-extensions", "--disable-background-networking",
-                               "--remote-debugging-port=0", f"--user-data-dir={profile / 'profile'}", "about:blank"],
-                              env=environment, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                              preexec_fn=end_with_this_thread() if sys.platform == "linux" else None)
-    errors: IO[str] | None = chrome.stderr
-    assert errors is not None
-    case.addClassCleanup(errors.close)
-    output: list[str] = []
-    for line in errors:
-        output.append(line)
-        if match := re.search(r"DevTools listening on (ws://\S+)", line):
-            break
-    else:
-        _ = chrome.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        raise AssertionError("Chrome closed before its debugger started.\n" + "".join(output))
-    # Read the rest of stderr until Chrome exits, so a full pipe never blocks Chrome.
-    drain = threading.Thread(target=errors.read, daemon=True)
-    drain.start()
-    case.addClassCleanup(drain.join, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-    case.addClassCleanup(chrome.wait, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-    case.addClassCleanup(chrome.terminate)
-    return match[1]
-
-
-class BuildsPageProofFixture(unittest.TestCase):
-    chrome_debugger: ClassVar[str] = ""
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls.chrome_debugger = shared_chrome_debugger(cls)
-
-    def run_page_proof(self, *, gate: bool, mode: str | None = None,
-                       kill_cell: str = "") -> tuple[Path, dict[str, object]]:
-        source = Path(__file__).resolve()
-        executable = node_executable()
-        proof = source.with_name("memory_page_proof.mjs")
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="builds-page-proof-")))
-        command = [executable, str(proof), *(["--gate"] if gate else []), str(directory)]
-        if mode is not None:
-            command.append(mode)
-        if kill_cell:
-            command.append(kill_cell)
-        environment = {**os.environ, "PYTHON": sys.executable, "PAGE_PROOF_FIXTURE": str(page_proof_fixture()),
-                       "CHROME_DEBUGGER": self.chrome_debugger}
-        for setting in ("MEMORY_PAGE_SHOT", "SWAP_BEFORE_PAGE", "STEADY_BASELINE"):
-            _ = environment.pop(setting, None)
-        write_private_build_roots(directory / "build_folders.conf", directory, FIXTURE_MACHINE)
-        _ = write_config_fixture(directory / "review_links.conf")
-        _ = write_config_fixture(directory / "user_zone.conf")
-        try:
-            result = run_process_group(command,
-                env={**environment, "CONF_DIR": str(directory), "TMPDIR": str(directory)},
-                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        except subprocess.TimeoutExpired as stopped:
-            # The proof names its open DevTools requests on the guard's stop; the failure keeps that text.
-            self.fail(f"{stopped}\n{stopped.stdout or ''}{stopped.stderr or ''}")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        verdict = cast(dict[str, object], json.loads(result.stdout.splitlines()[-1]))
-        self.assertIs(verdict.get("pass"), True)
-        return directory, verdict
-
-
 def icons_as_names(html: str) -> str:
     """Return the HTML with each machine icon in a line of words replaced by "[name]"."""
     return re.sub(r'<span class="machine machine-icon" data-machine="[^"]+"[^>]* role="img" aria-label="([^"]+)">.*?</span>',
@@ -1866,26 +1755,3 @@ def write_user_slices(user: Path, *, agents: bool = True, guarantee: str = "2147
         _ = (agents_slice / "memory.current").write_text(f"{6 * gib}\n")
         _ = (agents_slice / "memory.stat").write_text(f"anon {5 * gib}\nshmem 0\ninactive_file {gib}\n")
         _ = (agents_slice / "memory.swap.current").write_text(f"{4 * gib}\n")
-
-
-_page_proof_fixture: list[Path] = []
-
-
-def page_proof_fixture() -> Path:
-    """Build the browser proof fixture once for this module; each proof run copies it."""
-    if not _page_proof_fixture:
-        folder = Path(tempfile.mkdtemp(prefix="builds-page-fixture-"))
-        unittest.addModuleCleanup(shutil.rmtree, folder, ignore_errors=True)
-        write_private_build_roots(folder / "build_folders.conf", folder, FIXTURE_MACHINE)
-        _ = write_config_fixture(folder / "review_links.conf")
-        builder = ("import sys; from pathlib import Path; "
-                   "from scripts.build_queue.test_memory_hover import write_page_proof_fixture; "
-                   "write_page_proof_fixture(Path(sys.argv[1]))")
-        result = subprocess.run([sys.executable, "-c", builder, str(folder)], cwd=Path(__file__).resolve().parents[2],
-            env={**os.environ, "HOME": str(folder), "CONF_DIR": str(folder), "HERDR_BIN": "/nonexistent/herdr"},
-            capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        if result.returncode:
-            raise AssertionError("The browser proof fixture failed:\n" + result.stdout + result.stderr)
-        unittest.addModuleCleanup(_page_proof_fixture.clear)
-        _page_proof_fixture.append(folder)
-    return _page_proof_fixture[0]

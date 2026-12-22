@@ -12,6 +12,7 @@ import os
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, staff_sources, session_staff
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.staff_test_support import DEFAULT_SHOWRUNNER_LOG, StaffTestCase, unit_membership
@@ -338,8 +340,14 @@ class StaffSourcesTests(StaffTestCase):
         self.assertEqual(errors.getvalue().splitlines(), [
             "staff sources: Codex process 42401: process disappeared"])
 
+    def _fresh_codex_start(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=37\n")
+        _ = self.enterContext(mock.patch.object(staff, "session_started_at", return_value=datetime.now(timezone.utc)))
+
     def test_codex_worker_without_a_launch_record_is_staff(self) -> None:
         from scripts.message import process_table
+
+        self._fresh_codex_start()
 
         owner = unit_membership("show", "unit")
         worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
@@ -393,6 +401,107 @@ class StaffSourcesTests(StaffTestCase):
             self.assertIsInstance(staff_sources.CodexProcessThreads().thread(42401, environment),
                                   staff_sources.UnprovedCodexPaneThread)
         resume.assert_not_called()
+
+    def test_worker_removal_checks_only_matching_fresh_codex_launches(self) -> None:
+        from scripts.message import process_table
+
+        self._fresh_codex_start()
+
+        owner = unit_membership("show", "unit")
+        worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
+        record = staff.snapshot()
+        place = herdr.HerdrPlace("agents", "test:pane")
+        arguments = ["codex", "--model", "gpt-6.3-astra"]
+        proc = self.root / "proc"
+        foreground_test_support.write_argv(proc, 42401, arguments)
+        table = {42401: process_table.Process(42401, 1, "codex", " ".join(arguments))}
+        environment = {"HERDR_PANE_ID": place.pane}
+        launch = pane_record.launch(place.pane, worker.current_session, str(self.root), {}, [], kind="codex")
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc), "HERDR_PLATFORM": "linux"}),
+              mock.patch.object(process_table, "snapshot", return_value=table),
+              mock.patch.object(pane_reader, "process_environment", return_value=environment),
+              mock.patch.object(sessions, "process_start", return_value="1"),
+              mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={
+                  "pane": {}, "process_info": {"foreground_processes": [{"pid": 42401, "argv": arguments}]}}),
+              mock.patch.object(session_staff, "member_sources", return_value=MemberSources(())) as sources,
+              redirect_stderr(io.StringIO()) as errors):
+            staff_sources.require_worker_stopped(record, worker.id)
+            self.assertIn("pane is starting", errors.getvalue())
+            other = pane_record.launch(place.pane, owner.current_session, str(self.root), {}, [], kind="codex")
+            sources.return_value = MemberSources((other,))
+            staff_sources.require_worker_stopped(record, worker.id)
+            sources.return_value = MemberSources((launch,))
+            with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+                staff_sources.require_worker_stopped(record, worker.id)
+            sources.return_value = MemberSources(())
+            environment["CODEX_THREAD_ID"] = worker.current_session
+            with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+                staff_sources.require_worker_stopped(record, worker.id)
+
+    def _check_codex_panes(self, worker: staff.StaffRow, *, missing: tuple[str, ...] = (),
+                           starting: bool = False, sources: MemberSources | None = None,
+                           thread: str = "") -> str:
+        from scripts.message import process_table
+
+        self._fresh_codex_start()
+
+        proc = self.root / "proc"
+        table: dict[int, process_table.Process] = {}
+        places: list[herdr.HerdrPlace] = []
+        replies: list[object] = []
+        for pid, native in enumerate(missing, 42401):
+            arguments = ["codex", "resume", native]
+            foreground_test_support.write_argv(proc, pid, arguments)
+            table[pid] = process_table.Process(pid, 1, "codex", " ".join(arguments))
+            places.append(herdr.HerdrPlace("agents", f"test:p{pid}"))
+            replies.append(herdr_types.HerdrFailure("herdr pane process-info: pane_not_found", "pane_not_found"))
+        if starting:
+            foreground_test_support.write_argv(proc, 42403, ["codex"])
+            table[42403] = process_table.Process(42403, 1, "codex", "codex")
+            places.append(herdr.HerdrPlace("agents", "test:moved"))
+            replies.extend([{"process_info": {"foreground_processes": [{"pid": 42403, "argv": ["codex"]}]}},
+                            {"pane": {}}])
+        environment = {"HERDR_PANE_ID": "test:original", "CODEX_THREAD_ID": thread}
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc), "HERDR_PLATFORM": "linux"}),
+              mock.patch.object(process_table, "snapshot", return_value=table),
+              mock.patch.object(pane_reader, "process_environment", return_value=environment),
+              mock.patch.object(sessions, "process_start", return_value="1"),
+              mock.patch.object(pane_reader, "process_placement", side_effect=places),
+              mock.patch.object(pane_reader.HerdrReader, "result", side_effect=replies),
+              mock.patch.object(session_staff, "member_sources", return_value=sources or MemberSources(())),
+              redirect_stderr(io.StringIO()) as errors):
+            staff_sources.require_worker_stopped(staff.snapshot(), worker.id)
+        return errors.getvalue()
+
+    def test_missing_pane_checks_resume_environment_and_launch(self) -> None:
+        owner = unit_membership("show", "unit")
+        worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
+        other = (fixture_runtime_id("other"),)
+        self.assertIn("pane_not_found", self._check_codex_panes(worker, missing=other))
+        with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+            _ = self._check_codex_panes(worker, missing=(worker.current_session,))
+        with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+            _ = self._check_codex_panes(worker, missing=other, thread=worker.current_session)
+        launch = pane_record.launch("test:p42401", worker.id, str(self.root), {}, [], kind="codex")
+        with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+            _ = self._check_codex_panes(worker, missing=other, sources=MemberSources((launch,)))
+
+    def test_starting_pane_checks_the_original_launch_after_a_move(self) -> None:
+        owner = unit_membership("show", "unit")
+        worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
+        self.assertIn("pane is starting", self._check_codex_panes(worker, starting=True))
+        launch = pane_record.launch("test:original", worker.id, str(self.root), {}, [], kind="codex")
+        with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+            _ = self._check_codex_panes(worker, starting=True, sources=MemberSources((launch,)))
+
+    def test_two_missing_panes_and_a_starting_pane_allow_an_unrelated_worker_to_end(self) -> None:
+        owner = unit_membership("show", "unit")
+        worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
+        others = (fixture_runtime_id("other1"), fixture_runtime_id("other2"))
+        errors = self._check_codex_panes(worker, missing=others, starting=True)
+        self.assertEqual(errors.count("pane_not_found"), 2)
+        self.assertIn("pane is starting", errors)
 
     def test_worker_removal_refuses_an_unreadable_codex_placement(self) -> None:
         from scripts.message import process_table

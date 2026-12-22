@@ -5,29 +5,28 @@ import contextlib
 import fcntl
 import io
 import json
-from dataclasses import replace
 import os
 import runpy
 import shutil
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from collections.abc import Callable
-from typing import cast, override
+from collections.abc import Callable, Mapping
+from typing import TextIO, cast, override
 from unittest import mock
 
 from scripts.berth import work_name
 from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
-from scripts.astra import design_roles  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.agents import member_launch  # noqa: E402
 from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
-    fixture_runtime_id, fixture_worker, fixture_unit_location, isolated_staff_file, showrunner_relationship, unit_membership,
+    fixture_runtime_id, fixture_unit_location, isolated_staff_file, showrunner_relationship,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -40,9 +39,17 @@ RUN = "01a13f9c-0000-7000-8000-0000000000aa"
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 FAKE_BERTH = r'''#!__PYTHON__
 import json, os, sys
+call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "session": os.environ.get("CARGO_BERTH_SESSION_ID")}
+if sys.argv[1] == "hook":
+    call["payload_session"] = json.loads(sys.stdin.read())["session_id"]
 with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
-    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
-                          "session": os.environ.get("CARGO_BERTH_SESSION_ID")}) + "\n")
+    log.write(json.dumps(call) + "\n")
+if sys.argv[1] == "hook":
+    # No hook answer file: the hook says nothing, as a silent or an older cargo-berth does.
+    if os.path.exists(os.environ["FAKE_BERTH_ANSWER"] + ".hook"):
+        with open(os.environ["FAKE_BERTH_ANSWER"] + ".hook") as source:
+            sys.stdout.write(source.read())
+    sys.exit(0)
 board = os.environ["FAKE_BERTH_ANSWER"] + ".board"
 with open(board if sys.argv[1] == "board" and os.path.exists(board) else os.environ["FAKE_BERTH_ANSWER"]) as source:
     answer = json.load(source)
@@ -69,6 +76,75 @@ def acquired(reservation: str = RESERVATION) -> dict[str, str]:
 
 def patch_text(*headers: str) -> str:
     return "\n".join(["*** Begin Patch", *headers, "+line", "*** End Patch"])
+
+
+# Only the private interpreter imports the hook dependencies. It never runs a case itself.
+HOOK_PARENT = r"""
+import importlib, io, json, os, sys, types
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parents[2]))
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+programs = {}
+for name in sys.argv[1:]:
+    if name.endswith(".py"):
+        programs[name] = compile(Path(name).read_bytes(), name, "exec")
+    else:
+        importlib.import_module(name)
+
+def run():
+    # A command that the hook starts must not read the request channel.
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    sys.stdin = io.StringIO(payload)
+    module = types.ModuleType("__main__")
+    module.__file__ = script
+    sys.modules["__main__"] = module
+    sys.path.insert(0, str(Path(script).parent))
+    exec(programs[script], vars(module))
+
+for line in sys.stdin:
+    script, payload, environment, folder = json.loads(line)
+    result = forked_main(run, [script], environment, Path(folder), timeout=TEST_HANG_GUARD_SECS)
+    print(json.dumps([result.returncode, result.stdout, result.stderr]), flush=True)
+"""
+
+
+class HookParent:
+    """Keep one clean interpreter for a module. Give each hook its own child."""
+
+    def __init__(self, *imports: str) -> None:
+        self.channel: TextIO | None = None
+        self.imports: tuple[str, ...] = imports
+        self.resources: contextlib.ExitStack = contextlib.ExitStack()
+
+    def call(self, script: Path, payload: Mapping[str, object], environment: dict[str, str], folder: Path,
+             *, real: bool) -> subprocess.CompletedProcess[str]:
+        command = [sys.executable, str(script)]
+        data = json.dumps(payload)
+        if real:
+            return subprocess.run(command, input=data, capture_output=True, text=True, check=False,
+                                  env=environment, cwd=folder, timeout=TEST_HANG_GUARD_SECS)
+        if self.channel is None:
+            client, server = socket.socketpair()
+            _ = self.resources.enter_context(client)
+            with server:
+                parent = subprocess.Popen([sys.executable, "-c", HOOK_PARENT, *self.imports],
+                                          stdin=server.fileno(), stdout=server.fileno(), env=environment, cwd=script.parents[2])
+            _ = self.resources.callback(parent.wait, timeout=TEST_HANG_GUARD_SECS)
+            _ = self.resources.callback(client.shutdown, socket.SHUT_WR)
+            client.settimeout(TEST_HANG_GUARD_SECS)
+            self.channel = self.resources.enter_context(client.makefile("rw", encoding="utf-8"))
+        print(json.dumps([str(script), data, environment, str(folder)]), file=self.channel, flush=True)
+        code, output, errors = cast(tuple[int, str, str], json.loads(self.channel.readline()))
+        return subprocess.CompletedProcess(command, code, output, errors)
+
+
+BERTH = HookParent(str(HOOK), str(SHELL_HOOK), "scripts.hooks.berth_edit_check")
+
+
+def tearDownModule() -> None:
+    BERTH.resources.close()
 
 
 class BerthHookTests(unittest.TestCase):
@@ -107,9 +183,6 @@ class BerthHookTests(unittest.TestCase):
             "STAFF_FILE": str(self.root / "unit" / "staff.json"),
             "FAKE_BERTH_LOG": str(self.root / "berth.log"),
             "FAKE_BERTH_ANSWER": str(self.root / "answer.json"),
-            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
-            "DESIGN_ROLES_HOST": "fixture-host",
             **model_worktree_environment(self.root, self.root / "config"),
             "HERDR_BIN": MISSING_HERDR_BIN,
         }
@@ -190,77 +263,10 @@ class BerthHookTests(unittest.TestCase):
         self.assertIn("outside the named plan paths", refused.stdout)
         self.assertEqual(self.berth_calls(), [])
 
-    def hook(self, patch: str, tool: str = "apply_patch", cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def hook(self, patch: str, tool: str = "apply_patch", cwd: Path | None = None, *,
+             real: bool = False) -> subprocess.CompletedProcess[str]:
         payload = {"tool_name": tool, "cwd": str(cwd or self.repo), "tool_input": {"command": patch}}
-        return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True,
-                              text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
-
-    def bind_designer(self, directory: Path, phase: str) -> None:
-        design_id = "00000000-0000-4000-8000-000000000036"
-        binding = design_roles.DesignBoundToPhase(str(directory), phase, str(self.repo), ("src/lib.rs",))
-        parent = unit_membership("demo", "design-unit")
-        parent = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", self.repo), expected=parent.worktree)
-        binding = replace(binding, checkout=design_roles.UnitCheckout(parent.id))
-        thread = fixture_runtime_id("berth-designer")
-        worker = fixture_worker("lasting-designer", parent.id, runtime_id=thread)
-        design = design_roles.HeldDesign(design_roles.DesignPlacement(design_id, "fixture-host", 2), "fixture-repo",
-                                  str(self.repo), str(self.repo / "design.md"), "design",
-                                  "2026-10-21T12:00:00+00:00", binding,
-                                  (design_roles.RoleInstance("designer", "lasting-designer", design_roles.RoleOpen(worker.id)),
-                                   design_roles.RoleInstance("reviewer", "lasting-reviewer", design_roles.RoleNotOpened())),
-                                  checkout=design_roles.UnitCheckout(parent.id))
-        self.environment.update({"HELD_DESIGN_ID": design_id, "DESIGN_BINDING_GENERATION": "2"})
-        with mock.patch.dict(os.environ, self.environment):
-            design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
-        _ = (directory / "phases" / phase / "files").write_text("src/lib.rs\n")
-        _ = (directory / "progress_history_state.json").write_text(json.dumps({
-            "run_id": directory.name, "owner_staff_id": parent.id, "history_file": str(self.root / (directory.name + ".jsonl")),
-            "open_phases": [{"id": phase, "instance_id": "instance-" + phase, "status": "active"}],
-        }))
-
-    def held_hook(self, patch: str) -> str:
-        decide = cast(Callable[[str], int], runpy.run_path(str(HOOK))["decide"])
-        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {"command": patch}})
-        with mock.patch.dict(os.environ, self.environment), \
-                mock.patch.object(staff, "runtime_id", return_value=DIRECTOR), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(decide(payload), 0)
-        return output.getvalue()
-
-    def test_held_designer_uses_rebound_run_while_old_board_folder_still_exists(self) -> None:
-        current = self.side_run()
-        self.bind_designer(current, "7")
-        self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
-        self.assertEqual(self.held_hook(patch_text("*** Update File: src/lib.rs")), "")
-        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "7")])
-        self.assertEqual(self.state(), AWAITING)
-        state = cast(dict[str, object], json.loads((current / "phases/7" / phase_reservation.STATE_FILE).read_text()))
-        self.assertEqual(state["kind"], "active")
-
-    def test_held_patch_rejects_stale_generation_and_both_unlisted_rename_paths_before_attribution(self) -> None:
-        self.bind_designer(self.session_dir, "15")
-        cases = (
-            ("1", patch_text("*** Update File: src/lib.rs")),
-            ("2", patch_text("*** Update File: src/lib.rs", "*** Move to: src/other.rs")),
-            ("2", patch_text("*** Update File: src/other.rs", "*** Move to: src/lib.rs")),
-            ("2", patch_text("*** Update File: src/lib.rs", "*** Add File: private.md")),
-        )
-        for generation, command in cases:
-            with self.subTest(generation=generation, patch=command):
-                self.environment["DESIGN_BINDING_GENERATION"] = generation
-                refused = cast(dict[str, object], json.loads(self.held_hook(command)))
-                self.assertEqual(cast(dict[str, object], refused["hookSpecificOutput"])["permissionDecision"], "deny")
-                self.assertEqual(self.berth_calls(), [])
-                self.assertEqual(self.state(), AWAITING)
-
-    def test_held_designer_fails_closed_when_the_engine_cannot_read_its_ledger(self) -> None:
-        self.bind_designer(self.session_dir, "15")
-        self.answer(envelope("ledger_unreadable"))
-        refused = cast(dict[str, object], json.loads(self.held_hook(patch_text("*** Update File: src/lib.rs"))))
-        detail = cast(dict[str, object], refused["hookSpecificOutput"])
-        self.assertEqual(detail["permissionDecision"], "deny")
-        self.assertIn("ledger", str(detail["permissionDecisionReason"]))
-        self.assertEqual(self.state(), AWAITING)
+        return BERTH.call(HOOK, payload, self.environment, Path.cwd(), real=real)
 
     def test_a_path_a_sibling_phase_holds_allows_the_edit_and_records_nothing(self) -> None:
         # The engine names the sibling's reservation and leaves this phase's session unmapped.
@@ -412,7 +418,7 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual(self.state(phase="16"), {"kind": "enrolled_awaiting_first_touch", "phase": "16"})
 
     def test_a_seat_first_touch_checks_its_paths_and_records_active(self) -> None:
-        result = self.hook(patch_text("*** Add File: new.rs", "*** Update File: lib.rs"), cwd=self.repo / "src")
+        result = self.hook(patch_text("*** Add File: new.rs", "*** Update File: lib.rs"), cwd=self.repo / "src", real=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/new.rs", "src/lib.rs", "--json"],
                                                "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")}])
@@ -517,50 +523,58 @@ class BerthHookTests(unittest.TestCase):
         self.assertEqual((outside.returncode, outside.stdout), (0, ""), outside.stderr)
         self.assertEqual(self.berth_calls(), [])
 
-    def shell_hook(self, cwd: Path | None = None, remote: bool = False) -> subprocess.CompletedProcess[str]:
+    def shell_hook(self, cwd: Path | None = None, remote: bool = False, *, real: bool = False) -> subprocess.CompletedProcess[str]:
         # Every required field of Codex 0.177's post-tool-use.command.input schema, for a shell command.
         payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": str(cwd or self.repo),
                    "session_id": "codex-thread-1", "model": "gpt-test", "permission_mode": "bypassPermissions",
                    "tool_input": {"command": "python3 - <<'EOF'"}, "tool_response": {"exit_code": 0},
                    "tool_use_id": "call-1", "transcript_path": None, "turn_id": "turn-1",
                    "tool_target_is_remote": remote}
-        return subprocess.run([sys.executable, str(SHELL_HOOK)], input=json.dumps(payload), capture_output=True,
-                              text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
+        return BERTH.call(SHELL_HOOK, payload, self.environment, Path.cwd(), real=real)
 
-    def test_a_shell_command_that_changed_no_file_asks_no_berth(self) -> None:
-        result = self.shell_hook()
+    def hook_answer(self, text: str, *, stop: bool) -> None:
+        """cargo-berth's PostToolUse hook answers with this notice and stop verdict."""
+        self.hook_reply({"continue": True, "systemMessage": text, "hookSpecificOutput": {
+            "hookEventName": "PostToolUse", "additionalContext": text, "berth": {"stop": stop}}})
+
+    def hook_reply(self, value: dict[str, object]) -> None:
+        _ = (self.root / "answer.json.hook").write_text(json.dumps(value))
+
+    def test_a_shell_command_that_berth_finds_unchanged_prints_nothing(self) -> None:
+        # List 5877: a read-only Codex command claims nothing; cargo-berth's fingerprint finds no change.
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        result = self.shell_hook(cwd=self.repo / "src", real=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(self.berth_calls(), [])
+        self.assertEqual(self.berth_calls(), [{"argv": ["hook", "post-tool-use"], "cwd": str(self.repo / "src"),
+                                               "session": work_name.legacy_work_name(DIRECTOR, "15"),
+                                               "payload_session": work_name.legacy_work_name(DIRECTOR, "15")}])
         self.assertEqual(self.state(), AWAITING)
 
-    def test_a_shell_write_claims_its_changed_paths_once(self) -> None:
-        # List 2783: a Codex writer edited source through a python heredoc, and berth saw no path.
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
-        _ = (self.repo / "src" / "new.rs").write_text("fn c() {}\n")
-        result = self.shell_hook(cwd=self.repo / "src")
-        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/new.rs", "--json"],
-                                               "cwd": str(self.repo),
-                                               "session": work_name.legacy_work_name(DIRECTOR, "15")}])
-        self.assertEqual(self.state()["kind"], "active")
-        again = self.shell_hook()
-        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
-        self.assertEqual(len(self.berth_calls()), 1)
-        (self.repo / "src" / "lib.rs").unlink()
-        deleted = self.shell_hook()
-        self.assertEqual((deleted.returncode, deleted.stdout), (0, ""), deleted.stderr)
-        self.assertEqual(len(self.berth_calls()), 1)
-
-    def test_a_shell_write_without_open_work_claims_under_a_saved_name(self) -> None:
-        self.recorder_phases()
-        directory = phase_reservation.phase_directory(self.session_dir, "15")
-        (directory / phase_reservation.STATE_FILE).unlink()
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+    def test_a_shell_write_berth_claims_reaches_the_worker_as_context(self) -> None:
+        line = f"cargo-berth reserved src/new.rs for this worktree (new reservation {RESERVATION})"
+        self.hook_answer(line, stop=False)
         result = self.shell_hook()
-        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assert_named_adhoc_claim()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "systemMessage": line, "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}})
+        self.assertEqual([call["payload_session"] for call in self.berth_calls()], ["codex-thread-1"])
 
-    def test_a_shell_write_of_a_held_path_stops_the_worker_at_each_command(self) -> None:
+    def test_a_berth_stop_stops_the_worker_at_each_command(self) -> None:
+        self.hook_answer("INCURSION: reservation 01a1 entered src/lib.rs, held by 01a2; incident 7. STOP.", stop=True)
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                result = self.shell_hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+                self.assertIn("INCURSION: reservation 01a1 entered src/lib.rs", str(output["stopReason"]))
+                self.assertEqual(len(self.berth_calls()), attempt)
+
+    def test_an_answer_without_the_stop_field_keeps_the_earlier_refusal(self) -> None:
+        # List 5877: an older cargo-berth states no berth.stop, so the hook keeps its earlier check.
+        old = "cargo-berth drift notice"
+        self.hook_reply({"continue": True, "systemMessage": old,
+                         "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": old}})
         self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
         for attempt in (1, 2):
@@ -571,26 +585,49 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual((output["continue"], output["decision"]), (False, "block"))
                 self.assertIn("blocked_by_overlap: src/lib.rs is held by reservation 01a1 of run hana.",
                               str(output["stopReason"]))
-                self.assertEqual(len(self.berth_calls()), attempt)
+                self.assertEqual([call["argv"] for call in self.berth_calls()][-2:],
+                                 [["hook", "post-tool-use"], ["check", "src/lib.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
 
-    def test_a_shell_write_meets_the_fail_open_answers_of_the_edit_hook(self) -> None:
+    def test_an_answer_with_the_stop_field_skips_the_earlier_check(self) -> None:
+        line = f"cargo-berth reserved src/lib.rs for this worktree (new reservation {RESERVATION})"
+        self.hook_answer(line, stop=False)
+        self.answer(envelope("blocked_by_overlap", "src/lib.rs is held by reservation 01a1 of run hana"))
         _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
-        # The edit hook asks each time; the shell hook asks again only after an unread ledger.
-        for status, calls in (("ledger_unreadable", 2), ("ledger_unreadable", 4), ("unconfigured", 6), ("unconfigured", 7)):
-            with self.subTest(status=status, calls=calls):
-                self.answer(envelope(status, "fixture answer"))
-                edit = self.hook(patch_text("*** Update File: src/lib.rs"))
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["systemMessage"], line)
+        self.assertEqual([call["argv"] for call in self.berth_calls()], [["hook", "post-tool-use"]])
+
+    def test_a_worker_pane_without_a_director_session_reaches_berth(self) -> None:
+        # List 5877: the pane launch removes CLAUDE_CODE_SESSION_ID; a worker pane has only its work name.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        work = work_name.legacy_work_name(DIRECTOR, "15")
+        self.environment["CARGO_BERTH_SESSION_ID"] = work
+        self.hook_answer("INCURSION: reservation 01a1 entered src/lib.rs, held by 01a2; incident 7. STOP.", stop=True)
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = cast(dict[str, object], json.loads(result.stdout))
+        self.assertEqual((output["continue"], output["decision"]), (False, "block"))
+        self.assertEqual([call["payload_session"] for call in self.berth_calls()], [work])
+
+    def test_a_worker_pane_shell_write_that_berth_allows_is_not_stopped(self) -> None:
+        # List 2818: the real pane environment of a unit worker; no false stop on a clear change.
+        _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
+        self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+        self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for answer in ("silent", "notice"):
+            with self.subTest(answer=answer):
+                if answer == "notice":
+                    self.hook_answer("cargo-berth reserved src/lib.rs for this worktree", stop=False)
                 result = self.shell_hook()
-                self.assertEqual((edit.stdout, result.returncode, result.stdout), ("", 0, ""), result.stderr)
-                self.assertEqual(len(self.berth_calls()), calls)
-        self.assertEqual(self.state(), AWAITING)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = cast(dict[str, object], json.loads(result.stdout)) if result.stdout else {}
+                self.assertNotIn("continue", output)
+                self.assertNotIn("decision", output)
 
-    def test_a_shell_command_outside_a_unit_a_repository_or_this_filesystem_asks_no_berth(self) -> None:
-        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
-        outside = self.root / "scratch"
-        outside.mkdir()
-        self.assertEqual(self.shell_hook(cwd=outside).stdout, "")
+    def test_a_shell_command_outside_a_unit_or_this_filesystem_asks_no_berth(self) -> None:
         self.assertEqual(self.shell_hook(remote=True).stdout, "")
         _ = self.environment.pop("CLAUDE_CODE_SESSION_ID")
         self.assertEqual(self.shell_hook().stdout, "")

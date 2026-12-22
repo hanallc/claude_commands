@@ -51,8 +51,6 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
         if isinstance(view, change_page.ResendBlocked):
             if view.state is QuestionSendState.UNKNOWN and new_question:
                 raise question_record.AnswerRefused(view.reason)
-            if isinstance(previous, QuestionAttempt):
-                status.defer_question(path)
             return change_page.question_envelope(page, record)
         if isinstance(view, change_page.QuestionDeliveryAccepted):
             return change_page.question_envelope(page, record)
@@ -66,10 +64,8 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
                              and (previous.message_id == prepared.message_id or same_list_slot))
             if new_question and not unsaved_draft and not saved.matches(previous):
                 raise question_record.AnswerRefused("The question does not match its delivery record.")
-            if unsaved_draft or view.state in (QuestionSendState.FAILED, QuestionSendState.UNKNOWN):
-                retry = replace(prepared, revision=record.revision + 1,
-                                earlier_unconfirmed=record.earlier_unconfirmed or (
-                                    not unsaved_draft and view.state is QuestionSendState.UNKNOWN))
+            if unsaved_draft or view.state is QuestionSendState.FAILED:
+                retry = replace(prepared, revision=record.revision + 1, earlier_unconfirmed=record.earlier_unconfirmed)
                 change_page.advance_question_attempt(path, record, retry)
                 record = retry
         else:

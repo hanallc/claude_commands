@@ -46,6 +46,7 @@ class DaemonSession:
     thread_id: str
     cwd: str
     status: str
+    user_thread: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,9 +70,14 @@ class QueueFailed:
     reason: str
 
 
+class QueueDisconnected(QueueFailed):
+    """The connection ended without a response from the daemon."""
+
+
 @dataclass(frozen=True)
 class QueueTimedOut:
     seconds: float
+    submitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,15 +128,60 @@ def daemons(environment: Mapping[str, str]) -> list[CodexDaemon]:
             for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home())]
 
 
-def read_daemons(environment: Mapping[str, str]) -> list[DaemonRead]:
+def read_daemons(environment: Mapping[str, str], *, timeout: float | None = None) -> list[DaemonRead]:
     """Read every account concurrently within one discovery budget, in registry order."""
+    limit = _OperationDeadline.starting_now(timeout) if timeout is not None else None
     owners = daemons(environment)
     if not owners:
         return []
     deadline = _OperationDeadline.starting_now(timeout_seconds())
+    if limit is not None and limit.expires_at < deadline.expires_at:
+        deadline = limit
     with ThreadPoolExecutor(max_workers=len(owners)) as readers:
         pending = [readers.submit(loaded_sessions, owner.socket, deadline=deadline) for owner in owners]
         return [DaemonRead(owner, result.result()) for owner, result in zip(owners, pending)]
+
+
+@dataclass(frozen=True)
+class DaemonThread:
+    """One client owns this loaded user thread."""
+
+    id: str
+
+
+def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: list[DaemonSession] | DaemonUnreadable,
+                 cwd: Callable[[], str]) -> DaemonThread:
+    """Match clients by loaded resume claims, then by the single remaining pair."""
+    threads = {} if isinstance(sessions, DaemonUnreadable) else {
+        session.thread_id: session.cwd for session in sessions if session.user_thread}
+
+    def refusal(reason: str) -> ValueError:
+        return ValueError(f"{home}: {reason}. Candidate pids {sorted(clients)}, threads {sorted(threads)}. "
+                          + f"Close the other Codex session of {home}, or wait until it ends, then run the command again.")
+
+    if isinstance(sessions, DaemonUnreadable):
+        raise refusal(sessions.reason)
+    if pid not in clients or len(clients) != len(threads):
+        raise refusal("The client and thread counts do not match. A Codex session started with a -c option runs "
+                      + "without the daemon. End that session, start it again with a plain codex resume <thread>, "
+                      + "then run the command again")
+    claims = {client: thread for client, thread in clients.items() if thread in threads}
+    free = threads.keys() - set(claims.values())
+    if len(free) != len(clients) - len(claims):
+        raise refusal("Several clients claim the same thread")
+    if pid in claims:
+        identity = claims[pid]
+    else:
+        if len(free) != 1:
+            raise refusal("Several clients have no claim")
+        identity, = free
+        try:
+            folder = cwd()
+        except (OSError, ValueError) as error:
+            raise refusal(str(error)) from error
+        if not folder or threads[identity] != folder:
+            raise refusal("The working folders differ")
+    return DaemonThread(identity)
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -173,11 +224,13 @@ class _WebSocket:
             response = bytearray()
             while not response.endswith(b"\r\n\r\n"):
                 if len(response) >= 64 * 1024:
-                    raise ConnectionError("WebSocket handshake was too large")
+                    raise ValueError("WebSocket handshake was too large")
                 response.extend(self._receive_exact(1))
             first_line = bytes(response).split(b"\r\n", 1)[0]
             if not first_line.startswith(b"HTTP/1.1 101 "):
                 detail = first_line.decode("utf-8", errors="replace")
+                if first_line.split()[1:2] in ([b"400"], [b"401"], [b"403"], [b"404"]):
+                    raise ValueError(f"WebSocket upgrade was refused: {detail}")
                 raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
         except BaseException:
             self._socket.close()
@@ -194,8 +247,8 @@ class _WebSocket:
         if before_write is not None:
             before_write()
             self._prepare_operation()
-        self.writes += 1
         self._socket.sendall(payload)
+        self.writes += 1
         _ = self._deadline.remaining_seconds()
 
     def _receive_exact(self, size: int) -> bytes:
@@ -251,12 +304,8 @@ class _WebSocket:
 
 
 @final
-class _RequestRejected(ConnectionError):
-    """The daemon returned a JSON-RPC error for this request."""
-
-    def __init__(self, detail: str, code: object) -> None:
-        super().__init__(detail)
-        self.refused_before_queue = code in (-32600, -32601, -32602)
+class _RequestRejected(ValueError):
+    """The daemon refused the JSON-RPC request."""
 
 
 @final
@@ -292,7 +341,7 @@ class _DaemonClient:
             error = _as_dict(response.get("error"))
             if error:
                 reason = _as_string(error.get("message")) or "unknown JSON-RPC error"
-                raise _RequestRejected(f"{method}: {reason}", error.get("code"))
+                raise _RequestRejected(f"{method}: {reason}")
             result = response.get("result")
             if not isinstance(result, dict):
                 raise ValueError(f"{method}: response has no result object")
@@ -333,7 +382,11 @@ def _read_thread(client: _DaemonClient, thread_id: str) -> DaemonSession:
     returned_id = _as_string(thread.get("id"))
     if not returned_id:
         raise ValueError(f"thread/read: thread {thread_id} has no id")
+    if returned_id != thread_id:
+        raise ValueError(f"thread/read: expected {thread_id}, received {returned_id}")
     return DaemonSession(
+        user_thread=(thread.get("threadSource") == "user" and thread.get("ephemeral") is False
+                     and thread.get("parentThreadId") is None),
         thread_id=returned_id,
         cwd=_as_string(thread.get("cwd")),
         status=_as_string(_as_dict(thread.get("status")).get("type")) or "unknown",
@@ -408,13 +461,16 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
     except (OSError, ValueError) as error:
         submitted = before_queue is not None and client is not None and client.writes > before_queue
         if isinstance(error, TimeoutError):
-            if message_id and submitted:
-                return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
-            return QueueTimedOut(timeout)
+            return QueueTimedOut(timeout, submitted=submitted)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
-        refused = isinstance(error, _RequestRejected) and (before_request is None or error.refused_before_queue)
-        if message_id and submitted and not refused:
+        if isinstance(error, _RequestRejected):
+            if any(word in reason.lower() for word in ("busy", "try again", "temporarily unavailable", "overloaded")):
+                return QueueDisconnected(reason)
+            return QueueFailed(reason)
+        if submitted:
             return QueueUnconfirmed(reason)
+        if isinstance(error, OSError):
+            return QueueDisconnected(reason)
         return QueueFailed(reason)
     finally:
         if client is not None:

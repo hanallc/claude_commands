@@ -24,6 +24,7 @@ import json
 import math
 import os
 import contextvars
+import secrets
 import subprocess
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -150,6 +151,7 @@ class SenderState:
     notices: list[Notice] = field(default_factory=list)
     holds: list[float] = field(default_factory=list)
     identity_version: int = 2
+    applied_refunds: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -304,6 +306,10 @@ def decode(text: str) -> SenderState:
             int(number(item["count"], integer=True)), number(item["last"]))
     for key, value in object_map(raw["floods"]).items():
         state.floods[key] = flood(value)
+    refunds = raw.get("applied_refunds", [])
+    if not isinstance(refunds, list):
+        raise ValueError("expected refund names")
+    state.applied_refunds = [string(name) for name in cast(list[object], refunds)]
     notices = raw["notices"]
     holds = raw["holds"]
     if not isinstance(notices, list) or not isinstance(holds, list):
@@ -343,7 +349,31 @@ def sender_record(root: Path, sender: str) -> Generator[Path]:
         os.close(descriptor)
 
 
-def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decision:
+def cancel_copy(state: SenderState, address: str, identity: str, at: float) -> None:
+    """Release one reservation after a definite refusal. Preserve later concurrent copies."""
+    key = digest(address + "\0" + identity)
+    receiver = state.receivers.get(key)
+    if receiver is None or receiver.first > at:
+        return
+    receiver.count -= 1
+    if receiver.count == 0:
+        del state.receivers[key]
+    flood = state.floods.get(identity)
+    if flood and flood.first <= at:
+        flood.count -= 1
+        if not receiver.count and address in flood.receivers:
+            flood.receivers.remove(address)
+        if not flood.count:
+            del state.floods[identity]
+    rate = state.rates.get(address)
+    if rate and rate.first <= at:
+        rate.count -= 1
+        rate.episode.count -= 1
+        if not rate.episode.count:
+            del state.rates[address]
+
+
+def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: bool = False) -> Decision:
     if not math.isfinite(attempt.at) or attempt.at < 0:
         warn("invalid attempt timestamp")
         return Decision()
@@ -365,7 +395,21 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
                     raise
             else:
                 state = SenderState(attempt.sender, attempt.host, attempt.at)
-            decision = transition(state, attempt, limits)
+            refunds = path.with_suffix(".refunds")
+            # Save the refund names with the counters. A restart before removal must not apply a refund twice.
+            pending = list(refunds.glob("*.refund")) if refunds.exists() else []
+            for refund in pending:
+                if refund.name not in state.applied_refunds:
+                    address, identity, timestamp = refund.read_text().rsplit("\n", 2)
+                    cancel_copy(state, address, identity, float(timestamp))
+            state.applied_refunds = [refund.name for refund in pending]
+            if cancel:
+                if new_sender:
+                    return Decision()
+                cancel_copy(state, attempt.receiver, digest("literal-v2\0" + normalize(attempt.text)), attempt.at)
+                decision = Decision()
+            else:
+                decision = transition(state, attempt, limits)
             encoded = json.dumps(asdict(state))
             if new_sender:
                 capacity = os.open(root, os.O_RDONLY)
@@ -378,9 +422,28 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
                     os.close(capacity)
             else:
                 write_locked_atomic(path, encoded)
+            for refund in pending:
+                try:
+                    refund.unlink(missing_ok=True)
+                except OSError as error:
+                    warn(str(error))
             if event and decision.held:
                 record_event(root.parent, attempt, "held")
             return decision
+    except BlockingIOError as error:
+        if not cancel:
+            warn(str(error))
+            return Decision()
+        # The next reservation for this sender must apply the refund first.
+        refunds = root / (digest(attempt.sender) + ".refunds")
+        try:
+            refunds.mkdir(exist_ok=True)
+            identity = digest("literal-v2\0" + normalize(attempt.text))
+            write_locked_atomic(refunds / (secrets.token_hex(12) + ".refund"),
+                                f"{attempt.receiver}\n{identity}\n{attempt.at}", mode=0o600)
+        except OSError as failure:
+            warn(str(failure))
+        return Decision()
     except Exception as error:
         warn(str(error))
         return Decision()
@@ -456,6 +519,10 @@ def bounded(operation: Literal["check", "event"], root: Path, attempt: Attempt, 
     return isolated([sys.executable, "-I", "-S", str(_WORKER_PATH), operation], request, GUARD_IO_CEILING_SECONDS)
 
 
+def cancel(root: Path, attempt: Attempt) -> None:
+    _ = _stored_check(root, attempt, cancel=True)
+
+
 def check(root: Path, attempt: Attempt, *, event: bool = False) -> Decision:
     if attempt.protected or attempt.sender.casefold() == "user" or attempt.sender == NOTICE_SENDER or attempt.receiver == "user":
         return Decision()
@@ -497,14 +564,30 @@ def record_event(root: Path, attempt: Attempt, outcome: str) -> None:
     append_jsonl(root / "transports.jsonl", entry)
 
 
+def write_jsonl_row(descriptor: int, entry: object) -> None:
+    """Append one row. A short write can leave a fragment before another writer's row."""
+    row = (json.dumps(entry) + "\n").encode("utf-8")
+    while True:
+        written = start = end = 0
+        while written < len(row):
+            count = os.write(descriptor, row[written:])
+            if not count:
+                raise OSError("Incomplete write to the message log")
+            # Each open file has its own offset. Other writers cannot advance it.
+            end = os.lseek(descriptor, 0, os.SEEK_CUR)
+            if not written:
+                start = end - count
+            written += count
+        # Retry on a fresh line if this row followed a fragment or another writer split it.
+        if end - start == len(row) and (start == 0 or os.pread(descriptor, 1, start - 1) == b"\n"):
+            return
+
+
 def append_jsonl(path: Path, entry: object, *, durable: bool = False) -> None:
-    """One append owner and one nonblocking file lock for every message event."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _ = handle.write(json.dumps(entry) + "\n")
+    with path.open("a+b", buffering=0) as handle:
+        write_jsonl_row(handle.fileno(), entry)
         if durable:
-            handle.flush()
             os.fsync(handle.fileno())
 
 

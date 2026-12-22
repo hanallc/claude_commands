@@ -331,6 +331,10 @@ def showrunner_folder(document: Path, *, machine: str = "") -> Path:
 
     parent = document.parent.resolve()
     try:
+        return git_files.standard_checkout(parent)[0].toplevel
+    except git_files.GitFilesError:
+        pass
+    try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(parent), "rev-parse", "--show-toplevel"],
             capture_output=True, text=True, check=False,
@@ -403,6 +407,12 @@ def production_merge_git(document: Path, lines: list[str]) -> CheckoutGit:
 
 def _checkout_git(folder: Path) -> CheckoutGit:
     from scripts.production.production_doc import Refusal
+
+    try:
+        checkout, current = git_files.standard_checkout(folder)
+        return CheckoutGit(folder, checkout.common_dir.parent, current.name)
+    except git_files.GitFilesError:
+        pass
 
     def read(*arguments: str) -> str:
         try:
@@ -953,6 +963,12 @@ class ClaudeUnknown(NamedTuple):
     reason: str
 
 
+class UnreportedCodexOwner(ClaudeUnknown):
+    """The foreground Codex process has no session report."""
+
+    __slots__: tuple[str, ...] = ()
+
+
 class PaneHeldByNonAgents(ClaudeUnknown):
     """Non-agent processes block the pane. The pane has no other local ownership blocks."""
 
@@ -1154,6 +1170,8 @@ class SessionLabelObservations:
                 if isinstance(result, UnknownUnit):
                     failures.append(result.reason)
             elif isinstance(pane.identity, UnprovedPaneIdentity):
+                if isinstance(pane.claude, UnreportedCodexOwner) and identity not in pane.identity.candidates:
+                    continue
                 result = checked_unit_owner(pane)
                 if isinstance(result, UnknownUnit):
                     failures.append(result.reason)

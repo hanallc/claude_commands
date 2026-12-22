@@ -125,7 +125,7 @@ Other rules:
 - Each step is safe to run again after a failure of a later step.
 - No message moves: each named message uses the fixed `staff:<row id>` queue.
 - A producer's worktree is its launch folder and owns no path. `by_worktree` and the two branch readers skip producers.
-- `commands/producer/morty.md`, `brain.md` and `dwight.md` each have a `Transfer` section.
+- `commands/producer/produce.md` has a `Transfer` section.
 - `commands/agents.md` documents the verb.
 
 **Files:**
@@ -134,7 +134,7 @@ Other rules:
 - `scripts/lib/models_registry.py` — `producer_settings` and `store_producer`.
 - `scripts/production/merge_checkpoint.py`, `scripts/review_links/branch_page.py` — no branch read from a producer's folder.
 - Tests beside each module, with fixtures only.
-- `commands/agents.md`, `commands/producer/morty.md`, `commands/producer/brain.md`, `commands/producer/dwight.md`.
+- `commands/agents.md`, `commands/producer/produce.md`.
 - `docs/as-built/shutdown-and-restart.md`, `docs/as-built/staff-accessors.md`.
 
 **Workers:** nothing splits; the director writes in no-worker mode.

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text import check as console_text
@@ -113,7 +114,9 @@ def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.
         if "author" in filing:
             requested_by = the_list.filing_requester(filing["author"], members)
     report = list_records.ListReport(decision.report, item.key, decision.words(item), submission_scope)
-    destination = the_list.file_report(route.keeper, report, " ".join(item.title.split()),
+    # A sent Proposal gets its title from the description. The file name omits punctuation and case.
+    title = review_submissions.submission_title(report.words) if filing is not None else " ".join(item.title.split())
+    destination = the_list.file_report(route.keeper, report, title,
                                        owner=owner, producer=route.producer, unit=unit,
                                        source=source, reservation=reservation, requested_by=requested_by)
     the_list.verify_report_destination(destination, report)
@@ -217,16 +220,18 @@ def closed_proposals(read: set[str]) -> list[tuple[list_destination.ListDestinat
     """Find each open List item of a proposal that the Review page no longer reads because it is not open."""
     found: list[tuple[list_destination.ListDestination, str]] = []
     for entry in list_records.scan_list_records():
-        report = entry.item.report
-        if (entry.item.state is list_records.ItemState.CLOSED
-                or not isinstance(report, list_records.ListReport) or report.kind is not list_records.ReportKind.PROPOSAL
-                or report.evidence_key in read or not report.evidence_key.startswith("proposal/")
-                or report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY)):
+        if entry.item.state is list_records.ItemState.CLOSED:
             continue
-        path = Path(report.evidence_key.removeprefix("proposal/"))
-        fields = issues.frontmatter(path)
-        if fields and (issue := Issue(path, fields)).value("status") != "open":
-            found.append((list_destination.ListDestination(entry.keeper, entry.item.number), proposal_words(issue)))
+        for report in list_records.item_reports(entry.item):
+            if (report.kind is not list_records.ReportKind.PROPOSAL or report.evidence_key in read
+                    or not report.evidence_key.startswith("proposal/")
+                    or report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY)):
+                continue
+            path = Path(report.evidence_key.removeprefix("proposal/"))
+            fields = issues.frontmatter(path)
+            if fields and (issue := Issue(path, fields)).value("status") != "open":
+                found.append((entry.destination, proposal_words(issue)))
+                break
     return found
 
 
@@ -238,9 +243,9 @@ def apply(decision: Decision, moving: MovePlan, members: staff.StaffSnapshot) ->
             destination = file_item(decision, item, members)
         except (OSError, ValueError, list_records.ListError, staff.StaffRefused) as error:
             failed += 1
-            print(f"{item.id}: not moved to the List: {error}", file=sys.stderr)
+            print(f"{item.title}: not moved to the List: {error}", file=sys.stderr)
         else:
-            print(f"{item.id}: List item {destination.number}")
+            print(f"List {destination.number} · {item.title}")
     for destination, tag in ((destination, tag) for destination in moving.tag for tag in decision.tags):
         try:
             _ = the_list.add_tag(destination.keeper, f"L{destination.number}", tag, source=decision.source)
@@ -347,6 +352,7 @@ def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, s
     return changed, line
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["move", kind] if kind in DECISIONS:

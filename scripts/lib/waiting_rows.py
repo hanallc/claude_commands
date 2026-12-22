@@ -20,20 +20,22 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import EllipsisType
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
+from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, index_move, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
+SETTINGS_PATHS = ("settings.json", ".claude/settings.local.json")
 REGISTRY_PATH = "config/models.conf"
 ROLE_CONFIGURATION_PATHS = (REGISTRY_PATH, "config/cli.conf")
 ORDER_PATH = "config/settings-orders.json"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
-CLI_TIER_LIMIT = "# one of: fast, flex, default, pace"
+CLI_TIER_LIMIT = "# one of: fast, flex, default"
 CLI_TIER_COMMENT = "# Codex service tier for this CLI task."
 
 
@@ -121,9 +123,9 @@ def cli_tier_text(source: str, key: str, value: str, action: SaveAction) -> str:
     return "".join(lines)
 
 
-def named_row(source: str, key: str, value: str, comment: str) -> str:
-    """Write a named row with its current name comment at the end of the line."""
-    row = f"{key} = {value}  {comment}"
+def named_row(source: str, key: str, value: str) -> str:
+    """Write a producer_map row as key = value; staff IDs only, so a rename changes no row (List 3019)."""
+    row = f"{key} = {value}"
     setting = conf.settings(source).get(key)
     if setting is None:
         return _append_line(source, row)
@@ -566,15 +568,118 @@ def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str,
             if any(isinstance(save, AcceptedSave) for save in keys.values())}
 
 
+type _SettingsValue = dict[str, _SettingsValue] | list[_SettingsValue] | str | int | float | None | EllipsisType
+
+
+def replay_settings_json(checkout: Path, head: str, target: str, relative: str = "settings.json") -> tuple[str, str, list[str]] | None:
+    """Merge shared settings in target order and keep the values that the clean filter omits."""
+    path = checkout / relative
+    if path.parent.is_symlink():
+        return None
+    if not all(index_entry(checkout, tree, relative).startswith("100644 ") for tree in (head, target)):
+        return None
+    if not path.is_file() or path.is_symlink() or path.stat().st_mode & stat.S_IXUSR:
+        return None
+    text = path.read_bytes().decode("utf-8")
+    incoming = show(checkout, target, relative)
+    # Run the configured clean filter without storing the live blob in the repository.
+    objects = git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
+    with tempfile.TemporaryDirectory(prefix="settings-clean-") as folder:
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": folder, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
+        oid = git(checkout, "hash-object", "-w", "--path=" + relative, "--stdin",
+                  input_text=text, environment=env).strip()
+        clean = git(checkout, "cat-file", "blob", oid, environment=env)
+
+    after, notices = _merge_settings(relative, show(checkout, head, relative), clean, incoming, text)
+    return text, after, notices
+
+
+def _merge_settings(relative: str, original: str, clean: str, incoming: str, text: str) -> tuple[str, list[str]]:
+    missing: EllipsisType = ...
+    notices: list[str] = []
+
+    def fields(value: _SettingsValue) -> dict[str, _SettingsValue]:
+        return value if isinstance(value, dict) else {}
+
+    def same(left: _SettingsValue, right: _SettingsValue) -> bool:
+        if left is missing or right is missing:
+            return left is right
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+    def merge(base: _SettingsValue, live: _SettingsValue, new: _SettingsValue,
+              keys: tuple[str, ...]) -> _SettingsValue:
+        if isinstance(new, dict) and isinstance(live, dict) and (isinstance(base, dict) or base is missing):
+            old = fields(base)
+            result: dict[str, _SettingsValue] = {}
+            for key in dict.fromkeys((*new, *live)):
+                value = merge(old.get(key, missing), live.get(key, missing), new.get(key, missing), (*keys, key))
+                if value is not missing:
+                    result[key] = value
+            return result
+        if same(live, base) or same(live, new):
+            return new
+        if same(new, base):
+            return live
+        if isinstance(live, list) and isinstance(new, list):
+            def entry(value: _SettingsValue) -> str:
+                return json.dumps(value, sort_keys=True)
+
+            previous = {entry(item) for item in base} if isinstance(base, list) else set[str]()
+            removed = previous - {entry(item) for item in live}
+            seen = previous | {entry(item) for item in new}
+            combined = [item for item in new if entry(item) not in removed]
+            for item in live:
+                if (token := entry(item)) not in seen:
+                    combined.append(item)
+                    seen.add(token)
+            return combined
+        name = ".".join(key if key.isidentifier() else json.dumps(key) for key in keys)
+        notices.append(f"settings: kept the live value of {relative} {name}; the update value differs")
+        return live
+
+    def keep_local(raw: _SettingsValue, shared: _SettingsValue, merged: _SettingsValue) -> _SettingsValue:
+        if shared is missing and merged is missing:
+            return raw
+        if same(raw, shared):
+            return merged
+        if isinstance(raw, dict) and (merged is missing or isinstance(merged, dict)):
+            result = fields(merged).copy()
+            for key, value in raw.items():
+                kept = keep_local(value, fields(shared).get(key, missing), result.get(key, missing))
+                if kept is not missing:
+                    result[key] = kept
+            return result if result else merged
+        if isinstance(raw, list) and (merged is missing or isinstance(merged, list)):
+            shared_items = shared if isinstance(shared, list) else []
+            items = merged if isinstance(merged, list) else []
+            return items + [item for item in raw if not any(same(item, other) for other in shared_items + items)]
+        return raw
+
+    versions = (original, clean, incoming, text)
+    try:
+        base, live, new, raw = (cast(_SettingsValue, json.loads(data)) for data in versions)
+    except json.JSONDecodeError:
+        return text, [f"settings: kept {relative} because a version has invalid JSON"]
+    if not all(isinstance(value, dict) for value in (base, live, new, raw)):
+        return text, [f"settings: kept {relative} because a version is not an object"]
+    result = keep_local(raw, live, merge(base, live, new, ()))
+    after = incoming if same(result, new) else json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+    return after, notices
+
+
 def hold(checkout: Path, move: CheckoutMove, pending: LockedJournal, *,
          replace_registry: bool, replay_registry: RegistryReplay,
          configuration_pair: bool = False) -> MovePlan:
     """Plan writes for paths that Git must leave in place."""
     target = move.tip
-    changed = changed_paths(checkout, move.head, target, WAITING_PATHS)
+    changed = changed_paths(checkout, move.head, target, WAITING_PATHS, *SETTINGS_PATHS)
     managed = pending_files(checkout, pending)
     orders = published_orders(checkout, target)
     plan = MovePlan(source=move.head, target=target, before={}, after={})
+    for relative in SETTINGS_PATHS:
+        if relative in changed and (settings := replay_settings_json(checkout, move.head, target, relative)):
+            plan["before"][relative], plan["after"][relative], notices = settings
+            plan.setdefault("kept_settings", []).extend(notices)
     forced = {REGISTRY_PATH} if replace_registry else set[str]()
     if configuration_pair:
         forced.update(ROLE_CONFIGURATION_PATHS)
@@ -723,8 +828,10 @@ class MovePlan(TypedDict):
     target: str
     before: dict[str, str | None]
     after: dict[str, str | None]
+    kept_settings: NotRequired[list[str]]
     before_index_write: NotRequired[Literal[True]]
     writes: NotRequired[MoveWrites]
+    index_lock: NotRequired[index_move.IndexLock]
 
 
 def changed_paths(checkout: Path, before: str, after: str, *paths: str) -> set[str]:
@@ -736,6 +843,18 @@ def changed_paths(checkout: Path, before: str, after: str, *paths: str) -> set[s
 
 def index_path(checkout: Path) -> Path:
     return Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+
+
+def _end_index_lock(checkout: Path, plan: MovePlan, head: str) -> None:
+    """Put the moved index in place when HEAD moved, or drop it, then remove the move's own index lock."""
+    if (held := plan.get("index_lock")) is None:
+        return
+    moved = head == plan["target"]
+    if not moved and (writes := plan.get("writes")) is not None:
+        # The live index was never written, so the rollback starts from the index before the move.
+        _ = writes.pop("index_after_give", None)
+    index_move.end(checkout, held, moved=moved)
+    del plan["index_lock"]
 
 
 def staged_paths(checkout: Path, tree: str) -> set[str]:
@@ -767,6 +886,7 @@ def _recover_move(checkout: Path, head: str, marker: Path) -> None:
     plan = cast(MovePlan, json.loads(record))
     if head == "HEAD":
         head = git(checkout, "rev-parse", "HEAD").strip()
+    _end_index_lock(checkout, plan, head)
     if head == plan["source"] and plan.get("before_index_write"):
         marker.unlink()
         return
@@ -789,6 +909,8 @@ def _recover_move(checkout: Path, head: str, marker: Path) -> None:
                                      or file_version(checkout / path) != writes["files_before"][path]):
                 raise worktree_edit(path)
         write_files(checkout, plan["after"])
+        for notice in plan.get("kept_settings", []):
+            print(notice, flush=True)
     marker.unlink()
 
 
@@ -877,6 +999,12 @@ def merge_index_entry(checkout: Path, current: str, base: str, other: str, path:
             or current_info[:2] != base_info[:2] or base_info[:2] != other_info[:2]
             or base_info[0] not in ("100644", "100755")):
         raise staged_overlap(path)
+    if path in SETTINGS_PATHS:
+        staged, original, incoming = (git(checkout, "cat-file", "blob", info[2])
+                                      for info in (current_info, base_info, other_info))
+        merged, _ = _merge_settings(path, original, staged, incoming, staged)
+        blob = git(checkout, "hash-object", "-w", "--stdin", input_text=merged).strip()
+        return f"{base_info[0]} blob {blob}\t{path}\0"
     try:
         blob = git(checkout, "merge-file", "--object-id", "--quiet",
                    current_info[2], base_info[2], other_info[2]).strip()
@@ -1016,10 +1144,14 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
         plan["writes"] = writes
         try:
             write_text_atomic(marker, json.dumps(plan) + "\n")
-            give(checkout, rows)
+            # Until HEAD moves, other processes read the old index; the lock makes Git commands wait (List 5889).
+            plan["index_lock"] = index_move.take(checkout)
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            environment = index_move.private_environment(checkout)
+            give(checkout, rows, environment)
             writes["index_after_give"] = rows.index_after_give
             write_text_atomic(marker, json.dumps(plan) + "\n")
-            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target, environment=environment)
             writes["index_after_git"] = rows.index_after_git
             written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
             writes["files_written_by_git"] = {
@@ -1028,6 +1160,7 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
             }
             write_text_atomic(marker, json.dumps(plan) + "\n")
             _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+            index_move.end(checkout, plan.pop("index_lock"), moved=True)
         finally:
             _recover_move(checkout, "HEAD", marker)
             pending.restore_rows(checkout, "HEAD")

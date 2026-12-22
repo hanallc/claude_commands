@@ -90,6 +90,7 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
             booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
             values = conf.read_or_repository("cloud_gate")
             granted = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
+            added: list[aws_ledger.GateReservation] = []
             for binding in bindings:
                 try:
                     record = gate_dispatch.GateDispatchJournal(binding.journal).read()
@@ -100,9 +101,11 @@ def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
                         raise ValueError("The AWS journal names a different binding")
                     if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
                         continue
-                evidence.gate_reservations.append(replace(granted, attempt=binding.claim.claim_id))
+                added.append(replace(granted, attempt=binding.claim.claim_id))
+            evidence.gate_reservations.extend(added)
             reason = reader.gate_booking_refusal(snapshot, account_settings_path(),
-                                                replace(granted, daily_limit=daily_limit), ledger_locked=True)
+                                                replace(granted, daily_limit=daily_limit), ledger_locked=True,
+                                                added=tuple(added))
     except aws_ledger.SpendingInputsChanged as error:
         return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:

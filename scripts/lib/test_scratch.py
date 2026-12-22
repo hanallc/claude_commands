@@ -39,6 +39,7 @@ from scripts.lint import sweep
 
 from scripts.lib import conf
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import sessions
 from scripts.production import staff
@@ -87,6 +88,10 @@ class ScratchTests(unittest.TestCase):
             "CODEX_THREAD_ID": MAKER_ID, "STAFF_FILE": str(self.base / "staff.json"),
             # An absent session root: a run without the test-run folder must not reach the live root.
             session_folder.ROOT_ENV: str(self.base / "session")}, clear=True))
+        tools = self.base / "unconfigured"
+        tools.mkdir()
+        write_unconfigured_berth(tools)
+        os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
         _ = staff.ensure("showrunner", name="maker", runtime_id=MAKER_ID)
         def registered_plan(unit: str) -> Path:
             return self.base / "registered-plans" / f"{unit}.md"
@@ -856,6 +861,18 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
         query.assert_not_called()
         self.assertTrue(path.is_dir())
 
+    def test_release_failure_keeps_the_worktree_and_registration(self) -> None:
+        from scripts.direct.test_phase_reservation import busy_checkout_ledger
+
+        source, _ = self.copy_with_published_head("linked-source")
+        tree = self.base / "linked"
+        self.git(source, "worktree", "add", "--detach", "-q", str(tree))
+        path = busy_checkout_ledger(self.base, tree, dict(os.environ))
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            result = scratch.remove_folder(tree)
+        self.assertEqual(result, scratch.KeptFolder(tree, "reservation fixture-claim: fixture ledger busy"))
+        self.git(tree, "rev-parse", "--verify", "HEAD")
+
     def test_worktree_registration_cleanup_holds_the_transient_lease(self) -> None:
         source, _ = self.copy_with_published_head("linked-source")
         path = self.base / "linked"
@@ -1381,7 +1398,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             checkout = copies.clone(source, "gate:hana-view", "camera")
         initialize.assert_called_once_with(checkout, source.resolve())
 
-        self.assertTrue(checkout.is_relative_to(self.base / "scratch"))
+        self.assertEqual(checkout.parent, self.base / "build")
         self.assertEqual((checkout / "asset").read_text(), "saved source")
         self.assertTrue((checkout / ".git").is_dir())
         self.assertFalse((checkout / scratch.BUSY).exists())
@@ -1393,6 +1410,11 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         target = checkout / "target"
         target.mkdir()
         _ = (target / "build").write_text("disposable build output")
+        debug = target / "debug"
+        debug.mkdir()
+        self.assertTrue(copy_record.in_build_clone(debug))
+        self.assertEqual(sweep.mac_repository_build_outputs(checkout, checkout.parent), [])
+        self.assertFalse(scratch.protected_build_path(checkout))
         self.assertEqual([entry.path for entry in scratch.end("gate:hana-view")], [checkout])
         self.assertTrue(checkout.is_dir())
         self.assertEqual((source / "asset").read_text(), "saved source")
@@ -1418,6 +1440,11 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.assertEqual([entry.path for entry in scratch.end("gate:clone-failure")], paths)
         self.assertTrue(paths[0].is_dir())
 
+    def legacy_session_clone(self, source: Path, session: Path, task: str, word: str) -> Path:
+        spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=session, suffix_length=0, suffix=word)
+        with mock.patch.object(scratch, "task_spec", return_value=spec):
+            return copies.clone(source, task, word)
+
     def test_main_ends_a_session_clone_and_reports_each_retained_clone(self) -> None:
         from scripts.accounts import accounts
 
@@ -1427,13 +1454,17 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.git(source, "commit", "--allow-empty", "-qm", "source")
         session = self.base / "session" / "maker"
         (session / session_folder.RUN).mkdir(parents=True)
-        for state in ("clean", "unsaved", "busy", "until"):
+        self.assertEqual(scratch.new("gate:ordinary", "notes").parent, session)
+        for state in ("clean", "unsaved", "busy", "until", "legacy"):
             with self.subTest(state=state):
                 task = "until:2000-01-01T0000Z" if state == "until" else f"gate:session-{state}"
                 with (mock.patch.object(accounts, "source_has_claude_trust", return_value=True),
                       mock.patch.object(accounts, "set_claude_folder_trust") as trust):
-                    checkout = copies.clone(source, task, state)
-                    self.assertEqual(checkout.parent, session)
+                    checkout = (self.legacy_session_clone(source, session, task, state) if state == "legacy"
+                                else copies.clone(source, task, state))
+                    self.assertEqual(checkout.parent, session if state == "legacy" else self.base / "build")
+                    self.assertEqual(copy_record.record_path(checkout), checkout / copy_record.RECORD)
+                    self.assertEqual(scratch.holds()[str(checkout)]["task"], task)
                     sidecars = [checkout.with_name(checkout.name + suffix) for suffix in (".lease.json", ".lock")]
                     self.assertTrue(all(path.is_file() for path in sidecars))
                     other = checkout.with_name(checkout.name + ".lease.json.0123456789abcdef.tmp")
@@ -1455,6 +1486,9 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
                     if state != "until":
                         self.assertIn(f"kept for a manual removal list: {checkout} (scratch, task {task} ended)", error.getvalue())
                         self.assertGreater(scratch.holds()[str(checkout)]["ended"], 0)
+                        ended = scratch.task_of(checkout)
+                        assert isinstance(ended, copy_record.Registered)
+                        self.assertEqual(ended.fields["ended_task"], task)
                     self.assertEqual(trust.call_args_list, [mock.call(checkout, trusted=True)])
                     self.assertEqual(other.read_text(), "keep this file")
 
@@ -1518,7 +1552,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
         self.git(source, "commit", "--allow-empty", "-qm", "source")
         session = self.base / "session" / "maker"
         (session / session_folder.RUN).mkdir(parents=True)
-        child = copies.clone(source, "gate:descendant", "child")
+        child = self.legacy_session_clone(source, session, "gate:descendant", "child")
         self.assertEqual(child.parent, session)
         task = "gate:container"
         scratch.write_holds({**scratch.holds(), str(session): scratch.Hold(

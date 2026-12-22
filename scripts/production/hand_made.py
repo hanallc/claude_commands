@@ -44,7 +44,7 @@ from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, execution_identity, placement, queue_place
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
-from scripts.build_targets import build_targets
+from scripts.build_targets import build_targets, target_config
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
                                              entry_kind, home_folder, main_folder, setup_failed)
 from scripts.buildlog import parse, record, store, treekey
@@ -637,6 +637,8 @@ class Request:
     machines: tuple[str, ...]
     repo: Path
     argv: tuple[str, ...]
+    # Why the other machines cannot take the run, when only natedev is left.
+    local_reason: str = ""
 
 
 @dataclass
@@ -793,12 +795,16 @@ def placement_request(request: Request, local: wire.AdmitRequest) -> wire.Placem
     constraints = build_targets.fixed_placement_constraints(request.repo, "", placement.HAND_MADE_KIND,
         request.argv, owning_session(), execution_identity.SourceKeyUnavailable("a hand made run names no commit"))
     candidates = tuple(item for item in constraints.candidates if item.destination.target in request.machines)
+    # The queue makes the candidates from its own reading (L2760), so a run that only natedev can take
+    # sends that as its route (L5798).
+    route = (target_config.LocalRequired(request.local_reason or "the hand made run names only natedev")
+             if request.machines == (LOCAL_MACHINE,) else target_config.ANY_ELIGIBLE_TARGET)
     missing = [name for name in request.machines if all(item.destination.target != name for item in candidates)]
     if missing:
         raise Refused(f"queue place: no line for {', '.join(missing)} in build_targets.conf")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-        replace(constraints, candidates=candidates), run=local.run,
+        replace(constraints, candidates=candidates), run=local.run, route=route,
         identity=local.identity,
         local=queue_place.local_context(local), plan=local.plan)
 
@@ -903,7 +909,8 @@ def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str,
     for name, reason in refusals.items():
         note(f"{name} cannot take the run: {reason}; the run stands only in the lines of the other machines")
     # The machines that can take the run; the record keeps each machine.
-    request = replace(request, machines=tuple(name for name in request.machines if name not in refusals))
+    request = replace(request, machines=tuple(name for name in request.machines if name not in refusals),
+                      local_reason="; ".join(refusals.values()))
     result = check(request.argv, files, request.machines, request.repo, settings, services.runner)
     fields["check_ended_at"] = now_text()
     fields["check_model"], fields["check_account"] = result.model, result.account
@@ -919,6 +926,9 @@ def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str,
             while True:
                 placed = line.wait()
                 machine = placed.assignment.destination.target
+                if machine not in request.machines:
+                    line.close(placed, None, f"hand made: {machine} cannot take the run")
+                    raise Refused(f"the queue gave the run to {machine}, which cannot take it; nothing ran")
                 now = time.time()
                 fields["machine"], fields["placed_at"] = machine, store.utc_iso(now)
                 fields["queue_wait_s"] = round(now - requested, 3)

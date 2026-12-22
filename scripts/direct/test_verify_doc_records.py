@@ -8,10 +8,10 @@ import time
 from typing import cast
 import unittest
 
-from scripts.direct.verify_doc_test_support import DocPassRecord, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import DocPassRecord, PrivateVerifyDocFixture
 
 
-class VerifyDocRecordsTests(VerifyDocFixture):
+class VerifyDocRecordsTests(PrivateVerifyDocFixture):
     def test_edits_during_doc_leave_no_pass_even_without_a_worker_session(self) -> None:
         self.environment["TEST_STAGE_DURING_DOC"] = "1"
         for name in ("alpha/src/lib.rs", "new-plan.md"):

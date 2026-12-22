@@ -300,6 +300,7 @@ Loop/verbose only:
    phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
    ```
 
+   If Berth already released the reservation, the command ends the record and releases nothing.
    If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    Continue with step 9 when the command lists these files.
    If release fails, retain the record and retry this step on recovery.
@@ -307,7 +308,8 @@ Loop/verbose only:
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
 10. In a production unit, run
-   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id>`.
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id> --started <start time of this work, ISO with zone>`.
+   Use the same time that the checkpoint notice sends as `Started`.
    Keep the line for <ProductionUnit/> item 3's checkpoint notice.
 </CheckpointCommit>
 

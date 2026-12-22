@@ -1,6 +1,6 @@
 """Test copies checkout."""
 from __future__ import annotations
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 import json
 import os
@@ -20,6 +20,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.copies import remote_copy_records
+from scripts.copies.copy_run_state import CopyRunWait
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_hold.owning_session import NoOwningSession
@@ -32,12 +33,13 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import (
     build_folders, copy_record, git_files, process_start, scratch, session_folder, folder_publication,
 )
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from textwrap import dedent
 from scripts.mac_test import floor_claims, offload
 from scripts.mac_test.claim_state import WHOLE_MAC
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib import process_supervisor
+from scripts.production.nightly_test_support import nightly_cgroup
 from scripts.production import checkpoint_gate, merge_bisect, merge_checkpoint, nightly_run, production_doc, staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.copies.standing_copy_test_support import SSH_SOURCE_TRUST, StandingCopyFixture
@@ -130,6 +132,44 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual(len(launched), 2)
         self.assertEqual(published, [launched[0], launched[1] / "source"])
 
+    def test_run_holds_the_source_name_through_the_code_copy_and_releases_it_before_wait(self) -> None:
+        hold = build_folders.hold_path_changes
+        contested: list[Path] = []
+
+        @contextmanager
+        def compete(changes: Iterable[Path], *, extra: Iterable[build_folders.PublicationName] = ()
+                    ) -> Generator[build_folders.PublicationHold]:
+            paths = tuple(changes)
+            with ExitStack() as attempt:
+                if len(paths) == 1 and paths[0].name == "run-code":
+                    folder = paths[0].parent
+                    state = folder_publication.publication_state((folder.parent,), paths=(folder,))
+                    key = folder_publication.PublicationKey(folder.parent, (folder.name,))
+                    lock = folder_publication.publication_lock_path(state, key)
+                    try:
+                        _ = attempt.enter_context(folder_publication.publication_lock(
+                            state, lock, exclusive=True, wait=False, busy=folder_publication.PublicationNameHeld(key)))
+                    except folder_publication.PublicationNameHeld:
+                        contested.append(folder)
+                with hold(paths, extra=extra) as held:
+                    yield held
+
+        def start_wait(state: CopyRunWait) -> None:
+            folder = state.pin.parent.parent
+            self.assertEqual(contested, [folder])
+            for relative in ("scripts/copies/copies.py", "config/copies.conf"):
+                self.assertEqual((state.pin.parent / relative).read_bytes(),
+                                 (state.original.parents[2] / relative).read_bytes())
+            with build_folders.independent_publications(), hold((folder,)):
+                self.assertEqual(Path.cwd(), folder / "source")
+            raise SystemExit(0)
+
+        args = copies.CopyArguments(repo=str(self.source), item="L2887")
+        with (mock.patch.object(build_folders, "hold_path_changes", compete),
+              mock.patch.object(copies, "start_copy_wait", start_wait), self.assertRaises(SystemExit) as stopped):
+            _ = copies.run_copy(args, ("true",), copies.CommittedSource(self.head), copies.NO_MERGE, wait_args=())
+        self.assertEqual(stopped.exception.code, 0)
+
     def test_requested_source_puts_the_snapshot_in_the_build_root(self) -> None:
         with copies.requested_source(self.source, copies.CommittedSource(self.head), copies.NO_MERGE) as snapshot:
             self.assertEqual(snapshot.parent.parent, build_folders.build_root())
@@ -164,9 +204,9 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual(result.stderr, f"copies: {output}: the Cargo output path uses a symbolic link\n")
 
     def test_clone_holds_its_destination_before_the_build_use_lock(self) -> None:
-        root = copy_record.root()
+        root = copy_record.build_root()
         root.mkdir(parents=True, exist_ok=True)
-        destination = root / "planned"
+        destination = root / "gate-publication-hana-planned"
         probe = build_folders.path_change_names((destination,))
         self.assertEqual(len(probe), 1)
         real_use = cast(Callable[..., AbstractContextManager[None]], getattr(copies, "_build_folder_use"))
@@ -182,7 +222,7 @@ class StandingTests(StandingCopyFixture):
             with real_use(*paths):
                 yield
 
-        with (mock.patch.object(scratch, "target", return_value=destination),
+        with (mock.patch.object(scratch, "random_suffix", return_value="planned"),
               mock.patch.object(copies, "_build_folder_use", checked_use)):
             self.assertEqual(copies.clone(self.source, "gate:publication"), destination)
         self.assertEqual(observed, [destination])
@@ -414,7 +454,7 @@ class StandingTests(StandingCopyFixture):
               mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets((), ())),
               mock.patch.object(first_step, "canonical_gate_command", return_value=False),
               mock.patch.object(copies, "launch_command", return_value=subprocess.CompletedProcess([], 0)),
-              mock.patch.object(nightly_run, "tell_not_run") as tell):
+              nightly_cgroup(), mock.patch.object(nightly_run, "tell_not_run") as tell):
             command = ("basedpyright", "--repo", str(self.source), "--production", "fixture")
             missing_result = self.cli(*command)
             self._set_standing_items(nightly="L2470")
@@ -1115,6 +1155,16 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual((tree / 'target/proof').read_text(), 'keep the output')
         self.assertEqual(build_folders.build_folder_state(tree), 'free')
 
+    @contextmanager
+    def clone_build_root(self, root: Path) -> Generator[None]:
+        settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
+        saved = settings.read_bytes()
+        try:
+            write_private_build_roots(settings, self.base / "case-builds" / root.name)
+            yield
+        finally:
+            _ = settings.write_bytes(saved)
+
     def test_clone_cli_creates_a_task_owned_checkout_without_a_root_busy_mark(self) -> None:
         arguments = ("clone", str(self.source), "--task", "gate:camera")
         blocked_registry = self.base / "unwritable-registry"
@@ -1125,7 +1175,7 @@ class StandingTests(StandingCopyFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
         self.write_config(self.settings)
         checkout = Path(result.stdout.strip())
-        self.assertTrue(checkout.is_relative_to(self.base / "scratch"))
+        self.assertEqual(checkout.parent, self.base / "build")
         self.assertEqual((checkout / "tracked.txt").read_text(), "source HEAD\n")
         self.assertFalse((checkout / scratch.BUSY).exists())
         record = scratch.task_of(checkout)
@@ -1139,7 +1189,7 @@ class StandingTests(StandingCopyFixture):
         self.assertEqual((self.source / "tracked.txt").read_text(), "source HEAD\n")
 
         with self.subTest(holder="retired explicit owner"):
-            folder = scratch.target("gate:camera", "retired-owner").parent
+            folder = checkout.parent
             before = set(folder.iterdir())
             missing_owner = "00000000-0000-4000-8000-000000000001"
             refused = self.cli(*arguments, "--name", "retired-owner", "--owner", missing_owner)
@@ -1195,7 +1245,7 @@ class StandingTests(StandingCopyFixture):
         for maker_owner, caller_owner in ((self.owner_id, dashless), (dashless, self.owner_id),
                                           (partly_dashed, self.owner_id), (partly_dashed, partly_dashed)):
             with self.subTest(maker=maker_owner, caller=caller_owner), \
-                    tempfile.TemporaryDirectory(prefix="clone-spelling-", dir=checkout.parent) as directory, \
+                    tempfile.TemporaryDirectory(prefix="clone-spelling-", dir=self.base) as directory, \
                     mock.patch.dict(os.environ, {copy_record.ROOT_ENV: directory}):
                 with self.clone_lease_fixture(Path(directory), maker_owner, "fixture", [], second=False) as (maker, trees):
                     assert maker.stdin is not None
@@ -1211,8 +1261,8 @@ class StandingTests(StandingCopyFixture):
                        "protected checkout", "wrong clone path", "invalid repository", "same owner replacement",
                        "unusual start", "session command", "lease after setup", "implicit lease after setup"):
             with self.subTest(holder=holder), tempfile.TemporaryDirectory(prefix="lease case ",
-                                                                         dir=checkout.parent) as directory, \
-                    mock.patch.dict(os.environ, {copy_record.ROOT_ENV: directory}), ExitStack() as scope:
+                                                                         dir=self.base) as directory, \
+                    mock.patch.dict(os.environ, {copy_record.ROOT_ENV: directory}), self.clone_build_root(Path(directory)), ExitStack() as scope:
                 root = Path(directory)
                 self.write_config({**self.settings, "remote_registry": str(root / "mirrors")})
                 owner = "another-owner" if holder == "another owner" else self.owner_id
@@ -1320,20 +1370,31 @@ class StandingTests(StandingCopyFixture):
                         self.assertIn("a name is letters, digits, - and _", result.stderr)
 
     def test_owner_remove_uses_the_local_clone_marker_and_lease(self) -> None:
-        remove_cases = ("no registry", "no task record", "ended lease holder")
+        remove_cases = ("no registry", "no task record", "ended lease holder", "stopped after move")
         for case in (*remove_cases, "another owner", "live lease", "live claim", "uncommitted changes",
-                     "registered outside scope"):
+                     "dirty build clone", "registered outside scope"):
             with self.subTest(case=case):
                 session_root = self.base / case
                 session = session_root / "caller"
                 session.mkdir(parents=True)
                 with (mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(session_root)}),
-                      mock.patch.object(session_folder, "caller_folder", return_value=session)):
+                      mock.patch.object(session_folder, "caller_folder", return_value=session),
+                      self.clone_build_root(session_root), ExitStack() as fixtures):
+                    if case in ("no task record", "uncommitted changes"):
+                        # Only legacy session clones allow removal without a task record.
+                        spec = build_folders.BuildFolderSpec(kind="scratch", parent=session, suffix_length=6,
+                            purpose=copies.clone_owner_prefix(self.owner_id) + "hana", suffix="legacy", owner=self.owner_id)
+                        _ = fixtures.enter_context(mock.patch.object(scratch, "task_spec", return_value=spec))
                     tree = copies.clone(self.source, "gate:old-clone", owner=self.owner_id, repository="hana",
                                         session="fixture", register_mirror=case == "registered outside scope")
+                    if case == "registered outside scope":
+                        outer = floor_claims.mirror_parent_lock_path(tree)
+                        self.assertEqual(outer.parent, copy_record.build_root())
+                        self.assertTrue(outer.is_file())
+                        self.assertEqual(floor_claims.mirror_parent_lock_path(tree / "checkout").parent, tree.parent)
                 if case in ("no task record", "uncommitted changes"):
                     (tree / copy_record.RECORD).unlink()
-                if case == "uncommitted changes":
+                if case in ("uncommitted changes", "dirty build clone"):
                     _ = (tree / "tracked.txt").write_text("keep this edit\n")
                 if case == "another owner":
                     copies.mark_mirror(tree, "other-owner", "hana", "fixture")
@@ -1349,10 +1410,21 @@ class StandingTests(StandingCopyFixture):
                     _ = lease.write_text(json.dumps({**fields, "released": False, "pid": pid}))
                 claims = frozenset({"hana"}) if case == "live claim" else frozenset[str]()
                 with (mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(session_root)}),
+                      self.clone_build_root(session_root),
                       mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(claims))):
                     options = ("--repo", str(self.source)) if case == "registered outside scope" else ()
+                    if case == "stopped after move":
+                        with (mock.patch.object(scratch, "remove", side_effect=OSError("stop after move")),
+                              mock.patch.object(build_folders, "_restore_removal")):
+                            first = self.cli("remove", *options)
+                        self.assertNotEqual(first.returncode, 0)
+                        self.assertFalse(tree.exists())
+                        self.assertTrue(scratch.removal_mark(tree).is_file())
+                        self.assertIn(str(tree), scratch.holds())
                     result = self.cli("remove", *options)
                 if case in remove_cases:
+                    self.assertFalse(scratch.removal_mark(tree).exists())
+                    self.assertNotIn(str(tree), scratch.holds())
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.splitlines(), [f"selected {tree}", f"removed {tree}"])
                     self.assertFalse(tree.exists())
@@ -1374,7 +1446,8 @@ class StandingTests(StandingCopyFixture):
                     line, = result.stderr.splitlines()
                     self.assertIn(str(tree), line)
                     reason = {"another owner": "another owner", "live lease": "lease holder",
-                              "live claim": "busy", "uncommitted changes": "uncommitted changes"}[case]
+                              "live claim": "busy", "uncommitted changes": "uncommitted changes",
+                              "dirty build clone": "uncommitted changes"}[case]
                     self.assertIn(reason, line)
 
     def test_task_end_during_clone_setup_keeps_completion_fields(self) -> None:

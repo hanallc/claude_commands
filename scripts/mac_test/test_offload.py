@@ -28,14 +28,15 @@ from scripts.mac_test import command_capture
 from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.direct import verify_mac_offload_test_support
+from scripts.direct.verify_doc_test_support import install_verify_answers
 from scripts.lint import prebuild
 from scripts.lint.memory_test_support import (
     UNREACHABLE_WAIT_FIXTURE_SECONDS, mac_on_configuration, write_config_fixture, write_config_fault,
     commit_config_fixture,
 )
 from scripts.mac_test import (
-    claim_state, eligibility, fix_return, floor_claims, linux_runner, mac_queue_run, mac_queue_worker, mac_test,
-    mac_transport, nextest_log, offload,
+    claim_state, eligibility, fix_return, floor_claims, mac_queue_run, mac_queue_worker, mac_test,
+    mac_transport, nextest_log, offload, offload_folder_record, slot_processes,
 )
 from scripts.build_queue import admission_protocol as wire, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture
@@ -662,6 +663,30 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
             except TimeoutError:
                 self.fail("The SSH child survived the claim release deadline")
 
+    def test_mac_failures_before_the_tail_reach_the_run_log(self) -> None:
+        first = "        FAIL [   0.284s] ( 81/629) tools fusion::packed_yuyv"
+        second = "  TRY 2 FAIL [   0.123s] ( 82/629) tools fusion::other"
+        passed = "        PASS [   0.001s] ( 83/629) tools fusion::passed"
+        summary = "     Summary [  10.151s] 629 tests run: 627 passed, 2 failed, 0 skipped"
+        log = io.BytesIO(("\n".join([
+            first, "  stderr ───", "", "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:",
+            "    assertion failed: decoded", second, "  stdout ───", "    other panic text",
+            passed, "    output from a passing test", "────────────", summary, first, second,
+            "error: test run failed",
+        ]) + "\n").encode())
+        wire = io.BytesIO()
+        nextest_log.replay_log(log, Path("nextest.fixture"), 42, nextest_log.NextestOutputLimits(64, 1024), wire)
+        _ = wire.write(b"mac_exit=42\nmac_cleanup=kept\n")
+        with (fixture_ssh_process(wire.getvalue(), b"", 0) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as output):
+            result = offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"])
+        self.assertEqual(result, offload.ReportedMacStatus(42, offload.CleanupKept()))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "mac_test: full nextest log: nextest.fixture", first, "  stderr ───", "",
+            "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:", "    assertion failed: decoded",
+            second, "  stdout ───", "    other panic text", summary,
+        ])
+
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"
         controller = offload.ProcessController()
@@ -1024,8 +1049,8 @@ class OffloadSettingsTests(unittest.TestCase):
 
     def test_leftover_check_requires_count_and_printed_success_on_the_named_host(self) -> None:
         config = eligibility.read_config(self.settings)
-        for answer, expected in (("leftovers=0\nrc=0\n", offload.LeftoversEnded()),
-                                 ("leftovers=4\nrc=0\n", offload.LeftoversRemain(4))):
+        for answer, expected in (("leftovers=0\nrc=0\n", offload_folder_record.LeftoversEnded()),
+                                 ("leftovers=4\nrc=0\n", offload_folder_record.LeftoversRemain(4))):
             with self.subTest(answer=answer):
                 response = subprocess.CompletedProcess(["ssh"], 0, answer, "")
                 with mock.patch.object(subprocess, "run", return_value=response) as run:
@@ -1041,8 +1066,8 @@ class OffloadSettingsTests(unittest.TestCase):
                 response = subprocess.CompletedProcess(["ssh"], 0, answer, "")
                 with mock.patch.object(subprocess, "run", return_value=response):
                     result = offload.check_leftovers(config.connection, "kept-host", HANA)
-                self.assertIsInstance(result, offload.LeftoverCheckFailed)
-                if isinstance(result, offload.LeftoverCheckFailed):
+                self.assertIsInstance(result, offload_folder_record.LeftoverCheckFailed)
+                if isinstance(result, offload_folder_record.LeftoverCheckFailed):
                     self.assertIn("answer could not be read", result.reason)
 
     def test_leftover_check_reports_timeout_start_failure_and_ssh_error(self) -> None:
@@ -1052,15 +1077,15 @@ class OffloadSettingsTests(unittest.TestCase):
             with self.subTest(error=type(error).__name__):
                 with mock.patch.object(subprocess, "run", side_effect=error):
                     result = offload.check_leftovers(config.connection, "kept-host", HANA)
-                self.assertIsInstance(result, offload.LeftoverCheckFailed)
-                if isinstance(result, offload.LeftoverCheckFailed):
+                self.assertIsInstance(result, offload_folder_record.LeftoverCheckFailed)
+                if isinstance(result, offload_folder_record.LeftoverCheckFailed):
                     self.assertIn(expected, result.reason)
                     self.assertIn("10", result.reason)
         response = subprocess.CompletedProcess(["ssh"], 255, "", "connection\n refused\tby host")
         with mock.patch.object(subprocess, "run", return_value=response):
             result = offload.check_leftovers(config.connection, "kept-host", HANA)
-        self.assertIsInstance(result, offload.LeftoverCheckFailed)
-        if isinstance(result, offload.LeftoverCheckFailed):
+        self.assertIsInstance(result, offload_folder_record.LeftoverCheckFailed)
+        if isinstance(result, offload_folder_record.LeftoverCheckFailed):
             self.assertEqual(result.reason, "connection refused by host")
 
     @mock.patch("subprocess.run", new=RUN_SUBPROCESS)
@@ -1071,7 +1096,7 @@ class OffloadSettingsTests(unittest.TestCase):
         with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 0.125)) as run:
             result = offload.check_leftovers(config.connection, "kept-host", HANA)
         self.assertEqual(run.call_args.kwargs["timeout"], 0.125)
-        self.assertEqual(result, offload.LeftoverCheckFailed("SSH leftover check timed out after 0.125 s"))
+        self.assertEqual(result, offload_folder_record.LeftoverCheckFailed("SSH leftover check timed out after 0.125 s"))
         self.settings.unlink()
         _ = write_config_fixture(self.settings, "leftover_timeout_s=10\n")
         commit_config_fixture(self.settings)
@@ -1416,6 +1441,7 @@ route_test
         self.assertEqual(self.local_runs(), [])
 
     def test_unreadable_history_ends_verify_without_a_retry(self) -> None:
+        install_verify_answers(self.home)
         git = self.bin_directory / "git"
         source = git.read_text().replace("#!/bin/bash\n",
             '#!/bin/bash\nif [[ " $* " == *" rev-list "* ]]; then exit 1; fi\n', 1)
@@ -1677,6 +1703,41 @@ class FixedFolderRouteTests(unittest.TestCase):
                 self.assertEqual(coordinator.path, f"{root}/hana")
                 self.assertEqual(transfer.path, str(self.checkout))
 
+    def test_normal_holder_clears_without_importing_offload(self) -> None:
+        proc = self.root / "proc"
+        proc.mkdir()
+        program = """
+import sys
+from pathlib import Path
+source, platform, proc = sys.argv[1:]
+sys.path.insert(0, source)
+from scripts.agents import remote
+from scripts.mac_test import mac_queue_worker, offload_folder_record, slot_processes
+
+remote.this_machine = lambda: "mac"
+offload_folder_record.HOST_PLATFORM = platform
+selector = slot_processes.slot_selector_program
+def private_selector(**options):
+    return ("from pathlib import Path; from scripts.mac_test import slot_processes; "
+            f"slot_processes.PROC_ROOT = Path({proc!r}); " + selector(**options))
+slot_processes.slot_selector_program = private_selector
+status = mac_queue_worker.main(["hold-offload-folder", "mac", "hana", "demo", "state/attempt.folder"])
+if "scripts.mac_test.offload" in sys.modules:
+    sys.exit("The holder imported offload.")
+sys.exit(status)
+"""
+        source = Path(mac_queue_worker.__file__).resolve().parents[2]
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform):
+                result = subprocess.run([sys.executable, "-I", "-B", "-c", program, str(source), platform, str(proc)],
+                                        cwd=self.root, input="+\n", capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    "build_folder=" + json.dumps(str(self.checkout)), "build_folder_confirmed", "build_folder_cleared"])
+                self.assertFalse((Path.home() / "state/attempt.folder").exists())
+                self.assertFalse(build_folders.copy_keep_file(self.checkout).exists())
+
     def test_fixed_holder_reserves_the_checkout_before_the_legacy_lease(self) -> None:
         names = build_folders.path_change_names((self.checkout,))
         self.assertEqual(len(names), 1)
@@ -1752,7 +1813,7 @@ class FixedFolderRouteTests(unittest.TestCase):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
         record = Path.home() / state
         lease = build_folders.fixed_folder_cleanup_lease
-        fence = offload.retire_fixed_offload_fence
+        fence = offload_folder_record.retire_fixed_offload_fence
 
         @contextmanager
         def check_lease(path: Path, saved: Path) -> Generator[build_folders.HeldFixedFolderCleanup | build_folders.FixedFolderKeepAbsent]:
@@ -1767,9 +1828,9 @@ class FixedFolderRouteTests(unittest.TestCase):
                 yield
 
         with (mock.patch.object(build_folders, "fixed_folder_cleanup_lease", check_lease),
-              mock.patch.object(offload, "retire_fixed_offload_fence", check_fence),
-              mock.patch.object(offload, "check_fixed_folder_clearance")):
-            offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+              mock.patch.object(offload_folder_record, "retire_fixed_offload_fence", check_fence),
+              mock.patch.object(offload_folder_record, "check_fixed_folder_clearance")):
+            offload_folder_record.clear_fixed_folder_record(offload_folder_record.SavedOffloadFolder(record))
         self.assertFalse(record.exists())
         self.assertFalse(record.with_suffix(".lock").exists())
 
@@ -1799,7 +1860,7 @@ import fcntl, os, sys
 from pathlib import Path
 sys.path.insert(0, {str(Path(offload.__file__).resolve().parents[2])!r})
 os.environ["VERIFY_PY_ENTRY"] = {str(Path(offload.__file__).resolve())!r}
-from scripts.mac_test import offload
+from scripts.mac_test import offload_folder_record
 def scan(checkout, *, timeout):
     assert 0 < timeout <= 8, timeout
     with checkout.with_suffix(".lock").open("r") as lock:
@@ -1807,9 +1868,9 @@ def scan(checkout, *, timeout):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             Path({str(scan)!r}).touch()
-            return offload.LeftoversEnded()
+            return offload_folder_record.LeftoversEnded()
         raise AssertionError("the cleanup lease is required")
-offload._scan_fixed_folder_clearance = scan
+offload_folder_record.scan_fixed_folder_clearance = scan
 if {native_mac!r}:
     sys.platform = "darwin"
 program = sys.argv[2]
@@ -1830,23 +1891,23 @@ exec(program)
             run = subprocess.run(["sh", "-c", command], capture_output=True, text=True,
                                  timeout=settings.leftover_timeout_s, check=False)
             self.assertEqual(run.returncode, 0, run.stderr)
-            return offload.LeftoverObservation(offload.parse_leftover_check(run.stdout), run.stdout)
+            return offload.LeftoverObservation(offload_folder_record.parse_leftover_check(run.stdout), run.stdout)
 
         with (mock.patch.object(offload, "read_leftovers", run_settlement),
               mock.patch.object(offload, "mirror_selector_script", return_value=(
                   "select_leftovers() { return 9; }" if native_mac else "select_leftovers() { :; }"))):
             self.assertIsInstance(offload.settle_restarted_mac(
-                controller, config, request, eligibility.KnownRepository("hana")), offload.LeftoversEnded)
+                controller, config, request, eligibility.KnownRepository("hana")), offload_folder_record.LeftoversEnded)
         self.assertTrue(scan.exists())
         self.assertFalse(marker.exists())
         self.assertFalse(record.exists())
         self.assertFalse(record.with_suffix(".lock").exists())
 
     def test_missing_saved_checkout_has_a_named_clearance_state(self) -> None:
-        record = offload.SavedOffloadFolder(self.root / "missing.folder")
-        with offload.hold_saved_folder_names(record) as folder:
-            self.assertIsInstance(folder, offload.MissingSavedCheckout)
-            offload.clear_saved_folder(record, folder)
+        record = offload_folder_record.SavedOffloadFolder(self.root / "missing.folder")
+        with offload_folder_record.hold_saved_folder_names(record) as folder:
+            self.assertIsInstance(folder, offload_folder_record.MissingSavedCheckout)
+            offload_folder_record.clear_saved_folder(record, folder)
         self.assertFalse(record.path.exists())
 
 
@@ -1995,13 +2056,13 @@ exec(program)
         with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
         record = Path.home() / state
-        self.assertEqual(offload.read_fixed_folder_record(offload.SavedOffloadFolder(record)).path, self.checkout)
+        self.assertEqual(offload_folder_record.read_fixed_folder_record(offload_folder_record.SavedOffloadFolder(record)).path, self.checkout)
         self.assertEqual(build_folders.build_folder_state(self.checkout), "kept")
         with self.assertRaises(BlockingIOError):
             with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="other"):
                 self.fail("The retained folder accepted a second run.")
         _ = write_config_fixture(self.root / "build_folders.conf", "roots.build=~/other\nroots.build.natedev=~/other\n")
-        saved = offload.SavedOffloadFolder(record)
+        saved = offload_folder_record.SavedOffloadFolder(record)
         if sys.platform == "linux":
             tools = self.root / "cleanup-tools"
             tools.mkdir()
@@ -2013,12 +2074,12 @@ exec(program)
             _ = data.write_text("held data")
             with mock.patch.dict(os.environ, {"PATH": str(tools)}):
                 with data.open(), self.assertRaisesRegex(BlockingIOError, "a process has a checkout file open"):
-                    offload.clear_fixed_folder_record(saved)
+                    offload_folder_record.clear_fixed_folder_record(saved)
                 self.assertTrue(record.exists())
                 self.assertEqual(build_folders.copy_keep_file(self.checkout).read_text().strip(), str(record))
-                offload.clear_fixed_folder_record(saved)
+                offload_folder_record.clear_fixed_folder_record(saved)
         else:
-            offload.clear_fixed_folder_record(saved)
+            offload_folder_record.clear_fixed_folder_record(saved)
         self.assertFalse(record.exists())
         self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
         self.assertFalse((Path.home() / "other").exists())
@@ -2040,13 +2101,13 @@ exec(program)
             with self.subTest(lock=lock), lock.open("r") as held:
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with (self.assertRaises(BlockingIOError),
-                      mock.patch.object(offload, "fixed_folder_selector_script") as selector):
+                      mock.patch.object(offload_folder_record, "fixed_folder_selector_script") as selector):
                     _ = mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state)
                 selector.assert_not_called()
                 self.assertEqual(marker.read_text().strip(), str(record))
                 self.assertTrue(record.exists())
 
-        with (mock.patch.object(offload, "fixed_folder_selector_script",
+        with (mock.patch.object(offload_folder_record, "fixed_folder_selector_script",
                                 return_value="select_leftovers() { echo 1; }"),
               self.assertRaises(BlockingIOError)):
             _ = mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state)
@@ -2054,7 +2115,7 @@ exec(program)
         self.assertTrue(record.exists())
         self.assertTrue(marker.exists())
 
-        with (mock.patch.object(offload, "fixed_folder_selector_script", return_value="select_leftovers() { :; }"),
+        with (mock.patch.object(offload_folder_record, "fixed_folder_selector_script", return_value="select_leftovers() { :; }"),
               mock.patch.object(sys, "stdin", io.StringIO("+\n")), redirect_stdout(io.StringIO()) as output):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "other", new_state), 0)
         self.assertEqual(output.getvalue().splitlines()[-1], "build_folder_cleared")
@@ -2078,7 +2139,7 @@ exec(program)
         read_bytes = Path.read_bytes
         read_dir = Path.iterdir
         read_link = os.readlink
-        unresolved = linux_runner.SLOT_PROCESSES_UNRESOLVED
+        unresolved = slot_processes.SLOT_PROCESSES_UNRESOLVED
         skipped_one = "Linux clearance scan skipped 1 processes"
         skipped_none = "Linux clearance scan skipped 0 processes"
         incomplete = "process 200 has an incomplete file inventory"
@@ -2167,10 +2228,10 @@ exec(program)
                       mock.patch.object(Path, "read_bytes", read_evidence),
                       mock.patch.object(Path, "iterdir", iterdir),
                       mock.patch.object(os, "readlink", readlink),
-                      mock.patch.object(linux_runner, "PROC_ROOT", proc),
+                      mock.patch.object(slot_processes, "PROC_ROOT", proc),
                       redirect_stderr(io.StringIO()) as diagnostics,
                       redirect_stdout(io.StringIO()) as selected):
-                    self.assertEqual(linux_runner.print_slot_processes(
+                    self.assertEqual(slot_processes.print_slot_processes(
                         self.checkout, include_open_files=True), expected, diagnostics.getvalue())
                 self.assertIn(detail, diagnostics.getvalue())
                 self.assertEqual(selected.getvalue(), "200\n" if owns_slot else "")
@@ -2181,13 +2242,26 @@ exec(program)
 
     def test_mac_open_file_scan_skips_name_lookups(self) -> None:
         # Host and port name lookups made the Mac clearance scan pass its time limit.
-        script = offload.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
-                                                    offload.RecordedOffloadCheckout(self.checkout),
+        script = offload_folder_record.mac_mirror_selector_script(eligibility.KnownRepository("hana"),
+                                                    offload_folder_record.RecordedOffloadCheckout(self.checkout),
                                                     include_open_files=True)
         self.assertIn('file_records=$(lsof -n -P -a -u "$uid" -Fpn) || return 1', script)
 
+    def use_direct_mac_scan(self) -> None:
+        """Run the short selector scripts with the fixture tools and the real folder descriptors."""
+        def capture(command: list[str], *, timeout: float | None = None) -> offload.CommandOutput:
+            if timeout is None:
+                timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+            result = subprocess.run(command, capture_output=True, timeout=timeout, check=False,
+                                    pass_fds=build_folders.held_build_folder_descriptors())
+            return offload.CommandOutput(result.returncode, result.stdout.decode(errors="replace"),
+                                         result.stderr.decode(errors="replace"))
+
+        _ = self.enterContext(mock.patch.object(offload_folder_record, "capture_fixed_folder_scan", capture))
+
     def test_mac_clearance_uses_kernel_executable_for_open_file_holders(self) -> None:
-        _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
+        self.use_direct_mac_scan()
+        _ = self.enterContext(mock.patch.object(offload_folder_record, "HOST_PLATFORM", "darwin"))
         tools = self.root / "selectors"
         indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mdworker_shared"
         normal = "/Users/fixture/.cargo/bin/cargo-nextest"
@@ -2196,7 +2270,7 @@ exec(program)
         def clear_record(record: Path) -> None:
             write_stdlib_tool(tools / "lsof", "raise SystemExit(0)\n")
             write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
-            offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+            offload_folder_record.clear_fixed_folder_record(offload_folder_record.SavedOffloadFolder(record))
 
         for case, paths, probe_error, command_match, held in (
             ("indexer", {71: indexer}, None, False, False),
@@ -2228,15 +2302,15 @@ exec(program)
 
                 read_executable = mock.Mock(side_effect=executable)
                 probe = mock.Mock(return_value=None, side_effect=probe_error)
-                with (mock.patch.object(offload, "MacProcessExecutable", return_value=read_executable),
+                with (mock.patch.object(offload_folder_record, "MacProcessExecutable", return_value=read_executable),
                       mock.patch.object(os, "kill", probe)):
                     if held:
                         with self.assertRaisesRegex(BlockingIOError, "the checkout can still have work"):
-                            offload.check_fixed_folder_clearance(self.checkout)
+                            offload_folder_record.check_fixed_folder_clearance(self.checkout)
                         with self.assertRaisesRegex(BlockingIOError, "the saved attempt can still have work"):
                             _ = offload.recover_idle_fixed_offload_folder(self.checkout, "mac")
                     else:
-                        offload.check_fixed_folder_clearance(self.checkout)
+                        offload_folder_record.check_fixed_folder_clearance(self.checkout)
                         self.assertTrue(offload.recover_idle_fixed_offload_folder(self.checkout, "mac"))
                 if command_match:
                     read_executable.assert_not_called()
@@ -2248,7 +2322,8 @@ exec(program)
                 self.assertEqual(build_folders.copy_keep_file(self.checkout).exists(), held)
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
-        _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
+        self.use_direct_mac_scan()
+        _ = self.enterContext(mock.patch.object(offload_folder_record, "HOST_PLATFORM", "darwin"))
         write_mac_target_registry(self.root, "mac_test.conf")
         marker = build_folders.copy_keep_file(self.checkout)
         data = self.checkout / "open-data"
@@ -2275,10 +2350,11 @@ exec(program)
                     self.assertTrue(record.with_suffix(".lock").exists())
                     self.assertEqual(marker.read_text().strip(), str(record))
                     self.assertTrue(record.exists())
-                offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+                offload_folder_record.clear_fixed_folder_record(offload_folder_record.SavedOffloadFolder(record))
 
     def test_holder_checks_open_files_before_acknowledging_clearance(self) -> None:
-        _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
+        self.use_direct_mac_scan()
+        _ = self.enterContext(mock.patch.object(offload_folder_record, "HOST_PLATFORM", "darwin"))
         tools = self.root / "tools"
         tools.mkdir()
         for name in ("sh", "id", "awk"):
@@ -2343,7 +2419,7 @@ if warning := {warning!r}:
                     files.close()
                     trace.unlink(missing_ok=True)
                     write_stdlib_tool(self.root / "selectors/lsof", "raise SystemExit(0)\n")
-                    offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+                    offload_folder_record.clear_fixed_folder_record(offload_folder_record.SavedOffloadFolder(record))
 
     def test_stale_fixed_folder_stops_scan_children_at_the_deadline(self) -> None:
         identity = claim_state.ClaimIdentity("old", "episode", "attempt")
@@ -2360,7 +2436,7 @@ Path({str(started)!r}).write_text(str(os.getpid()))
 time.sleep(2)
 ''')
         selector = f"select_leftovers() {{ {shlex.quote(str(tool))}; }}"
-        with mock.patch.object(offload, "fixed_folder_selector_script", return_value=selector):
+        with mock.patch.object(offload_folder_record, "fixed_folder_selector_script", return_value=selector):
             with self.assertRaisesRegex(BlockingIOError, "saved attempt scan timed out"):
                 _ = offload.recover_idle_fixed_offload_folder(self.checkout, "mac")
         pid = int(started.read_text())
@@ -2398,7 +2474,7 @@ time.sleep(2)
         key = offload.pending_start_key(identity)
         self.assertEqual(observations, [f"dispatch_start_pending={key}\n"])
         self.assertEqual(observe_recovery(), f"dispatch_start_settled={key}\n")
-        offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+        offload_folder_record.clear_fixed_folder_record(offload_folder_record.SavedOffloadFolder(record))
         self.assertFalse(record.exists())
         self.assertFalse(marker.exists())
 
@@ -2471,23 +2547,23 @@ time.sleep(2)
         state = Path("state/claim.folder")
         with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
-        record = offload.SavedOffloadFolder(Path.home() / state)
-        read_record = offload.read_fixed_folder_record
-        selector = offload.fixed_folder_selector_script
+        record = offload_folder_record.SavedOffloadFolder(Path.home() / state)
+        read_record = offload_folder_record.read_fixed_folder_record
+        selector = offload_folder_record.fixed_folder_selector_script
 
         with ExitStack() as next_run:
-            def delayed_read(saved: offload.SavedOffloadFolder) -> offload.RecordedOffloadCheckout:
+            def delayed_read(saved: offload_folder_record.SavedOffloadFolder) -> offload_folder_record.RecordedOffloadCheckout:
                 folder = read_record(saved)
-                with (mock.patch.object(offload, "read_fixed_folder_record", read_record),
-                      mock.patch.object(offload, "fixed_folder_selector_script", selector)):
-                    offload.clear_fixed_folder_record(saved)
+                with (mock.patch.object(offload_folder_record, "read_fixed_folder_record", read_record),
+                      mock.patch.object(offload_folder_record, "fixed_folder_selector_script", selector)):
+                    offload_folder_record.clear_fixed_folder_record(saved)
                 checkout = next_run.enter_context(
                     build_folders.fixed_repository_build_folder("hana", machine="mac", unit="next-run"))
                 self.assertEqual(checkout, folder.path)
                 return folder
 
-            with (mock.patch.object(offload, "read_fixed_folder_record", side_effect=delayed_read),
-                  mock.patch.object(offload, "fixed_folder_selector_script", wraps=selector) as select):
+            with (mock.patch.object(offload_folder_record, "read_fixed_folder_record", side_effect=delayed_read),
+                  mock.patch.object(offload_folder_record, "fixed_folder_selector_script", wraps=selector) as select):
                 with self.assertRaises(BlockingIOError):
                     _ = offload.recover_fixed_offload_folder(record, "", recovery=offload.SavedFolderRecovery.CLEAR)
             select.assert_not_called()
@@ -2497,18 +2573,18 @@ time.sleep(2)
         state = Path("state/claim.folder")
         with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
-        record = offload.SavedOffloadFolder(Path.home() / state)
+        record = offload_folder_record.SavedOffloadFolder(Path.home() / state)
         existing = set(build_folders.held_build_folder_descriptors())
 
         def selector(*_args: object, **_kwargs: object) -> str:
             descriptor, = set(build_folders.held_build_folder_descriptors()) - existing
             with self.assertRaises(BlockingIOError):
-                offload.clear_fixed_folder_record(record)
+                offload_folder_record.clear_fixed_folder_record(record)
             self.assertTrue(record.path.exists())
             return f"test -e /dev/fd/{descriptor} || exit 1\nselect_leftovers() {{ :; }}"
 
         checks = "printf 'leftovers=0\\nrc=0\\n'\n"
-        with mock.patch.object(offload, "fixed_folder_selector_script", side_effect=selector), redirect_stdout(io.StringIO()) as output:
+        with mock.patch.object(offload_folder_record, "fixed_folder_selector_script", side_effect=selector), redirect_stdout(io.StringIO()) as output:
             status = offload.recover_fixed_offload_folder(record, checks, recovery=offload.SavedFolderRecovery.CLEAR)
             self.assertEqual(status, 0)
         self.assertEqual(output.getvalue(), "leftovers=0\nrc=0\n")

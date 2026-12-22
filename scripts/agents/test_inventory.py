@@ -130,6 +130,26 @@ class InventoryTests(ShutdownTestCase):
     seed: ClassVar[ImmutableGitSeed]
     seed_head: ClassVar[str]
 
+    def test_codex_roles_read_the_account_once_for_two_panes_in_one_home(self) -> None:
+        from scripts.herdr.place import HerdrPlace
+        from scripts.message import roster
+        from scripts.whoami import agent_accounts
+
+        home = self.root / ".codex"
+        members = [fixture_member("producer", name=name) for name in ("north", "west")]
+        membership = staff.snapshot()
+        _ = membership.backends
+        panes = [roster.CodexPane(HerdrPlace("agents", f"w1:p{i}"), "idle", str(self.root), 1200 + i,
+                                  "start", roster.CodexThread(member.current_session), home)
+                 for i, member in enumerate(members)]
+        report = inventory.Inventory(machine="natedev", login="", label="", sessions=[], unattributed=[])
+        identity = agent_accounts.KnownCodexAccount(home, "fixture@example.invalid", "codex2")
+        with (patch.object(roster, "codex_panes", return_value=iter(panes)),
+              patch.object(agent_accounts, "codex_account", return_value=identity) as read):
+            inventory.add_codex_roles(report, membership, homes_only=False)
+        self.assertEqual([row.get("codex_account") for row in report["sessions"]], ["codex2", "codex2"])
+        read.assert_called_once_with(home)
+
     @classmethod
     @override
     def setUpClass(cls) -> None:

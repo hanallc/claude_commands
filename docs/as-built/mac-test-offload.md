@@ -123,6 +123,8 @@ Other queue runs retry a busy reply unless they use `--no-wait`.
 Doc uses a snapshot of the staged tree.
 After success, verify writes a doc pass record if the staged tree still matches the snapshot.
 The Mac runner uses the original repository identity and copies the snapshot from `--source-root`.
+A `source_changed` decline of a doc step refreshes and asks again, like every other step.
+A doc step whose staged tree changed stops with exit 77 before its copy.
 Default routing excludes the Mac for `doc` from the `.claude` repository through `offload_exclude..claude=doc`.
 An explicit Mac pin permits doc for that repository.
 
@@ -310,6 +312,7 @@ It releases the lock when no live claim remains.
 - A claim without a saved root or identity uses the Mac idle rule.
   An identity mismatch also uses the idle rule.
   A complete zero count with a missing fence uses the idle rule.
+  When the owner ended and the fence stays missing for `kept_run_cleanup_minutes` (30), the watcher releases the claim also while the Mac is active (L3119).
   A held fence, a nonzero count, or a failed or partial check keeps the claim.
 - `MacActive` clears `idle_since`. The first `MacIdle` records `idle_since`.
   The idle rule permits release after `claim_idle_minutes` (15) minutes with no Mac activity.
@@ -641,7 +644,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   Other missing completions report the runner's exit status and exit 75 after cleanup.
   `check_leftovers` uses the two selectors from `mirror_selector_script(scope)`.
   The claim watcher uses `ALL_MIRRORS` for the host activity check and the saved mirror for the read-only release check.
-  The command selector uses `pgrep` for mirror command paths.
+  On Linux, `linux_runner.mirror_selector_script` runs `scripts.mac_test.slot_processes.print_slot_processes` from the remote `~/.claude` checkout.
+  If the checkout lacks that module, the check fails and the claim stays in place.
+  On the Mac, the command selector uses `pgrep` for mirror command paths.
   The working-directory selector uses `lsof` and `awk`.
 
   Mac control scripts quote each mirror path component separately.
@@ -709,15 +714,15 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 ### `verify.sh test` — `scripts/direct/verify.sh`
 
-`test [<package>] --run-ignored only` runs only ignored tests on the selected target.
+`test [<package>[,<package>...]] --run-ignored only` runs only ignored tests on the selected target.
 It accepts repeated `--filter <name>` flags and `--features <list>`, but refuses `--test <name>`.
 Use `--gpu-tests only` for ignored tests in the Hana GPU groups.
 Use `--gpu-tests none` for ignored tests outside those groups.
-Omit the package to select named tests across two packages in one call.
+Separate package names with commas. Omit the package list to select the workspace.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
 
-A producer's Mac permission makes `test [<package>]` run only on the Mac. The permission's words appear only in the first routing line.
+A producer's Mac permission makes `test [<package>[,<package>...]]` run only on the Mac. The permission's words appear only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
 Each poll reads the runner result again. All other declines refuse the call with exit 2 and name the cause.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.
@@ -850,7 +855,7 @@ A new block writes one `hold_event` `began`; record removal in `expire_block` or
 
 `holds.py` reads current coordination records separately from the `holds` view. Both reports show `Now: Mac blocked by ...`, `Now: natedev held by ...`, a natedev `releasing` line, or state unreadable. The Mac report unions recorded intervals into `Blocked` and `natedev held` for each user's-zone day. `open` requires this machine's matching coordination key and no later row; a releasing holder file still counts until removed. Missing ends read `end not recorded`, bounded by the key's next event when present; missing beginnings read `began not recorded`, affecting every possible day since the key's prior event or target's first event. Unrecorded time adds nothing, and affected days say `at least`. Earlier Mac days use decline lower bounds; earlier natedev days say `not recorded`. Each target closes with its recording start and interval counts, or `holds: no event recorded yet`.
 
-`offload.py` reads `treekey.tree_key` immediately before and after a successful copy. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
+`offload.py` reads `treekey.tree_key` immediately before and after a successful copy. It sends `BUILDLOG_SENT_TREE_KEY` only when both keys are known and equal. A `source_changed` decline names the assignment key and the copy key, or why the copy key is unavailable: a read failure before or after the copy, or a key change during the copy. `record.step` uses it for a `verify-mac` step whose own keys are unavailable, preserves an own verified key, and never fills a changed tree. A file read raising `OSError` gives no key and leaves the run able to proceed. `Mac failures with a natedev pass of the same tree` counts failed Mac calls with a keyed nextest step and a passing natedev nextest step of the same package, command and key; filtered commands match only the same filter. Steps from before the install still count as `without a tree key`. All windows share one step read, with a 24-hour lookback.
 
 ## Config — `config/mac_test.conf`
 
@@ -929,14 +934,17 @@ Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
+`scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
+The holder imports `offload.py` only to recover a busy checkout.
+The Mac selector in `offload_folder_record.py` checks commands and open files.
+The Linux selector uses `scripts/mac_test/slot_processes.py` for the same check.
 
-Remove the four historical Mac mirrors once from natedev.
-Start removal after this change is live on natedev and the Mac.
-Wait until all coordinators that started before this change have ended.
-A Part 2 coordinator can still copy hand-made and probe recovery source to the old root.
+No run copies source to the historical mirrors below `mirror_root`.
+Three of them still have a registration on natedev: `cargo-liner`, `hana`, and `.claude`.
+Remove them once from natedev with these steps.
 
 1. Select the exact `RemoteMirror` registrations from `copies.remote_mirrors()`.
-   Match the Mac host and the paths for `bevy_brp`, `cargo-liner`, `hana`, and `.claude` below `mirror_root`.
+   Match the Mac host and the three paths below `mirror_root`.
 2. Enter `copies.remote_lease(mirror)` for each selected registration.
 3. Read `copies.read_remote_registration(copies.remote_record_path(mirror))` again while you hold the lease.
 4. Skip the mirror if the registration is missing or changed.

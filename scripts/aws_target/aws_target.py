@@ -1035,7 +1035,7 @@ def start_price_read(settings_path: Path, directory: Path) -> None:
 
 def start_cpu_gate_image_check(settings_path: Path, directory: Path, now: int) -> None:
     """Start an image check or a due notice outside the account refresh time limit."""
-    if not isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn):
+    if not isinstance(aws_switch('claude-aws', 'hana-gpu', 'cargo-aws'), AwsOn):
         return
     state = read_cpu_gate_image_alert_state(directory / CPU_GATE_IMAGE_ALERT_STATE)
     configuration = conf.read(settings_path)
@@ -1075,7 +1075,7 @@ class AccountRefresh:
         self.start_read = start_read
 
     def tick(self) -> None:
-        if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
+        if not isinstance(aws_switch("claude-aws", "hana-gpu", "cargo-aws"), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
@@ -1139,7 +1139,7 @@ def key_refusal_holds(directory: Path) -> bool:
     refusal = key_refusal.read(directory)
     if isinstance(refusal, key_refusal.NoKeyRefusal):
         return False
-    switch = aws_switch("claude-aws", "hana-gpu")
+    switch = aws_switch("claude-aws", "hana-gpu", "cargo-aws")
     if not isinstance(switch, AwsOn):
         # An unusable value is no proof that a person turned the machines off.
         if isinstance(switch, AwsOff) and not refusal.off_seen:
@@ -1215,7 +1215,7 @@ def refresh_switch_on() -> bool:
     registry = conf.read('build_targets')
     if not isinstance(registry.settings, dict):
         return False
-    for target in ('claude-aws', 'hana-gpu'):
+    for target in ('claude-aws', 'hana-gpu', 'cargo-aws'):
         try:
             if target_enabled(registry, target):
                 return True
@@ -1410,7 +1410,7 @@ def serve(settings_path: Path, directory: Path, *,
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
     """Read prices and placement scores and check billed hours while AWS is on."""
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
-    if not isinstance(aws_switch("claude-aws", "hana-gpu"), AwsOn):
+    if not isinstance(aws_switch("claude-aws", "hana-gpu", "cargo-aws"), AwsOn):
         return 0
     # After a refused key, each call is refused too; only the controller tick clears the record.
     if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
@@ -1486,7 +1486,7 @@ def main() -> int:
             ledger.CostLedger(args.directory).deliver_cost_read_notice(args.settings)
         return 0
     if args.command == 'cpu-gate-image-check':
-        if (isinstance(aws_switch('claude-aws', 'hana-gpu'), AwsOn)
+        if (isinstance(aws_switch('claude-aws', 'hana-gpu', 'cargo-aws'), AwsOn)
                 and isinstance(key_refusal.read(args.directory), key_refusal.NoKeyRefusal)):
             with ledger_writer(args.directory):
                 cpu_gate_image_alert_tick(args.settings, args.directory)

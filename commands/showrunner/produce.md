@@ -62,6 +62,10 @@ State:
   every production; a doc's own **User zone** line is not read.
 - `CHECKOUT` — this session's checkout, which must be on `MERGE_BRANCH`.
 - `SCRATCH` — this session's scratchpad directory, for files that only this session needs.
+  Only if Codex has no scratchpad directory, use these steps.
+  1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py new --task "run:$CODEX_THREAD_ID" --name showrunner` once at session start.
+  2. Use the path that the command prints as your scratchpad path for this session, including scheduled updates.
+  3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py end --task "run:$CODEX_THREAD_ID"` only when you permanently end this thread.
 - `STATE_DIR` — `~/.local/state/showrunner/<staff id>/session`, the showrunner's own state.
   It lasts across a new session id, a restart and a reboot, which a scratchpad does not.
 - `WAITING_STATE_DIR` — `<STATE_DIR>/waiting_state`, the shared `--state-dir` for `ci_points.py` and stateful `waiting.py` calls.
@@ -174,7 +178,7 @@ When you have no text for nate, end the turn with `—` alone.
     row holds its id. That row has the ID in `page.list.owner` of `config/console.conf`.
 - **The showrunner decides, without asking the user:**
   - merges and their order;
-  - holds and landing calls. Only Nate through the holds registry and
+  - landing calls. Only Nate through the holds registry and
     `quota_alert` can limit worker, Codex or account capacity.
   - which unit ports what;
   - packaging;
@@ -235,7 +239,7 @@ When you have no text for nate, end the turn with `—` alone.
   - **A question between productions** (a Mac window, the order of two
     promotions) goes to your parent, not to the root.
   - **Who decides a shared resource:**
-    - a contested Mac window or build hold: the lowest showrunner whose
+    - a contested Mac window: the lowest showrunner whose
       subtree holds every production that wants it. Two of your own units
       are yours to settle; your unit and a sibling production's go to your
       parent;
@@ -243,8 +247,9 @@ When you have no text for nate, end the turn with `—` alone.
       productions promoting;
     - disk room and quota: the root, always. This covers disk and quota planning.
       Worker limits follow the holds registry and `quota_alert`.
-  - **Hold the Mac only on nate's explicit request; never reserve it with words.**
-    Quote his words with the place and the time.
+  - **Hold or block a build target only on nate's explicit request; never reserve it with words.**
+    This rule covers each `/build:hold` hold and each `/build:mac block`.
+    Put his quoted words, with the place and the time, in the reason.
     A go from nate for a Mac run means a normal queued run, not a Mac hold.
     Source: nate, in a producer session, 2026-11-23 about 12:14 PST: "yes a hold has
     to be explicitly requested by me - but i don't know how you are making
@@ -353,8 +358,9 @@ When you have no text for nate, end the turn with `—` alone.
   never poll.
 - A ruling that parks, stops or replaces work names the runs to cancel in
   the same turn under <WorkerRuns/> in `/unit:direct`.
-- **Helpers.** On an enrolled showrunner, assign `review` or `astra-reviewer` with
-  `/showrunner:worker`. Keep orders and replies in the existing run directory.
+- **Helpers.** On an enrolled showrunner, assign `review` with `/showrunner:worker`.
+  For a high end design or review, start a fresh job under
+  `docs/direct/ad_hoc_design_roles.md`. Keep orders and replies in the existing run directory.
   Respect the worker limit when assigning reviews in parallel. End each helper
   after reading its report. Send write orders to a unit or the serving merge unit.
   Before enrollment, stop each built-in helper after reading its report.
@@ -392,22 +398,10 @@ When you have no text for nate, end the turn with `—` alone.
 
 ---
 
-<HeldProductionDesign>
-Production design jobs start fresh by default.
-`assign.sh` and `/astra_review` use a held role only with `--resume`.
-`design_roles.py resume <instance_id> --prompt-file <file>` sends a brief directly to one held role.
-Use `assign.sh --role designer|reviewer --resume --document <path> --prompt <file>` or `/astra_review --resume <document>`.
-A held role keeps its native conversation across rounds, restarts and account moves.
-It uses a worker pane under the showrunner through `worker.py`.
-Configured `design_roles` models and explicit access policies apply. A writer needs an authorized
-production-design phase with exact output paths, baseline and reservation; until
-that phase exists, hold read-only roles only. New writing scope needs an idle
-rebind. Saved headed prompts and replies stay with the role; pending messages are
-added only to an authorized assignment. A busy, fenced or uncertain role blocks
-new work; never substitute a thread. Finish turns and unbind after reservation
-release; end only through the lifecycle. Existing DesignAuthority, DesignCheck,
-screenshot and visual acceptance duties remain.
-</HeldProductionDesign>
+<ProductionDesign>
+Start a fresh designer or reviewer job. Follow `docs/direct/ad_hoc_design_roles.md`.
+Keep the DesignAuthority, DesignCheck, screenshot and visual acceptance duties.
+</ProductionDesign>
 
 <ExecutionSteps>
 **EXECUTE IN ORDER:**
@@ -463,9 +457,9 @@ Retire, wrap, and promote stop workers and retain their rows and conversations f
 Only worker end or permanent unit removal deletes their rows.
 
 For each unit without a live unit director, run
-`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan>`.
+`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> [remit]`.
 `<name>` is the unit's staff row name; the existing row is adopted.
-Use `--standby` for a unit waiting for an assignment. Tell the user one line
+The remit is the unit plan path, the task in words, or none for a unit that waits. Tell the user one line
 per unit director: its session name and the place add_unit printed (its tab in `agents`).
 
 When a unit director is blocked on a full context, first read its pane with
@@ -474,7 +468,7 @@ to confirm the block remains and no compaction is running. Type `/compact` with
 `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> /compact`.
 
 **Resume.** To bring back a unit director whose session ended, use
-   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan> --resume <session-id> --cwd <recorded cwd>`.
+   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --resume <session-id> --cwd <recorded cwd>`.
    `add_unit.py` starts it on the pane launch's account, else the configured units account, using the latest turn's model and effort, launch or role defaults per field, and `--model` precedence.
    If it reports the units account is not configured, stop and tell the user its line: `accounts.py move units <claudeN>` sets it.
 </LaunchUnits>
@@ -540,7 +534,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | Arrival | Action |
 | --- | --- |
 | a checkpoint notice | <MergeCheckpoint/> |
-| a nightly red notice or unassigned alert | Assign the fix to the owning unit director of any production. Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT` to stop a pending user push. The gate sends a user push when the nightly service finds a type failure with no assignment by the deadline. |
+| a nightly red notice | The gate assigns the fix. It sends a push only if no unit can take the fix by the deadline. To move it to another unit, run `gate.py nightly-assigned --result ID --unit UNIT`. |
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
@@ -623,7 +617,7 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    Use `withdraw` to remove a free row. Wait for a claimed group to finish before adding its replacement.
-   Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step.
+   Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step. A first test run or a push validation stops at once. The command refuses when the group publishes the row.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
    nate, Dec 11 (List 2467): "the code fix needs to be put out to production now without waiting".
 6. **Run the checkpoint.**
@@ -654,6 +648,8 @@ notice to the unit director before any merge command runs:
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
    A group bisects red results and publishes each green part. Follow its recorded holds and returns.
+   After each successful promotion, the queue sends each owner showrunner one urgent notice for its rows.
+   The notice gives the main tip and each merge hash. Without promotion, it gives the branch and its tip with the merge hashes.
    Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs
@@ -685,7 +681,7 @@ For each distinct user-visible result:
    `--unit`, and one `--old` per replaced live entry. When the merge has
    several results, pass `--separate-result` for every row. A row on hana's
    list uses the bare `C<n>` as its feature-log ID.
-   Other feature-log IDs retain the list name, such as `natedev/C3`.
+   Other feature-log IDs retain the list name, such as `<list>/C3`.
    The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write
@@ -744,7 +740,7 @@ returns it to its unit.
    `scripts/feature_log/feature_log.py` to select projects, such as Hana and `~/.claude`. Other
    projects close out through `/validate_and_push`, so skip to step 2. The
    feature-log review ID remains bare `C<n>` on hana's list.
-   Other lists retain `<list>/C<n>`, using the list filename's showrunner, such as `natedev/C3`.
+   Other lists retain `<list>/C<n>`, using the list filename's showrunner.
    Use that stored ID even when the page displays a different responsible showrunner.
    A row with no proposal skips this step.
    - A landing row runs `add --review <id>`, or `supersede --review <id>` when
@@ -1017,14 +1013,16 @@ Use `cargo-berth sequence` for merge order.
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
    design choices and add-ons are yours (<Throughout/> → Designs and add-ons).
-6. **A block on the user is still yours** (user, 2026-10-03, after trunk sat
+6. **A block on the user is still yours** (user, 2026-10-03, after a showrunner sat
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
-   unit blocked on the user, do all of this in that turn:
+   unit blocked on the user, unblock it in that turn so that it continues to work.
+   A refusal sends nate no push (nate, 2026-12-20, List 5663).
+   A unit sends its refusal block to you with `send.py --urgent`.
    Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
    Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
    Use `resumed --all` when all work continues.
-   File a For you question when a refusal stops work and you need Nate.
+   File a For you question only at step 3.
    Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
    Use `--question` for the decision Nate must make. End it with a question mark.
    Use `--action` for what the unit tried and `--why` for why it tried it.
@@ -1050,21 +1048,19 @@ Use `cargo-berth sequence` for merge order.
       If the safety check refused only the form, run the command again as
       plain, separate steps. On 2026-12-03, nate said to "do this, and then
       later, do that". Each step must pass the safety check.
-   3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
-      a phone: the session, the exact words to type or the exact allow rule
-      to add, and why the check refused it, in a few words. Put it in
-      `needed:` and send it as a <Notify/> `blocked` alert. An auto-mode refusal
-      goes as `send.py --to user --need blocked --clears-when "<check>" --text-id auto_mode.refused` with its
-      `--value`s. Read the send rule in `send.py --help`.
+      Decide each question that <DecisionEconomy/> lets you decide, and tell the unit.
+   3. **Only when the action itself waits for nate and nothing else is left,
+      the ask waits in the Studio with no push.** Have the unit file the For you
+      question with `refused_actions file`. Put in it what nate must do: the
+      exact words to type or the allow rule to add, and why the check refused it.
+      Record an auto-mode refusal with `send.py --to user --text-id auto_mode.refused`
+      and its `--value`s. It sends no push.
       When the word must be typed in your own tab, also file the For you
       action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with
       `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
-      Then send `send.py --to user --text-id session.needs_go
-      --value "session=<session>" --value "item=N"`.
-      Use the number in place of `N`.
-      If the item has several Go boxes, add `--value "ask=<ask id>"`.
-      Use `--need blocked --clears-when "<check>"` if a command can exit 0 when the unit stops waiting.
+      Send no `session.needs_go` and no <Notify/> `blocked` alert for a refusal.
+      nate sees the ask at his next Studio visit.
    4. **Rule 4's limit holds.** Each hour, run
       `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py read unit <showrunner name> <unit>`
       and repeat 1–3.

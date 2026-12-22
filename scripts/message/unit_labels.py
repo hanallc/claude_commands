@@ -430,6 +430,7 @@ def recorded_member_labels(record: staff.StaffSnapshot, member: staff.StaffRow) 
 
 def live_runs(
     roots: tuple[Path, ...], live_session_ids: set[str], problems: list[str], *,
+    unit_folders: tuple[Path, ...] = (),
     record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
 ) -> list[LiveRun]:
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
@@ -437,7 +438,7 @@ def live_runs(
         row.run.path.resolve(): DirectorSession(row.current_session)
         for row in record.rows if row.current_session in live_session_ids and isinstance(row.run, staff.OpenRun)
     }
-    heartbeats: list[Path] = []
+    heartbeats = [beat for folder in unit_folders if (beat := folder / unit_runs.HEARTBEAT).exists()]
     for root in roots:
         try:
             heartbeats.extend(root.glob(f"*/{unit_runs.HEARTBEAT}"))

@@ -340,16 +340,30 @@ def checkpoint_subject(subject: str) -> CheckpointSubject:
     return CheckpointPhaseNamed(match[1], match[2])
 
 
-def checkpoint_mapping(db: sqlite3.Connection, subject: CheckpointSubject, at: datetime) -> CheckpointMapping:
+CheckpointPhases = dict[str, list[sqlite3.Row]]
+
+
+def checkpoint_phases(db: sqlite3.Connection) -> CheckpointPhases:
+    phases: CheckpointPhases = {}
+    rows = db.execute("SELECT p.phase_id, p.machine, p.run_id, p.phase_instance_id, r.plan_doc, " +
+                      "p.started_at, p.state, p.finished_at FROM phases p " +
+                      "JOIN runs r ON r.machine = p.machine AND r.run_id = p.run_id " +
+                      "ORDER BY p.started_at DESC, p.machine, p.phase_instance_id")
+    for row in cast(Iterable[sqlite3.Row], rows):
+        phases.setdefault(cast(str, row["phase_id"]), []).append(row)
+    return phases
+
+
+def checkpoint_mapping(phases: CheckpointPhases, subject: CheckpointSubject, at: datetime) -> CheckpointMapping:
     if isinstance(subject, CheckpointPhaseNotNamed):
         return UnmappedCheckpoint()
-    rows = db.execute("SELECT p.machine, p.run_id, p.phase_instance_id, r.plan_doc FROM phases p " +
-                      "JOIN runs r ON r.machine = p.machine AND r.run_id = p.run_id " +
-                      "WHERE p.phase_id = ? AND p.started_at <= ? " +
-                      "AND (p.state = 'open' OR p.finished_at >= ?) ORDER BY p.started_at DESC, " +
-                      "p.machine, p.phase_instance_id",
-                      (subject.phase_id, at.isoformat(), at.isoformat()))
-    for row in cast(Iterable[sqlite3.Row], rows):
+    stamp = at.isoformat()
+    for row in phases.get(subject.phase_id, ()):
+        if row["started_at"] > stamp:
+            continue
+        finished = cast(object, row["finished_at"])
+        if row["state"] != "open" and (not isinstance(finished, str) or finished < stamp):
+            continue
         plan_doc = cast(object, row["plan_doc"])
         if isinstance(plan_doc, str) and Path(plan_doc).name.removesuffix(".md") == subject.plan_slug:
             return MappedCheckpoint(cast(str, row["machine"]), cast(str, row["run_id"]),
@@ -414,6 +428,7 @@ def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_do
         state = PartialSourceRead()
     with db:
         # Revisit stored commits too, so new history can map an unchanged repository.
+        phases = checkpoint_phases(db)
         rows = db.execute("SELECT commit_id, at, plan_slug, phase_id FROM checkpoints")
         for row in cast(Iterable[sqlite3.Row], rows):
             slug = cast(object, row["plan_slug"])
@@ -423,7 +438,7 @@ def collect_checkpoints(db: sqlite3.Connection, claude_repo: Path, production_do
             at = parse_timestamp(cast(str, row["at"]))
             if at is None:
                 continue
-            columns = mapping_columns(checkpoint_mapping(db, subject, at))
+            columns = mapping_columns(checkpoint_mapping(phases, subject, at))
             _ = db.execute("UPDATE checkpoints SET mapping = ?, machine = ?, run_id = ?, phase_instance_id = ? " +
                            "WHERE commit_id = ? AND (mapping, machine, run_id, phase_instance_id) IS NOT (?, ?, ?, ?)",
                            (*columns, row["commit_id"], *columns))

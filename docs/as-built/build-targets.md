@@ -15,12 +15,15 @@ A held target admits only work that its hold rules permit.
 ### Targets: `config/build_targets.conf` and `scripts/build_targets/target_config.py`
 
 - `scripts/lib/conf.py` reads the config as `key=value` lines.
-  `targets=mac,natedev` lists the shipped targets in selection order.
+  No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
+  The target accepts only direct `cargo nextest run` tests for cargo-liner with the merge test mark.
+  Local steps, tree writes and macOS tests cannot use it.
+  The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.
   natedev uses `kind.natedev=local` and `platform.natedev=linux`.
   The Mac uses `kind.mac=ssh`, `platform.mac=macos`, and `settings.mac=mac_test.conf`.
   `config/mac_test.conf` retains the Mac settings.
   The user removed the permanent AWS builder.
-  Cloud gates remain separate from this target registry.
+  The registry lists the cloud gate scaler and the Cargo test target.
 - The `needs` key beside an AWS lane names its machine kind.
 - The `cap` key gives its maximum Spot price in USD per hour.
 - A Hana GPU test counts in the Hana lane and the GPU test lane.
@@ -80,13 +83,17 @@ The record must be in the `detached_runs` folder of that staff row's open run. A
 A failed read refuses only that request; the service keeps serving.
 A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
 The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
+The first run that the permission pins keeps the pin past `--until` while it waits, for example for a busy Mac. Its assignment then takes the permission.
 A run or step that is in line at the grant does not take the permission. Only a run that starts after the grant takes it (L2602 part b).
+When the queue cannot read a step's configuration and refuses it, the refusal also names a permission of the caller that does not cover the run, and the reason.
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
-The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker uses the permission of its unit.
+The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker's permission is held by its unit.
+A permission that names a worker covers only that worker. A permission that names a unit or showrunner also covers its workers (L3152).
 A holder keeps one permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
 A second permission for the same holder and machine is refused while a live run holds the first.
+A second permission keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
 A run holds one permission. A new run takes the waiting permissions in grant order.
 The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.
 Later steps of the same run keep the permission until the run ends.
@@ -98,7 +105,7 @@ A machine reservation of the pinned run that fails after the `--until` time ends
 The service log names the producer each time a run takes a permission.
 A direct Codex call gets no permission. A detached Codex run uses the staff row in its run record.
 The record must be in the detached runs folder of that row's open run. A worker's record can also be in the open run folder of the unit it reports to (List 2762).
-`verify.sh` asks the queue for the caller's waiting permission. No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
+`verify.sh` asks the queue for the caller's waiting permission at each verify call, and sends its run (`BUILDLOG_RUN`). A run that was in line at the grant gets no pin (L3152). No variable sets the pin. A fixture queue answers a test with the test's `FIXTURE_MACHINE_PIN`.
 A Mac pin makes a Mac-only run. A natedev pin makes a local run with the reason `producer <name>: <reason>`.
 A pin to another machine pins the movable steps to that machine.
 `verify.sh` refuses `--mac`, `--local` and `--target` with one line: "You may not ask for a machine; only a producer can authorize a named machine."
@@ -239,7 +246,7 @@ Drain keeps the run of each started step by `BUILDLOG_RUN`, as on natedev, so ea
 `clear` stops existing queued gates and running builds outside the hold's allow rules.
 `drain` keeps existing runs that work until they finish, also between their steps; a run that only waits waits for the release.
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
-Both also require `--quote "<Nate's exact typed words>" --source <natedev session record>`.
+Both require a reason with `--for`. The command does not verify the words.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
 The release time must be in the future.
 Both keep the target held until the release time or an earlier release.
@@ -412,8 +419,8 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 
 | Command | Script | Role |
 | --- | --- | --- |
-| `/build:hold` | `build_hold.py` | Clear or drain a named target with Nate's verified words. Release a named target or check for quiet. `/build:status` shows the holds by target. |
-| `/build:mac` | `mac_test.py` | Block a target with Nate's verified words. Unblock the target, settle and show its state, or audit Mac packages. |
+| `/build:hold` | `build_hold.py` | Clear or drain a named target at Nate's request. Release a named target or check for quiet. `/build:status` shows the holds by target. |
+| `/build:mac` | `mac_test.py` | Block a target at Nate's explicit request. Unblock the target, settle and show its state, or audit Mac packages. |
 | `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
 | `/build:bump <selector>`, `/build:bump clear [unit]` | `build_queue.py` | Saves a unit priority change with the user's words. A bare command prints usage and the Builds page link. |
 | `/build:page` | `memory_feed.py link` | Prints the shared build page link. Use the `buildlog` CLI for detailed records. |
@@ -649,7 +656,7 @@ the log does not record that connection. Journal retention also limits the evide
 - Hold checks store no build call records. A Mac attempt needs no local registration.
 - A hold nobody releases still escalates after 2 h: the waiter prints the holder and asks the agent to ask them.
 - Defaults are "go": no load threshold and no check for others' processes on any target. The claim watcher's activity check counts processes only to release an idle claim, never to turn a test away.
-- `build_hold.py clear|drain` and `mac_test.py block` require `--quote "<Nate's exact typed words>" --source <natedev session record>`.
+- Run `mac_test.py block` only at Nate's explicit request. Quote his words in `--for`. The command does not verify them.
 - `build_targets.py` uses exit codes 0, 10, 12, and 2.
 - `mac_test.py claim` requires `--pid` and `--what`. `watch-claim` starts the claim watcher.
 - Guard lines precede every read of `HOME` or a listed variable in `verify.sh` and `memory_gate.sh`.
@@ -772,7 +779,7 @@ No package selects the whole workspace.
 | --- | --- |
 | `check [<package>]` | Workspace check; a package owns feature names without a slash. |
 | `build [<package>]` | Workspace build; a package owns feature names without a slash. |
-| `test [<package>] [--test <name>]` | Workspace or package tests; an optional integration target uses `--test`. |
+| `test [<package>[,<package>...]] [--test <name>]` | One nextest call runs the workspace or the named packages. Use `--test` with at most one package. |
 | `lint [<package>] [--check]` | Workspace judgment and scoped local formatting. |
 | `doc [<package>]` | Workspace rustdoc against staged content. |
 | `example [<package>] [--name <name>]` | Workspace or named example selection. |
@@ -1018,8 +1025,28 @@ Token wait timestamps read `scripts/lib/user_zone.py` directly and need no `USER
 
 `verify.sh` starts `verify_helper.py` with `coproc` before its first synchronous helper call.
 The helper imports each Python program once and calls its existing `main` on the main thread.
-Each request carries the arguments, environment, working directory, and input text.
-The helper restores this state after each call.
+`verify.sh` holds the lock on descriptor 72 while it writes a request and reads the reply.
+Each field ends with a NUL byte. The fields have this order.
+
+1. An empty field and the form name `verify-request-2`.
+2. The program, working directory, argument count and arguments.
+3. The input text, forwarded entries and an empty field.
+4. The raw output of `command env -0` and an empty field.
+5. The end marker `=verify-request-end`, a space and the exit status of `env` in one field.
+
+The helper reads through the end marker and uses the last form name as the start of the request.
+This discards any partial request from a writer that stopped.
+The helper requires a valid argument count, enough fields, an empty field before the end marker and status zero.
+It ignores other empty fields in the environment.
+For an incomplete request, it returns `fallback` and two empty fields without starting a program. It then accepts the next request.
+
+If the first nonempty field differs from the form name, the helper cannot locate the end of the request.
+It closes the request pipe, returns one `fallback` reply and stops.
+The shell runs this call and later calls in separate processes.
+
+The helper keeps only ASCII names that match `[A-Za-z_][A-Za-z0-9_]*` and excludes `_`.
+The request writer ignores SIGPIPE only during the write and restores the default action before it continues.
+The helper restores its arguments, working directory, environment and streams after each call.
 Between calls the helper waits in `/`, so a call can remove the folder where verify.sh started the helper.
 Each call runs in a copy of the helper's context, so a `ContextVar` value lasts for one call, as in its own process.
 It returns the exit status and captured output to the caller.

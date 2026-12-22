@@ -15,6 +15,8 @@ from unittest import mock
 
 from scripts.aws_target import cloud_gate, gate_fork_server, gate_fork_waiter
 from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 from scripts.production import duty_alert
 
 
@@ -63,6 +65,87 @@ class WaiterTests(unittest.TestCase):
         self.assertEqual(calls[0][1:], ['-m', gate_fork_server.CONTROLLER_MODULE, '--worker', 'run'])
         self.assertEqual(error.getvalue(), 'Cloud gate fork server did not start the controller; the unit runs '
                          + gate_fork_server.CONTROLLER_MODULE + ' itself.\n')
+
+
+class ShellWaitTests(unittest.TestCase):
+    """gate_fork_wait.sh keeps the status rules of wait_for_controller, in bash (List 2710)."""
+
+    def start_wait(self, folder: Path, reader: int) -> subprocess.Popen[str]:
+        python = folder / 'python'
+        _ = python.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/ran"\nexit 7\n')
+        python.chmod(0o700)
+        return subprocess.Popen(['bash', str(gate_fork_waiter.WAIT_SCRIPT), str(reader), str(python),
+                                 gate_fork_server.CONTROLLER_MODULE, '--worker', 'run'],
+                                pass_fds=(reader,), stderr=subprocess.PIPE, text=True)
+
+    def shell_status(self, data: bytes) -> tuple[int, str, Path]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        reader, writer = os.pipe()
+        try:
+            with self.start_wait(folder, reader) as wait:
+                _ = os.write(writer, data)
+                os.close(writer)
+                writer = -1
+                _, errors = wait.communicate(timeout=TEST_HANG_GUARD_SECS)
+        finally:
+            os.close(reader)
+            if writer >= 0:
+                os.close(writer)
+        return wait.returncode, errors, folder / 'ran'
+
+    def test_the_shell_reads_the_exit_code_after_the_start_byte(self) -> None:
+        for code in (0, 3, 10, 92, 255):
+            with self.subTest(code=code):
+                status, errors, ran = self.shell_status(gate_fork_waiter.STARTED + bytes([code]))
+                self.assertEqual((status, errors, ran.exists()), (code, '', False))
+
+    def test_the_shell_gives_1_after_a_start_with_no_code(self) -> None:
+        status, errors, ran = self.shell_status(gate_fork_waiter.STARTED)
+        self.assertEqual((status, errors, ran.exists()), (1, '', False))
+
+    def test_the_shell_runs_the_controller_itself_when_it_ended_before_start(self) -> None:
+        status, errors, ran = self.shell_status(b'')
+        self.assertEqual(status, 7)
+        self.assertEqual(ran.read_text().splitlines(), ['-m', gate_fork_server.CONTROLLER_MODULE, '--worker', 'run'])
+        self.assertEqual(errors, 'Cloud gate fork server did not start the controller; the unit runs '
+                         + gate_fork_server.CONTROLLER_MODULE + ' itself.\n')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux memory accounting')
+    def test_the_shell_wait_keeps_to_the_wait_memory_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            reader, writer = os.pipe()
+            try:
+                with self.start_wait(Path(folder), reader) as wait:
+                    with sampled(wait.pid) as peak:
+                        _ = os.write(writer, gate_fork_waiter.STARTED)
+                        time.sleep(0.5)
+                        _ = os.write(writer, bytes([5]))
+                        _, errors = wait.communicate(timeout=TEST_HANG_GUARD_SECS)
+            finally:
+                os.close(reader)
+                os.close(writer)
+            self.assertEqual((wait.returncode, errors), (5, ''))
+            assert_waiter_memory(self, peak, 'gate_fork_wait.sh')
+
+    def test_an_accepted_request_replaces_the_waiter_with_the_shell_wait(self) -> None:
+        calls: list[list[str]] = []
+
+        def execvp(_program: str, argv: list[str]) -> None:
+            calls.append(argv)
+            raise ExecCalled
+
+        with (mock.patch.object(gate_fork_waiter, 'connect', return_value=mock.Mock()),
+              mock.patch.object(gate_fork_waiter, 'hand_over', return_value=True),
+              mock.patch('signal.signal'),
+              mock.patch.object(os, 'execvp', execvp),
+              mock.patch('sys.argv', ['waiter', '--memory-max-mib', '256', gate_fork_server.CONTROLLER_MODULE,
+                                      '--worker', 'run']),
+              self.assertRaises(ExecCalled)):
+            _ = gate_fork_waiter.main()
+        argv, = calls
+        self.assertEqual(argv[:2], ['bash', str(gate_fork_waiter.WAIT_SCRIPT)])
+        self.assertEqual(argv[3:], [sys.executable, gate_fork_server.CONTROLLER_MODULE, '--worker', 'run'])
+        os.close(int(argv[2]))
 
 
 class ProtocolTests(unittest.TestCase):

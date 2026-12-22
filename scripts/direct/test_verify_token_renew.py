@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import NamedTuple, override
+from typing import NamedTuple
 import unittest
 from unittest import mock
 
@@ -379,12 +379,27 @@ release_token
 
 
 class LintInputIdentityTests(VerifyLintCacheFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
-        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    def test_helper_replacement_keeps_size_and_mtime_but_runs_new_code(self) -> None:
+        helper = self.root / "fixture_answer.py"
+
+        def answer() -> str:
+            result = subprocess.run(
+                [sys.executable, "-c", "import fixture_answer; print(fixture_answer.value)"],
+                cwd=self.root, env=self.environment, text=True, capture_output=True, check=True,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+            return result.stdout
+
+        self.write_executable(helper, "value = 1\n")
+        original = helper.stat()
+        self.assertEqual(answer(), "1\n")
+        cache = self.root.parent / "bytecode"
+        self.assertTrue(any(cache.rglob("fixture_answer.*.pyc")))
+        self.write_executable(helper, "value = 2\n")
+        os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(helper.stat().st_size, original.st_size)
+        self.assertEqual(helper.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(answer(), "2\n")
 
     def private_scripts(self) -> tuple[Path, Path]:
         scripts = Path(self.environment["HOME"]) / ".claude" / "scripts"

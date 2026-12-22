@@ -3571,6 +3571,35 @@ class LedgerTests(CostFixture):
         write_text_atomic(staging / 'charges' / bill_path.name, bill_path.read_text())
         return book, request, ended, bill
 
+    def test_queue_spending_reads_only_changed_ledger_files(self) -> None:
+        book, request, ended, _ = self.compact_availability_fixture()
+        history = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        document = ledger.mapping(cast(object, json.loads(book.path.read_bytes())))
+        _ = document.pop('shared_resources', None)
+        write_text_atomic(book.path, json.dumps(document))
+
+        def check(shift: int) -> str:
+            reader = ledger.GateSpendingReader(book.directory)
+            preview = replace(request, at=request.at + shift, expires=request.expires + shift)
+            with reader.locked_snapshot() as snapshot:
+                return reader.gate_booking_refusal(snapshot, self.settings, preview, ledger_locked=True)
+
+        self.assertEqual(check(0), '')
+        with (mock.patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opens,
+              mock.patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connections):
+            self.assertEqual(check(1), '')
+            self.assertEqual(sum(call.args[0] == book.path for call in opens.call_args_list), 0)
+            self.assertEqual(sum(history.name in str(cast(object, call.args[0])) for call in connections.call_args_list), 0)
+
+            with closing(sqlite3.connect(history)) as db, db:
+                db.execute("UPDATE bookings SET reservation = json_set(reservation, '$.usd_per_hour', '8') "
+                           + 'WHERE attempt = ?', (ended.attempt,)).close()
+            self.assertEqual(check(2), 'daily_limit')
+            self.assertEqual(sum(call.args[0] == book.path for call in opens.call_args_list), 0)
+        document['last_booking_number'] = 0
+        write_text_atomic(book.path, json.dumps(document))
+        self.assertEqual(check(3), '')
+
     def test_compact_availability_reuses_totals_until_its_inputs_change(self) -> None:
         book, request, ended, bill = self.compact_availability_fixture()
         staging = book.directory
@@ -3731,6 +3760,77 @@ class LedgerTests(CostFixture):
             self.assertEqual(book.gate_start_inputs(self.settings), versions)
             self.assertEqual(reader.availability_booking_refusal(self.settings, request), 'daily_limit')
             self.assertEqual(reads.call_count, 2)
+
+    def test_compact_availability_keeps_totals_over_an_open_gate_heartbeat(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2.50', 'monthly_limit_usd': '100'})
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        folder = self.root / 'heartbeat'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        reader = ledger.GateSpendingReader(folder)
+
+        def heartbeat(last_seen: int) -> None:
+            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, last_seen))
+
+        heartbeat(self.start + 1)
+        with mock.patch.object(reader, 'read_snapshot', wraps=reader.read_snapshot) as reads:
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), '')
+            self.assertEqual(reads.call_count, 1)
+            ledger_file = book.path.read_bytes()
+            heartbeat(self.start + 2)
+            self.assertNotEqual(book.path.read_bytes(), ledger_file)
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), '')
+            self.assertEqual(reads.call_count, 1)
+
+            self.assertIsInstance(book.reserve_gate(self.settings, replace(proposal, attempt='other')), ledger.GateReserved)
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), 'daily_limit')
+            self.assertEqual(reads.call_count, 2)
+
+    def test_spending_check_keeps_totals_over_an_open_gate_heartbeat(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2.50', 'monthly_limit_usd': '100'})
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        folder = self.root / 'heartbeat'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        reader = ledger.GateSpendingReader(folder)
+
+        def heartbeat(last_seen: int) -> None:
+            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, last_seen))
+
+        def check(*added: ledger.GateReservation) -> str:
+            with reader.locked_snapshot() as snapshot:
+                snapshot.evidence.gate_reservations.extend(added)
+                return reader.gate_booking_refusal(snapshot, self.settings, proposal, ledger_locked=True, added=added)
+
+        project = ledger.GateSpendingReader._project_booking  # pyright: ignore[reportPrivateUsage]
+        heartbeat(self.start + 1)
+        with mock.patch.object(ledger.GateSpendingReader, '_project_booking', autospec=True,
+                               side_effect=project) as priced:
+            self.assertEqual(check(), '')
+            self.assertEqual(priced.call_count, 1)
+            heartbeat(self.start + 2)
+            self.assertEqual(check(), '')
+            self.assertEqual(priced.call_count, 1)
+
+            # A granted gate that the check adds prices again.
+            self.assertEqual(check(replace(proposal, attempt='granted')), 'daily_limit')
+            self.assertEqual(priced.call_count, 2)
+            self.assertIsInstance(book.reserve_gate(self.settings, replace(proposal, attempt='other')), ledger.GateReserved)
+            booked = priced.call_count
+            self.assertEqual(check(), 'daily_limit')
+            self.assertEqual(priced.call_count, booked + 1)
 
     def test_compact_snapshot_releases_legacy_decoded_rows(self) -> None:
         compact, _, ended, _ = self.compact_availability_fixture()

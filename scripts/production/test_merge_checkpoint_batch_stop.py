@@ -23,6 +23,9 @@ class MergeCheckpointBatchTests(MergeCheckpointBatchFixture):
         for edit, send_fails in self.batch_cases(cases):
             with self.subTest(edit=edit, send_fails=send_fails):
                 self.stub_checkout_messages()
+                timeout = "27"
+                _ = (self.root / "send.conf").write_text(
+                    f"# range: 0.001..\ndelivery_timeout={timeout}\n# range: 0.001..\ncaller_margin_seconds=6\n")
                 if send_fails:
                     sender = self.bin / "send.py"
                     self.executable(sender, sender.read_text() + 'print("fixture send failed", file=sys.stderr)\n'
@@ -82,7 +85,7 @@ subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TES
                 message = (f"showrunner checkout {self.checkout} kept at {expected_checkout.head[:7]} "
                            f"(the merged tip is {published[:7]}): {reason}. Clear the cause; the next merge moves it.")
                 self.assertEqual(self.events("send.py"), [
-                    ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
+                    ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", timeout],
                 ])
                 errors = [line for line in result.stdout.splitlines() if line.startswith("showrunner checkout message:")]
                 self.assertEqual(errors, ["showrunner checkout message: send.py: stderr: fixture send failed"]

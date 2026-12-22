@@ -17,7 +17,8 @@ from scripts.lib import conf
 
 class AccountSettingsPathTests(TestCase):
     def test_uses_installed_file_with_conflicting_conf_dir(self) -> None:
-        # ConfigFormTests.test_repository_form rejects reads of the removed override.
+        # SourceScanTests.test_config_readers_variables_and_tunable_literals rejects
+        # reads of the removed override.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / 'home'

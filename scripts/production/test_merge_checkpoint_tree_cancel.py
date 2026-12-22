@@ -16,12 +16,14 @@ from zoneinfo import ZoneInfo
 
 from scripts.production import merge_checkpoint
 from scripts.production import test_merge_checkpoint as checkpoint_fixture
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.production_doc import ProductionDocument
 from scripts.production.merge_checkpoint_test_support import configure_test_environment
 
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 class CheckpointTreeCancelTests(unittest.TestCase):

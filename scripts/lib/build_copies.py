@@ -116,9 +116,10 @@ def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: 
         except git_files.NotACheckout:
             pass
     try:
+        # Wait for a short hold of another run on the same checkout (L2887).
         with build_folders.checked_git_child(
             source, () if read_only else (source,), inherited, git_changes=git_changes,
-            read_git=arguments[0] == "ls-tree",
+            read_git=arguments[0] == "ls-tree", wait=True,
         ) as (child, descriptors):
             can_pin = child is not None and not build_folders.git_read_only(arguments) and arguments[0] not in {"worktree", "--git-dir"}
             if can_pin and child is not None:

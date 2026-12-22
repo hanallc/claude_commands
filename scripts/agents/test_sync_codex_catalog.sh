@@ -422,7 +422,7 @@ run_sync >/dev/null 2>"$STDERR_FILE"
 stderr_text="$(<"$STDERR_FILE")"
 assert_contains "$stderr_text" "worker.implement.model is assigned to 'gpt-retired'" \
     "stale impl row warning did not name the row"
-assert_contains "$stderr_text" "/default_models direct.impl <agent>[:<effort>]" \
+assert_contains "$stderr_text" "/default_models worker.implement <agent>[:<effort>]" \
     "stale row warning did not name the task reconfiguration command"
 assert_contains "$stderr_text" "worker.test.model is assigned to 'gpt-retired'" \
     "sync did not warn once for each stale assigned row"
@@ -590,6 +590,25 @@ cat > "$MODELS_CACHE" <<'EOF'
 EOF
 rm -f "$SYNC_STATE"
 chmod 640 "$AGENTS"
+
+test_failed_catalog_move_removes_both_files() (
+    mkdir -p "$TEST_DIR/fail-move"
+    cat > "$TEST_DIR/fail-move/mv" <<'EOF'
+#!/usr/bin/env bash
+echo "Forced catalog move failure" >&2
+exit 1
+EOF
+    chmod +x "$TEST_DIR/fail-move/mv"
+    if PATH="$TEST_DIR/fail-move:$PATH" run_sync >/dev/null 2>"$STDERR_FILE"; then
+        fail "The catalog sync ignored the failed move."
+    fi
+    assert_contains "$(<"$STDERR_FILE")" "Forced catalog move failure" "The test did not reach the move."
+    if compgen -G "$AGENTS.??????" >/dev/null; then
+        fail "The failed catalog move left a temporary file."
+    fi
+    [[ ! -d "$(dirname "$SYNC_STATE")/sync.lock" ]] || fail "The failed catalog move kept the lock."
+)
+test_failed_catalog_move_removes_both_files
 
 file_mode() {
     local mode

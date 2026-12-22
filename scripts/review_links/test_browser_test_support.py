@@ -9,13 +9,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import BROWSER_PREFIX, ShortSocketDirectory
@@ -51,6 +54,116 @@ class SharedBrowserEnvironmentTests(unittest.TestCase):
 
 
 class ChromeStartTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_discards_session_storage_written_on_pagehide(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        with tempfile.TemporaryDirectory() as root:
+            page = Path(root) / "page.html"
+            _ = page.write_text("""<script>
+                addEventListener('pagehide', () => sessionStorage.setItem('draft', 'previous test'));
+            </script>""")
+            browser.navigate(page.as_uri())
+            browser.close_test_pages()
+            browser.navigate(page.as_uri())
+            reply = browser.command("Runtime.evaluate", {"expression": "sessionStorage.getItem('draft')",
+                                                         "returnByValue": True}, browser.session)
+            self.assertIsNone(cast(dict[str, object], reply["result"])["value"])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_keeps_the_tab_after_dom_removes_its_script(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        target = browser.target
+        with tempfile.TemporaryDirectory() as root:
+            page = Path(root) / "page.html"
+            _ = page.write_text('<p id="marker">Local page</p>')
+            result = browser.dom(page, "marker", reduced_motion=True, window_size=(900, 700))
+            self.assertIn("Local page", result.stdout)
+            browser.close_test_pages()
+            self.assertEqual(browser.target, target)
+            browser.navigate(page.as_uri())
+            _ = browser.command("Runtime.evaluate", {"expression": "sessionStorage.setItem('x', '1')"}, browser.session)
+            browser.close_test_pages()
+            self.assertNotEqual(browser.target, target)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_server_closes_connections_after_aborted_fetches(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        connections: list[socket.socket] = []
+
+        class Page(BaseHTTPRequestHandler):
+            @override
+            def handle(self) -> None:
+                connection = cast(socket.socket, self.connection)
+                connections.append(connection)
+                connection.settimeout(10)
+                with suppress(ConnectionError):
+                    super().handle()
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                _ = self.wfile.write(b'<link rel="icon" href="data:,">')
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = JoiningHTTPServer(("127.0.0.1", 0), Page)
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,))
+        worker.start()
+        try:
+            browser.navigate(f"http://127.0.0.1:{server.server_port}/")
+            # Vary the abort time so Chrome can connect before it sends a request.
+            script = """(async () => {
+                async function step(i) {
+                    const controller = new AbortController();
+                    const reply = fetch('/' + i, {signal: controller.signal}).catch(() => {});
+                    if (i % 5 === 1) await Promise.resolve();
+                    if (i % 5 >= 2) await new Promise(resolve => setTimeout(resolve, i % 5 - 2));
+                    controller.abort();
+                    await reply;
+                }
+                for (let i = 0; i < 300; i += 6)
+                    await Promise.all(Array.from({length: 6}, (_, j) => step(i + j)));
+            })()"""
+            result = browser.command("Runtime.evaluate", {"expression": script, "awaitPromise": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result)
+            self.assertGreater(len(connections), 1)
+            _ = browser.command("Target.createTarget", {"url": "about:blank", "browserContextId": browser.context})
+        finally:
+            server.shutdown()
+            worker.join()
+            try:
+                browser.close_test_pages()
+                closer = threading.Thread(target=server.server_close)
+                closer.start()
+                closer.join(8)
+                self.assertFalse(closer.is_alive(), "A Chrome connection still blocks server_close")
+            finally:
+                for connection in connections:
+                    with suppress(OSError):
+                        connection.shutdown(socket.SHUT_RDWR)
+                server.server_close()
+
+        self.assertEqual([tab["targetId"] for tab in browser.tabs()], [browser.target])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_cleanup_removes_scripts_from_later_documents(self) -> None:
+        browser = browser_test_support.shared_chrome(self)
+        _ = browser.command("Page.addScriptToEvaluateOnNewDocument",
+                            {"source": "window.fixtureScript = true"}, browser.session)
+
+        def script_ran() -> object:
+            browser.navigate("data:text/html,<title>Fixture</title>")
+            reply = browser.command("Runtime.evaluate", {"expression": "window.fixtureScript === true",
+                                                         "returnByValue": True}, browser.session)
+            return cast(dict[str, object], reply["result"])["value"]
+
+        self.assertIs(script_ran(), True)
+        browser.close_test_pages()
+        self.assertIs(script_ran(), False)
+
     def test_the_first_chrome_command_waits_for_a_cold_start(self) -> None:
         read_end, write_end = os.pipe()
         self.addCleanup(os.close, read_end)

@@ -85,27 +85,35 @@ from unittest import mock
 source = Path(os.environ["TEST_SOURCE_REPO"])
 with open(source / "scripts/lib/package_root.py") as package_root:
     exec(package_root.read(), {"__file__": package_root.name})
-from scripts.aws_target import gpu_size_trial
-from scripts.copies import copies
-from scripts.production.gate import BuildHoldWait
 ''' + support.BUILD_TARGETS_STATUS + r'''
-state = Path(os.environ["TEST_RUNNER_STATE"])
 
-def capture(repo):
-    return ",".join(tool for tool in ("mend", "clippy") if (repo / (tool + "-repair")).exists())
+def main():
+    if sys.argv[1] != "run-hana-gpu":
+        return build_targets_status()
 
-def judge(repo, commit, request, *, launch):
-    with gpu_size_trial.preparation_place(repo, repo, BuildHoldWait()):
-        pass
-    launch.before_service()
-    with (state / "gpu-lint").open("a") as proof:
-        verb = request.step.verb if isinstance(request.step, gpu_size_trial.CargoStep) else "nextest"
-        print("box", verb, commit, file=proof)
-    code = 101 if verb == "clippy" and commit == "mend" else 0
-    return gpu_size_trial.HanaGpuNextestResult(launch.trial, commit, "fixture-tree", code, "", "")
+    from scripts.aws_target import gpu_size_trial
+    from scripts.copies import copies
+    from scripts.production.gate import BuildHoldWait
+    state = Path(os.environ["TEST_RUNNER_STATE"])
 
-with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object(gpu_size_trial, "run_nextest", new=judge):
-    raise SystemExit(build_targets_status())
+    def capture(repo):
+        return ",".join(tool for tool in ("mend", "clippy") if (repo / (tool + "-repair")).exists())
+
+    def judge(repo, commit, request, *, launch):
+        with gpu_size_trial.preparation_place(repo, repo, BuildHoldWait()):
+            pass
+        launch.before_service()
+        with (state / "gpu-lint").open("a") as proof:
+            verb = request.step.verb if isinstance(request.step, gpu_size_trial.CargoStep) else "nextest"
+            print("box", verb, commit, file=proof)
+        code = 101 if verb == "clippy" and commit == "mend" else 0
+        return gpu_size_trial.HanaGpuNextestResult(launch.trial, commit, "fixture-tree", code, "", "")
+
+    with mock.patch.object(copies, "capture_source", new=capture), mock.patch.object(gpu_size_trial, "run_nextest", new=judge):
+        return build_targets_status()
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 ''')
         from scripts.aws_target.hana_placement_adapter import gpu_command_generation
         from scripts.build_queue.admission_test_support import caller_provider_controls, private_provider_evidence

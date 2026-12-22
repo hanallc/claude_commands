@@ -3,9 +3,13 @@
 ## Current model
 
 AWS runs temporary Spot boxes for gate jobs, paired AWS trials, and the GPU size trial.
-The configured build target order is `claude-aws,mac,mac-linux,natedev`.
+No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
+The `cargo-aws` target uses one CPU Spot box for one direct cargo-liner merge test.
+The lane permits four simultaneous tests. The hourly Spot cap of 0.157 USD keeps 180 seconds of compute below 0.01 USD.
+If the price exceeds the cap or the box returns no verdict, the queue tries the next target.
+The queue accepts a failed test as final. It never retries this step on `cargo-aws`.
 The `hana-gpu` target runs Hana GPU verify steps.
-A pinned run uses it for any Hana step kind. A run with no pin uses it for check, test and clippy steps (List 132).
+A pinned run uses it for any Hana step kind. A run with no pin uses it for check and clippy steps (List 132).
 The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
@@ -69,8 +73,9 @@ The AWS target switches and repository lanes are in `config/build_targets.conf`.
   The hourly job reads no placement scores.
   The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
 - `enabled.hana-gpu` switches the pinned Hana GPU target.
+- `enabled.cargo-aws` switches the cargo-liner merge tests on AWS.
 
-AWS is off when both switches are off.
+AWS account work stops when all three switches are off.
 Then `aws-target.service` reads no account charges, and the hourly job reads no prices or quotas.
 The hourly job also skips the hours-gap check, because a bill that no charge refresh updates stays provisional.
 
@@ -224,6 +229,15 @@ When AWS refuses the key itself (`KEY_REFUSED_CODES` in `aws_cli.py`, such as `A
 While that record exists, each child makes no AWS call.
 The hourly job also makes no AWS call while the record exists.
 The cloud gate route gives `key_refusal.REFUSED_REASON` without an AWS call.
+When the cloud gate is off, `run_cloud` returns the off reason and skips cleanup of open gates while the record exists.
+`aws_trial.coordinate_trial` reports `key_refusal.REFUSED_REASON` and returns 1 before it sweeps expired trials when the record exists.
+While the record exists, `GateWorker.reconcile` raises `AwsUnavailable` with `key_refusal.REFUSED_REASON` before it enters `ledger_writer` or calls AWS.
+This check covers `--reconcile`, paired trial reservations and direct reconciliation after a service start failure.
+For `--reconcile`, `cloud_gate.main` prints the reason and exits with status 1.
+The Hana GPU route (`gpu_setup` and `gpu_step`) refuses the step with `key_refusal.REFUSED_REASON` before any AWS call.
+While the record exists, `request_assigned_gpu_cleanup` skips reconciliation and `start_service` refuses prepared GPU trials with `key_refusal.REFUSED_REASON`.
+At service entry, `gpu_size_trial.online_main` checks the record again for `--worker` and `--cleanup`.
+If the record exists, both commands report `key_refusal.REFUSED_REASON` and exit with status 1 before any AWS call.
 The record clears only after one child sees every AWS machine off and a later child sees one on.
 Set the AWS switches to `off` in `build_targets.conf`. After one controller tick, set one switch to `on`.
 An unusable `enabled` value does not count as off for this rule.
@@ -359,6 +373,54 @@ Omit both `--trial-instance-type` options to remove the temporary types.
 ```sh
 scripts/lib/py scripts/aws_target/deploy.py up --workload gates --approve-resources --trial-instance-types-only
 ```
+
+## Cargo tests on a CPU box
+
+Run a trial with the nextest arguments last.
+
+```sh
+scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
+  --cpu-trial-id TRIAL --cpu-box-type c7a.4xlarge --nextest --workspace
+```
+
+The controller sends separate Git packs for the guest and the local cargo-liner commit.
+The queued Cargo worker saves the offer order before it uploads the two packs in sequence.
+Each pack uses the same host lock as a Python gate.
+The worker checks the key after it gets each pack lock and before each launch attempt.
+After upload, the worker reads the Cargo price cap again.
+It uses the lower cap for the bid and excludes offers above that cap.
+If no offer remains, the worker declines the step.
+If every zone refuses the launch, the cost report shows `0 USD, no box launched`.
+The box checks both checksums, commits and trees. The commit needs no remote branch.
+The box installs the minimal Rust toolchain and the components from `rust-toolchain.toml`.
+In parallel, it downloads the caller's cargo-nextest version and gets system libraries with `nix develop`.
+It checks the version and runs `cargo fetch --locked`.
+The box removes signed links, known credential values and credential assignments before it writes to `gate.log`.
+It cannot identify unknown secrets without a label.
+It keeps preparation output when a command reaches the memory or time limit.
+It writes each record as UTF-8 and replaces invalid bytes with the replacement character.
+For a record over 1 MiB, it writes `[record over 1 MiB omitted]` and continues with the next record.
+It keeps the final record without a newline.
+If that record ends with the start of a known credential, it replaces that part with `[redacted]`.
+During nextest, it writes each complete stderr record to the log once.
+The parser reads the original output.
+One `cargo nextest run` tests the selection in private folders.
+Only the box reads `cargo_test.debug_info` in `cloud_gate.conf`.
+The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0`. Set `on` to keep the project profile.
+
+A pass requires nextest evidence for the selected tests.
+A failed test gives `fail`.
+For a build failure, the box checks Cargo JSON diagnostics against each failed crate.
+It reports a build failure as `fail` only for `E0308` and `E0425` with primary locations in each failed crate's Rust source.
+A procedural macro fault, a build script fault or a stopped compiler gives `error`.
+An unclear compiler failure, a resource fault, a preparation fault or a lost box gives `error`.
+The report gives the exit code, totals and counts per crate for passed, failed and skipped tests.
+It includes preparation, build and test times, peak memory and the CPU trial cost.
+The CPU trial uses the AWS switch, the daily limit and the $2 limit per trial ID.
+The box checks the combined memory of parallel commands and their children.
+It stops all descendants when a command ends or reaches a limit.
+It reserves time for the result before shutdown.
+A Spot price above about $0.157 per hour puts a run of about 180 seconds above $0.01.
 
 ## Paired speed trials
 
@@ -580,7 +642,7 @@ Each existing launch reply or `finished` row can save those times in `aws_cli_ca
 Each of those rows also saves `attempt_started_at`, the wall-clock time at which the worker started the attempt (List 781).
 The time from `attempt_started_at` to the first call is the local work before the first AWS call.
 Those rows also save `local_steps`: the name, start and end of each local step before the box starts (List 781).
-The steps are `launch_switch`, `reconcile`, `read_snapshot`, `charges`, `reserve_gate`, `gate_owner`, `check_launch_booking`, `launch_access` and `module_seconds`.
+The steps are `launch_switch`, `reconcile`, `read_snapshot`, `charges`, `reserve_gate`, `gate_owner`, `check_launch_booking`, `launch_access`, `module_seconds` and `check_booking_after_upload`.
 A step that makes AWS calls includes their time; `aws_cli_calls` names those calls.
 Only the offline reader returns `local_steps`.
 The worker discards times with no later row to save them.
@@ -593,7 +655,14 @@ The budget check counts each current grant until the worker records its booking.
 The queue reads the registry again when it returns an unused grant or consumes launch permission.
 Prepared copies can run nightly suites and named modules on AWS.
 Promotion without tests uses natedev.
-When a passing AWS gate requests type checks, natedev runs those checks.
+When the AWS box runs type checks, it reads `MemAvailable` before the first job.
+The runner starts groups while their reservations fit the available memory and a CPU slot is free.
+It counts the larger of each running job's reservation and its measured peak.
+Each group reserves the larger of its heap plus overhead and its recorded peak with the memory margin.
+One group can always run alone.
+The runner starts groups with longer recorded times first. It orders groups without times by Python source size.
+The AWS upload currently supplies times for test modules only.
+If the AWS box cannot install the checker, natedev runs the type check after the tests pass.
 A gate without an assignment runs its tests on natedev.
 An AWS assignment occupies one slot under `lanes.claude-aws.claude_commands`.
 The AWS limit of the Builds page counts these slots.
@@ -647,7 +716,6 @@ The route keeps its cloud slot across retries.
 The route saves the interruption count and the next choice in the claim state before each retry.
 Resume restores both values under the same claim.
 A resume can use an unused retry after the ledger confirms the end of the previous box.
-Both parts of a split share the retry limits of one gate.
 The worker records a replacement send before it calls AWS.
 The send uses a retry even if the reply times out.
 A retry starts after the ledger confirms the end of the box it replaces.
@@ -784,6 +852,11 @@ For a public clone, the result records the start and end of each source step tha
 The steps use the prefixes `source_clone`, `source_bundle_get`, `source_bundle_fetch`, `source_checkout`, and `source_tree_check`.
 The result also records `result_summary`, `log_collection`, and `log_put` start and end times for those steps.
 Each pair uses the suffixes `_started_at` and `_finished_at`.
+The guest uploads the final log first so it can report a log upload error in the result.
+Only the final log footer contains `Cloud gate: uploading` before the UTC timestamp.
+If the listing misses the result, the worker requests it as soon as it reads that footer.
+If the result is still absent, the normal poll continues.
+During a run, the worker can download a changed log and a listed result in parallel.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
@@ -890,7 +963,7 @@ Causes stay open until someone clears them.
 
 ### Compact ledger staging
 
-The staged version 3 `cost-ledger.json` holds open bookings, quota refusals, and spending totals.
+The live `cost-ledger.json` uses version 3. It holds open bookings, quota refusals, and spending totals.
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
 The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
 It uses the booking index to read closed boxes that can affect the spend days.
@@ -905,6 +978,8 @@ The publisher reads a version 1 or 2 ledger as one JSON document because it hold
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
+Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
+A nonempty SQLite write-ahead log prevents history reuse.
 It adds their charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
@@ -959,22 +1034,50 @@ An older request uses the record's spending time if that time is later.
 The start record stores the closed charges for trials with open bookings.
 The worker uses that subtotal while the spending inputs match.
 A booking for a trial without a subtotal reads that trial's ended bookings from history.
-The deployed ledger still uses version 2.
+The live ledger uses version 3.
 
 ### Current files for a gate run
 
-A gate deploy omits `source_tool_paths` from `gate-deployment.json`.
-A new gate with this deployment record clones the public repository from `clone_url` on GitHub.
-For an ordinary gate, the guest fetches an incremental bundle if the candidate has commits beyond `origin/main`.
-The guest loads the configured packages from the saved Nixpkgs revision.
-Revert this change to restore form C when Nate approves List 187.
-Keep the repository public until an AWS gate proof passes.
-Keep `clone_url` until that proof passes.
+Gate deployment verifies the pinned Linux tool paths in the Nix binary cache.
+It prints Nix diagnostics on stderr only when the Nix command fails.
+It records the verified paths in `source_tool_paths` in `gate-deployment.json`.
+New gates use form C to transfer the current files in a source pack.
+Each gate checkout uses the origin URL of the tested repository.
+Deployments without these paths use the public repository at `clone_url`.
+For these deployments, the controller sends an incremental bundle for commits beyond `origin/main`.
+Saved launches keep their source method.
+Keep the repository public and retain `clone_url` until an AWS gate proof passes.
 
-With form C, gate setup checks the pinned Linux tool paths in the Nix binary cache and records them in `source_tool_paths`.
+If the first gate with a source pack fails after deployment, run this command.
+
+```sh
+scripts/lib/py scripts/aws_target/deploy.py use-public-clone
+```
+
+Add `--directory DIR` to select a different deployment directory.
+The command removes only `source_tool_paths` from `gate-deployment.json`.
+The next gate uses the public clone.
+The command needs no AWS credentials and makes no AWS calls.
+
 The controller packs the candidate commit and the captured `origin/main` commit with the objects in their trees.
 The pack contains no older commits or objects found only in older trees.
 The scaler uploads the pack once to the home bucket alongside the request and guest program.
+A lock in the build-targets state folder permits one source pack upload per host at a time.
+Other inputs upload in parallel with their usual timeout.
+The scaler excludes variants that the placement history rules out.
+It uses the latest eligible launch deadline without headroom, subject to the request and booking expiry times.
+If the lock wait expires, the scaler reads the current result margin again.
+It waits again only if the new budget leaves time for the upload.
+The scaler takes the host lock before the shared account stack lock.
+It checks the margin and the remaining time again before the upload.
+If the lock wait consumes the launch budget, the scaler refuses the upload and ends the run.
+Otherwise, the upload timeout is the greater of the remaining time and `api_timeout_s`.
+After the upload, the scaler reads live Spot offers and checks the launch deadline again.
+After the Spot price read, the scaler reads the result margin again.
+The reserved hourly rate and the current Spot cap both limit the bid, including on resume.
+If history excludes every offer, the scaler records the reasons and skips the upload.
+If the estimate and reserve exceed the remaining time before or after upload, the queue ends the run.
+An expired request or booking takes precedence over the estimate.
 Each launch region receives a signed GET and the expected SHA-256.
 The launch journal keeps the client token, instance type, and other launch metadata.
 The worker saves the AWS `LaunchTime` in epoch seconds as `launched_at` in `launch.json` with the instance ID.
@@ -1176,7 +1279,8 @@ The runbook gives the preparation steps.
 `deploy.py up` always checks and updates the home stack.
 For each additional region, it hashes the rendered template, stack name, and parameters passed to CloudFormation.
 The deployment state folder stores each successful regional digest with the live stack ID and last update time in `regional-stack-digests.json`.
-Deployment skips a stack when all three fields match and the live status is `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
+Deployment reports `gate stack is up to date` when all three fields match and the live status is `CREATE_COMPLETE` or `UPDATE_COMPLETE`.
+It leaves that stack unchanged.
 Deployment reads the outputs from that status reply and records the elapsed time for the region.
 Deployment warns once if it cannot read the digest file or finds an invalid record.
 It then deploys every region.
@@ -1538,6 +1642,12 @@ When the list names no configured type, the gate refuses before launch.
 A manifest without the list keeps every configured type.
 An `UnauthorizedOperation` refusal skips that type for the rest of the launch while another type remains.
 `launch.json` saves the skipped types in `unauthorized_types`.
+For a new unpinned CPU gate, the assigned worker reserves costs before it uploads the inputs.
+For gates without a source pack, the compact ledger checks the booking while the worker reads Spot prices and exports credentials.
+With either ledger, the assigned worker checks the booking before it uploads the inputs in parallel.
+It checks the booking again after the uploads because the spending cap or bill can change during transfer.
+If the worker ranks offers before upload, it saves `uploads_pending` in `launch.json` so a restart can complete the uploads before launch.
+Trials and retries keep the serial order.
 Before its first ranking, it reads live Spot prices in parallel from each deployed region.
 Each region receives one Linux/UNIX request for the types of the run's deployed variants.
 `spot_price_live_read_timeout_s=3` bounds the whole parallel read in seconds.
@@ -1604,8 +1714,19 @@ If an append interrupts the read after the journal bytes match, startup timing k
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
-The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
-The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
+The worker divides the sum of module times by the vCPU count to estimate the parallel work.
+The worker identifies full runs by the queue step (`test-all` or `test-nightly`).
+If the request has no job record, the worker uses `gate` mode to identify a full run.
+For a full run with all module times, the worker uses the median duration of recent complete AWS runs when available.
+Those runs must include tests and match both the vCPU count and the job limit from `whole_machine_jobs_per_cpu`.
+The worker excludes runs that reuse results from earlier boxes.
+For `test-affected`, the worker scales that median by the selected share of module time.
+The worker sums the slowest recent passes for the selected modules.
+It divides that sum by the total for all distinct modules in those runs and the request.
+This includes new selected modules in both totals.
+The worker keeps the sum per vCPU if the histories share no modules or lack times.
+The worker uses the larger of the parallel estimate and the longest module time.
+The worker increases this estimate by `estimate_headroom_percent` for the first placement attempt.
 The default is 25%.
 Set the value to 0 to keep the previous estimate.
 Admission keeps each known module time when other modules have no measured pass.
@@ -1615,20 +1736,18 @@ The worker omits startup time when startup history is missing.
 It skips the reserve check when neither estimate is available.
 A variant that passes the median check can still need more time than the request has left.
 The worker skips that variant and checks the next one.
-If no single box fits, the caller can split an initial request with at least two modules.
-The worker balances the two parts with the same module times it uses for admission.
-It checks both parts against a fresh launch budget and saves the lists before either part starts.
-It runs each part on a separate box in order under the same assignment.
-Each part has its own request lifetime and checks its own launch budget.
-If the pass with headroom ends because no plan fits in time, the worker repeats placement without headroom.
-A capacity or API refusal in the first pass prevents the second pass.
-If neither plan fits without headroom, the worker logs the fallback and uses the previous admission check.
-The caller joins both results and reports each box and test time.
-One red part makes the joined result red.
-If a guest error ends a part, the caller marks the split plan complete and returns a red result.
-An identical request then starts a new plan and runs both parts again.
-The joined record keeps all module times and omits the vCPU count for single-box timing.
-If a request cannot start or split within the time budget, the worker returns `The gate request expired before launch`.
+The worker keeps the whole gate on one box.
+If the first pass starts no box, the worker tries offers that exceeded the time budget at factor 1.0.
+A capacity refusal excludes that offer from the second pass.
+The queue can retry if AWS lacks capacity for a fitting offer.
+A permission refusal alone cannot cause a retry.
+If no offer fits at factor 1.0, the worker refuses the request before launch.
+The reason gives the shortest estimate with its reserve, the box lifetime and the remaining time.
+The queue ends the request and shows the reason.
+A resumed controller returns the saved refusal without submitting the request again.
+If the request expires during placement, the worker returns `The gate request expired before launch`.
+A gate that reaches its time limit fails with the results from that box.
+The caller starts no extra box for unfinished modules.
 If an earlier send is uncertain, it keeps the booking for reconciliation.
 The worker chooses the cheapest live Spot offer that fits the lane cap and has quota room.
 List order breaks an exact price tie.
@@ -1678,6 +1797,7 @@ When the journal grows, the ranking history updates the streaks from the new row
 The ranking history ignores repeated launch records for an attempt.
 The worker uses the EC2 launch time when available.
 Successful and refused launch rows save `cheapest_zone` from the live offers within the price cap.
+Both rows keep `dropped_offers` with each skipped offer and its reason after the worker removes the gate folder.
 The journal saves the selected zone in `availability_zone`.
 `skipped_capacity_pauses` lists the pairs that ranked ahead by price and were skipped due to a pause.
 Each entry includes `pause_seconds` and `pause_ends_at` as Unix seconds for the end time.
@@ -1819,7 +1939,9 @@ It keeps regional stacks and reports each CPU image it keeps outside the home re
 ### Deploy the CPU gate image
 
 Build the disposable image from this checkout on the deployment host.
-The build uses the same Nixpkgs revision and package outputs as the gate tool shell.
+The build uses the Nixpkgs revision of the running system on the deployment host.
+It reads `nixpkgsRevision` from `/run/current-system/sw/bin/nixos-version --json`.
+The build uses the same package outputs as the gate tool shell.
 The image adds the CPU gate profile and fonts to the headless NixOS Amazon image.
 
 ```sh
@@ -1846,13 +1968,18 @@ The source snapshot size comes from `FullSnapshotSizeInBytes`.
 The AWS Price List provides each regional rate.
 
 Approved `up` uses the existing regional image copy path for each configured region outside Ohio.
-It keeps the CPU image that a region uses unless the removal list names that image.
+It checks the network and image in each additional region.
+It reports each image copy when it sends the copy request.
+It checks that the CPU image in use is available and keeps it unless the removal list names it.
+Without a removal list, `up` omits the `kept:` lines and does not request image names for those lines.
+An empty file requests the report but permits no removals.
 If the registration is missing or the packages differ, `up` checks both the launch record and the saved image records.
 It also checks pending copy requests that have a saved copy token.
 It refuses before it changes AWS resources if the removal list omits a saved CPU image.
 Run the image step or include the old image name in the removal list.
 The scaler policy permits both images until the regional stacks are ready and the launch record names the replacement.
-Then the command removes the old permissions and removes the named superseded CPU images and their snapshots.
+Then the command limits image permissions to the current images.
+It removes only the old CPU images on the list and their snapshots.
 The fixed inventory includes the cost of every recorded snapshot until cleanup.
 Run the same approved `up` command again if a copy or deletion stops before completion.
 Running instances retain their own root volumes during this cleanup.
@@ -1861,6 +1988,12 @@ Both image steps print the image status of each configured region and the total 
 If EC2 cannot read a region's image, `gate-image` reports the region as unknown.
 It prints the total and returns the first error.
 `up` exits with status 1 when any configured region lacks a CPU image for the live packages.
+After the image summary and any page notice, `up --workload gates` prints `Deploy passed.` or the first failure and exit code.
+The command `up --approve-resources` also runs the gate deployment.
+The first failure determines the verdict. Later errors appear on stderr.
+If AWS cannot delete an empty change set, the command prints a warning. The empty change set has no effect.
+An interrupt returns 130. An option refusal after parsing returns 2. Other deployment failures return 1.
+The plan command prints its own result.
 The launch templates keep the official image for paired trials, GPU trials, and CPU gates without a recorded copy.
 If the package list changes, CPU gates fetch the configured tools until the new image is deployed.
 The CPU image supplies local tool paths at boot.
@@ -2176,6 +2309,8 @@ When the probe ends, it saves the verdicts in a private record beside `gate-depl
 The record includes the deployment ID, the UTC end time, and any failed checks.
 Run `deploy.py probe-status` to read the saved verdicts and record age without contacting AWS.
 The command shows verdicts only for a readable record that matches the current deployment.
+Both commands explain that test requests start or end no boxes.
+The permission test also ends no boxes.
 It checks the recorded regions and instance types against `gate-deployment.json`.
 
 After the GPU setup probe passes, set `enabled.hana-gpu=on` in `config/build_targets.conf`.
@@ -2194,9 +2329,9 @@ Then the member runs `verify.sh` from the Hana checkout.
 ```
 
 A Hana run with no pin also gets `hana-gpu` as the last place in the configured order (List 132).
-The queue gives this place to a waiting `check`, `test` or `lint` step of the `hana_gpu_repository` repository.
+The queue gives this place to a waiting `check` or `lint` step of the `hana_gpu_repository` repository.
 A `cargo mend` step and a `cargo clippy --fix` step stay on natedev.
-Other step kinds still need a producer's hana-gpu permission.
+Tests and other step kinds still need a producer's hana-gpu permission.
 A routed step that the box cannot run gets no `hana-gpu` place, so a later producer pin still finds the step's route.
 The run names no machine. Verify prints the `hana-gpu cost:` line when the step ran on the box.
 

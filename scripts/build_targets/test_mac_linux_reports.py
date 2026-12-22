@@ -29,7 +29,7 @@ from scripts.build_targets.mac_linux import send_guest_execution
 from scripts.buildlog import machine_facts, store
 from scripts.lib import build_folders, conf, conf_fixture
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_private_build_roots
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import affected_modules, gate
 from scripts.production.gate_routes import GateResultUnknown, GateRun, ModuleCoverage, SuiteMode
 from scripts.test_times.gate_record import WallClockSpan
@@ -69,6 +69,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                          + 'the queue report configuration read timed out\n')
 
     def test_guest_report_failure_warns_once_and_keeps_the_result(self) -> None:
+        self.use_fixture_checkout()
         with (redirect_stderr(io.StringIO()) as errors,
               patch.object(mac_linux, 'send_guest_execution', side_effect=wire.AdmissionUnavailable('fixture refusal'))):
             result = self.route()
@@ -78,6 +79,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(errors.getvalue().count('Mac Linux guest completion report failed: fixture refusal'), 1)
 
     def test_unsaved_guest_completion_warns_once_and_keeps_the_result(self) -> None:
+        self.use_fixture_checkout()
         permission = placement.PermissionConsumed(1.0)
         pending = wire.DispatchStatus(self.placed, placement.CurrentAssignment(), permission)
 
@@ -125,6 +127,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         write.assert_called_once_with('Mac Linux guest completion report failed: no answer in 1 s\n')
 
     def test_guest_module_progress_uses_the_placement_sidecar(self) -> None:
+        self.use_fixture_checkout()
         sidecar = self.root / 'placement.cgroup'
         response = wire.DispatchStatus(self.placed, placement.CurrentAssignment(), placement.PermissionConsumed(1.0))
         with (patch.dict(os.environ, {'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar)}),
@@ -383,6 +386,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(reason.stderr, diagnostic)
 
     def test_sandboxed_guest_returns_module_metrics(self) -> None:
+        self.use_fixture_checkout()
         result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
         self.assertTrue(result.passed)
@@ -400,6 +404,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_direct_runs_keep_the_fixed_checkout_test_runs_parent(self) -> None:
+        self.use_fixture_checkout()
         parent = self.guest_home / 'build/claude/mac-linux/target/test-runs'
         with patch.dict(os.environ, {'FIXTURE_DIRECT_TEST_PARENT': str(parent)}):
             result = self.route()
@@ -420,6 +425,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertTrue(expected.is_dir())
 
     def test_guest_gate_uses_a_temporary_parent_outside_home(self) -> None:
+        self.use_fixture_checkout()
         fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
         real_bwrap = shutil.which('bwrap', path=fixture_path)
         if real_bwrap is None:
@@ -439,6 +445,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_launch_passes_the_verified_gate_mount_to_module_subprocesses(self) -> None:
+        self.use_fixture_checkout()
         fixture_path = os.environ['PATH'].partition(os.pathsep)[2]
         real_bwrap = shutil.which('bwrap', path=fixture_path)
         if real_bwrap is None:
@@ -451,6 +458,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual((parent / 'module-proof').read_text(), 'checked')
 
     def test_guest_copy_uses_the_account_build_root_with_a_different_checkout_setting(self) -> None:
+        self.use_fixture_checkout()
         root = self.guest_home / 'configured-output'
         settings = self.repo / 'config/build_folders.conf'
         checkout_settings = settings.read_text(encoding='utf-8')
@@ -470,6 +478,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(self.trace.read_text(encoding='utf-8').splitlines(), ['probe', 'arm', 'run', 'cleanup'])
 
     def test_green_guest_saves_each_module_time(self) -> None:
+        self.use_fixture_checkout()
         result = self.route()
         assert isinstance(result, GateRun) and result.passed, result
         row = self.recorded_guest_gate()
@@ -480,7 +489,22 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual([(module['suite'], module['module'], module['wall_s'], module['cpu_s']) for module in modules],
                          [('fixture', 'test_first.py', 1.3, 1.0), ('fixture', 'test_second.py', 1.3, 1.0)])
 
+        with self.subTest(factor=2.0), patch.dict(os.environ, {'BUILDLOG_DIR': str(self.root / 'double-jobs')}):
+            _ = write_config_fixture(self.repo / 'config/gate.conf', 'whole_machine_jobs_per_cpu=2.0')
+            _ = write_config_fixture(self.repo / 'config/build_targets.conf')
+            runner = self.repo / 'scripts/test_times/module_run.py'
+            runner.parent.mkdir()
+            runner.touch()
+            _ = self.git('add', '.')
+            _ = self.git('commit', '-qm', 'Run two jobs per CPU')
+            result = self.route('candidate-rerun-limit')
+            assert isinstance(result, GateRun) and result.passed, result
+            row = self.recorded_guest_gate()
+            self.assertEqual(row['max_jobs'], 4)
+            self.assertNotIn('vcpus', row)
+
     def test_guest_affected_full_records_full_selection(self) -> None:
+        self.use_fixture_checkout()
         with patch.dict(os.environ, {'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}):
             result = gate.run_gate_suites(self.repo, full=True, mode=SuiteMode.TARGETED, module_time_limit_s=3,
                                           target=gate.MacLinuxAssignment(self.placed))
@@ -491,6 +515,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(row['selection'], 'full')
 
     def test_guest_records_each_suite_wall_time(self) -> None:
+        self.use_fixture_checkout()
         other = self.repo / 'scripts/other'
         other.mkdir()
         (other / 'test_other.py').touch()
@@ -504,6 +529,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                                          {'suite': 'other', 'wall_s': 4, 'status': 0}])
 
     def test_named_guest_run_writes_no_gate_record(self) -> None:
+        self.use_fixture_checkout()
         with patch.dict(os.environ, {'FIXTURE_GUEST_RESULT': 'pass',
                                      'FIXTURE_MODULE_SECONDS': '7',
                                      'FIXTURE_EXPECTED_MAIN': self.git('rev-parse', 'origin/main')}):
@@ -514,6 +540,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(list((store.root() / mac_linux.TARGET).glob('*.jsonl')), [])
 
     def test_affected_guest_run_records_affected_selection(self) -> None:
+        self.use_fixture_checkout()
         # List 1006: an --affected guest run writes one gate_run with selection "affected".
         selection = affected_modules.AffectedSelection(
             affected_modules.CertifiedBase(self.git('rev-parse', 'HEAD'), '2026-12-01T00:00:00Z'),
@@ -531,6 +558,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                          ['test_second.py'])
 
     def test_guest_saves_distinct_start_and_end_mac_load(self) -> None:
+        self.use_fixture_checkout()
         start = time.time() - 2
         end = start + 1
         self.write_mac_load(4.75, 12, start)
@@ -547,6 +575,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(row['mac_load_end'], {'state': 'read', 'load': 8.25, 'cpus': 12, 'written': end})
 
     def test_guest_saves_absent_mac_load_with_its_reason(self) -> None:
+        self.use_fixture_checkout()
         def expire_facts(*_args: object, **_options: object) -> None:
             self.write_mac_load(4.75, 12, time.time() - machine_facts.STALE_SECONDS - 1)
 
@@ -570,6 +599,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                         f'#!/bin/sh\necho >> {shlex.quote(str(marker))}\n'
                         + 'echo "A dbus-run-session line must stay outside the JSON result."\n'
                         + '[ "$1" = -- ] && shift\nexec "$@"\n')
+        del os.environ['FIXTURE_FORK_RUN_COPY']
         result = self.route()
         assert isinstance(result, mac_linux.MacLinuxGateRun), result
         self.assertTrue(result.passed)
@@ -577,6 +607,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_red_module_returns_a_failed_gate(self) -> None:
+        self.use_fixture_checkout()
         result = self.route('red')
         assert isinstance(result, GateRun), result
         self.assertFalse(result.passed)

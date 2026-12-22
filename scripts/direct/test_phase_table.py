@@ -745,6 +745,15 @@ class PhaseTableTests(unittest.TestCase):
         assert isinstance(current.first_stated, phase_table.FirstStatedEtaTarget)
         self.assert_epoch(current.first_stated.time, 1_800)
 
+        # The saved run id, not the folder name, joins the run to its history.
+        former, self.session_dir = self.session_dir, self.root / "unit" / "renamed"
+        _ = former.rename(self.session_dir)
+        _ = staff.clear_run(owner.id, former)
+        _ = staff.set_run(owner.id, staff.OpenRun(self.session_dir))
+        renamed = self.build(1_200).current
+        assert isinstance(renamed, phase_table.OpenPhase)
+        self.assertEqual(renamed.phase, "3")
+
         self.history_dir = self.root / "reused-phase-history"
         self.write_plan(plan_text("### Phase 3 — Replacement delivery · status: todo"))
         self.write_state(None)

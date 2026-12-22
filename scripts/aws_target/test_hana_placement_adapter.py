@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest import mock
 
@@ -168,14 +169,17 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         return evidence
 
     def test_a_routed_hana_step_reads_the_box_as_the_pinned_run_does(self) -> None:
-        """List 132: a run with no pin can use the box for a test; mend and other kinds stay off it."""
+        """List 132: a run with no pin can use the box for a check; tests, mend and other kinds stay off it."""
         fixture = self.fixture()
-        pinned = self.gpu_evidence(fixture).eligibility
+        check = ('cargo', 'check', '--workspace')
+        test = ('cargo', 'nextest', 'run', '--workspace')
+        pinned = self.gpu_evidence(fixture, kind='check', command=check).eligibility
         self.assertEqual(pinned, placement.AllowedHost())
         routed = placement.ConfiguredOrder()
-        self.assertEqual(self.gpu_evidence(fixture, routed).eligibility, pinned)
+        self.assertEqual(self.gpu_evidence(fixture, routed, kind='check', command=check).eligibility, pinned)
         mend = ('env', 'RUSTC_WRAPPER=', 'cargo', 'mend', '--all-targets')
         cases: tuple[tuple[placement.CommandKind, tuple[str, ...], str], ...] = (
+            ('test', test, adapter.GPU_PIN_REQUIRED),
             ('lint', mend, adapter.GPU_MEND_REFUSED), ('doc', ('cargo', 'doc', '--workspace'), adapter.GPU_PIN_REQUIRED))
         for kind, command, reason in cases:
             with self.subTest(kind=kind):
@@ -210,8 +214,11 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         with mock.patch.object(aws_config, 'gpu_trial_root', return_value=fixture.trials):
             self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
             with mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()):
-                with control_lock(controller):
+                with (control_lock(controller),
+                      mock.patch('subprocess.run', return_value=subprocess.CompletedProcess(['systemctl'], 0)) as stop):
                     self.assertEqual(self.gpu_evidence(fixture).eligibility, placement.TemporaryExclusion('busy'))
+                    self.assertEqual(stop.call_args.args[0], ['systemctl', '--user', '--no-block', 'stop',
+                                     gpu_size_trial.gpu_service_name(held.record['claim_id']) + '.service'])
                 (controller / 'controller.lock').unlink()
                 evidence = self.gpu_evidence(fixture)
         self.assertEqual(evidence.eligibility, placement.AllowedHost())

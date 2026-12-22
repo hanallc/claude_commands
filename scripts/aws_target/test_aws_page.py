@@ -664,16 +664,23 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
     observer.observe(button, {attributes: true, attributeFilter: ["disabled"]});
     button.focus();
     button.click();
-    require(button.disabled && !status.hidden, "The read must show its progress.");
+    require(button.disabled && button.textContent === "Reading", "The read must show its progress.");
     button.click();
   });
   const calls = [];
-  let fail = true;
+  let fail = true, partial = true;
   window.fetch = async (path, options) => {
     calls.push([path, options.method || "GET"]);
     if (options.method === "POST") {
       require(String(options.body) === "read_images=now", "The request must name the read action.");
-      return fail ? Response.json({reason: "Fixture read failure"}, {status: 503}) : Response.json({state: "read"});
+      return fail ? Response.json({reason: "Fixture read failure"}, {status: 503}) : Response.json({state: "reading"}, {status: 202});
+    }
+    if (path === "/console/aws/image-read?status=1") {
+      require(button.disabled && button.textContent === "Reading", "Keep Reading until publication.");
+      if (!partial) return Response.json({state: "done", last_read_at: "2026-02-02T12:02:00Z"});
+      require(card.querySelector(".replaced") && stamp.textContent === "Feb 02, 2026, 07:00 EST",
+              "Keep the old rows and time while reading.");
+      return Response.json({state: "failed", last_read_at: "2026-02-02T12:02:00Z", failed_regions: ["eu-west-1"]});
     }
     return new Response(refreshed);
   };
@@ -685,7 +692,10 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
   require(stamp.textContent === "Feb 02, 2026, 07:00 EST", "Keep the saved time on failure.");
   fail = false;
   await click();
-  require(status.hidden && !button.disabled, "Clear the error and enable Read now.");
+  require(!status.hidden && status.textContent === "Read failed in eu-west-1.", "Name the failed region.");
+  partial = false;
+  await click();
+  require(status.hidden && !button.disabled && button.textContent === "Read now", "Clear the error and enable Read now.");
   require(document.activeElement === button, "Keep focus on Read now.");
   require(stamp.textContent === "Feb 02, 2026, 07:02 EST", "Show the new read time.");
   require(!card.querySelector(".replaced"), "Show the new image rows.");
@@ -696,7 +706,10 @@ document.body.dataset.imageTest = String(monthly && annual && errors &&
                                                        'returnByValue': True}, session)
         self.assertNotIn('exceptionDetails', result, result)
         self.assertEqual(cast(dict[str, object], result['result'])['value'],
-                         [['/console/aws/image-read', 'POST'], ['/console/aws/image-read', 'POST'], [page.as_posix(), 'GET']])
+                         [['/console/aws/image-read', 'POST'], ['/console/aws/image-read', 'POST'],
+                          ['/console/aws/image-read?status=1', 'GET'], [page.as_posix(), 'GET'],
+                          ['/console/aws/image-read', 'POST'], ['/console/aws/image-read?status=1', 'GET'],
+                          [page.as_posix(), 'GET']])
 
 
 class AwsGpuQuotaSummaryTests(PageCostFixture):

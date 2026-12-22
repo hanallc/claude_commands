@@ -19,6 +19,10 @@ from scripts.production import staff
 SECTION = "producer_creations"
 
 
+def cast_path(name: str) -> Path:
+    return pane_record.record_directory() / f".producer-cast-{quote(name, safe='')}"
+
+
 def record_path(name: str) -> Path:
     return pane_record.record_directory() / f".producer-add-{quote(name, safe='')}"
 

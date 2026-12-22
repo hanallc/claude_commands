@@ -711,6 +711,9 @@ def form_folder_locks(path: Path, *, reserve_name: bool = False,
 
     with build_folders.folder_removal_lease(path, children=children, wait=False,
                                           parent=parent, transient_lock=reserve_name) as lease:
+        if isinstance(lease, build_folders.FixedFolderRemovalLeaseRefused):
+            yield lease.reason
+            return
         if isinstance(lease, build_folders.RefusedRemovalLease):
             yield "the folder or a child holds a lease"
             return
@@ -1294,7 +1297,7 @@ def _build_process_scan_failure(uses: tmp_sweep.ProcessUsesKnown | tmp_sweep.Pro
 
     if ignore_unreadable and sys.platform == "linux" and isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return ""
-    failure = tmp_sweep.removal_process_scan_failure(uses)
+    failure = tmp_sweep.process_scan_failure(uses)
     if sys.platform != "linux" or not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return failure
     unreadable = {

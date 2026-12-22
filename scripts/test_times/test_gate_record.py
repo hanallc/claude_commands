@@ -225,11 +225,14 @@ class GateRecordTests(unittest.TestCase):
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
-        for identity, seconds, modules_run in (("a", 600, 790), ("b", 117, 0), ("c", 104, 0), ("d", 127, 0)):
+        for identity, seconds, modules_run in (("a", 600, 790), ("b", 117, 0), ("c", 104, 0), ("d", 127, 55)):
             connection.execute("""INSERT INTO gate_runs
                 (id, started_at, step, vcpus, status, aborted, selection, wall_s, max_jobs, modules_run)
                 VALUES (?, ?, 'gate', 32, 0, 0, 'full', ?, 16, ?)""",
                 (identity, identity, seconds, modules_run)).close()
+        connection.executemany("""INSERT INTO gate_modules (run_id, suite, module, attempt)
+            VALUES (?, ?, ?, 1)""", [("a", "lib", "test_alpha.py"), ("a", "types", "lib"),
+                                     ("d", "types", "lib")]).close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.GateTimeLimit(900))
         connection.execute("DELETE FROM gate_runs WHERE id = 'a'").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.NoGateTimeLimit(

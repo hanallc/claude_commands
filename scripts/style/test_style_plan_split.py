@@ -33,7 +33,7 @@ from scripts.production import live_units
 from scripts.style import unit_plans
 from scripts.style import style_proposals
 
-from scripts.lib import berth_board
+from scripts.lib import berth_board, build_folders
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.style import rules
@@ -49,6 +49,7 @@ class StylePlanTests(StylePlanFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(build_folders.use_build_root(self.root / "build"))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = recorded_showrunner("sample", self.repo / "docs/product-production.md")
         _ = recorded_unit("sample-style", "names", self.unit, self.doc,

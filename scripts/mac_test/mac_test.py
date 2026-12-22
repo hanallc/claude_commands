@@ -11,7 +11,7 @@ import argparse
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import fcntl
@@ -361,8 +361,6 @@ class CliArguments(argparse.Namespace):
         self.remote: str | NoRemoteJob = NO_REMOTE_JOB
         self.holder: str = ""
         self.reason: str = ""
-        self.quote: str = ""
-        self.source: Path = Path()
         self.hours: str = ""
         self.showrunner: str = ""
         self.settings: str = ""
@@ -1536,9 +1534,9 @@ def start_claim_watcher(paths: StatePaths) -> None:
 
 def mac_activity_script() -> str:
     """Count the user's mirror work and build executables without sending signals."""
-    from scripts.mac_test import offload
+    from scripts.mac_test import offload, offload_folder_record
 
-    return offload.mirror_selector_script(offload.ALL_MIRRORS) + r'''
+    return offload.mirror_selector_script(offload_folder_record.ALL_MIRRORS) + r'''
 mirror_pids=$(select_leftovers) || exit 1
 process_records=$(ps -axww -o pid=,uid=,comm=) || exit 1
 activity_user=$(id -u) || exit 1
@@ -1548,7 +1546,8 @@ executable_records=$(printf '%s\n' "$process_records" | awk -v user="$activity_u
         sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", executable)
         name = executable
         sub(/^.*\//, "", name)
-        compiler = name == "cargo" || name == "rustc" || name == "cargo-nextest"
+        # cargo replaces itself with an external subcommand program, such as cargo-mend.
+        compiler = name == "rustc" || name ~ /^cargo(-|$)/
         if (compiler || executable ~ /\/target\//)
             print $1, (!compiler && executable ~ /\/target\// && executable !~ /\/deps\//) ? "app" : "work"
     }') || exit 1
@@ -1622,11 +1621,12 @@ def claim_host(run: RunRecord, config: MacTestConfig) -> str:
 
 @dataclass
 class KeptFenceHolds:
-    """When the watcher first saw each kept claim's start fence held after its owner ended.
+    """When the watcher first saw each kept claim's start fence held, or missing, after its owner ended.
 
     The watcher keeps these times in memory, so a watcher restart starts each wait again.
     """
     first_seen: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime]
+    fence_missing_since: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime] = field(default_factory=dict)
 
 
 def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceHolds | None = None) -> bool:
@@ -1837,12 +1837,23 @@ def apply_claim_activity(
         idle_release = (isinstance(activity, MacIdle) and claim_idle_expired(current, claim.path, config, now)
                         and ("remote_host" not in current or release_remote))
     mirror_ended = False
+    owner_gone = False
     if check_mirror:
+        owner = claim_owner(current)
+        missing_since = holds.fence_missing_since.get(owner)
+        # The start fence of an ended owner stays missing: no start can come, so the claim is released
+        # also while other runs use the Mac (L3119).
+        owner_gone = (missing_since is not None
+                      and now - missing_since >= timedelta(minutes=config.kept_run_cleanup_minutes))
         try:
             result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
-                                          watched_claim=claim, watched_idle=idle_release, restart=restart)
+                                          watched_claim=claim, watched_idle=idle_release or owner_gone, restart=restart)
         except (OSError, ValueError) as error:
             result = ClaimReleaseRefused(str(error))
+        if isinstance(result, ClaimReleaseRefused) and result.fence_missing:
+            _ = holds.fence_missing_since.setdefault(owner, now)
+        else:
+            _ = holds.fence_missing_since.pop(owner, None)
         if isinstance(result, ClaimReleaseRefused):
             if restarted:
                 print(f"Mac claim restart cleanup kept the claim: {result.reason}", flush=True)
@@ -1873,6 +1884,8 @@ def apply_claim_activity(
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
     reason = ("the Mac restarted" if restarted else "the run left its mirror" if mirror_ended
+              else f"its run ended and left nothing on the Mac for {config.kept_run_cleanup_minutes:g} minutes"
+              if owner_gone and not idle_release
               else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '
@@ -1948,7 +1961,7 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
     first_seen = holds.first_seen.setdefault(owner, now)
     if now - first_seen < timedelta(minutes=config.kept_run_cleanup_minutes):
         return
-    from scripts.mac_test import eligibility, offload
+    from scripts.mac_test import eligibility, offload, offload_folder_record
 
     identity = claim_state.claim_identity(record)
     scope_key = claim_state.claim_fence_scope_key(path, record)
@@ -1962,9 +1975,9 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
                  for line in observed.output.splitlines() if line.startswith(prefix)]
     result = observed.result
     remaining = ""
-    if isinstance(result, offload.LeftoversRemain):
+    if isinstance(result, offload_folder_record.LeftoversRemain):
         remaining = f" remaining={result.count}" if isinstance(result.count, int) else " remaining=unresolved"
-    elif isinstance(result, offload.LeftoverCheckFailed):
+    elif isinstance(result, offload_folder_record.LeftoverCheckFailed):
         remaining = " detail=" + json.dumps(mirror_diagnostic_text(result.reason, 120), ensure_ascii=False)
     what = json.dumps(mirror_diagnostic_text(record["what"], 64), ensure_ascii=False)
     print(f"Mac claim watcher ended the start fence holders of an ended owner: "
@@ -1974,12 +1987,23 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
           + f"result={type(result).__name__}{remaining}", flush=True)
 
 
+def source_revision() -> str:
+    """Return the Git revision of the installed scripts, or an empty string when Git cannot read it."""
+    try:
+        result = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--verify", "HEAD"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
     with ExitStack() as watcher_lock:
         acquired = watcher_lock.enter_context(lock_if_available(paths.claim_watch_lock))
         if not acquired:
             return 0
         holds = KeptFenceHolds({})
+        started_revision = source_revision()
         while True:
             try:
                 if not claim_watch_pass(paths, config, holds):
@@ -1992,6 +2016,10 @@ def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
             except (OSError, StateReadError) as error:
                 print(f"Mac claim state unreadable: {error}", flush=True)
             time.sleep(config.claim_poll_seconds)
+            if started_revision and source_revision() not in ("", started_revision):
+                # A long watcher keeps the code it started with: load the merged code in a new process (L3092).
+                watcher_lock.close()
+                os.execv(sys.executable, sys.orig_argv)
 
 
 def pending_with_wait(
@@ -2762,7 +2790,7 @@ def mirror_diagnostic_text(value: str, limit: int) -> str:
 def watched_mirror_refusal(record: RunRecord, identity: claim_state.ClaimIdentity,
                            observation: offload.LeftoverObservation) -> str:
     """Report the result and protocol fields of a refused check."""
-    from scripts.mac_test import offload
+    from scripts.mac_test import offload, offload_folder_record
 
     lines = observation.output.splitlines()
     fields = {"leftovers": "missing", "rc": "missing"}
@@ -2776,9 +2804,9 @@ def watched_mirror_refusal(record: RunRecord, identity: claim_state.ClaimIdentit
     result = observation.result
     reason = (f"claim_id={claim_id} pid={record['pid']} what={what} result={type(result).__name__} "
               f"leftovers={fields['leftovers']} rc={fields['rc']}")
-    if isinstance(result, offload.LeftoverCheckFailed):
+    if isinstance(result, offload_folder_record.LeftoverCheckFailed):
         reason += " detail=" + json.dumps(mirror_diagnostic_text(result.reason, 120), ensure_ascii=False)
-    elif isinstance(result, offload.LeftoversRemain):
+    elif isinstance(result, offload_folder_record.LeftoversRemain):
         count = str(result.count) if isinstance(result.count, int) else "unresolved"
         reason += f" count={mirror_diagnostic_text(count, 16)}"
     if any(line.startswith(("dispatch_start_settled=", "dispatch_start_missing=", "dispatch_start_pending=",
@@ -2863,7 +2891,7 @@ def release_exact_claims(
             fence_pending = pending.exists()
             if "remote_host" in record and (fence_pending or stop_mac_groups or watched_claim is not None):
                 # Only remote work loads offload, so a local release starts light.
-                from scripts.mac_test import eligibility, offload
+                from scripts.mac_test import eligibility, offload, offload_folder_record
 
                 scope_key = claim_state.claim_fence_scope_key(path, record)
                 if isinstance(remote_work, EndStoppedWork):
@@ -2946,22 +2974,22 @@ if actual != sys.argv[1]:
                         if actual is not None and actual != machine_id:
                             return ClaimReleaseRefused("the Mac identity changed", idle_only=True)
                     receipt = ["leftovers=0", "rc=0"]
-                    fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
+                    fence_missing = (isinstance(observed.result, offload_folder_record.LeftoversEnded)
                                      and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     if fence_missing:
                         if not watched_idle and isinstance(restart, claim_state.MacRestartNotConfirmed):
                             return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
-                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [
+                    elif not isinstance(observed.result, offload_folder_record.LeftoversEnded) or lines != [
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
-                elif stop_mac_groups and isinstance(observed.result, offload.LeftoverCheckFailed):
+                elif stop_mac_groups and isinstance(observed.result, offload_folder_record.LeftoverCheckFailed):
                     return ClaimReleaseRefused(observed.result.reason)
-                elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload.LeftoversEnded)):
+                elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload_folder_record.LeftoversEnded)):
                     reason = offload.start_fence_reason(identity, observed.output)
                     if reason is not None:
                         return ClaimReleaseRefused(reason)
-                if not isinstance(observed.result, offload.LeftoversEnded):
+                if not isinstance(observed.result, offload_folder_record.LeftoversEnded):
                     return ClaimReleaseRefused("the remote work of the claim has not ended")
             with provider_lock():
                 if isinstance(release_deadline, claim_state.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
@@ -3214,12 +3242,6 @@ def command_block(
             + f"{config.block_max_hours:g} hours"
         )
         return 2
-    source = args.source.expanduser().absolute()
-    try:
-        words = hold_words.typed_hold_words(source, args.quote, utc_now())
-    except hold_words.HoldWordsRefused as error:
-        print(f"mac_test: {error}", file=sys.stderr)
-        return 2
     with locked(paths.control_lock):
         with locked(paths.lock):
             claims = live_claims(paths)
@@ -3242,7 +3264,6 @@ def command_block(
                     requested_showrunner(args.showrunner),
                     "still_on",
                     WAITING_ON_UNKNOWN_CI,
-                    words=words,
                 )
                 waiting_claims = tuple(claim for claim in claims if not claim_belongs_to_block(claim.record, pending))
                 block: PendingMacBlock | ActiveMacBlock = pending
@@ -3254,7 +3275,7 @@ def command_block(
             else:
                 block = replace(
                     existing, reason=args.reason, expires=expires, delivery=requested_delivery(args.holder),
-                    showrunner=requested_showrunner(args.showrunner), words=words,
+                    showrunner=requested_showrunner(args.showrunner), words=hold_words.WordsNotRecorded(),
                 )
                 new_block = False
             write_block(paths.block, block)
@@ -3417,14 +3438,16 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
                 + f"({pending_wait_text(block.waiting_on)}), "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
-            print(hold_words.words_line(block.words))
+            if line := hold_words.saved_words(block.words):
+                print(line)
             print_switch_with_block(block, switch_problem)
         else:
             print(
                 f"blocked by {holder_name(block.holder)} since {block_time(block.since)}, "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
-            print(hold_words.words_line(block.words))
+            if line := hold_words.saved_words(block.words):
+                print(line)
             if isinstance(block.free_message, FreeMessageOwed):
                 print(
                     f'The "{"Mac" if paths.target == "mac" else paths.target} is free" message '
@@ -3453,7 +3476,8 @@ def command_target_status(paths: StatePaths) -> int:
         return 12
     if not isinstance(block, NoMacBlock):
         print(f"blocked by {holder_name(block.holder)} since {block_time(block.since)}: {block.reason}")
-        print(hold_words.words_line(block.words))
+        if line := hold_words.saved_words(block.words):
+            print(line)
     for claim in claims:
         print(f"running: {claim.record['what']} ({claim.record['worktree']})")
     if isinstance(block, NoMacBlock) and not claims:
@@ -3538,8 +3562,6 @@ def parser() -> argparse.ArgumentParser:
     block = commands.add_parser("block")
     _ = block.add_argument("--holder", required=True)
     _ = block.add_argument("--for", dest="reason", required=True)
-    _ = block.add_argument("--quote", required=True)
-    _ = block.add_argument("--source", type=Path, required=True)
     _ = block.add_argument("--hours", default="")
     _ = block.add_argument("--showrunner", default="")
 

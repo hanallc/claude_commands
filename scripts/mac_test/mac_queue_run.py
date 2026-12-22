@@ -769,14 +769,15 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--what", required=True)
     _ = parser.add_argument("--kind", choices=("shot", "install", "probe", "run"), required=True)
     _ = parser.add_argument("--package", required=True)
-    _ = parser.add_argument("--worktree", type=Path, default=Path.cwd())
+    # The class default of Arguments keeps argparse from setting a default, so the absolute worktree goes in here (L3116).
+    _ = parser.add_argument("--worktree", type=Path)
     _ = parser.add_argument("--cwd", default="")
     _ = parser.add_argument("--lifecycle-script", default="")
     _ = parser.add_argument("--caller-fd", type=int, help=argparse.SUPPRESS)
     _ = parser.add_argument("--owned-close", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--no-wait", action="store_true", help="exit with status 78 when the Mac is busy or blocked")
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv, namespace=Arguments())
+    args = parser.parse_args(argv, namespace=Arguments(worktree=Path.cwd()))
     if not args.argv or args.argv == ["--"]:
         parser.error("an argv is required")
     if args.kind == "run":

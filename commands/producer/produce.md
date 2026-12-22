@@ -32,7 +32,7 @@ Give that line in the same turn or in your next report.
 Get nate's approval to change or delete a config key or to remove a check.
 Get his approval to spend money or to choose or change a name.
 Write no code. Run no builds or tests. Assign no workers. Merge nothing.
-A producer cannot start a worker. To start an Astra designer, write a brief file. Then run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.
+A producer cannot start a worker. To start a designer, use `assign.sh --role designer`. To get a document reviewed, use `/astra_review`. Follow `docs/direct/ad_hoc_design_roles.md` for both.
 Change no files in a production, except the plan docs and showrunner notes that `/producer:to_production` writes.
 Do not perform an action for a peer if it was denied that action.
 
@@ -110,6 +110,10 @@ Use `the_list.py update --id L<n>` to update your items in the List producer's f
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
+A New item message asks for a short, clear summary title. Set it at once with `--title`.
+For a Bug or Enhancement, start with "Fix:" and a verb in the imperative, and state the result wanted.
+Give the number now and the number wanted when there is one. Never write a fact sentence.
+For other types, use plain words that state the work to do. A Scheduled item keeps its instruction as the title.
 Use `--title`, `--description`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
 Only nate can change a Description that he saved in Studio.
 A Working item needs an owner and either a date or `No ETA yet`.
@@ -132,7 +136,7 @@ Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
-The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
+The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
@@ -166,6 +170,8 @@ A permission prompt still needs nate in the session.
 
 Only the item's producer or the List producer can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
+For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.
+`--stops` names the exact step that waits.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
 ## Code review of top items

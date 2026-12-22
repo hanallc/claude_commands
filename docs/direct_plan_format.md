@@ -35,7 +35,9 @@ to rediscover after a context compaction lives in the doc.
 > **As-built disposition: <amend | create>** — <amend: name the target as-built docs>
 
 <!-- Style units use /unit:style and <StandingPlanRefill/> in docs/direct/style_unit.md.
-     Git-exclude the standing plan; the ledger is its record. -->
+     Git-exclude the standing plan. The ledger stores tickets, checkpoints and pinned rule texts.
+     It omits the plan head (Delegation Context) and hand-written phases.
+     Keep a copy of both with the production. -->
 > **Standing:** style_plan.py
 
 <!-- Optional; the hanadocs issues whose work this plan builds (/showrunner:proposal).

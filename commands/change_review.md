@@ -116,7 +116,10 @@ shows each unit's phase" --check "In a showrunner session on natedev, type
 /showrunner:units" --see "Each row has a Phase column"`. The row's How to
 check cell is `<how to try it> You see: <what you see>`. Pass `--merged` when a
 commit holds the change. The Merged cell holds the date and time of the add, in the
-user's zone, then the commit: `2026-11-13 16:20 · 31770c75`. It prints the new row's id, such as `C12`.
+user's zone, then the commit: `2026-11-13 16:20 · 31770c75`.
+The `add` receipt gives the agent a row ID for commands such as `edit --row C12`.
+Show the user the List number and title, or only the title if the change has no List item.
+Keep row IDs out of user messages (List 2304).
 
 Name the List item of each change with `add --item L123` or `| item L123` in its `Change-Review` line.
 Publication then tries `Change-Review-Item`, the digits in the subject scope, and the nearest recorded checkpoint on the first-parent line.
@@ -135,8 +138,9 @@ The retry can finish a saved row after the checkpoint's phase item changes.
 … backfill-items [--list <path>] [--repo <directory>] [--dry-run]
 ```
 
-The command reports the row ID, title, verdict, and proposed item on one line.
-It writes no files.
+Without options, the report gives the list owner, title, verdict and proposed List item on one line per change.
+The report writes no files.
+The `--dry-run` table keeps the row keys for `--plan`.
 The join record lets backfill recover a saved link after a row number changes.
 The command trusts a direct reverse link unless join records show that a different change took its key.
 The command can use one explicit `List <n>` reference from the subject or body of a commit that matches the row title.
@@ -156,7 +160,7 @@ Use `--repo` to supply a checkout for the commit search.
 4. A row with no match and no closed verdict gets a new open item.
 A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
 A verdict that starts with `not works` or `returned` is not closed.
-The row's routed owner owns a new item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The row's routed owner owns a new item. `--owner <list>=<showrunner>` gives the owner for a list with no routed owner.
 The command prints one line for each new item, then the count of each result.
 A second run changes nothing, because each row then names its item or `before the List`.
 
@@ -306,7 +310,7 @@ what the person sees:
 … edit [--production <name>] --row <id> --output <text file>
 ```
 
-Pass the displayed ID, such as `sdlc/C9`.
+Copy the separate `--row` argument from `show` or `/next`, such as `--row <list>/C9`.
 The prefix names the responsible showrunner, even when another showrunner's list stores the row.
 Commands also accept the list-based ID and a bare row number with the selected list.
 Pass `--list <path>` when the displayed ID matches several lists.
@@ -327,9 +331,9 @@ The file contains an array of items:
 
 ```json
 [
-  {"op": "edit", "production": "hana", "row": "hana/C1", "change": "New text", "check": "Open the page", "see": "The result"},
-  {"op": "edit", "production": "hana", "row": "hana/C2", "image": "/path/shot.png"},
-  {"op": "verdict", "production": "hana", "row": "hana/C3", "verdict": "works", "validation": "<validation id>"}
+  {"op": "edit", "production": "<production>", "row": "<production>/C1", "change": "New text", "check": "Open the page", "see": "The result"},
+  {"op": "edit", "production": "<production>", "row": "<production>/C2", "image": "/path/shot.png"},
+  {"op": "verdict", "production": "<production>", "row": "<production>/C3", "verdict": "works", "validation": "<validation id>"}
 ]
 ```
 
@@ -421,9 +425,8 @@ Menu options with waiting changes precede empty options in alphabetical order.
 Each showrunner view follows `/next change` for that production, with its pin and moved rows.
 All lists each root's `/next change --all-below` order in turn, with each root's pin and moved rows.
 The page reads `changes_first_root` from `config/review_links.conf` at each render.
-The named root goes first, and other roots follow by name.
-The default is `natedev`.
-A name outside the live roots leaves the root order unchanged.
+The value is the staff ID of a top-level showrunner. That root goes first, and other roots follow by name.
+A value that is not the staff ID of a live root leaves the root order unchanged.
 Rows outside these queues go last.
 The first card and Skip for now follow the selected view's order.
 Keyboard focus keeps its visible outline.
@@ -444,22 +447,27 @@ Ask showrunner to check removes the row from every waiting count and Skip for no
 A direct link shows **The showrunner will validate this** without answer buttons.
 Ask a question uses the **Comment, question or feedback** field.
 It removes the row from every waiting count until the showrunner answers.
-A direct link shows **The showrunner will answer this** without answer buttons.
+A direct link shows **The showrunner will answer this**.
+On a standalone Review change, the words box stays editable while the question waits.
+Review keeps **Works**, **Does not work** and **Send feedback**.
+Feedback keeps the question open. A verdict ends the wait.
+Review hides **Ask question** until the showrunner answers.
 Send feedback asks the showrunner to act on the text.
 Open feedback removes the row from every waiting count until the showrunner records its action.
 A direct link shows **The showrunner will act on this** without answer buttons.
 The recorded note shows **Showrunner: <note>**, and the row returns to the count.
-Feedback uses the existing question delivery record, retry budget, and startup recovery.
+Feedback uses the existing question delivery record and startup recovery.
 Works and Does not work save the text from **Comment, question or feedback** as their comment.
 The server retains its verdict rules for text that starts with `works` or `fine`.
-The server manages delivery; the page shows no delivery notes, links, or resend controls.
-The server reads `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf` when delivery starts.
-The initial values are 3 tries and a 5 second pause.
-Each round sends to all remaining recipients before one pause; later rounds retry only failed recipients.
-A `QUEUED:` result counts as kept and needs no retry.
-After all tries fail, the server alerts the tab's showrunner once to pass the saved answer on by hand.
+The server manages delivery. The page shows no delivery notes, links, or resend controls.
+The server calls `send.py` once per recipient.
+For an unconfirmed relay, `send.py` counts the first send and later attempts up to `delivery_tries` in `config/review_links.conf`.
+Later attempts check for a receipt without another relay.
+`send.py` does not retry an ordinary failure.
+The sender keeps messages with a `QUEUED:` or `KEPT:` result. These messages need no alert.
+After the send fails, the server alerts the tab's showrunner once to pass the saved answer on by hand.
 The server resolves every staff recipient ID to its current session for each send.
-At startup, the server scans the review lists and resumes pending records with the same retry budget.
+At startup, the server scans the review lists and resumes pending records.
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
@@ -475,14 +483,15 @@ A nonblocking lock prevents two renders from sending one alert at once.
 The router records acceptance only after the sender accepts or queues the alert.
 Do not ask for a batch size or take page answers in chat.
 
-The diagnostic command `show [--production <name>]` prints the current row and count.
+The diagnostic command `show [--production <name>]` prints the current change and count.
+Only the agent uses the separate `--row` line to record a reply.
 Use `show --row <id>` to print a selected row, with the same ID rules as `edit --row`.
 A row absent from the list gives an error.
 
 The list keeps the order of `/next` (`commands/next.md`): the row `show`
-printed stays first until its verdict. When the user calls a row important,
-run `mark-important [--production <name>] --row <id>`, with the ID as `/next` shows it,
-such as `sdlc/C434` or `sdlc/C9`.
+printed stays first until its verdict.
+When the user calls a change important, run `mark-important [--production <name>] --row <id>`.
+Use the reply argument from `/next`, such as `--row <list>/C434`.
 
 ## A folder for the user to try
 
@@ -527,7 +536,7 @@ Then:
 … verdict [--production <name>] --row <id> --verdict "<the user's words>" [--validation <id>]
 ```
 
-Pass the displayed ID, such as `sdlc/C9`, or its existing list-based ID.
+Use the reply argument, such as `--row <list>/C9`, or the existing list-based ID.
 For a showrunner check, include `--validation <id>` from the validation message.
 An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
 For `not works: <words>`, the command files on the item that holds the review key.
@@ -539,7 +548,9 @@ It ends the row's scratch task: each scratch folder of the row stays for a manua
 It sends the row's try folder to removal (see "A folder for the user to try").
 The Producer cell stays with the row in Reviewed.
 Send a returning row and the user's words to its Producer staff id.
-Read its current session from the staff record at send time.
+The Producer cell can name a unit, a showrunner, or a producer.
+Read the current session from the staff record at send time.
+If a producer has no current session, keep the row unrouted.
 An empty Producer cell belongs to the list's showrunner.
 The fix returns as a new row.
 
@@ -555,7 +566,7 @@ Use this action when the user withdraws an open or reviewed change.
 … withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
-Pass the displayed ID, such as `hana/C386`.
+Use the reply argument, such as `--row <list>/C386`.
 The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.

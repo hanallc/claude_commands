@@ -541,10 +541,13 @@ class OffloadCommandTests(OffloadCommandFixture):
         def change() -> None:
             _ = (self.repository / "during-copy.rs").write_text("changed during copy\n")
 
-        self.run_with_copy_change(change, source_changed=True)
+        output = self.run_with_copy_change(change, source_changed=True)
         after = treekey.tree_key(str(self.repository))
         self.assertIsInstance(after, str)
         self.assertNotEqual(before, after)
+        # The decline names both keys, so a log proves the cause (L3159).
+        self.assertIn(f"the copied source differs from the assignment: assignment key {before}, "
+                      + f"copy key unavailable, the key changed during the copy from {before} to {after}", output)
         self.assertFalse(any("BUILDLOG_SENT_TREE_KEY=" in event["args"][-1] for event in self.events_for("ssh")))
         self.assert_stable_copy_sends_key()
 
@@ -555,7 +558,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         def change() -> None:
             _ = self.commit_sent_tree()
 
-        self.run_with_copy_change(change)
+        _ = self.run_with_copy_change(change)
         self.assertIsInstance(treekey.tree_key(str(self.repository)), str)
         self.assertFalse(any(word.startswith("BUILDLOG_SENT_TREE_KEY=") for word in self.sent_command_words()))
         self.assert_stable_copy_sends_key()
@@ -568,7 +571,8 @@ class OffloadCommandTests(OffloadCommandFixture):
         def change() -> None:
             (self.repository / ".git" / "HEAD").unlink()
 
-        self.run_with_copy_change(change, source_changed=True)
+        output = self.run_with_copy_change(change, source_changed=True)
+        self.assertIn("copy key unavailable, after the copy: ", output)
         self.assertIsNone(treekey.tree_key(str(self.repository)))
         self.assertFalse(any("BUILDLOG_SENT_TREE_KEY=" in event["args"][-1] for event in self.events_for("ssh")))
         _ = head_path.write_text(head)

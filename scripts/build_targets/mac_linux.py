@@ -3401,6 +3401,7 @@ class MacLinuxGateRun(GateRun):
     bundle_form: BundleForm
     bundle_reason: BundleReason
     module_skips: dict[str, int]
+    max_jobs: int
 
 
 def completed_run(reply: GuestReply, request: GuestRequest, source: CandidateSource) -> MacLinuxGateRun:
@@ -3435,6 +3436,7 @@ def reply_run(reply: GuestReply, request: GuestRequest, source: CandidateSource)
              if isinstance(job.times, dict)}
     return MacLinuxGateRun(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
                            run.executions, run.time_limit_report, coverage=source.coverage,
+                           max_jobs=ledger.nonnegative_integer(row, 'max_jobs') if 'max_jobs' in row else request['jobs'],
                            bundle_bytes=reply.bundle_bytes, bundle_form=reply.bundle_form,
                            bundle_reason=reply.bundle_reason, module_skips=skips)
 
@@ -3452,7 +3454,7 @@ def record_guest_gate(repo: Path, source: CandidateSource, request: GuestRequest
         _ = row.pop('vcpus')
         row.update(checkout=str(repo), source=TARGET, dirty=source.commit != source.head, selection=record.name,
                    reason='time limit' if run.time_limit_report else 'Mac Linux guest gate',
-                   max_jobs=request['jobs'], mac_load_start=samples.start.mac_load,
+                   max_jobs=run.max_jobs, mac_load_start=samples.start.mac_load,
                    mac_load_end=samples.end.mac_load)
         executions = gate_box.execution_records(run)
         suite_spans: dict[str, gate_record.WallClockSpan] = {}
@@ -4420,6 +4422,7 @@ def run_copy(request_path: Path, reply: int) -> None:
 
             with report.lock:
                 print(json.dumps({'attempt': request['attempt'], 'commit': commit, 'tree': tree, 'origin_main': origin_main,
+                                  'max_jobs': getattr(run, 'max_jobs', request['jobs']),
                                   'verdict': 'pass' if run.passed else 'fail', 'gate': gate_box.encode_run(run)}),
                       file=output, flush=True)
     finally:

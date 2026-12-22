@@ -5,11 +5,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from scripts.build_queue import limits_view
 from scripts.build_targets import target_config
-from scripts.lib import conf, live_settings, waiting_rows
+from scripts.lib import conf, live_settings, tune, waiting_rows
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links import console_tune
@@ -45,6 +46,16 @@ class BuildLimitSaveTests(unittest.TestCase):
                     self.assertEqual(config.read_text(encoding="utf-8"), f"# one of: on, off\n{key}={new}\n{lanes}")
             with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
                 self.assertEqual([(change.key, change.value) for change in journal.changes], [(key, "off"), (key, "on")])
+                for change in journal.changes:
+                    self.assertTrue(change.message.endswith(f"\nChanged-By: {tune.ON_THE_CONSOLE}"), change.message)
+
+    def test_a_console_setting_save_names_nate_on_the_console(self) -> None:
+        done = subprocess.CompletedProcess[str]([], 0, "", "")
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            self.assertIsInstance(console_tune.publish_setting("accounts", "key", "3", why="Why.", user_words="Go."),
+                                  console_tune.Saved)
+        command = cast(tuple[str, ...], run.call_args.args[0])
+        self.assertEqual(command[-2:], ("--changed-by", tune.ON_THE_CONSOLE))
 
     def test_target_switch_with_a_host_override_is_refused(self) -> None:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))

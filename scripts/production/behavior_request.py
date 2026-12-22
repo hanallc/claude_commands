@@ -65,7 +65,9 @@ def _typed_entry(item: list_records.ListItem, sent: list_records.PageFeedback) -
 def _list_answers(item: list_records.ListItem, picture_text: Callable[[str], str]) -> Iterator[tuple[NateWords, str]]:
     for event in item.log:
         if isinstance(event, list_records.ImageAnswerChange):
-            yield NateWords(event.what, event.time), picture_text(event.key)
+            # Legacy delivery messages include generated picture details.
+            if re.match(rf"Image {image_store.IDENTITY.pattern}: ", event.what):
+                yield NateWords(event.what, event.time), picture_text(event.key)
         elif (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
                 and event.what.action == "tell" and event.what.state == "sent"
                 and (typed := _typed_entry(item, event.what)) is not None):
@@ -137,9 +139,9 @@ def _question_owner(source: Path) -> str:
     return source.parent.parent.name if source.parent.parent.parent == state_root().resolve() else ""
 
 
-def source_words(path: Path, *, refresh_queued: bool = True) -> Iterator[NateWords]:
+def source_words(path: Path) -> Iterator[NateWords]:
     if is_session_record(path):
-        yield from transcript_words(path, refresh_queued=refresh_queued)
+        yield from transcript_words(path)
         return
     if (source := _saved_record(path)) is None:
         return
@@ -173,10 +175,10 @@ def source_answers(path: Path) -> Iterator[tuple[NateWords, str]]:
         yield from ((words, shown) for words in question_answers(source, owner))
 
 
-def verified_times(path: Path, quotes: set[str], *, refresh_queued: bool = True) -> dict[str, datetime]:
+def verified_times(path: Path, quotes: set[str]) -> dict[str, datetime]:
     """Return the time of the latest match for each complete quote."""
     try:
-        return transcript_quotes.verified_times(source_words(path, refresh_queued=refresh_queued), quotes)
+        return transcript_quotes.verified_times(source_words(path), quotes)
     except (update_registration.InputError, update_registration.RegistrationFailure):
         return {}
 

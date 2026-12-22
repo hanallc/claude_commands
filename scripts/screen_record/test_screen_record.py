@@ -1,4 +1,4 @@
-"""Exercise the Linux window recorder through isolated executable stubs."""
+"""Test the recorder commands and the FFmpeg scan."""
 
 from __future__ import annotations
 
@@ -17,7 +17,12 @@ from typing import cast, override
 
 
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib import conf
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.screen_record.screen_record import MAX_SECONDS, ScanSettings, scan, torn_frames
+
 SCRIPT = Path(__file__).with_name("screen_record.py")
+HUNG_QUERY_ELAPSED_S = 9
 REAL_TIMEOUT = shutil.which("timeout")
 STUB_BODY = r'''
 import json
@@ -61,6 +66,10 @@ if name == "xprop":
 elif name == "xwininfo":
     print(settings.get("tree", "xwininfo: Window id: 0x50d (the root window) (has no name)\n     0 children."))
 elif name == "ffmpeg":
+    if args[-1] == "-":
+        for value in settings.get("mask", [0, 0, 0]):
+            sys.stdout.buffer.write(b"P5\n3 1\n255\n" + bytes([value]) * 3)
+        sys.exit(settings.get("scan_exit", 0))
     clip = Path(args[-1])
     if settings.get("inject_collision") and not clip.exists():
         clip.write_bytes(b"another recording")
@@ -71,7 +80,7 @@ elif name == "ffmpeg":
         if settings.get("ignore_term"):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         time.sleep(60)
-    sys.exit(settings.get("ffmpeg_exit", 0))
+    sys.exit(settings.get("ffmpeg_exit" if clip.suffix == ".mkv" else "encode_exit", 0))
 elif name == "timeout":
     if settings.get("short"):
         args[1] = "1"
@@ -112,7 +121,8 @@ class ScreenRecordTests(unittest.TestCase):
         self.clips = self.root / "clips"
         self.config = self.root / "config/screen_record.conf"
         _ = write_config_fixture(self.config, "# whole: 1..\nrecording.max_bytes=500000000\n"
-                                 + "# whole: 1..\nretention.max_directory_bytes=2147483648\n")
+                                 + "# whole: 1..\nretention.max_directory_bytes=2147483648\n"
+                                 + "scan.dark_level=25\nscan.min_drop=12\nscan.min_lost_pixels=4\n")
         self.stubs = self.root / "stubs"
         self.stubs.mkdir()
         for name in ("xprop", "xwininfo", "timeout", "ffmpeg"):
@@ -133,10 +143,27 @@ class ScreenRecordTests(unittest.TestCase):
             "PATH": str(self.stubs),
         }
 
-    def run_script(self, *arguments: str, deadline: float = 20) -> subprocess.CompletedProcess[str]:
+    def run_script(self, *arguments: str, deadline: float = 20,
+                   no_tools: bool = False) -> subprocess.CompletedProcess[str]:
         _ = (self.root / "settings.json").write_text(json.dumps(self.settings))
+        command = [sys.executable, str(SCRIPT), *arguments]
+        # Only refusals that precede all tools can run without a guardian.
+        if no_tools:
+            return subprocess.run(command, env=self.environment, capture_output=True, text=True, timeout=deadline, check=False)
+        if "xprop_hang_on" in self.settings:
+            # Start the hung query with one second left. Keep the real subprocess timeout and cleanup.
+            command = [sys.executable, "-c", f"""
+import sys, time
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv.pop(1))
+from scripts.screen_record import screen_record
+start = [time.monotonic() - {HUNG_QUERY_ELAPSED_S}]
+screen_record.time = SimpleNamespace(time=time.time, sleep=time.sleep,
+    monotonic=lambda: start.pop() if start else time.monotonic())
+sys.exit(screen_record.main())
+""", str(SCRIPT.parents[2]), *arguments]
         with launch_process(
-            [sys.executable, str(SCRIPT), *arguments],
+            command,
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -181,7 +208,7 @@ class ScreenRecordTests(unittest.TestCase):
         )
         for seconds, first, second in cases:
             with self.subTest(seconds=seconds):
-                result = self.run_script("--window", "debug 15731", *seconds)
+                result = self.run_script("--window", "debug 15731", *seconds, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(first, result.stderr)
                 self.assertIn(second, result.stderr)
@@ -192,17 +219,17 @@ class ScreenRecordTests(unittest.TestCase):
             (("--window", "debug 15731", "--name", "../x"), "--name must match"),
         ):
             with self.subTest(extra=extra):
-                result = self.run_script("--seconds", "2", *extra)
+                result = self.run_script("--seconds", "2", *extra, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
                 self.assert_no_effects()
         (self.stubs / "xprop").unlink()
-        result = self.run_script("--window", "debug", "--seconds", "61")
+        result = self.run_script("--window", "debug", "--seconds", "61", no_tools=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("60 s ceiling", result.stderr)
         self.assert_no_effects()
-        result = self.run_script("--window", "debug", "--seconds", "2", "--force")
+        result = self.run_script("--window", "debug", "--seconds", "2", "--force", no_tools=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assert_no_effects()
 
@@ -213,7 +240,46 @@ class ScreenRecordTests(unittest.TestCase):
         ffmpeg = self.calls_for("ffmpeg")[0]
         self.assertEqual(ffmpeg[ffmpeg.index("-t") + 1], "60")
 
+    def test_torn_frames(self) -> None:
+        clear = bytes(4)
+        minimum = conf.read(self.config).whole("scan.min_lost_pixels")
+        band = bytes([8, 0, 8, 16])
+        clean = clear + clear
+        top = band + clear
+        bottom = clear + band
+        cases: list[tuple[list[bytes], list[int]]] = [
+            ([clean, clean, clean], []),
+            ([clean, top, clean], [1]),
+            ([top, clean, clean], [0]),
+            ([clean, clean, bottom], [2]),
+            ([clean, top, bottom, clean], [1, 2]),
+            ([clean, bytes([24, 0, 0, 0]) + clear, clean], []),
+            ([clean, bytes([32, 0, 0, 0]) + clear, clean], [1]),
+            ([clean, bytes([0, 0, 0, 16, 16, 0, 0, 0]), clean], []),
+            ([clean, bytes([255]) * 8, clean], [1]),
+            ([top], []),
+            ([top, bottom, top], [0, 1, 2]),
+        ]
+        for frames, expected in cases:
+            with self.subTest(frames=frames):
+                self.assertEqual(torn_frames(iter(frames), len(clear), minimum), (len(frames), expected))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is missing from PATH")
+    def test_scan_replaces_a_single_band_and_keeps_a_sustained_dark_scene(self) -> None:
+        source = self.root / "scene.mkv"
+        settings = ScanSettings.from_config(conf.read(self.config))
+        bright = bytes([36]) * (64 * 16)
+        dark = bytes(len(bright))
+        band = bright[:512] + bytes([24]) * 4 + bright[516:]
+        _ = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "gray",
+             "-video_size", "64x16", "-framerate", "60", "-i", "-", "-c:v", "ffv1", str(source)],
+            input=bright + dark + dark + bright + band + bright, timeout=TEST_HANG_GUARD_SECS, check=True,
+        )
+        self.assertEqual(scan(source, MAX_SECONDS, settings), (6, [4]))
+
     def test_records_matching_window_with_required_ffmpeg_limits(self) -> None:
+        self.settings["mask"] = [0, 16, 0]
         result = self.run_script("--window", "debug 15731", "--seconds", "5", "--name", "startup")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(result.stdout.splitlines()), 1)
@@ -223,24 +289,40 @@ class ScreenRecordTests(unittest.TestCase):
         self.assertRegex(clip.name, r"^startup-\d{8}T\d{6}Z\.mp4$")
         self.assertIn("recorded 5 s of 'hana debug 15731'", result.stderr)
         self.assertEqual(self.calls_for("timeout")[0][:3], ["--kill-after=5", "20", "ffmpeg"])
-        ffmpeg = self.calls_for("ffmpeg")[0]
+        self.assertEqual([call[1] for call in self.calls_for("timeout")], ["20", "20", "25"])
+        ffmpeg, scan, encode = self.calls_for("ffmpeg")
+        source = Path(ffmpeg[-1])
+        self.assertEqual(source.parent, self.clips)
+        self.assertTrue(source.name.startswith("."))
+        self.assertEqual(source.suffix, ".mkv")
+        self.assertEqual(list(self.clips.iterdir()), [clip])
+        self.assertEqual(scan[5:7], ["-i", str(source)])
+        self.assertIn("flags=area", scan[scan.index("-vf") + 1])
+        self.assertEqual(scan[-1], "-")
+        self.assertTrue(result.stderr.endswith("1 torn frame replaced: 1)\n"), result.stderr)
         expected = [
             "-f", "x11grab", "-framerate", "60", "-draw_mouse", "0",
             "-window_id", "39845894", "-i", ":99",
-            "-t", "5", "-fs", "500000000", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-t", "5", "-c:v", "ffv1", "-pix_fmt", "bgr0",
+        ]
+        self.assertEqual(encode[:5], ffmpeg[:5])
+        self.assertEqual(encode[5:-1], [
+            "-i", str(source), "-fs", "500000000", "-frames:v", "3", "-vf",
+            "fps=60,crop=trunc(iw/2)*2:trunc(ih/2)*2,select='not(eq(n,1))',fps=60:start_time=0,tpad=stop_mode=clone:stop=1",
             "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
             "-crf", "18", "-pix_fmt", "yuv420p",
-        ]
+        ])
         self.assertEqual(ffmpeg[:5], ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         self.assertNotIn("-n", ffmpeg)
         self.assertEqual(ffmpeg[5:-1], expected)
         self.assertEqual(ffmpeg[ffmpeg.index("-draw_mouse") + 1], "0")
         self.assertLess(ffmpeg.index("-draw_mouse"), ffmpeg.index("-i"))
-        self.assertEqual(ffmpeg[-1], str(clip))
+        self.assertEqual(encode[-1], str(clip))
 
     def test_same_label_runs_preserve_the_first_clip(self) -> None:
         first = self.run_script("--window", "debug", "--seconds", "2", "--name", "shared")
         self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(first.stderr.endswith("0 torn frames replaced)\n"), first.stderr)
         first_path = Path(first.stdout.strip())
         first_bytes = first_path.read_bytes()
         second = self.run_script("--window", "debug", "--seconds", "2", "--name", "shared")
@@ -305,12 +387,14 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         self.assertIn("recorded 5 s of 'hana debug 15731'", result.stderr)
         self.assertEqual(self.calls_for("xwininfo"), [["-root", "-tree"]])
         self.assertEqual(self.calls_for("timeout")[0][:3], ["--kill-after=5", "20", "ffmpeg"])
-        self.assertEqual(len(self.calls_for("ffmpeg")), 1)
-        ffmpeg = self.calls_for("ffmpeg")[0]
-        for option, value in (
-            ("-window_id", "39845894"), ("-t", "5"), ("-fs", "500000000"),
-            ("-f", "x11grab"), ("-framerate", "60"), ("-draw_mouse", "0"),
-            ("-c:v", "libx264"), ("-pix_fmt", "yuv420p"),
+        self.assertEqual(len(self.calls_for("ffmpeg")), 3)
+        capture, _, encode = self.calls_for("ffmpeg")
+        self.assertEqual(encode[encode.index("-vf") + 1], "fps=60,crop=trunc(iw/2)*2:trunc(ih/2)*2")
+        for ffmpeg, option, value in (
+            (capture, "-window_id", "39845894"), (capture, "-t", "5"), (encode, "-fs", "500000000"),
+            (capture, "-f", "x11grab"), (capture, "-framerate", "60"), (capture, "-draw_mouse", "0"),
+            (capture, "-c:v", "ffv1"), (capture, "-pix_fmt", "bgr0"),
+            (encode, "-c:v", "libx264"), (encode, "-pix_fmt", "yuv420p"),
         ):
             self.assertEqual(ffmpeg[ffmpeg.index(option) + 1], value)
 
@@ -365,7 +449,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         result = self.run_script("--window", "debug 15731", "--seconds", "2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(r"recorded 2 s of 'C:\\build debug 15731'", result.stderr)
-        self.assertEqual(len(self.calls_for("ffmpeg")), 1)
+        self.assertEqual(len(self.calls_for("ffmpeg")), 3)
 
     def test_missing_xwininfo_is_required_only_for_the_fallback(self) -> None:
         (self.stubs / "xwininfo").unlink()
@@ -421,7 +505,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
                 start = time.monotonic()
                 result = self.run_script("--window", "debug", "--seconds", "2", deadline=14)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertLess(time.monotonic() - start, 12)
+                self.assertLess(time.monotonic() - start + HUNG_QUERY_ELAPSED_S, 12)
                 self.assertEqual(self.calls_for("ffmpeg"), [])
 
     def test_refusal_values_with_newlines_produce_one_stderr_line(self) -> None:
@@ -430,43 +514,48 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
             ("--window", "debug", "--seconds", "2", "--name", "a\nb"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_script(*arguments)
+                result = self.run_script(*arguments, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
                 self.assert_no_effects()
 
     def test_missing_tool_and_display_are_reported(self) -> None:
         (self.stubs / "xprop").unlink()
-        result = self.run_script("--window", "debug", "--seconds", "2")
+        result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("missing on PATH: xprop", result.stderr)
         self.assertEqual(self.calls_for("ffmpeg"), [])
         _ = (self.stubs / "xprop").write_text("#!" + sys.executable + "\n" + STUB_BODY)
         (self.stubs / "xprop").chmod(0o755)
         del self.environment["DISPLAY"]
-        result = self.run_script("--window", "debug", "--seconds", "2")
+        result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("DISPLAY is not set", result.stderr)
         self.assertEqual(self.calls_for("ffmpeg"), [])
 
     def test_ffmpeg_failure_deletes_partial_clip(self) -> None:
-        self.settings["ffmpeg_exit"] = 1
-        result = self.run_script("--window", "debug", "--seconds", "2")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("ffmpeg exited 1; partial clip deleted", result.stderr)
-        self.assertEqual(list(self.clips.glob("*.mp4")), [])
+        for stage, prefix in (("ffmpeg_exit", ""), ("scan_exit", "scan: "), ("encode_exit", "encode: ")):
+            with self.subTest(stage=stage):
+                self.settings[stage] = 1
+                result = self.run_script("--window", "debug", "--seconds", "2")
+                del self.settings[stage]
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(prefix + "ffmpeg exited 1; partial clip deleted", result.stderr)
+                self.assertEqual(list(self.clips.iterdir()), [])
 
     def test_file_cap_keeps_clip_and_reports_limit(self) -> None:
         for cap, label in ((500_000_000, "500 MB"), (2_000_000, "2 MB")):
             with self.subTest(cap=cap):
                 _ = write_config_fixture(self.config, f"recording.max_bytes={cap}\n")
+                self.settings["mask"] = [16, 0, 16]
                 self.settings["file_size"] = cap + 1
                 result = self.run_script("--window", "debug", "--seconds", "2")
                 self.assertEqual(result.returncode, 3, result.stderr)
                 self.assertEqual(len(result.stdout.splitlines()), 1)
                 self.assertEqual(Path(result.stdout.strip()).stat().st_size, cap + 1)
                 self.assertIn(f"{label} file cap", result.stderr)
+                self.assertIn("2 torn frames detected in the capture: 0, 2", result.stderr)
                 ffmpeg = self.calls_for("ffmpeg")[-1]
                 self.assertEqual(ffmpeg[ffmpeg.index("-fs") + 1], str(cap))
 
@@ -475,7 +564,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         for key in ("recording.max_bytes", "retention.max_directory_bytes"):
             with self.subTest(key=key):
                 _ = write_config_fixture(self.config, f"{key}=0\n")
-                result = self.run_script("--window", "debug", "--seconds", "2")
+                result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
                 _ = write_config_fixture(self.config, "recording.max_bytes=500000000\n"
                                          + "retention.max_directory_bytes=2147483648\n")
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -494,19 +583,19 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         self.assertEqual(self.calls_for("timeout")[0][:3], ["--kill-after=5", "17", "ffmpeg"])
         self.assertIn("outer timeout at 17 s", result.stderr)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(list(self.clips.glob("*.mp4")), [])
+        self.assertEqual(list(self.clips.iterdir()), [])
 
     def test_timeout_kill_step_signal_death_exits_like_137(self) -> None:
         self.settings["ffmpeg_exit"] = 137
         expected = self.run_script("--window", "debug", "--seconds", "2")
         self.assertEqual(expected.returncode, 3, expected.stderr)
-        self.assertEqual(list(self.clips.glob("*.mp4")), [])
+        self.assertEqual(list(self.clips.iterdir()), [])
 
         self.settings.update({"hang": True, "ignore_term": True, "short": True, "short_kill_after": True})
         result = self.run_script("--window", "debug", "--seconds", "2")
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (expected.returncode, expected.stdout, expected.stderr))
-        self.assertEqual(list(self.clips.glob("*.mp4")), [])
+        self.assertEqual(list(self.clips.iterdir()), [])
 
     def test_prunes_clips_older_than_seven_days(self) -> None:
         old = self.make_clip("old.mp4", 100, 8)

@@ -4,7 +4,7 @@ herdr's downloaded Claude rules read a pane as idle (live_prompt_box, priority 9
 between the last two `─` rules holds any line that starts with `❯`. While a permission dialog is
 open, the last rule is the dialog's top border, so one stray rule higher on the screen makes the
 transcript above the dialog look like the input box, and idle outranks the dialog's blocked rule
-(priority 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog for
+(priority 850). Seen 2026-10-21: a style unit sat at a Bash permission dialog for
 5.5 hours while herdr showed it idle.
 
 The fix is a local override of the rules with two edits: live_prompt_box matches only a box that

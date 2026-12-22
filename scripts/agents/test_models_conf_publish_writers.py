@@ -34,7 +34,9 @@ class RegistryPublishingTests(RegistryPublishingFixture):
         self.assert_writer_publishes("agents_set_row direct.impl gpt-b:max", "worker.implement=codex:gpt-b:max, claude:opus:high")
         paths = captured.read_text().splitlines()
         self.assertTrue(paths)
-        self.assertTrue(all(Path(path).parent.name.startswith("models-") for path in paths), paths)
+        # The checkout move keeps its private index beside the live index, so one rename can replace it.
+        self.assertTrue(all(Path(path).parent.name.startswith("models-") or Path(path).name == "waiting-rows.index"
+                            for path in paths), paths)
 
     def test_an_assignment_writer_publishes_only_the_registry(self) -> None:
         self.assert_writer_publishes("agents_set_assignment direct claude", "worker.implement=claude:opus:high, codex:gpt-a:high")
@@ -50,7 +52,7 @@ class RegistryPublishingTests(RegistryPublishingFixture):
 
     def test_the_agent_admin_command_publishes_its_row_edit(self) -> None:
         before = self.dirty_state()
-        result = self.command("bash", str(AGENTS / "default_models.sh"), "direct.impl", "gpt-b:max")
+        result = self.command("bash", str(AGENTS / "default_models.sh"), "worker.implement", "gpt-b:max")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_published(before)
         self.assertEqual(self.git("rev-list", "--count", f"{self.initial}..HEAD").strip(), "1")

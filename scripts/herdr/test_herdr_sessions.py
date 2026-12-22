@@ -120,7 +120,7 @@ class HerdrSessionsTests(unittest.TestCase):
                 f"{pid} (fixture) S 100 {pid} 100 1 {pid} " + "0 " * 14)
         write_text_atomic(self.proc / "101/stat", "101 (fixture) S 100 101 100 0 -1 " + "0 " * 14)
         write_text_atomic(self.proc / "102/stat", "102 (fixture) S 100 102 102 1 102 " + "0 " * 14)
-        (self.proc / "104/stat").unlink()
+        (self.proc / "104/stat").chmod(0)
         write_text_atomic(self.proc / "105/stat", "105 (fixture) S 100 105 100 1 103 " + "0 " * 14)
         write_text_atomic(self.proc / "106/stat", "106 (fixture) S 100 106 100 0 -1 " + "0 " * 14)
         write_text_atomic(self.proc / "108/stat", "108 (fixture) S 100 108 100 0 -1 " + "0 " * 14)
@@ -165,6 +165,7 @@ class HerdrSessionsTests(unittest.TestCase):
 
         with (patch.object(pane_reader, "_PLATFORM", "darwin"),
               patch.object(pane_reader, "darwin_processes", return_value=processes),
+              patch.object(pane_reader, "darwin_process_identity", return_value=pane_reader.DarwinProcessIdentity("fixture", 1)),
               patch.object(pane_reader, "run_program", side_effect=read),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
               patch.object(herdr, "_process_display_name", side_effect=str)):
@@ -1143,8 +1144,11 @@ class StandaloneLaunchTests(unittest.TestCase):
         self.assertEqual(self.agent_starts(), [])
 
     def test_resume_starts_a_code_mode_takeover_and_binds_the_new_session_before_the_prompt(self) -> None:
-        from scripts.agents import code_mode
+        from scripts.agents import code_mode, remote
+        from scripts.message.test_review_hold import held_release_inbox
 
+        _ = self.enterContext(held_release_inbox(self.root))
+        _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
         account = self.numbered_account()
         document = self.root / "production.md"
         _ = document.write_text("# Fixture production\n")

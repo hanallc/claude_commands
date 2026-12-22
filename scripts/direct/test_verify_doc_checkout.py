@@ -10,9 +10,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import tempfile
 from threading import Event
-from typing import cast
+from typing import cast, override
 import unittest
 from unittest import mock
 
@@ -22,21 +24,32 @@ from scripts.build_queue.memory_feed import FeedStaff
 from scripts.agents.remote import local_machine
 from scripts.buildlog import treekey
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.direct.verify_doc_test_support import CARGO_STUB, VERIFY, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import CARGO_STUB, VERIFY, VerifyDocFixture, install_verify_answers
 from scripts.direct.verify_mac_offload_test_support import processes_carrying, reap
 from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies
+from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 from scripts.production import staff
 from scripts.production.staff_test_support import build_fixture_sessions, fixture_member, isolated_staff_file
 
 
-DOC_COMMAND = ("bash", str(VERIFY), "doc")
-
-
 class VerifyDocCheckoutTests(VerifyDocFixture):
-    def start_doc(self, *, command: tuple[str, ...] = DOC_COMMAND) -> tuple[ManagedProcess[bytes], Path, str]:
+    @override
+    def build_fixture(self) -> None:
+        super().build_fixture()
+        self.environment["IN_NIX_SHELL"] = "pure"
+        install_verify_answers(self.root / "home")
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.verify_script: Path = self.root / "home/.claude/scripts/direct/verify.sh"
+
+    def start_doc(self, *, command: tuple[str, ...] = ()) -> tuple[ManagedProcess[bytes], Path, str]:
+        if not command:
+            command = ("bash", str(self.verify_script), "doc")
         log = self.root / "verify.log"
         marker = f"TEST_DOC_CHECKOUT={self.root}"
         self.addCleanup(reap, marker)
@@ -218,7 +231,7 @@ else:
         _ = write_config_fixture(self.config, "sweep=on\n")
         process, log, marker = self.start_doc(command=(
             "bash", "-c", 'exec 8>"$1" 74>&8; shift; exec bash "$@"',
-            "doc-sweep", str(sweep_events), str(VERIFY), "doc",
+            "doc-sweep", str(sweep_events), str(self.verify_script), "doc",
         ))
         sweep_pid = wait_for_pid(started, processes=(process,))
         self.assertEqual(process.wait(TEST_HANG_GUARD_SECS), 0, log.read_text())
@@ -372,7 +385,7 @@ else:
                          [build_folders.lease_path(checkout)])
 
     def test_doc_with_an_old_copy_call_reports_that_verify_must_run_again(self) -> None:
-        verify = self.root / "home/.claude/scripts/direct/verify.sh"
+        verify = self.verify_script
         source = verify.read_text(encoding="utf-8")
         current = r'''set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
             --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"'''
@@ -389,6 +402,7 @@ else:
         self.assertFalse(self.events.exists())
         self.assertEqual(self.pass_records(), [])
 
+        _ = verify.write_text(source, encoding="utf-8")
         retry = self.verify("alpha")
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(len(self.cargo_calls()), 1)
@@ -451,6 +465,41 @@ else:
         records = list((self.root / "build").glob("*/*/[0-9]*.lease.json"))
         self.assertEqual(records, [build_folders.lease_path(Path(first["cwd"]))])
         self.assertTrue((Path(first["cwd"]) / "target").is_dir())
+
+
+class DocSourceChangedRouteTests(unittest.TestCase):
+    """A Mac source_changed decline of a doc step (L3159)."""
+
+    def route_doc(self, *, declines: int) -> tuple[int, str, list[str]]:
+        source = VERIFY.read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            calls = Path(temporary) / "calls"
+            script = "\n".join((
+                "CMD=doc DOC_TREE=tree-1 TREE_CHANGED_STATUS=77 STEP_TARGET_TABLE='' LOCAL_ONLY=0 MAC_ONLY=0",
+                "PINNED_TARGET='' TOKEN_USED=0 HOLD_WAIT_DIR='' MAC_PASSED=0 PLACEMENT_EPISODE='' DOC_REPO_TOP=/repo",
+                f"CALLS={shlex.quote(str(calls))} DECLINES={declines} tries=0",
+                "release_token() { :; }",
+                "check_routing_hold() { return 0; }",
+                'placement_once() { printf "place %s\\n" "$1" >> "$CALLS"; PLACEMENT_EPISODE=episode PLACEMENT_PROVIDER=ssh',
+                "STEP_ASSIGNED_TARGET=mac STEP_ASSIGNED_PLATFORM=macos; }",
+                "collect_routing_wait() { :; }",
+                'verify_helper() { printf "helper %s\\n" "$2" >> "$CALLS"; }',
+                "remote_step_kind() { printf 'doc\\n'; }",
+                "try_reserved_target() { (( ++tries > DECLINES )) && { MAC_PASSED=1; return 0; }",
+                "LAST_TARGET_REASON=source_changed; }",
+                shell_function(source, "route_test"),
+                'status=0; route_test || status=$?; exit "$status"',
+            ))
+            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                    timeout=TEST_HANG_GUARD_SECS, check=False)
+            return result.returncode, result.stderr, calls.read_text().splitlines()
+
+    def test_a_doc_step_refreshes_and_continues_after_a_decline(self) -> None:
+        status, errors, calls = self.route_doc(declines=2)
+        self.assertEqual(status, 0, errors)
+        self.assertNotIn("the doc checkout changed before dispatch", errors)
+        self.assertEqual([call for call in calls if call.startswith("place ")], ["place 0", "place 1", "place 1"])
+        self.assertEqual(calls.count("helper cancel-placement"), 2)
 
 
 if __name__ == "__main__":

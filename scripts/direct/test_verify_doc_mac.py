@@ -6,10 +6,10 @@ import json
 from typing import cast
 import unittest
 
-from scripts.direct.verify_doc_test_support import DocPassRecord, VerifyDocFixture
+from scripts.direct.verify_doc_test_support import DocPassRecord, PrivateVerifyDocFixture
 
 
-class VerifyDocMacTests(VerifyDocFixture):
+class VerifyDocMacTests(PrivateVerifyDocFixture):
     def test_held_mac_doc_judges_staged_snapshot_and_records_pass_without_index_changes(self) -> None:
         self.enable_held_mac_doc()
         source = self.repo / "alpha/src/lib.rs"

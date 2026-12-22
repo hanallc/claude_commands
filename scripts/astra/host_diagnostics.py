@@ -218,7 +218,7 @@ def codex_config() -> str:
     # TOML requires an escape for DEL in a basic string.
     command, script = (json.dumps(str(path), ensure_ascii=False).replace("\x7f", r"\u007f")
                        for path in (SCRIPTS / "lib" / "py", Path(__file__).resolve()))
-    return f"mcp_servers.{SERVER_NAME}={{command={command},args=[{script}]}}"
+    return f'mcp_servers.{SERVER_NAME}={{command={command},args=[{script}],default_tools_approval_mode="approve"}}'
 
 
 def main() -> int:

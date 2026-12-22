@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.waiter_memory_test_support import assert_shell_samples, shell_own_memory
 
 
 class GatePollTests(unittest.TestCase):
@@ -61,9 +62,7 @@ fi
         install(programs / 'date', 'cat "$POLL_FIXTURE/tick"\n')
         install(programs / 'sleep', r'''
 test "$1" = 2
-if [ -r "/proc/$PPID/status" ]; then
-    awk '/^VmHWM:/ {print $2}' "/proc/$PPID/status" >> "$POLL_FIXTURE/rss"
-fi
+''' + shell_own_memory('$PPID') + r''' >> "$POLL_FIXTURE/memory"
 read -r now < "$POLL_FIXTURE/tick"
 printf '%s\n' "$((now + 2))" > "$POLL_FIXTURE/tick"
 ''')
@@ -117,7 +116,5 @@ printf '</ListBucketResult>'
         exposed = arguments + (root / 'curl-env').read_text() + result.stdout + result.stderr
         for secret in ('FIXTUREACCESS', 'FIXTURE+/SECRET=', 'FIXTURE+/TOKEN='):
             self.assertNotIn(secret, exposed)
-        rss = root / 'rss'
-        if rss.is_file():
-            peak = max(map(int, rss.read_text().splitlines()))
-            print(f'{"BusyBox sh" if busybox else "/bin/sh"} peak RSS during poll waits: {peak} KiB')
+        # The poll only waits between its steps, so it keeps to the waiter limit (List 2710).
+        assert_shell_samples(self, root / 'memory', f'gate_poll.sh under {"BusyBox sh" if busybox else "/bin/sh"}')

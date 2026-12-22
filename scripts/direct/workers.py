@@ -150,7 +150,6 @@ def retained_detached_runs(
 
 def finish_prepared_session(run: Path, ended_runs: Sequence[Path], remove_scratch: Callable[[], int]) -> int:
     """End the current pointer last and pass its verified owner to batch cleanup."""
-    from scripts.astra import design_roles
     from scripts.direct import progress_history, remove_workers
 
     membership = staff.local_snapshot()
@@ -173,8 +172,6 @@ def finish_prepared_session(run: Path, ended_runs: Sequence[Path], remove_scratc
         return 1
     status = 0
     runs = (run, *ended_runs)
-    for folder in runs:
-        status |= design_roles.main(["unbind-run", str(folder)])
     status |= remove_workers.remove_selected_workers({folder.resolve() for folder in runs}, prepared=prepared)
     token = _scratch_cleanup_owner.set(prepared)
     try:
@@ -190,12 +187,10 @@ def held_claude_sessions() -> set[str]:
             if isinstance(record.backends.get(row.id), staff.ClaudeBackend)}
 
 
-def shown_name(run: Path, address: str, *, role: str = "", held_design_id: str = "", held_role: str = "") -> str:
+def shown_name(run: Path, address: str, *, role: str = "") -> str:
     """Render current unit context and stored assignment without changing the address."""
     titles = cast(TitleRenderer, cast(object, import_module("scripts.message.roster")))
     record: dict[str, object] = {}
-    if held_design_id:
-        return titles.worker_title(str(run), address, {"held_design_id": held_design_id, "held_role": held_role})
     membership = staff.local_snapshot()
     member = worker_admission.member(run, address, membership)
     if member is None:
