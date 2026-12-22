@@ -83,6 +83,33 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 9. Record failed and unproved attempts. Verify ownership, permissions, receipt counts and native history reads for the four continuing roles. For each ad hoc role, verify a fresh session, the document inputs, the write limits and one reply under each family.
 10. Compare matched work in two consecutive 24-hour windows after functional acceptance. Phase 6 test parents schedule fresh work for each window. Phase 7 reads their receipts.
 
+**Pilot run 3 (List 2451).** nate limited this run on December 12: "This only needs to be done on natedev and a few times to make sure the work can be picked up correctly." It makes six switches with four test members. It does not replace steps 1–10. The operator is morticia. File and line references are to `a47c29e2d1`.
+
+1. Before the start, get these answers of nate: the two test accounts, the model rows below, and the start.
+2. Run `accounts.py test-accounts preview CLAUDE CODEX`. Then run the same command with `submit`. Stop if it refuses. It refuses an account that a live group uses (`scripts/accounts/role_map.py:271`).
+3. The production document and its log are untracked, Git-ignored files in the main checkout. The document has an absolute `Merge checkout` path (`scripts/production/production_admission.py:153`).
+4. Start the members in this order. Run each command directly, never in a detached run.
+   1. The producer `i1716-pilot-producer`.
+   2. The showrunner `i1716-pilot-showrunner`. nate types the command in the tab of the test producer.
+   3. The merge unit: `add_unit.py --production i1716-pilot-showrunner --unit-type merge --code-mode i1716-pilot-merge`. A new production refuses other units before its merge unit serves (`scripts/production/add_unit.py:285`). Code Mode starts a Claude unit without remote control (`scripts/production/add_unit.py:1861`).
+   4. The unit `i1716-pilot-director`, with a Codex profile and the Codex test account.
+   5. The worker `i1716-pilot-worker`, with `worker.py add` from the pane of the unit `i1716-pilot-director`.
+5. After each start, record the staff ID. Staff IDs are UUIDs and contain no name (`scripts/production/staff.py:3877`). Before each later action, check the ID, the test kind and the ID of the parent. Use the ID as the target.
+6. Make the six switches with `agents set-model ROLE MODEL EFFORT --member STAFF_ID --account LABEL`, first with `--dry-run`. `ROLE` is the base role, not the test kind. Switch the producer and the showrunner to Codex and the worker to Claude. Then switch each one back. A switch does not use `restart-one`.
+7. The switch command checks the credentials of the target account on its normal path (`scripts/accounts/accounts.py:2519`). This check is permitted. The operator reads no credential or auth file.
+8. For each switch, record the same staff ID, parent, conversation and task before and after, and the first finished step after it.
+9. Change only these rows of `config/models.conf`. The UUIDs are the IDs from step 5.
+   - `producer.i1716-pilot-producer`
+   - `showrunner.i1716-pilot-showrunner`
+   - `worker.WORKER_UUID`
+   - `unit.%00/DIRECTOR_UUID`, `unit.i1716-pilot-director` and `unit.i1716-pilot-showrunner/i1716-pilot-director`. The start of the Codex unit uses one of them.
+10. At the end, remove each row that exists with `agents set-model ROLE --member STAFF_ID --remove-override`. Then run `agents retire STAFF_ID` for the director unit, the merge unit, the showrunner and the producer, in this order. The retire of a unit includes its workers (`scripts/agents/shutdown.py:3563`).
+11. The retire of the producer needs no handoff file and one run after List 5914 and List 5917 are on main. Before that, it needs `handoff.md` and a second run.
+12. Do not run `agents prune-test-state`. It has no member selector and can remove the test state of other work (`scripts/agents/shutdown.py:1454`).
+13. Check that no staff row, model row, pane or folder of the test members stays. Remove the merge checkout with `worktrees.py finish`.
+
+Stop at once and retire the test members if a live member changes, or if a test account has less than 20% of its 5-hour limit.
+
 The December 4 sample contained 37 Claude histories. Median size was 89.14 MiB, p90 was 238.69 MiB, and maximum was 1,626.66 MiB. The 33 historical account successes had a 31.9-second median and 116.1-second p95. Their timer ended at the move result. Use fresh controls with an actual work receipt. Sources include `~/.local/state/accounts/move-progress/` and `~/.claude/projects/` on natedev.
 
 ## Phases
