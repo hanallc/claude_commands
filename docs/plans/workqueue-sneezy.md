@@ -180,63 +180,52 @@ def wait_end(item: ListItem, befores: Iterable[ListItem] | Mapping[int, ListItem
 
 ### Phase 4 — The "not before" wake (step 23B)  · status: done
 
-**Depends on:** Phase 3
+#### As-built
 
-#### Work Order
+With the model switch on, the scheduled job sends the owner "Item N can start" one time when the "not before" time T of a Queued item passes. The job also handles an end of a wait that a stop lost. With `Model.OLD`, no item gets this time, and the job repairs nothing.
 
-**Goal:** when the "not before" time T of a Queued item passes, the scheduled job sends its owner the "ready" message one time. The job also handles an end of a wait that a stop lost.
+```python
+# not_before.py
+def pending(item: ListItem) -> Timestamp
+def wake(store, item: ListItem, moment: datetime, *, send, save, clock) -> None
+# followers.py
+def done_since(item: ListItem, moment: Timestamp = NoTimestamp.UNSET) -> datetime | NoWaitEnd
+def link_done(number: int, befores: Mapping[int, ListItem]) -> bool
+class WaitScan:  # collect(number, fields), candidates() -> set[int]
+# plan_state.py
+def approved(plan: ListItem) -> bool
+def was_delivered(item: ListItem, moment: Timestamp = NoTimestamp.UNSET) -> bool
+# list_settings.py
+def read_since(folder: Path) -> list_records.Timestamp
+```
 
-**Spec:**
-1. `_scheduled_check` also gives T for a Queued item that has an owner, a `not_before` T and no `NotBeforePassed(T)` in its log. The header field `scheduled_check` keeps its form, so the scan reads no more files than today. Only the new model writes `not_before`, so this input has no effect with `Model.OLD`.
-2. An item whose T passes while it has no owner gets no message and no entry. When an owner is given, the check becomes due.
-3. The job sends "Item N can start" with `_send_assignment_notice` and the once key `not-before:N:T`. The send runs outside the List write lock. The answer "skipped" counts as sent. The message goes also when a mark or an After link still holds the item (case 2 of the table).
-4. After the send, the job writes `NotBeforePassed(T)` in the log, under the List write lock. It first reads the item again: if T changed, it writes no entry.
-5. A failed send writes no entry, so the next turn sends again. One failed item stops no other item. The sends use the time budget that the scheduled sends have today.
-6. The item stays Queued. The wake takes no work and changes no mark.
-7. `the_list.py update <item> --not-before <time|none>` sets, moves or removes the time. `none` stores a time equal to the moment of the removal. The value needs a zone, as the other times of this command do.
-8. The cases, from plan version 7, section 2:
-
-   | # | Case | Result |
-   | --- | --- | --- |
-   | 1 | T passes; the item is Queued and has an owner | The "ready" message, then the entry. |
-   | 2 | T passes; an After link or a mark still holds the Queued item | The same as case 1. The end of the other wait sends its own message. |
-   | 3 | T passes; the Queued item has no owner | No message and no entry. When an owner is given, the next turn does case 1. |
-   | 4 | The item leaves Queued before T | Nothing. If it comes back to Queued after T, case 1. |
-   | 5 | T moves to T2 | An entry for T does not count for T2. Case 1 at T2. |
-   | 6 | The time is removed | Case 1 at the next turn. |
-   | 7 | The owner changes before T | At T, the new owner gets the message. |
-   | 8 | The job does not run at T | The next turn does case 1. |
-   | 9 | The cutover makes the item Queued with a T that is past | The first turn does case 1. |
-   | 10 | A sealed copy | The message goes to the outbox. |
-
-9. The job repairs an end of a wait that a stop lost (gap A of `/home/natepiano/rust/hanadocs/showrunners/workqueue/lost-owner-messages.md`). Today `_change` saves the done item, and then `_start_followers` runs. The two closes of a Question have the same gap. If the process stops between the two, nothing starts the followers.
-   - With `Model.NEW`, each turn finds each item that can wait (`followers.py`: a Task with any link, another type with only After links, no Question), and calls the follower rule of `_start_followers` for it. That operation decides if there is an end to handle, so there is one rule. A held item that lost its mark gets its message here.
-   - Find the candidates from the headers that the scan reads (`state`, `blocked_by`). Read no second file for an item with no link, or with an item before that is not done. When the time limit cuts the scan, the next turn does the repair.
-   - An end before the switch to the new model gets no message and starts nothing. `list_settings.write_model` stores the moment of the change to `Model.NEW` as `since` in `.model.json`, beside `model`. The repair handles only an end after `since`. With no `since` it handles nothing. The direct path does not use `since`.
-10. An item before that is a Plan is done when its counted state is Delivered or Closed (`plan_state.counted`). No single save tells that a Plan is done, so the job handles this end at its next turn.
-   - The "done" moment of a counted delivery is the latest one of its member items.
-   - A Plan with the own state Closed is done also when a member is open, or when it has no member. If that close ends the wait, the moment is the close of the Plan. A close after a counted delivery makes no second end.
-11. A saved `follower-start` notice that is still pending is a separate case: the end is handled, but the message did not go. The job sends it with `deliver_start_notice` and its saved key, also when the item has no link left. A sent notice is not sent again.
-12. In `work_read.py`, each link of a Task counts for its readiness, with any condition, as in `followers.py`. For another type only an After link counts. Today a Task with an open link of another condition gets the action TAKE, and the start then refuses it.
+- `_scheduled_check` includes T for a Queued item that has an owner and no `NotBeforePassed(T)`. An item with no owner waits until it gets one.
+- The send runs outside the List write lock, with the key `not-before:N:T`. Then the job reads the item again and writes `NotBeforePassed(T)` only if T is the same. A failed send leaves the time due.
+- The wake changes no state and no mark. A mark or an open After link does not stop the message.
+- `the_list.py update <item> --not-before <time|none>` is for nate, the producer and the owner. The help and the refusals name it only with the new model. `none` stores the time of the edit.
+- The switch to `Model.NEW` stores its moment as `since`. The repair handles only an end after `since`. The direct path does not use `since`.
+- With `since`, `fire_scheduled` first reads all headers. Then one loop does the due check of an item and the repair of its wait, each in its own time limit. The next turn continues an interrupted loop.
+- The repair uses the rule of the direct path, `_start_follower`. A second turn does nothing.
+- A Plan is done when its counted state is Delivered or Closed. The end is the latest completion of its members. For a Closed Plan, the count at the close applies.
+- A pending `follower-start` notice makes the item due. The job sends it with its saved key.
+- `owner_work.take` reads the work again when a dependency of a Task opened (`TaskWaiting`).
 
 **Files:**
-- `scripts/production/not_before.py` — new module: the due time, the once key and the words
-- `scripts/production/test_not_before.py` — new: the ten cases, a failed send, a repeated key, and a time that changes during the send
-- `scripts/production/followers.py`, `scripts/production/test_followers.py` — the Plan as an item before, and the repair of a lost end
-- `scripts/production/the_list.py` — the check, the job, the update option and the call of the repair
-- `scripts/production/list_settings.py` — `since`; its test is in `test_followers.py`
-- `scripts/production/work_read.py`, `scripts/production/test_work_read.py` — the links of a Task
-- `docs/as-built/the-list.md` — the wake and the repair
+- `scripts/production/not_before.py`, `scripts/production/test_not_before.py` — the wake, and its cases with a sealed copy
+- `scripts/production/followers.py`, `scripts/production/test_followers.py` — the end of a Plan, the header scan and the repair
+- `scripts/production/the_list.py` — the scheduled turn, the option and the cache of the Plan members
+- `scripts/production/list_settings.py` — `since`
+- `scripts/production/plan_state.py` — the approval and the delivery of a member
+- `scripts/production/work_read.py`, `scripts/production/test_work_read.py` — each link of a Task counts
+- `scripts/production/owner_work.py` — the second read of a take
+- `scripts/production/unrouted_alert.py` — a send obeys the operation deadline
+- `docs/as-built/the-list.md`, `docs/as-built/staff-accessors.md` — the behavior and the accessor row
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — the production modules and the document
-- `test` — opens as `impl`: the three test modules
+**Binds later work:** `since` is in `.model.json`, and a second write of `Model.NEW` keeps it. `plan_state.approved` and `plan_state.was_delivered` give the facts of a Plan that a summary needs.
 
-**State:** the log of List records, `since` in `.model.json`, and one sent message for each T and each end of a wait.
+**Gotchas:** a Plan with an unreadable header or member stays open for the check. In the sealed box, start Python by its real path: the gate on AWS mounts its tools on `/run/current-system/sw/bin`, and the box does not show them.
 
-**Constraints from prior phases:** Phase 3 writes `not_before` for a start delay and holds the rule for the end of a wait in `followers.py`. The owner takes the item only with `owner_work.take`.
-
-**Acceptance gate:** the three test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy with an idle scripted role, the message is in the outbox one time, the item stays Queued, and the role takes it at its read. A test stops the process between the close of an item and its followers, for a normal close and for each of the two closes of a Question. The next turn starts the Task one time and sends the "ready" message one time. A second turn does nothing. An end before `since` gives no message.
+**Ruled out:** a repair of a record whose saved header is older than this rule: a record gets its new header at its next save. A check for a damaged `since` value.
 
 ### Phase 5 — The work read on the pages (step 23A, pages)  · status: todo
 
@@ -262,7 +251,7 @@ def wait_end(item: ListItem, befores: Iterable[ListItem] | Mapping[int, ListItem
 2. The org chart uses the work read in place of `owner_queue`, in `queues` and in `fragment`. It counts the rows that the work read returns. Today it filters three states and counts records first, so it loses Scheduled items, members of other owners and the counted state of a Plan. A Plan has no rank. When no caller of `owner_queue` and `queue_json` is left for the new model, the two old functions stay only for `Model.OLD`.
 3. `ListSummary` gets `part_of`, the design value, `not_before` and the shown step. It also gets three facts that need the log or the full record: the Plan was approved, the item was delivered before, and the item is a Question (also an old one with no recorded type). `plan_state.counted` and `work_read` accept summaries and records with one calculation. An older List projection that lacks the facts is built again. happy adds some of these facts: use them. `owner_work.read` then reads the saved List projection and not each record: a full read takes about 7 seconds of processor time today. The take keeps its guarantee: it gives `start_item` the full `ListItem` of its read as `expected`, never a summary.
 4. With `Model.OLD`, each page is as before.
-5. **Proposal, not settled:** an After link alone sets no Blocked mark. The three rules depend on a yes. The change starts in `followers.wait_marks` and in condition 3 of `followers.wait_end`. Also check each place that reads the mark as a sign of a wait: `has_wait_mark`, `finish`, `_settle_task`, `follow_start`, the link and mark edits, "Work on now", and the edit that puts a Working follower at the end of the queue.
+5. **Proposal, not settled:** an After link alone sets no Blocked mark. The three rules depend on a yes. The change starts in `followers.wait_marks` and in condition 3 of `followers.wait_end`. Also check each place that reads the mark as a sign of a wait: `has_wait_mark`, `finish`, `_settle_task`, `follow_start`, the link and mark edits, "Work on now", the edit that puts a Working follower at the end of the queue, and the repair of a lost end (`followers.WaitScan` and `_start_follower`).
 
    A Blocked mark on a Queued item then means that the item also waits for work that has no item (workqueue, Dec 22). The words are in its next step. So when the last After link of a Queued item ends:
    - A Blocked mark stays. The item is not ready, and no "ready" message goes. The owner removes the mark when the other work is done.
@@ -290,7 +279,7 @@ def wait_end(item: ListItem, befores: Iterable[ListItem] | Mapping[int, ListItem
 
 **State:** the List projection cache.
 
-**Constraints from prior phases:** Phase 3 gives `owner_work.read` and `followers.py`. No page calculates readiness, place or reason itself.
+**Constraints from prior phases:** Phase 3 gives `owner_work.read` and `followers.py`. No page calculates readiness, place or reason itself. Phase 4 makes `plan_state.approved` and `plan_state.was_delivered` public: the new facts of `ListSummary` have the same meaning. An approved Plan is one with a `PlanApproved` entry, or with a saved state other than New or Closed. For a Task, `work_read` counts each link, with any condition. The scheduled job reads the headers itself (`followers.WAIT_FIELDS`), so a changed name of `state`, `blocked_by` or `part_of` changes that scan too.
 
 **Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy with the switch on: each row of both tables for a unit, a showrunner and a producer. The page shows the approved look. The command, the List page and the org chart give the same rows for one owner, and no page reads a full record. With the switch off, the page HTML and the queue JSON are the same as before.
 
