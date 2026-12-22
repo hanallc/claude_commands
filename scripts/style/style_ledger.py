@@ -14686,13 +14686,18 @@ class Ledger:
             mechanisms = [style_rules.parse_frontmatter(item.path)["mechanism"] for item, _ in lint_groups]
             tools = cast(list[LintTool], _decision(writer, "coverage", {"tools": mechanisms}))
             runs = {tool: self._lint_coverage(tool, tip) for tool in dict.fromkeys(tools)}
+            paths_by_tool: dict[LintTool, dict[str, list[str]]] = {tool: {} for tool in runs}
+            for (item, paths), tool in zip(lint_groups, tools, strict=True):
+                paths_by_tool[tool][item.rule_id] = [path for path, _, _ in paths]
+            reply = self._ticket_coverage(lint_states={"runs": [
+                {"paths": paths_by_tool[tool], "has_runs": run.has_runs, "passed": run.passed,
+                 "diagnostics": run.diagnostics, "pins": run.rule_blobs}
+                for tool, run in runs.items()]})
+            states = cast(dict[str, list[CellState]], reply["lint_states"])
             publications: list[dict[str, object]] = []
             for (item, paths), tool in zip(lint_groups, tools, strict=True):
                 run = runs[tool]
-                states = self._ticket_coverage(lint_states={"rule": item.rule_id, "paths": [p for p, _, _ in paths],
-                                                           "has_runs": run.has_runs, "passed": run.passed,
-                                                           "diagnostics": run.diagnostics, "pins": run.rule_blobs})
-                for (path, owner, _), state in zip(paths, cast(list[CellState], states["lint_states"]), strict=True):
+                for (path, owner, _), state in zip(paths, states[item.rule_id], strict=True):
                     cell = Cell(item.rule_id, path, owner, cast(Tier, item.tier), item.family, state)
                     answers[item.rule_id, path] = cell, ""
                     publications.append({"cell": asdict(cell), "tool": tool, "run": run.run, "pin": item.blob,

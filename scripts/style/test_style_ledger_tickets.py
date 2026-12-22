@@ -1163,6 +1163,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_lint_coverage(self) -> None:
         rule = self.rule("coverage", "tier: A\nmechanism: clippy\n")
+        companion = self.rule("companion", "tier: A\nmechanism: clippy\n")
+        formatting = self.rule("format", "tier: A\nmechanism: rustfmt\n")
         self.set_tip(self.initial_tip)
         seed = self.ledger()
 
@@ -1176,7 +1178,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
                 self.assertEqual((counts.current, counts.stale), (len(self.sources) - 1, 1))
 
-            counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
+            expected_rows = copy.rule_counts(style_ledger.WholeRepository())
+            counts = next(row for row in expected_rows if row.rule_id == rule)
             db = cast(sqlite3.Connection, getattr(copy, "_connection"))
             calls: list[str] = []
             with copy.selection_write():
@@ -1185,10 +1188,18 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 try:
                     for scan in range(2):
                         calls.clear()
-                        locked = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
+                        with mock.patch.object(copy, "_ticket_coverage", wraps=getattr(copy, "_ticket_coverage")) as reader:
+                            rows = copy.rule_counts(style_ledger.WholeRepository())
+                        self.assertEqual(rows, expected_rows)
+                        locked = next(row for row in rows if row.rule_id == rule)
+                        sibling = next(row for row in rows if row.rule_id == companion)
+                        self.assertEqual((sibling.current, sibling.stale), (len(self.sources) - 1, 1))
+                        self.assertEqual(next(row.open for row in rows if row.rule_id == formatting), len(self.sources))
                         self.assertEqual(locked, counts)
                         self.assertEqual((locked.total, locked.complete), (len(self.sources), False))
                         if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                            self.assertEqual(sum("lint_states" in call.kwargs for call in reader.call_args_list), 1)
+                            self.assertEqual(sum('decide-coverage' in sql and '"lint":' in sql for sql in calls), 2)
                             for action, expected in (("lookup-lint", 1), ("lookup-versions", 1 - scan), ("save-lint", 1 - scan)):
                                 self.assertEqual(sum(action in sql for sql in calls), expected)
                 finally:
