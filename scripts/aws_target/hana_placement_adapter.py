@@ -51,8 +51,8 @@ GPU_SETUP_REQUIRED = 'Hana GPU setup is required. On natedev, run deploy.py up -
 GPU_COMMAND_REQUIRED = 'This target requires a Hana verify command'
 GPU_MEND_REFUSED = 'cargo-mend is not on the Hana GPU box'
 GPU_PIN_REQUIRED = "This target requires a producer's hana-gpu permission"
-# A Hana step with no hana-gpu pin can take an AWS place for these kinds (List 132).
-ROUTED_GPU_KINDS = ('check', 'lint')
+# A Hana step with no hana-gpu pin can take an AWS place for this kind only (List 132).
+ROUTED_GPU_KIND = 'check'
 GPU_CARGO_KINDS = {'check': 'check', 'build': 'build', 'doc': 'doc', 'lint': 'clippy', 'example': 'clippy',
                    'test': 'nextest'}
 # The verify.sh doc command starts with this prefix; the guest sets the same RUSTDOCFLAGS.
@@ -80,18 +80,9 @@ def gpu_local_lint(kind: str, command: tuple[str, ...]) -> GpuLocalLint | None:
     return None
 
 
-def routed_gpu_refusal(kind: str, command: tuple[str, ...]) -> str:
-    """Give the reason that a step with no hana-gpu pin stays off the box, or '' when it can go (List 132).
-
-    mend and a clippy that writes the tree stay on natedev. Tests and other kinds need a producer's hana-gpu permission.
-    """
-    if kind not in ROUTED_GPU_KINDS:
-        return GPU_PIN_REQUIRED
-    if (lint := gpu_local_lint(kind, command)) is not None:
-        from scripts.build_targets.target_config import WRITES_TREE
-
-        return GPU_MEND_REFUSED if lint.argv[1:2] == ('mend',) else WRITES_TREE.reason
-    return ''
+def routed_gpu_refusal(kind: str) -> str:
+    """Give the reason that a step with no hana-gpu pin stays off the box, or '' for a check (List 132)."""
+    return '' if kind == ROUTED_GPU_KIND else GPU_PIN_REQUIRED
 
 
 @dataclass(frozen=True)
@@ -468,7 +459,7 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
             policy = placement.FixedExclusion(GPU_COMMAND_REQUIRED)
         selection = request.constraints.selection
         if not isinstance(selection, placement.PinnedHost):
-            if reason := routed_gpu_refusal(kind, key.command):
+            if reason := routed_gpu_refusal(kind):
                 policy = placement.FixedExclusion(reason)
         elif selection.target != destination.target:
             policy = placement.FixedExclusion(GPU_PIN_REQUIRED)

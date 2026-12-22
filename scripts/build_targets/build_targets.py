@@ -628,7 +628,7 @@ def fixed_remote_candidates(
             elif not isinstance(selection, Pinned):
                 # A routed step gets the Hana GPU place only when it can use it (List 132). An excluded place would
                 # make the step's route local, and a producer's later hana-gpu pin would then refuse the step.
-                if isinstance(rule, NatedevOnly) or hana_placement_adapter.routed_gpu_refusal(kind, command):
+                if isinstance(rule, NatedevOnly) or hana_placement_adapter.routed_gpu_refusal(kind):
                     return ()
                 policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
                                                                configuration=configuration)

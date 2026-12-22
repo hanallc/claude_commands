@@ -169,7 +169,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         return evidence
 
     def test_a_routed_hana_step_reads_the_box_as_the_pinned_run_does(self) -> None:
-        """List 132: a run with no pin can use the box for a check; tests, mend and other kinds stay off it."""
+        """List 132: a run with no pin can use the box for a check; lint steps, tests and other kinds stay off it."""
         fixture = self.fixture()
         check = ('cargo', 'check', '--workspace')
         test = ('cargo', 'nextest', 'run', '--workspace')
@@ -180,7 +180,7 @@ class HanaPlacementAdapterTests(unittest.TestCase):
         mend = ('env', 'RUSTC_WRAPPER=', 'cargo', 'mend', '--all-targets')
         cases: tuple[tuple[placement.CommandKind, tuple[str, ...], str], ...] = (
             ('test', test, adapter.GPU_PIN_REQUIRED),
-            ('lint', mend, adapter.GPU_MEND_REFUSED), ('doc', ('cargo', 'doc', '--workspace'), adapter.GPU_PIN_REQUIRED))
+            ('lint', mend, adapter.GPU_PIN_REQUIRED), ('doc', ('cargo', 'doc', '--workspace'), adapter.GPU_PIN_REQUIRED))
         for kind, command, reason in cases:
             with self.subTest(kind=kind):
                 self.assertEqual(self.gpu_evidence(fixture, routed, kind=kind, command=command).eligibility,

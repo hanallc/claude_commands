@@ -186,18 +186,14 @@ class RoutedHanaGpuTests(unittest.TestCase):
         self.assertEqual(constraints.selection, placement.ConfiguredOrder(), 'the run names no machine')
         return [(candidate.destination.target, candidate.eligibility) for candidate in constraints.candidates]
 
-    def test_a_routed_hana_check_or_clippy_gets_the_aws_place_last(self) -> None:
-        cases: tuple[tuple[placement.CommandKind, tuple[str, ...]], ...] = (
-            ('check', ('cargo', 'check', '--workspace')),
-            ('lint', ('cargo', 'clippy', '--workspace', '--', '-D', 'warnings')))
-        for kind, command in cases:
-            with self.subTest(kind=kind):
-                self.assertEqual(self.candidates(kind, command),
-                                 [('natedev', placement.AllowedHost()), ('hana-gpu', placement.AllowedHost())])
+    def test_a_routed_hana_check_gets_the_aws_place_last(self) -> None:
+        self.assertEqual(self.candidates('check', ('cargo', 'check', '--workspace')),
+                         [('natedev', placement.AllowedHost()), ('hana-gpu', placement.AllowedHost())])
 
-    def test_a_test_mend_a_tree_writing_clippy_and_other_kinds_get_no_routed_aws_place(self) -> None:
+    def test_a_lint_step_a_test_and_other_kinds_get_no_routed_aws_place(self) -> None:
         """An excluded place would make the route local, and a producer's hana-gpu pin would then refuse the step."""
         cases: tuple[tuple[placement.CommandKind, tuple[str, ...]], ...] = (
+            ('lint', ('cargo', 'clippy', '--workspace', '--', '-D', 'warnings')),
             ('lint', ('env', 'RUSTC_WRAPPER=', 'cargo', 'mend', '--all-targets')),
             ('lint', (*hana_placement_adapter.GPU_CLIPPY_REPAIR_PREFIX, 'cargo', 'clippy', '--fix', '--workspace')),
             ('lint', ('cargo', 'fmt', '--check')),
