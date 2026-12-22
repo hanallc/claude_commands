@@ -563,7 +563,8 @@ Review requests use the published snapshot.
 A browser save wakes the Review worker.
 The server records the save before it sends the first response byte.
 It records the end of the request again to include changes from delivery.
-The next Review read waits for a source check that starts after the save.
+Only the full Review page, `?index` and `?version` wait for a source check that starts after the save.
+Cards, reports, links and `?filed` use the kept snapshot immediately.
 A read that waits for the first snapshot also checks for saves that occurred during that build.
 If the reads stay the same, the worker keeps the snapshot.
 Otherwise the read waits for publication of the changed records, including a short List handoff update when possible.
@@ -1435,7 +1436,8 @@ This includes image requests from page captures.
 Studio loads, refreshes, reads and cards count for both workers because Studio shows Review records.
 This includes a Studio Question card on the Review route.
 A browser save counts for both workers.
-Startup, news, menu counts, scheduled log reads, automatic replays and server work count for neither worker.
+News requests count for Review only.
+Startup, menu counts, scheduled log reads, automatic replays and server work count for neither worker.
 
 With no reader, a worker waits until `page_idle_build_minutes` (15 minutes) after its last build started.
 It keeps source events without checking source stamps or scanning sources during the wait.
@@ -1481,8 +1483,10 @@ A card with invalid display data opens with an error.
 The worker checks a changed path on its next pass.
 If a shared read fails, the worker keeps the current snapshot.
 The worker logs the failure once until a build succeeds.
-Review news waits for the first snapshot and then uses the retained snapshot.
-Without a reader, the Review count in the menu can be 15 minutes old.
+After a quiet period, each news request waits up to 10 seconds for the same Review check.
+The wait ends when the check succeeds or fails.
+The server waits before it takes the List, staff or news locks.
+After that check, news requests use the kept snapshot immediately, even after a save.
 Each card form carries the record revision.
 The revision includes the complete retained record and the card assets.
 A Question prerequisite resolves to a Review key during sorting.

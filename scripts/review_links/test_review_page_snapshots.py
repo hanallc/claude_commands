@@ -486,7 +486,7 @@ class ReviewPageTests(ReviewPageFixture):
             def first_read(self) -> review_page.ReviewSnapshot:
                 with self._condition:
                     self.start()
-                    return self.get()
+                    return self.current()
 
         cache = StartupCache(self.root, initialize_on_start=True, start_worker=False)
         self.addCleanup(cache.close)
@@ -503,7 +503,7 @@ class ReviewPageTests(ReviewPageFixture):
 
                 with self._save_lock, patch.object(self._condition, 'wait_for', side_effect=expire):
                     self.readers.saves += 1
-                    return self.get()
+                    return self.current()
 
         cache = SlowCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -540,7 +540,7 @@ class ReviewPageTests(ReviewPageFixture):
                         started = time.monotonic()
                         cache.start()
                         for _ in range(2):
-                            kept = cache.get()
+                            kept = cache.current()
                             self.assertIs(kept, before)
                             self.assertTrue(cache.check_pending(kept))
                         self.assertLess(time.monotonic() - started, 5)
@@ -548,7 +548,7 @@ class ReviewPageTests(ReviewPageFixture):
                         cache.close()
                     continue
                 cache.start()
-                current = cache.get()
+                current = cache.current()
                 cache.close()
                 self.assertFalse(cache.check_pending(current))
                 if change == 'another page':

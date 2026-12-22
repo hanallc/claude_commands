@@ -2032,17 +2032,35 @@ class ReviewSnapshotCache:
             self.watch.notify()
 
     def get(self) -> ReviewSnapshot:
-        """Wait for one source check after a save. Keep the last snapshot on failure."""
+        """Read a card or link without waiting for a source check."""
         self.readers.review.read()
+        return self.retained()
+
+    def read_news(self) -> None:
+        """Wait for the check that ends a quiet period."""
+        reader = self.readers.review
         with self._condition:
-            if isinstance(self._snapshot, SnapshotUnavailable):
-                _ = self.retained()
+            reader.read()
+            resumed = reader.resumed
+            if reader.checked >= resumed or not self._thread.is_alive():
+                return
+            if not self._initialization_requested and isinstance(self._snapshot, SnapshotUnavailable):
+                self._initialization_requested = True
+                self._request_check()
+            _ = self._condition.wait_for(
+                lambda: reader.checked >= resumed or self._stop.is_set(), timeout=10)
+
+    def current(self) -> ReviewSnapshot:
+        """Wait for one source check after a save before listing open items."""
+        with self._condition:
+            snapshot = self.get()
             saves = self.readers.saves
             if self._checked_saves < saves and self._thread.is_alive():
                 self.wake_for_check()
                 _ = self._condition.wait_for(
                     lambda: self._checked_saves >= saves or self._stop.is_set(), timeout=5)
-            return self.retained()
+                return self.retained()
+            return snapshot
 
     def check_pending(self, snapshot: ReviewSnapshot) -> bool:
         with self._condition:
@@ -2055,14 +2073,13 @@ class ReviewSnapshotCache:
         deferred = self._checked_saves < saves or self._check_failed
         self._checked_saves = saves
         self._check_failed = failed
-        if not failed:
-            self.readers.review.checked = resumed
+        self.readers.review.checked = resumed
         self._condition.notify_all()
         if published or (deferred and not failed):
             self.on_review_publication()
 
     def retained(self) -> ReviewSnapshot:
-        """Read for news or a writer. Only the first publication can delay this read."""
+        """Read without marking a reader. Only the first publication can delay this read."""
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive():
                 if not self._busy and not self.initialize_on_start:
