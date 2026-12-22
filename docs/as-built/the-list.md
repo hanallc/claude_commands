@@ -7,6 +7,19 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
+The live server serves pages while a background worker repairs the index.
+The Delivered page keeps drafts until the first complete scan.
+The fixture server repairs the index before it serves pages.
+
+The time zone and any allowance stamp must match.
+A version 7 entry with the current record stamp needs no record read.
+For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+Version 6 also requires a record header without `design` or `later_reports`.
+The reader caches the result until the record or the entry changes.
+For a stale row, the reader builds the display from the record.
+The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
 A List message save takes its question locks before the owner lock.
@@ -353,8 +366,26 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
+- The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
+- The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
 - Each entry in `proofs` holds an ID, time, source, words and a link. The link can be empty.
 - `sections` lists the heading and character count of each extra section between Done when and Log.
+
+The first report sets the item type, description and Delivered check. Studio shows this report.
+The List rejects later reports without a first report.
+The List searches all reports by key, scope or kind. An exact key takes priority over a shared scope.
+Review uses the current key and submission scope for handoff. Saved links also keep the original key.
+A failed change verdict adds its report after the existing reports unless another item holds it.
+A linked failure with words adds a report only if the item already has a report.
+A linked failure leaves a matching first report unchanged. It updates only the words of a matching later report.
+An update replaces the report with the same kind and key in its original position.
+The log keeps the verdicts in order. Review and Studio omit report words from their summary records.
+
+Each delivery with proof saves the words, source and delivery time.
+The item ID and delivery log position identify the proof. If that ID exists, the writer adds a unique numeric suffix.
+The List refuses a repeat while the item remains Delivered.
+A new delivery after a return to Working adds another proof.
 
 Added and Updated entries can record the parent, design, Working count and earliest start time.
 A removal uses JSON null except for `not_before`, which records the time.
@@ -378,6 +409,43 @@ No command changes these settings in this release.
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
+
+## Design work on a New item
+
+The old model adds no design field and shows no new controls.
+The new model uses the mockup choice for a New Bug, Enhancement or Feature.
+The List reads the final mockup paragraph only for requests from nate in New item and `/new_item`.
+An agent’s own words cannot select a mockup.
+A New Plan needs a design unless the caller supplies an existing plan document.
+
+Each design change keeps the unread state and saves the log entry in the same write.
+The model setting does not affect later changes to a saved design.
+
+- **Mockup first** sets the design to needed. **No mockup** changes needed or started to skipped.
+- The owner uses `the_list.py design-take --id L42 --run R` to start a needed design.
+- Needs me, Waiting on question, Blocked and Paused prevent a take or restart.
+- A repeat by run R keeps the start time. A competing run receives the current run ID and start time.
+- After R ends without a result, the owner uses `the_list.py design-restart --id L42 --ended R --run R2`.
+- A new owner receives a needed design if the previous owner had started it. Other values stay the same.
+- `images.py register` accepts `--design-run R` with `--list-item`. It links the picture before it updates the design.
+- Only the current run can set ready and replace an earlier picture with the same title. A failed update keeps the picture and prints the `design-ready` command for a retry.
+- **Send Feedback** changes ready to needed on a New item. Approval and questions keep the design.
+
+With the new model, assigned New Bugs, Enhancements, Features, Investigations and Proposals show **Work on now** and **Add to queue**.
+Queued items of these types show **Work on now**.
+**Add to queue** puts the item last.
+**Make top priority** starts the same items as **Work on now** before it moves the flag.
+A refused start keeps the old flag. A failed flag save leaves the item Working.
+A retry of the same request reuses the start notice. The producer receives any words in the text box.
+A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
+The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
+**Work on now** removes only Paused. A priority start keeps **Mark read** available.
+The other page actions mark what nate saw as read.
+The List saves Working and one pending start message together without a readiness check.
+Both start buttons replace a retired ETA with No ETA yet.
+A retry keeps the first message and recipient and completes any missing queue update.
+The page saves each action in the background and shows errors on the item.
+Neither action changes the design.
 
 ## Work queue
 
