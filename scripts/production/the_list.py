@@ -6665,20 +6665,40 @@ def _change_question_owner(row: Mapping[str, str], members: staff.StaffSnapshot)
                  and not isinstance(member.exited, staff.Exited) and member in staff.active(members, member.kind)), None)
 
 
-def change_question_order(store: record_store.NumberedRecords, key: str, item: ListItem,
-                          question: question_record.Question, owner: staff.StaffId, moment: datetime) -> QuestionOrder | None:
+def _change_question_producer(item: ListItem | None, owner: staff.StaffId, members: staff.StaffSnapshot,
+                              keeper: staff.StaffId) -> staff.StaffId:
+    """Return the producer of the List item, else of the owner in the producer map, else the List producer."""
+    from scripts.production import producer_map
+    if item is not None:
+        return item.producer or keeper
+    mapped = producer_map.producer_for(owner, members)
+    return mapped.producer.id if isinstance(mapped, producer_map.MappedProducer) else keeper
+
+
+def change_question_order(store: record_store.NumberedRecords, key: str, item_id: str,
+                          question: question_record.Question, owner: staff.StaffId, members: staff.StaffSnapshot,
+                          moment: datetime) -> QuestionOrder | None:
     """Return the order that is due for one open question on a change, or None.
 
     The receipt has the number of the List item of the change, so a move of the change sends no second order.
+    A change with no item uses its own key. A missing or unreadable item never stops the order.
     """
-    if item.parked_until is not NoTimestamp.UNSET:
+    item: ListItem | None = None
+    if item_id:
+        try:
+            item = list_records.load(store.owner, item_id)
+        except (ListError, ValueError, OSError) as error:
+            print(f"the_list: {key}: question reminder: {item_id}: {error}", file=sys.stderr)
+    if item is not None and item.parked_until is not NoTimestamp.UNSET:
         return None
-    reminder = _question_reminder_due(item.id, question, _question_receipts(store.folder()), moment)
+    subject = item_id or key.replace("/", "-")
+    reminder = _question_reminder_due(subject, question, _question_receipts(store.folder()), moment)
     if reminder is None:
         return None
     reply_command = cast(Callable[[str, str], str], import_module("scripts.review_links.change_page").reply_command)
-    return QuestionOrder(item.id, f"change {key} (List item {item.number})", question, reminder, owner,
-                         item.producer or store.owner, reply_command(key, question.question_id))
+    place = f"change {key}" + (f" (List item {item.number})" if item is not None else "")
+    return QuestionOrder(subject, place, question, reminder, owner,
+                         _change_question_producer(item, owner, members, store.owner), reply_command(key, question.question_id))
 
 
 def _delivery_question_order(store: record_store.NumberedRecords, key: str, row: Mapping[str, str], delivery: Path,
@@ -6695,8 +6715,7 @@ def _delivery_question_order(store: record_store.NumberedRecords, key: str, row:
     owner = _change_question_owner(row, members)
     if owner is None:
         return None
-    item = list_records.load(store.owner, row.get("Item", ""))
-    return change_question_order(store, key, item, question, owner, moment)
+    return change_question_order(store, key, row.get("Item", ""), question, owner, members, moment)
 
 
 def due_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
@@ -6734,12 +6753,23 @@ def due_change_question_orders(store: record_store.NumberedRecords, members: sta
     return due
 
 
+def _send_question_orders(orders: Iterable[QuestionOrder], receipts: Path, members: staff.StaffSnapshot,
+                          moment: datetime) -> None:
+    for order in orders:
+        try:
+            _send_question_order(order, receipts, members, moment)
+        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"the_list: {order.subject}: question reminder: {error}", file=sys.stderr)
+
+
 def remind_unanswered_questions(store: record_store.NumberedRecords, members: staff.StaffSnapshot) -> None:
     """Send the urgent orders for a question of nate with no answer, on a List item or on a change (List 2495).
 
     The owner gets an order after the first wait. The producer gets one after the second wait,
     measured from the owner order. A receipt file keeps each order to one send.
+    A fault in the change read never stops the orders of the List items.
     """
+    from scripts.production import change_review
     receipts = _question_receipts(store.folder())
     moment = now()
     answer = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer"
@@ -6747,11 +6777,13 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
                             _question_owner(item, question, store.owner), item.producer or store.owner,
                             f"{answer} {item.id} --keeper {store.owner} --question {question.question_id} --text '<your answer>'")
               for item, question, reminder in due_question_reminders(store, moment)]
-    for order in (*orders, *due_change_question_orders(store, members, moment)):
-        try:
-            _send_question_order(order, receipts, members, moment)
-        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
-            print(f"the_list: {order.subject}: question reminder: {error}", file=sys.stderr)
+    _send_question_orders(orders, receipts, members, moment)
+    try:
+        changes = due_change_question_orders(store, members, moment)
+    except (change_review.ChangeReviewError, ValueError, OSError) as error:
+        print(f"the_list: changes: question reminder: {error}", file=sys.stderr)
+        return
+    _send_question_orders(changes, receipts, members, moment)
 
 
 def start_scheduled_job(interval: timedelta) -> None:
