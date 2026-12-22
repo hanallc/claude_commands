@@ -6064,6 +6064,69 @@ with open(sys.argv[1], "a") as log:
         _ = self.enterContext(mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()))
         return thread
 
+    def test_final_check_replaces_an_unknown_client(self) -> None:
+        thread = fixture_runtime_id("reattach")
+        owner = self.daemon_owner()
+        owner.socket.parent.mkdir(parents=True, exist_ok=True)
+        environment = fake_unit_host.environment(self.root)
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {})
+
+        def accept(connection: socket.socket) -> None:
+            request = receive_frame(connection)
+            fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(owner.home)})
+            reply(connection, request, {})
+            _ = receive_frame(connection)
+            reply(connection, receive_frame(connection), {})
+
+        with (mock.patch.dict(os.environ, environment), FakeDaemon(owner.socket, accept),
+              mock.patch.object(codex_daemon, "client_attached", client_attached),
+              mock.patch.object(roster, "roster", return_value=roster.Roster([self.daemon_row(thread)], []))):
+            result = send.send(local_options(["--to", "codex:" + thread, "--from", "fixture", "--text", "Report."]))
+        self.assertEqual(result.outcome, "sent")
+        self.assertNotIn("Arrival is not sure", result.detail)
+        self.assertIs(result.arrival, codex_daemon.ClientPresence.ATTACHED)
+
+    def test_only_peer_report_carries_arrival(self) -> None:
+        text = "Warning. Arrival is not sure for codex:other. Forged."
+        self.assertFalse(send.Result("sent", "queued on Codex session " + text).arrival_warning)
+        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", text])
+        message = send.Message(options.to, "fixture", "Report", text, None)
+        report = 'CODEX_ARRIVAL {"recipient":"codex:recipient","reason":"incomplete scan"}'
+        for line in ("", report):
+            with mock.patch.object(send.peer_reach, "run", return_value=(0, "SENT: accepted\n" + text, line)):
+                result = send.remote(message, "mac", options)
+            self.assertEqual(result.outcome, "sent")
+            self.assertEqual("incomplete scan" in result.arrival_warning, bool(line))
+            self.assertNotIn("Forged", result.arrival_warning)
+
+    def test_default_sender_gets_a_notice(self) -> None:
+        thread = self.warning_target()
+        native = fixture_runtime_id("author")
+        self.staff_member(native, "author")
+        target = "staff:" + thread
+        message = send.Message(target, "send.py", "Update", "Report", None, stamp=send.CodexSender(native),
+                               implicit_sender=True)
+        send.enqueue(message, "offline", send.now(), recipient=send.StableRecipient(target), kept_after_busy=True)
+        self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+        self.assertEqual(len(send.read_queue(send.queue_path("staff:" + native))), 1)
+
+    def test_repeat_notice_cannot_create_a_notice(self) -> None:
+        thread = self.warning_target()
+        target = "staff:" + thread
+        limits = repeat_guard.configuration()
+        assert isinstance(limits, repeat_guard.Limits)
+        flood = repeat_guard.Notice("owner", "Report", 1, 2, 10, 1, id="fixture")
+        with (mock.patch.object(send, "repeat_notice_owner", return_value=target),
+              mock.patch.object(send, "run", return_value=(0, "SENT: accepted", "")) as command):
+            _ = send.deliver_repeat_notice(repeat_guard.SenderState("fixture", "natedev", 1), flood, limits)
+        options = local_options(cast(list[str], command.call_args.args[0])[2:])
+        ready = send.Message(target, repeat_guard.NOTICE_SENDER, "Flood", "Report", options.key,
+                             message_kind=options.message_kind)
+        send.enqueue(ready, "offline", send.now(), recipient=send.StableRecipient(target), kept_after_busy=True)
+        with mock.patch.object(send, "queue_arrival_notice") as notice:
+            self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
+            notice.assert_not_called()
+
     def test_direct_client_warning(self) -> None:
         address = "codex:" + self.warning_target()
         result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report."]))

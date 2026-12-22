@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
@@ -158,6 +158,72 @@ class CodexQueueDrainTests(StaffTestCase):
             for event in ("SessionStart", "PostToolUse"):
                 with self.subTest(event=event):
                     self.assert_hook_fallback(event, "timed out")
+
+    def test_darwin_shell_changes_do_not_block_absence(self) -> None:
+        for starts in (True, False):
+            def ps(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                if argv[-2:] == ["-p", "42"]:
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                listing = ""
+                if "comm=" in argv[-1]:
+                    if not starts:
+                        listing = f"42 1 {os.getuid()} /bin/sh\n"
+                elif starts:
+                    listing = "42 1 Mon Dec 21 12:00:00 2026 /bin/sh -c true\n"
+                return subprocess.CompletedProcess(argv, 0, listing, "")
+
+            with (self.subTest(starts=starts), mock.patch.dict(os.environ, {"HERDR_PLATFORM": "darwin"}),
+                  mock.patch.object(pane_reader, "run_program", side_effect=ps),
+                  mock.patch.object(os, "kill", side_effect=ProcessLookupError)):
+                self.assertEqual(pane_reader.codex_process_scan().client_claims, ({}, []))
+
+    def test_standalone_match_precedes_an_unclaimed_client(self) -> None:
+        home = {"CODEX_HOME": os.environ["CODEX_HOME"]}
+        for first in (True, False):
+            for pid, matches in ((1234, first), (1235, not first)):
+                args = ["codex", "--no-daemon"] + (["resume", THREAD] if matches else [])
+                fake_unit_host.process(os.environ, pid, 1, args, home)
+            scan = pane_reader.codex_process_scan()
+            scan.candidates.sort()
+            with (self.subTest(first=first), mock.patch.object(pane_reader.process_start, "running_ancestor_starts",
+                                                               return_value={})):
+                self.assertTrue(pane_reader.standalone_hook_client(scan, Path(home["CODEX_HOME"]), THREAD))
+
+    def test_hook_saves_notices_together_or_reports_each_sender(self) -> None:
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", THREAD], {})
+        for fault in ("none", "expired", "busy"):
+            _ = self.keep(THREAD, "First report")
+            _ = self.keep(THREAD, "Second report")
+            elapsed = 0.0
+            writes: list[Path] = []
+            save = send._write_queue
+
+            def write(path: Path, rows: list[send.QueueRow]) -> None:
+                nonlocal elapsed
+                if rows:
+                    writes.append(path)
+                elif fault == "expired":
+                    elapsed = 10.0
+                save(path, rows)
+
+            lock = review_hold.lock_message_state
+
+            def acquire(directory: Path, *, timeout: float | None = None) -> AbstractContextManager[None]:
+                if fault == "busy" and timeout == 0:
+                    raise review_hold.MessageStateBusy("busy")
+                return lock(directory, timeout=timeout)
+
+            with (self.subTest(fault=fault), mock.patch.object(send, "_write_queue", side_effect=write),
+                  mock.patch.object(review_hold, "lock_message_state", side_effect=acquire),
+                  mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+                  redirect_stderr(io.StringIO()) as log):
+                text = self.invoke("PostToolUse")
+                self.assertIn("First report", text)
+                self.assertIn("Second report", text)
+                self.assertEqual(len(writes), 1 if fault == "none" else 0)
+                if fault != "none":
+                    self.assertEqual(log.getvalue().count("builder"), 2)
+                    self.assertIn("Arrival is not sure", log.getvalue())
 
     def test_live_standalone_client_reads_its_messages(self) -> None:
         home = os.environ["CODEX_HOME"]

@@ -401,6 +401,7 @@ KeyedMessage = TypedDict(
         "reason": str,
         "shown_sender": NotRequired[str],
         "sender_native_id": NotRequired[str],
+        "notice": NotRequired[bool],
         "arrival_sources": NotRequired[list[ArrivalSource]],
         "sender_staff_id": NotRequired[staff.StaffId],
         "implicit_sender": NotRequired[bool],
@@ -449,6 +450,7 @@ UnkeyedMessage = TypedDict(
         "reason": str,
         "shown_sender": NotRequired[str],
         "sender_native_id": NotRequired[str],
+        "notice": NotRequired[bool],
         "arrival_sources": NotRequired[list[ArrivalSource]],
         "sender_staff_id": NotRequired[staff.StaffId],
         "implicit_sender": NotRequired[bool],
@@ -596,6 +598,7 @@ class CodexBatchQueueTarget(TypedDict):
     message_id: str
     text: str
     socket: NotRequired[str]
+    arrival: NotRequired[codex_daemon.SavedArrival]
 
 
 class CodexBatchPaneTarget(TypedDict):
@@ -1109,24 +1112,16 @@ def failure_detail(reason: str, failed: FailedPush) -> str:
     return reason + (" fallback text:\n" + failed.text if failed.fallback_allowed else " " + UNREVIEWED_FALLBACK)
 
 
-ARRIVAL_WARNING = "Warning. Arrival is not sure for "
-
-
-def arrival_warning(recipient: str, warning: codex_daemon.UnknownClient) -> str:
-    return f"{ARRIVAL_WARNING}{recipient}. {one_line(warning.reason)}"
-
-
 class Result(NamedTuple):
     outcome: Outcome
     detail: str
     failure: FailureText = NO_FAILED_PUSH
     receiver: str = ""
+    arrival: codex_daemon.Arrival = codex_daemon.ClientPresence.UNCHECKED
 
     @property
     def arrival_warning(self) -> str:
-        # The peer returns the warning in the same SENT line.
-        _, marker, reason = self.detail.partition(ARRIVAL_WARNING)
-        return marker + reason if self.outcome == "sent" and marker else ""
+        return self.arrival.warning if isinstance(self.arrival, codex_daemon.UnknownClient) else ""
 
 
 class PauseHandoff(Result):
@@ -1768,7 +1763,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
     order = values.get("send_order")
     if "send_order" in values and (not isinstance(order, int) or isinstance(order, bool) or order < 0):
         return None
-    flags = ("review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
+    flags = ("notice", "review_batch", "urgent", "once_per_key", "delivered_unconfirmed", "implicit_sender",
              "after_stop", "result_escalated", "result_director_accepted")
     if any(field in values and not isinstance(values[field], bool) for field in flags):
         return None
@@ -1926,6 +1921,8 @@ def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
             "sender_native_id": sender_native_id(message.stamp),
             "from": message.sender,
         }
+    if message.message_kind is review_hold.SessionMessageKind.NOTICE:
+        entry["notice"] = True
     if message.arrival_sources:
         entry["arrival_sources"] = batch_sources(message.arrival_sources)
     if message.has_batch_text:
@@ -2897,7 +2894,7 @@ def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.Pau
         sent,
         delivery_preview(entry["text"], urgent=entry.get("urgent", False)),
         entry.get("sender_native_id", "unavailable"), key=entry["key"] or "",
-        key_recipient=entry.get("review_recipient", ""), once_per_key=queued_once(entry))
+        key_recipient=entry.get("review_recipient", ""), once_per_key=queued_once(entry), notice=entry.get("notice", False))
     return review_hold.PauseHeldMessage.queued(message, identity)
 
 
@@ -5504,7 +5501,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         entry["socket_recovery"] = receipt
                         row = _new_queue_row(entry)
                     receipts[id(entry)] = receipt
-                if matches and isinstance(output, CodexHookContext) and "kept_id" not in entry:
+                elif matches and isinstance(output, CodexHookContext) and "kept_id" not in entry:
                     receipts[id(entry)] = _socket_recovery_id(path, index, row)
                 identified.append(row)
                 if matches:
@@ -5555,7 +5552,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             if state is codex_daemon.ClientPresence.ABSENT:
                 return ""
             if isinstance(state, codex_daemon.UnknownClient):
-                warning = arrival_warning(CODEX_PREFIX + own, state)
+                warning = state.warning
         if isinstance(hold, review_hold.DirectorPauseHold):
             held: list[review_hold.PauseHeldMessage] = []
             allowed: list[QueuedMessage] = []
@@ -5608,11 +5605,11 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                                                  ("delivered", "pending queue read or prior receipt"))
                     log_kept_locked(row.message, event, detail)
         _forget_kept_receipts_locked(sent_kept_receipts)
-    if emit and text and warning:
+    if emit and text and warning and isinstance(output, CodexHookContext):
         for entry in entries:
             if "kept_id" not in entry:
                 entry["kept_id"] = receipts[id(entry)]
-        warn_senders(entries, warning, membership)
+        save_hook_notices(arrival_sources(entries), warning, membership, output.started + 10)
     return text
 
 
@@ -7603,18 +7600,20 @@ def deliver_codex(
     state = codex_daemon.client_attached(recipient.daemon, recipient.thread_id,
                                          deadline=time.monotonic() + timeout / 2)
     if state is codex_daemon.ClientPresence.ABSENT:
-        return RelayNotStarted("failed", f"{recipient.address} waits for a Codex client")
+        return RelayNotStarted("failed", f"{recipient.address} waits for a Codex client", arrival=state)
+    if isinstance(state, codex_daemon.UnknownClient):
+        state = replace(state, recipient=recipient.address)
     if message.review_batch and message.key is not None:
         key = message.key
         digest = hashlib.sha256(json.dumps((key, review_recipient)).encode()).hexdigest()
         target = CodexBatchQueueTarget(thread=recipient.thread_id, message_id=f"message-review-{digest}",
                                        text=text, socket=str(recipient.daemon.socket))
-        queued = _queue_codex_batch(message, recipient, key, target, timeout)
+        queued = _queue_codex_batch(message, recipient, key, target, timeout, state)
         if isinstance(queued, codex_daemon.Queued):
             review_hold.batch_event(STATE, key, "codex-queue", target["thread"], entry_id=target["message_id"])
             record_once(key)
         elif isinstance(queued, codex_daemon.QueueUnconfirmed):
-            return CodexBatchPending("pending", queued.reason)
+            return CodexBatchPending("pending", queued.reason, arrival=queued.arrival)
         else:
             refuse_codex_batch_submission(key)
     elif delivery_id or ((message.review_delivery or message.once_per_key) and message.key is not None):
@@ -7627,13 +7626,13 @@ def deliver_codex(
         queued = codex_daemon.queue(recipient.daemon, recipient.thread_id, text, timeout=timeout,
                                     message_id=f"message-{uuid.uuid4().hex}")
     if isinstance(queued, codex_daemon.QueueUnconfirmed):
-        return UncertainRelayDelivery("failed", queued.reason)
+        return UncertainRelayDelivery("failed", queued.reason, arrival=queued.arrival)
     if isinstance(queued, codex_daemon.Queued):
         detail = f"queued on Codex session {recipient.name}"
-        warning = queued.warning or (state if isinstance(state, codex_daemon.UnknownClient) else None)
-        if warning:
-            detail += ". " + arrival_warning(recipient.address, warning)
-        return Result("sent", detail)
+        arrival = state if queued.arrival is codex_daemon.ClientPresence.UNCHECKED else queued.arrival
+        if isinstance(arrival, codex_daemon.UnknownClient):
+            detail += ". " + arrival.warning
+        return Result("sent", detail, arrival=arrival)
     acceptance = message.acceptance
     never_submitted = isinstance(acceptance, StaffTransportAcceptance) and not acceptance.started
     if isinstance(queued, codex_daemon.QueueTimedOut):
@@ -7644,52 +7643,58 @@ def deliver_codex(
             return RelayNotStarted("failed", reason)
         return UncertainRelayDelivery("failed", f"Codex queue acceptance is unconfirmed after {queued.seconds:g} s")
     if isinstance(queued, codex_daemon.QueueDisconnected):
-        return RelayTransportFailure("failed", queued.reason)
+        return RelayTransportFailure("failed", queued.reason, arrival=queued.arrival)
     if never_submitted:
         return RecipientNotReached("failed", queued.reason)
     return Result("failed", queued.reason)
 
 
 def _queue_codex_batch(message: Message, recipient: CodexSessionRecipient, key: str, target: CodexBatchQueueTarget,
-                       timeout: float) -> codex_daemon.QueueResult:
-    """Queue the group. After a lost reply, read the daemon at once and send one more copy only after complete misses."""
+                       timeout: float, state: codex_daemon.Arrival) -> codex_daemon.QueueResult:
+    """Save the final check with the attempt. Retry only after a complete miss."""
+    def save(arrival: codex_daemon.Arrival) -> None:
+        target["arrival"] = codex_daemon.encode_arrival(arrival)
+        mark_batch_submitting(key, {"codex_batch_queue": target})
+
     def submit() -> codex_daemon.QueueResult:
         result = _queue_codex_message(message, recipient, target["text"], timeout, message_id=target["message_id"],
-                                      before_request=partial(mark_batch_submitting, key, {"codex_batch_queue": target}))
-        if isinstance(result, codex_daemon.QueueTimedOut) and result.submitted:
-            return codex_daemon.QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s", result.warning)
+                                      before_request=codex_daemon.Submission(state, save))
+        if isinstance(result, (codex_daemon.Queued, codex_daemon.QueueUnconfirmed, codex_daemon.QueueTimedOut)):
+            if result.arrival is codex_daemon.ClientPresence.UNCHECKED:
+                result = replace(result, arrival=state)
+            if isinstance(result, codex_daemon.QueueTimedOut) and result.submitted:
+                return codex_daemon.QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s", result.arrival)
         return result
 
     queued = submit()
     if isinstance(queued, codex_daemon.QueueUnconfirmed):
         receipt = codex_batch_queue_received(target, timeout=timeout)
         if receipt is codex_daemon.BatchReceipt.RECEIVED:
-            return codex_daemon.Queued(queued.warning)
+            return codex_daemon.Queued(queued.arrival)
         if receipt is codex_daemon.BatchReceipt.ABSENT:
             state = codex_daemon.client_attached(recipient.daemon, recipient.thread_id,
                                                  deadline=time.monotonic() + timeout / 2)
             if state is codex_daemon.ClientPresence.ABSENT:
-                return codex_daemon.QueueDisconnected(f"{recipient.address} waits for a Codex client")
+                return codex_daemon.QueueDisconnected(f"{recipient.address} waits for a Codex client", arrival=state)
             queued = submit()
-            if isinstance(queued, codex_daemon.Queued) and isinstance(state, codex_daemon.UnknownClient):
-                return codex_daemon.Queued(queued.warning or state)
     return queued
 
 
 def _queue_codex_message(message: Message, recipient: CodexSessionRecipient, text: str, timeout: float, *,
-                         message_id: str, before_request: Callable[[], None] | None = None) -> codex_daemon.QueueResult:
+                         message_id: str, before_request: codex_daemon.Submission | None = None) -> codex_daemon.QueueResult:
     acceptance = message.acceptance
     if not isinstance(acceptance, StaffTransportAcceptance):
         return codex_daemon.queue(recipient.daemon, recipient.thread_id, text, timeout=timeout, message_id=message_id,
                                   before_request=before_request)
 
-    def request_starts() -> None:
+    def request_starts(arrival: codex_daemon.Arrival) -> None:
         acceptance.start()
         if before_request is not None:
-            before_request()
+            before_request.start(arrival)
 
+    initial = before_request.arrival if before_request else codex_daemon.ClientPresence.UNCHECKED
     queued = codex_daemon.queue(recipient.daemon, recipient.thread_id, text, timeout=timeout, message_id=message_id,
-                               before_request=request_starts)
+                               before_request=codex_daemon.Submission(initial, request_starts))
     if isinstance(queued, codex_daemon.Queued):
         acceptance.save_proof("accepted")
     return queued
@@ -8106,6 +8111,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
             forwarded += ["--urgent"]
         if options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
             forwarded += ["--announcement"]
+        elif message.message_kind is review_hold.SessionMessageKind.NOTICE:
+            forwarded += ["--delivery-notice"]
     if options.human:
         forwarded += ["--human"]
     # The local receipt identifies the queue attempt. The peer still owns the original once-only key.
@@ -8253,7 +8260,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
         detail += "\n" + parsed.payload
     if parsed.outcome == "held" and repeat_guard_held:
         return RepeatGuardHeld("held", f"on {host}: {detail}", failure, receiver)
-    return forwarded_handoff(parsed.outcome, f"on {host}: {detail}", parsed.wait, failure, receiver)
+    result = forwarded_handoff(parsed.outcome, f"on {host}: {detail}", parsed.wait, failure, receiver)
+    return result._replace(arrival=codex_daemon.reported_arrival(err)) if parsed.outcome == "sent" else result
 
 
 def forwarded_handoff(outcome: Outcome, detail: str, wait: HandoffWait | None,
@@ -8458,6 +8466,8 @@ def parse(argv: list[str]) -> Options:
     _ = parser.add_argument("--announcement", dest="message_kind", action="store_const",
                             const=review_hold.SessionMessageKind.USER_ANNOUNCEMENT,
                             default=review_hold.SessionMessageKind.ORDINARY, help=argparse.SUPPRESS)
+    _ = parser.add_argument("--delivery-notice", dest="message_kind", action="store_const",
+                            const=review_hold.SessionMessageKind.NOTICE, help=argparse.SUPPRESS)
     _ = parser.add_argument("--skip-closed", action="store_true", help="return CLOSED for a closed Codex worker or ABSENT for a confirmed missing Codex thread")
     _ = parser.add_argument("--text-id", default="", help="registered script push")
     _ = parser.add_argument("--value", action="append", default=[], help="registry template key=value")
@@ -9497,8 +9507,10 @@ def send_once(options: Options, key: str) -> Result:
         except TimeoutError:
             receipt = codex_daemon.BatchReceipt.UNKNOWN
         if receipt is codex_daemon.BatchReceipt.RECEIVED:
+            saved = state.get("codex_batch_queue")
+            arrival = codex_daemon.decode_arrival(saved.get("arrival")) if saved else codex_daemon.ClientPresence.UNCHECKED
             record_once(key)
-            return Result("skipped", ONCE_ACCEPTED)
+            return Result("skipped", ONCE_ACCEPTED, arrival=arrival)
         if receipt is codex_daemon.BatchReceipt.UNKNOWN:
             incomplete = CodexBatchPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
         elif pane is None and not any(attempt.get("once_per_key") for attempt in pending.values()):
@@ -10093,7 +10105,8 @@ def queue_reader_notice(reader: staff.StaffRow, membership: staff.StaffSnapshot,
                         sender: str, reason: str, body: str) -> Result:
     address = staff_queue_key(reader.id)
     text = f"Delivery to {target} from {sender}. {reason}\n{body}"
-    notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
+    notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True,
+                     message_kind=review_hold.SessionMessageKind.NOTICE)
     enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
             membership=membership, kept_after_busy=True, notice_targets=target)
     review_hold.request_kept_delivery(reader.id)
@@ -10136,7 +10149,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         message, started, route, host = failures[-1]
     else:
         message = Message(options.to, options.sender or default_sender(), options.summary or "", text, options.key,
-                          stamp=origin_stamp(options.sender_origin))
+                          stamp=origin_stamp(options.sender_origin), message_kind=options.message_kind)
         started, route, host = now(), NO_CLAUDE_ROUTE, ""
     target = resolve_staff_recipient(options.to, membership)
     director = None
@@ -10809,6 +10822,8 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     except (OSError, ValueError, staff.StaffRefused):
         return
     for message in messages:
+        if message.notice:
+            continue
         recipients, _ = director_notice_recipients((message,), membership)
         for identity in recipients:
             operation_deadline.check()
@@ -10842,7 +10857,7 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
     summary = "Delivery retry succeeded" if succeeded else "Grouped message delivery failed"
     result = send(Options(RosterLookup(address), "send.py", summary,
                      key, None, LocalThenPeer(), timeout, "note", NoUserRecipient(),
-                     body, None, once_per_key=True))
+                     body, None, once_per_key=True, message_kind=review_hold.SessionMessageKind.NOTICE))
     if succeeded is None:
         return
     if result.outcome not in ("sent", "queued", "kept") and not (
@@ -11944,7 +11959,8 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
                 if ("unread_header" in entry or "initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
-                        or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:"))
+                        or isinstance(member, RemovedStaffMailbox) or entry.get("notice")
+                        or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:"))
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
                     return 0, key
@@ -12051,17 +12067,17 @@ def batch_sources(messages: tuple[review_hold.ReviewMessage, ...]) -> list[Arriv
     return [ArrivalSource(sender=item.sender, native=item.native_id, subject=_message_summary(item.text),
                           owner=staff_queue_key(item.sender_staff_id) if isinstance(item, review_hold.DirectorReviewMessage) else "",
                           receipt=item.message_id or text_hash(repr((item.sent, item.native_id, item.text))))
-            for item in messages if item.sender != "send.py"]
+            for item in messages if not item.notice]
 
 
-def warn_senders(entries: list[QueuedMessage], warning: str, membership: staff.StaffSnapshot | None = None) -> None:
+def arrival_sources(entries: list[QueuedMessage]) -> list[ArrivalSource]:
     """Keep each receipt when another group retries the message."""
-    print(warning, file=sys.stderr)
+    sources: list[ArrivalSource] = []
     for entry in entries:
-        if "arrival_sources" in entry:
-            warn_sources(entry["arrival_sources"], entry["to"], warning, membership)
+        if entry.get("notice"):
             continue
-        if entry["from"] == "send.py" or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:")):
+        if "arrival_sources" in entry:
+            sources.extend(entry["arrival_sources"])
             continue
         owner = ""
         if entry["reason"] == RUN_RESULT and "director_id" in entry:
@@ -12069,9 +12085,67 @@ def warn_senders(entries: list[QueuedMessage], warning: str, membership: staff.S
         elif "sender_staff_id" in entry:
             owner = staff_queue_key(entry["sender_staff_id"])
         assert "kept_id" in entry
-        source = ArrivalSource(sender=entry["from"], native=entry.get("sender_native_id", ""), owner=owner,
-                               receipt=entry["kept_id"], subject=_message_summary(entry["text"]))
-        warn_sources([source], entry["to"], warning, membership)
+        sources.append(ArrivalSource(sender=entry["from"], native=entry.get("sender_native_id", ""), owner=owner,
+                                     receipt=entry["kept_id"], subject=_message_summary(entry["text"])))
+    return sources
+
+
+def arrival_reader(source: ArrivalSource, membership: staff.StaffSnapshot) -> str:
+    native = source["native"]
+    address = source["owner"] or reader_address(source["sender"], membership, native) or native
+    if address.startswith((SESSION_PREFIX, CODEX_PREFIX)):
+        member = membership.by_current_session(address.partition(":")[2])
+        if member:
+            return staff_queue_key(member.id)
+    return address
+
+
+def save_hook_notices(sources: list[ArrivalSource], warning: str, membership: staff.StaffSnapshot, deadline: float) -> None:
+    """The release worker reads each row by stable recipient across all queue files."""
+    print(warning, file=sys.stderr)
+    if not sources:
+        return
+    owners: set[staff.StaffId] = set()
+    notices: list[QueuedMessage] = []
+    try:
+        with operation_deadline.within(deadline):
+            operation_deadline.check()
+            at = now()
+            retry_until = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
+            for source in sources:
+                operation_deadline.check()
+                address = arrival_reader(source, membership)
+                if not address.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX)):
+                    address = staff_queue_key(staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES).id)
+                owners.add(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
+                key = "missing-recipient:arrival:" + source["receipt"]
+                message = Message(address, "send.py", "Delivery notice", warning + "\n" + source["subject"], key,
+                                  once_per_key=True, message_kind=review_hold.SessionMessageKind.NOTICE)
+                entry = _queue_entry(message, "delivery notice", at)
+                entry["stable_recipient"] = address
+                entry["kept_after_busy"] = True
+                entry["kept_id"] = uuid.uuid4().hex
+                entry["kept_notice_at"] = retry_until
+                assert _has_message_key(entry)
+                entry["once_per_key"] = True
+                notices.append(entry)
+            path = queue_path(notices[0]["to"])
+            with review_hold.lock_message_state(STATE, timeout=0):
+                rows = _read_queue_rows(path)
+                keys = {row.message["key"] for row in rows if isinstance(row, ReadableQueueRow)}
+                for entry in notices:
+                    operation_deadline.check()
+                    if entry["key"] not in keys:
+                        _insert_queue_entry(rows, entry)
+                        keys.add(entry["key"])
+                operation_deadline.check()
+                _write_queue(path, rows)
+            for owner in owners:
+                operation_deadline.check()
+                review_hold.request_kept_delivery(owner)
+    except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed, RuntimeError) as error:
+        for source in sources:
+            print(f"{source['sender']} ({source['native']}): {source['subject']}. {warning} {error}", file=sys.stderr)
 
 
 def warn_sources(sources: list[ArrivalSource], target: str, warning: str,
@@ -12080,9 +12154,8 @@ def warn_sources(sources: list[ArrivalSource], target: str, warning: str,
         try:
             if membership is None:
                 membership = staff.snapshot()
-            sender, native = source["sender"], source["native"]
-            address = source["owner"] or reader_address(sender, membership, native) or native
-            queue_arrival_notice(address, target, sender, source["subject"], source["receipt"], warning, membership)
+            queue_arrival_notice(arrival_reader(source, membership), target, source["sender"], source["subject"],
+                                 source["receipt"], warning, membership)
         except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed, RuntimeError) as error:
             print(f"Cannot save the arrival notice for {source['sender']}. {error}", file=sys.stderr)
 
@@ -12091,14 +12164,12 @@ def queue_arrival_notice(address: str, target: str, sender: str, subject: str, r
                          warning: str, membership: staff.StaffSnapshot) -> None:
     key = "missing-recipient:arrival:" + receipt
     if address.startswith((SESSION_PREFIX, CODEX_PREFIX)):
-        member = membership.by_current_session(address.partition(":")[2])
-        if member is None:
-            notice = Message(address, "send.py", "Delivery notice", f"{warning}\n{subject}", key, once_per_key=True)
-            enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
-                    membership=membership, kept_after_busy=True)
-            review_hold.request_kept_delivery(staff.StaffId(address))
-            return
-        address = staff_queue_key(member.id)
+        notice = Message(address, "send.py", "Delivery notice", f"{warning}\n{subject}", key, once_per_key=True,
+                         message_kind=review_hold.SessionMessageKind.NOTICE)
+        enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
+                membership=membership, kept_after_busy=True)
+        review_hold.request_kept_delivery(staff.StaffId(address))
+        return
     member = membership.by_id(staff.StaffId(address.removeprefix(STAFF_PREFIX))) if address.startswith(STAFF_PREFIX) else None
     if member is None:
         _ = keep_for_reader(target, sender, subject, warning, "arrival:" + receipt, membership)
@@ -12124,7 +12195,8 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
         text += f"\nIf the peer refuses the transfer, recover the message from {queue_path(_saved_mailbox_key(entry))}"
     key = "missing-recipient:" + kept_attempt_key(entry)
     if not once_accepted(key):
-        notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
+        notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True,
+                         message_kind=review_hold.SessionMessageKind.NOTICE)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
                 membership=membership, kept_after_busy=True)
     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
@@ -12224,7 +12296,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         return 0
     keys = [kept_attempt_key(item) for item in entries]
     owner = kept_owner(member)
-    notice = (entries[0]["key"] or "").startswith(("missing-recipient:", "group-delay:"))
+    notice = entries[0].get("notice") or (entries[0]["key"] or "").startswith(("missing-recipient:", "group-delay:"))
     handoff = (entries[0]["key"] or "").startswith("kept-handoff:")
     limit = 1 if handoff else delivery_copy_limit()
     copies = delivery_copies(keys, owner)
@@ -12523,8 +12595,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             kept_claim_path(owner).unlink(missing_ok=True)
         if not (worker_result and park):
             _forget_kept_receipts_locked([receipt, *(key for key in keys if key.startswith("kept-attempt:"))])
-    if result.arrival_warning:
-        warn_senders(entries, result.arrival_warning)
+    if result.outcome == "sent" and (warning := result.arrival_warning):
+        print(warning, file=sys.stderr)
+        warn_sources(arrival_sources(entries), owner, warning)
     if park and worker_result and entry.get("result_pass") and isinstance(member, staff.StaffRow):
         # The pass can end before the director receives the result.
         reconcile_run_results(member.id)
@@ -12554,7 +12627,7 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                 mailboxes.add(identity)
             if socket_mailboxes is not None and row.message.get("socket_reply"):
                 socket_mailboxes.add(identity)
-            if row.message.get("after_stop"):
+            if row.message.get("after_stop") or row.message.get("notice"):
                 continue
             deadline = row.message.get("kept_notice_at")
             if deadline is None or row.message.get("result_escalated") or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
@@ -12579,7 +12652,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
     due: list[float] = []
     states = read_key_states(require_readable=True)
     for entry in entries:
-        if entry.get("after_stop"):
+        if entry.get("after_stop") or entry.get("notice"):
             continue
         deadline = entry.get("kept_notice_at")
         if deadline is None or entry.get("result_escalated") or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
@@ -12626,7 +12699,8 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                     raise
                 except TimeoutError:
                     body = delay_notice_body(receiver, entry["text"], succeeded)
-                    notice = Message(address, "send.py", "Delivery retry", body, notice_key, once_per_key=True)
+                    notice = Message(address, "send.py", "Delivery retry", body, notice_key, once_per_key=True,
+                                     message_kind=review_hold.SessionMessageKind.NOTICE)
                     enqueue(notice, "The retry used the notice budget.", now(), recipient=StableRecipient(address),
                             membership=membership, kept_after_busy=True)
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
@@ -12658,6 +12732,8 @@ def send_kept(entry: QueuedMessage, receipt: str) -> Result:
         key = None
     arguments = ["--to", _saved_mailbox_key(entry), "--from", entry["from"], "--summary", entry["summary"],
                  "--text", entry["text"], "--key", key or receipt]
+    if entry.get("notice"):
+        arguments.append("--delivery-notice")
     if key is None:
         arguments.append("--once-per-key")
     else:
@@ -12765,7 +12841,8 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
         if notice_key in states and address in states[notice_key]["last"]:
             continue
         text = "\n".join((detail, *recipients[address]))
-        notice = Message(address, "send.py", "Saved producer group", text, notice_key, once_per_key=True)
+        notice = Message(address, "send.py", "Saved producer group", text, notice_key, once_per_key=True,
+                         message_kind=review_hold.SessionMessageKind.NOTICE)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
                 membership=membership, kept_after_busy=True)
         review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
@@ -12833,8 +12910,8 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
             review_hold.settle_producer_batch(
                 key, batch, now().timestamp(), settlement, schedule=not legacy,
                 after_archive=(lambda: report_archived_producer_batch(key, batch, body)) if exhausted else None)
-    if result.arrival_warning:
-        warn_sources(batch_sources(batch.messages), key.value, result.arrival_warning)
+    if result.outcome in ("sent", "skipped") and (warning := result.arrival_warning):
+        warn_sources(batch_sources(batch.messages), key.value, warning)
     if (not confirmed and not exhausted and settlement is not review_hold.BatchSettlement.UNCERTAIN
             and not isinstance(result, DirectorBatchLockBusy)):
         log_busy_reservations(key, result.detail, only=batch.receipt)
@@ -12853,6 +12930,7 @@ def director_message_is_urgent(message: Message, options: Options) -> bool:
 def batch_message(message: Message, recipient: StableRecipient, started: datetime, membership: staff.StaffSnapshot,
                   *, urgent: bool) -> review_hold.ReviewMessage:
     stamp = message.stamp
+    notice = message.message_kind is review_hold.SessionMessageKind.NOTICE
     fields = (message.shown_sender, started.timestamp(), delivery_preview(message.text, urgent=urgent),
               sender_native_id(stamp), message.key or "", recipient.value if message.key is not None else "",
               message.once_per_key)
@@ -12860,8 +12938,8 @@ def batch_message(message: Message, recipient: StableRecipient, started: datetim
         identity = stamp.session_id if isinstance(stamp, ClaudeSender) else stamp.thread_id
         source = membership.by_current_session(identity)
         if source is not None:
-            return review_hold.DirectorReviewMessage(*fields, sender_staff_id=source.id)
-    return review_hold.ReviewMessage(*fields)
+            return review_hold.DirectorReviewMessage(*fields, sender_staff_id=source.id, notice=notice)
+    return review_hold.ReviewMessage(*fields, notice=notice)
 
 
 def director_batch_message(message: Message, options: Options, membership: staff.StaffSnapshot,
@@ -12879,7 +12957,8 @@ def director_batch_message(message: Message, options: Options, membership: staff
             or options.sender is not None and options.sender.casefold() != source.name.casefold()):
         return review_hold.NoBatchWait.DIRECT
     saved = review_hold.DirectorReviewMessage(message.shown_sender, started.timestamp(),
-        delivery_preview(message.text, urgent=False), sender_native_id(stamp), sender_staff_id=source.id)
+        delivery_preview(message.text, urgent=False), sender_native_id(stamp), sender_staff_id=source.id,
+        notice=message.message_kind is review_hold.SessionMessageKind.NOTICE)
     if review_hold.director_batch_notice_bytes((saved,)) > review_hold.director_batch_bytes():
         return review_hold.NoBatchWait.DIRECT
     return saved
@@ -13634,7 +13713,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         return PauseHandoff("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     saved = review_hold.ReviewMessage(display, started.timestamp(),
                         delivery_preview(text, urgent=options.urgent), sender_native_id(stamp),
-                        key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
+                        key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key,
+                        notice=message.message_kind is review_hold.SessionMessageKind.NOTICE)
                     message.acceptance.start()
                     pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
                     record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.RESUME,
@@ -13853,7 +13933,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                             kept_after_busy=True)
                     _save_transport_proof(message.acceptance, "rejected")
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
-                    return QueuedHandoff("kept", route.reason)
+                    return QueuedHandoff("kept", route.reason, arrival=codex_daemon.ClientPresence.ABSENT
+                                         if isinstance(route, CodexClientAbsent) else codex_daemon.ClientPresence.UNCHECKED)
             if not options.retains_body and options.failure_log is None and not options.no_accounting:
                 _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
             result = RecipientNotReached("failed", route.reason)
@@ -13897,7 +13978,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 review_hold.request_kept_delivery(staff.StaffId(queue_owner.removeprefix(STAFF_PREFIX)))
                 # The local queue has the message. Release the delivery ID for a retry on the current owner.
                 _save_transport_proof(message.acceptance, "rejected")
-                result = QueuedHandoff("kept", result.detail)
+                result = QueuedHandoff("kept", result.detail, arrival=result.arrival)
             elif result.outcome == "failed" and not isinstance(result, UncertainRelayDelivery):
                 _save_transport_proof(message.acceptance, "rejected")
         elif isinstance(route, QueuedStaffRecipient):
@@ -14221,7 +14302,7 @@ def deliver_repeat_notice(state: repeat_guard.SenderState, notice: repeat_guard.
         return "failed"
     arguments = [sys.executable, str(Path(__file__).resolve()), "--to", owner, "--from", repeat_guard.NOTICE_SENDER,
                  "--text", text]
-    arguments += ["--key", "repeat:" + notice.id + ":" + notice.kind, "--repeat-minutes", "0"]
+    arguments += ["--delivery-notice", "--key", "repeat:" + notice.id + ":" + notice.kind, "--repeat-minutes", "0"]
     code, out, err = run(arguments, "", limits.notice_timeout_seconds)
     result = send_outcome(code, out)
     if isinstance(result, ConfirmedSendOutcome):
@@ -15382,6 +15463,9 @@ def main(argv: list[str]) -> int:
                     print("KEPT_SESSION_OFFLINE", file=sys.stderr)
             outcome = ("pending" if options.review_delivery and isinstance(result, UncertainRelayDelivery)
                        else result.outcome)
+            if outcome == "sent" and (options.report_recipient or options.broadcast_notice or options.delivery_id
+                                      or options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT):
+                print(codex_daemon.ARRIVAL_REPORT + json.dumps(codex_daemon.encode_arrival(result.arrival)), file=sys.stderr)
             print(f"{outcome.upper()}: {result.detail}")
             if (isinstance(result, (PauseHandoff, BatchHandoff, QueuedHandoff))
                     and (options.review_delivery or result.detail == ONE_COPY_WAITS)):

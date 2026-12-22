@@ -39,7 +39,7 @@ MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
-from scripts.message import send_result, session_send, sessions, unit_labels
+from scripts.message import codex_daemon, send_result, session_send, sessions, unit_labels
 from scripts.message.broadcast_notices import (
     PEER_NOTICE as PEER_NOTICE, completed_peer_notices as completed_peer_notices,
     peer_proof_path as _peer_proof_path, save_peer_notices as save_peer_notices,
@@ -328,14 +328,16 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
         outcome = result.header.outcome
         detail = result.header.detail
         if outcome == "sent":
+            arrival = codex_daemon.reported_arrival(done.stderr)
+            warning = arrival.warning if isinstance(arrival, codex_daemon.UnknownClient) else ""
             if announcement:
                 prefix = f"send.py: staff lookup for {session!r}: "
                 for line in done.stderr.splitlines():
                     if line.startswith(prefix):
                         _ = sys.stderr.write(line + "\n")
                         reason = " ".join(line.removeprefix(prefix).split())
-                        return SendAttempt("sent", "", staff_problem=STAFF_PROBLEM + reason)
-            return SendAttempt("sent", "")
+                        return SendAttempt("sent", warning, staff_problem=STAFF_PROBLEM + reason)
+            return SendAttempt("sent", warning)
         if qualified and outcome == "skipped":
             from scripts.message.send import BROADCAST_RECIPIENT_CHANGED, is_once_accepted_skip
             if is_once_accepted_skip(detail) or ("--broadcast-retry" in options and detail == BROADCAST_RECIPIENT_CHANGED):
@@ -801,7 +803,10 @@ def _report_announcement(deliveries: list[Delivery]) -> bool:
                 peers[host] = peers.get(host, 0) + count
             case PeerOutput(host, line, session=session):
                 if outcome in ("sent", SENT_AFTER_START):
-                    peers[host] = peers.get(host, 0) + 1
+                    if detail:
+                        peer_rows.setdefault(host, []).append(line)
+                    else:
+                        peers[host] = peers.get(host, 0) + 1
                     continue
                 if outcome == "no live session":
                     print(f"{host}: {line}", file=sys.stderr)
@@ -1117,7 +1122,10 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         outcome = _peer_outcome(line)
         if announcement:
             if outcome in ("sent", SENT_AFTER_START):
-                sent += 1
+                if f" - {outcome}: " in line:
+                    deliveries.append(Delivery(PeerOutput(origin, line, receipt), outcome, line))
+                else:
+                    sent += 1
             if outcome in ("kept", "held"):
                 label, _, detail = line.rpartition(f" - {outcome}")
                 reason = outcome + detail

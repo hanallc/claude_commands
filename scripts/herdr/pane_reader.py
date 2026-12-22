@@ -1264,9 +1264,9 @@ class CodexProcessScan:
         homes, problems = self.verified_homes
         if problems:
             return {}, problems
-        for pid, arguments in self.candidates:
+        for pid, arguments in self.client_arguments.items():
             operation_deadline.check()
-            if pid in homes and _daemon_client(arguments):
+            if "--no-daemon" not in arguments:
                 launch = _launch_argument(pid, arguments)
                 clients.setdefault(homes[pid], {})[pid] = launch.id if isinstance(launch, LaunchArgument) else ""
         return clients, problems
@@ -1380,20 +1380,25 @@ def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> b
         budget = process_start.ProcessReadDeadline(worker_lifecycle.effective_deadline())
         return process_start.running_ancestor_starts(strict=True, budget=budget)
 
-    for pid, arguments in scan.candidates:
+    standalone: list[int] = []
+    unclaimed: list[int] = []
+    for pid, arguments in scan.client_arguments.items():
         operation_deadline.check()
-        if "--no-daemon" not in arguments or homes.get(pid) != home:
-            continue
-        launch = _launch_argument(pid, arguments)
-        if isinstance(launch, LaunchArgument) and launch.id == thread:
-            return True
+        if "--no-daemon" in arguments and homes.get(pid) == home:
+            launch = _launch_argument(pid, arguments)
+            if isinstance(launch, LaunchArgument) and launch.id == thread:
+                return True
+            standalone.append(pid)
+            if not isinstance(launch, LaunchArgument):
+                unclaimed.append(pid)
+    for pid in standalone:
         chain = ancestors()
         if pid in chain:
             if chain[pid] != scan.starts[pid]:
                 raise ValueError(f"process {pid}: ancestor generation changed")
             return True
-        if not isinstance(launch, LaunchArgument):
-            raise ValueError(f"process {pid}: standalone Codex client has no thread claim")
+    if unclaimed:
+        raise ValueError(f"process {unclaimed[0]}: standalone Codex client has no thread claim")
     return False
 
 
@@ -2413,7 +2418,7 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
                                       timeout=timeout.remaining() if isinstance(timeout, ProcessReadDeadline) else timeout)
                 require_darwin_process_read(current, pid, f"process {pid} command")
             except DarwinProcessGone:
-                if with_start:
+                if with_start and Path(executable).name in {"codex", "node", "nodejs"}:
                     raise
                 continue
             except subprocess.TimeoutExpired:
@@ -2424,8 +2429,14 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
                 pass
         processes.append(UserProcess(pid, parent, executable, UnparsedProcessArguments(commands.get(pid, "")),
                                       terminal, starts.get(pid, "")))
-    if complete and set(commands) != {process.pid for process in processes}:
-        raise HerdrFailure("user process descendants changed or are incomplete")
+    if complete:
+        listed = {process.pid for process in processes}
+        if listed - commands.keys():
+            raise HerdrFailure("user process descendants changed or are incomplete")
+        for pid in commands.keys() - listed:
+            # Only the second listing saw this process. Reject possible clients and unreadable commands.
+            if not with_start or not (args := shlex.split(commands[pid])) or _client_arguments(args):
+                raise HerdrFailure("user process descendants changed or are incomplete")
     return processes
 
 

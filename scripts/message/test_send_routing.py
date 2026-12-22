@@ -2129,7 +2129,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
         _ = self.enterContext(mock.patch.object(codex_daemon, "queue", side_effect=self.daemon))
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=True))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
         _ = self.enterContext(mock.patch.object(send, "user", side_effect=AssertionError("never reach a real user channel")))
 
     def read_local(self, _environment: object, scope: roster.RosterScope, *, membership: staff.StaffSnapshot,

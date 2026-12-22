@@ -696,6 +696,15 @@ class BroadcastTests(unittest.TestCase):
                 with patch.object(subprocess, "run", return_value=done):
                     self.assertEqual(broadcast.send("session:claude", "natedev", "The build is ready."), expected)
 
+    def test_broadcast_reports_uncertain_arrival(self) -> None:
+        report = 'CODEX_ARRIVAL {"recipient":"codex:recipient","reason":"incomplete scan"}'
+        done = subprocess.CompletedProcess(["send.py"], 0, "SENT: accepted\n", report)
+        with patch.object(subprocess, "run", return_value=done):
+            attempt = broadcast._send_message("codex:recipient", "fixture", "Report")
+        self.assertEqual(attempt.outcome, "sent")
+        self.assertIn("Arrival is not sure for codex:recipient", attempt.detail)
+        self.assertIn("incomplete scan", attempt.detail)
+
     def test_peer_outcomes_survive_colons_in_session_names(self) -> None:
         output = [
             "Build: Mac [session:build] - skipped: inside the repeat window - retry later",
@@ -1022,7 +1031,7 @@ class BroadcastTests(unittest.TestCase):
         with (patch.object(subprocess, "run", side_effect=run_delivery),
               patch.object(send, "STATE", self.root / "send-state"),
               patch.object(send, "machine", return_value="natedev"),
-              patch.object(codex_daemon, "client_attached", return_value=True),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             args = ("--showrunners", "Finish this work")
             result, output, errors = self.run_main(*args, FIXTURE_BROADCAST_RECEIPTS="1")

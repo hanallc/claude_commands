@@ -485,7 +485,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session, "natedev")),
-              patch.object(codex_daemon, "client_attached", return_value=True),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
               patch.object(codex_daemon, "queue", side_effect=queue),
               patch.object(herdr, "Herdr", return_value=world),
               patch.object(pane_reader, "native_process", side_effect=world.native_process),
@@ -627,7 +627,7 @@ class QualifiedRecoveryTests(StaffTestCase):
         with (patch.object(send, "STATE", self.root / "message"),
               patch.object(send, "machine", return_value="natedev"),
               patch.object(roster, "roster", return_value=visible(first.current_session)) as observed,
-              patch.object(codex_daemon, "client_attached", return_value=True),
+              patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED),
               patch.object(codex_daemon, "queue", side_effect=queue)):
             with patch.object(staff, "mark_delivery_proof", side_effect=lose_proof):
                 result = send.send(options)

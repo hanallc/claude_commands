@@ -4647,6 +4647,25 @@ class SendTests(SendFixture):
                 self.assertIn("Report from " + sender, rows[0]["text"])
                 self.assertIn("Arrival is not sure for codex:recipient", rows[0]["text"])
 
+    def test_late_codex_receipt_warns_the_original_sender_once(self) -> None:
+        receipts = iter((codex_daemon.BatchReceipt.UNKNOWN, codex_daemon.BatchReceipt.RECEIVED))
+        author = fixture_runtime_id("author")
+        self.staff_member(author, "author")
+        with (mock.patch.object(send, "default_sender", return_value="author"),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.UnknownClient("scan timeout"))):
+            at, key, submitted = self.codex_batch_receipts(lambda: next(receipts), confirm_second=False)
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                self.assertIsInstance(send.release_producer_batch(key), send.CodexBatchPending)
+                path = send.queue_path("staff:" + author)
+                self.assertFalse(send.read_queue(path))
+                self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+                _ = send.release_producer_batch(key)
+                self.assertEqual(len(submitted), 1)
+                rows = send.read_queue(path)
+                self.assertEqual(len(rows), 1)
+                self.assertIn("scan timeout", rows[0]["text"])
+
     def test_codex_daemon_records_batch_arrival(self) -> None:
         key = "producer-batch:" + "a" * 32
         target = send.CodexSessionRecipient("codex:recipient", "recipient", "Recipient", self.daemon_owner())

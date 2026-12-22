@@ -28,7 +28,7 @@ class CodexDaemonTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=True))
+        _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", return_value=codex_daemon.ClientPresence.UNCHECKED))
         with (tempfile.TemporaryDirectory() as configuration,
               mock.patch.dict(os.environ, {"CONF_DIR": configuration}, clear=True)):
             directory = short_socket_directory()
@@ -57,6 +57,14 @@ class CodexDaemonTests(unittest.TestCase):
                 with mock.patch.object(codex_daemon, "_queue_socket", return_value=codex_daemon.Queued()) as queue:
                     self.assertIsInstance(codex_daemon.queue(daemon, "thread", "body"), codex_daemon.Queued)
                 queue.assert_called_once_with(daemon.socket, "thread", "body", seconds)
+
+    def test_unchecked_queue_is_distinct_from_attachment(self) -> None:
+        daemon = codex_daemon.CodexDaemon(self.root, self.root / "daemon.sock")
+        with mock.patch.object(codex_daemon, "_queue_socket", return_value=codex_daemon.Queued()):
+            result = codex_daemon.queue(daemon, "thread", "body", timeout=2)
+        assert isinstance(result, codex_daemon.Queued)
+        assert isinstance(result.arrival, codex_daemon.ClientPresence)
+        self.assertEqual(result.arrival.value, "not checked")
 
     def test_loaded_sessions_initializes_pages_and_reads_each_thread(self) -> None:
         methods: list[str] = []
