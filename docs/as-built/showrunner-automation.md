@@ -1309,11 +1309,10 @@ Pane labels do not identify a consultation.
   A legacy queue without `pulls` represents one default `~/.claude` pull.
   `ZONE_SSH`, `ZONE_BROADCAST`, and `ZONE_STATE` select private test dependencies.
   A repeated request commits an uncommitted zone even when its stored value already matches.
-- **Status line assignment.** `scripts/statusline/assignment.py` puts the assignment of every staff session in the shared rows of the status line.
-  `statusline.jq` selects the entry of the native session ID. See `docs/as-built/statusline.md`.
+- **Status line assignment.** `scripts/statusline/statusline.jq` finds the staff row of the native session ID in `staff.json` at each draw. See `docs/as-built/statusline.md`.
   The row supplies the current name, kind, and parent name.
   A showrunner displays `<name> showrunner`; a worker displays `worker`.
-  A producer displays `<name> producer`.
+  A producer displays `<name> the producer`.
   A unit displays `<name> unit`, with `for <parent>` when the parent exists.
   Its first line displays `<assignment> | <folder> | <branch>` when the branch is available.
   Branch lookup starts at `workspace.current_dir`, else `cwd`, else the process folder from `--arg pwd`.
@@ -1336,7 +1335,7 @@ Pane labels do not identify a consultation.
   It gets the account label from the local Codex home and account notes.
   The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `statusline.sh` reads the shared rows, as for the Claude footer.
+  `statusline.sh` takes the account label from the shared rows. The Claude footer uses only the age and the comparison time of those rows.
   The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
   A read that waits for new shared rows can take over five seconds under load.

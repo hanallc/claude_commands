@@ -769,8 +769,7 @@ check();
                     "disabled": True, "count": "1",
                 })
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                   {"args": [False], "script": probe}))
@@ -841,8 +840,7 @@ return {
                 question = update_registration.file_refusal_question(unit, NOW, draft)
                 self.assertNotIn("studio_filing_error", question.item)
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask a question", page_frame.STUDIO_PAGE_PATH],

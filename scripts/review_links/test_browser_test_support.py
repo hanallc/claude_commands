@@ -180,7 +180,7 @@ class ChromeStartTests(unittest.TestCase):
 
 class MarionettePortTests(unittest.TestCase):
     def startup_connection(self) -> tuple[Mock, Mock]:
-        messages = (b"{}", b"[1,1,null,{}]", b'[1,2,null,{"value":"window"}]')
+        messages = (b"{}", b'[1,1,null,{"capabilities":{"pageLoadStrategy":"none"}}]', b'[1,2,null,{"value":"window"}]')
         reader = io.BytesIO(b"".join(str(len(message)).encode() + b":" + message for message in messages))
         command_timeout = Mock()
         connection = Mock(spec=socket.socket, makefile=Mock(return_value=reader), settimeout=command_timeout)
@@ -204,37 +204,32 @@ class MarionettePortTests(unittest.TestCase):
         select_output.assert_called_once_with(timeout=TEST_HANG_GUARD_SECS)
         connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
 
-    def test_the_shared_and_private_firefox_starts_use_the_hang_guard(self) -> None:
-        for start in (browser_test_support.MarionetteFirefox, browser_test_support.Firefox):
-            process = Mock(spec=ManagedProcess)
-            connect, command_timeout = self.startup_connection()
-            with (self.subTest(browser=start.__name__), tempfile.TemporaryDirectory() as temporary,
-                  patch.object(browser_test_support, "launch", return_value=process),
-                  patch.object(browser_test_support, "marionette_port", return_value=2828) as port,
-                  patch.object(socket, "create_connection", connect),
-                  patch.object(time, "monotonic", return_value=100)):
-                root = Path(temporary)
-                browser = start(root)
-                self.addCleanup(browser.close)
-                port.assert_called_once_with(root, process, 100 + TEST_HANG_GUARD_SECS)
-                connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
-                command_timeout.assert_called_once_with(45)
+    def test_the_shared_firefox_start_uses_the_hang_guard(self) -> None:
+        process = Mock(spec=ManagedProcess)
+        connect, command_timeout = self.startup_connection()
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(browser_test_support, "launch", return_value=process),
+              patch.object(browser_test_support, "marionette_port", return_value=2828) as port,
+              patch.object(socket, "create_connection", connect),
+              patch.object(time, "monotonic", return_value=100)):
+            root = Path(temporary)
+            browser = browser_test_support.MarionetteFirefox(root)
+            self.addCleanup(browser.close)
+            port.assert_called_once_with(root, process, 100 + TEST_HANG_GUARD_SECS)
+            connect.assert_called_once_with(("127.0.0.1", 2828), timeout=TEST_HANG_GUARD_SECS)
+            command_timeout.assert_called_once_with(45)
 
     def test_firefox_launch_uses_a_private_folder_for_the_startup_lock(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for browser in (browser_test_support.Firefox, browser_test_support.MarionetteFirefox):
-                with self.subTest(browser=browser.__name__):
-                    run = root / browser.__name__
-                    run.mkdir()
-                    with (patch.dict(os.environ, {"TMPDIR": temporary}),
-                          patch("subprocess.Popen", side_effect=StartRefused) as start):
-                        with self.assertRaises(StartRefused):
-                            _ = browser(run)
-                    environment = cast(dict[str, str], start.call_args.kwargs["env"])
-                    folder = Path(environment["TMPDIR"])
-                    self.assertEqual(folder.parent, run / "firefox")
-                    self.assertTrue(folder.is_dir())
+            run = Path(temporary)
+            with (patch.dict(os.environ, {"TMPDIR": temporary}),
+                  patch("subprocess.Popen", side_effect=StartRefused) as start):
+                with self.assertRaises(StartRefused):
+                    _ = browser_test_support.MarionetteFirefox(run)
+            environment = cast(dict[str, str], start.call_args.kwargs["env"])
+            folder = Path(environment["TMPDIR"])
+            self.assertEqual(folder.parent, run / "firefox")
+            self.assertTrue(folder.is_dir())
 
     def test_the_port_wait_reads_the_port_that_firefox_writes_after_it_creates_the_empty_file(self) -> None:
         # Firefox creates the port file empty and then writes the port. An empty read is not the port.
@@ -252,6 +247,76 @@ class MarionettePortTests(unittest.TestCase):
             with patch.object(time, "sleep", side_effect=write_port) as sleep:
                 port = browser_test_support.marionette_port(root, firefox, time.monotonic() + 30)
         self.assertEqual((port, sleep.call_count), (2828, 1))
+
+
+@unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+class FirefoxNavigationTests(unittest.TestCase):
+    def test_both_sessions_report_no_page_load_wait(self) -> None:
+        from scripts.review_links.review_links_test_support import ReviewPageFixture
+
+        self.assertEqual(browser_test_support.shared_firefox().page_load_strategy, "none")
+        with ReviewPageFixture.start_firefox() as review:
+            self.assertEqual(review.page_load_strategy, "none")
+
+    def test_navigation_returns_before_the_image_loads(self) -> None:
+        requested = threading.Event()
+        release = threading.Event()
+        expired = threading.Event()
+
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/image":
+                    requested.set()
+                    if not release.wait(10):
+                        expired.set()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                _ = self.wfile.write(b'<img src="/image">')
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        browser = browser_test_support.shared_firefox()
+        with JoiningHTTPServer(("127.0.0.1", 0), Page) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                destination = f"http://127.0.0.1:{server.server_port}/"
+                with browser.page(destination, 960, 480):
+                    self.assertTrue(requested.wait(10), "Firefox did not request the image.")
+                    self.assertFalse(expired.is_set(), "Navigation waited for the image.")
+                    release.set()
+                    browser.wait_for_load(destination)
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+
+    def test_missing_probe_result_reports_the_page_state(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "Firefox did not post") as failure:
+            _ = browser_test_support.firefox_probe_results(b"<p>No result</p>", timeout=2)
+        message = str(failure.exception)
+        for fact in ("readyState", "frameReadyState", "visibilityState"):
+            self.assertRegex(message, rf"'{fact}': ('[^']+'|None)")
+        for fact in ("hasFocus", "requestAnimationFrame"):
+            self.assertRegex(message, rf"'{fact}': (True|False)")
+        for fact in ("memory ", "cpu ", "Firefox log:"):
+            self.assertIn(fact, message)
+
+    def test_stalled_command_names_the_method_and_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            browser = browser_test_support.MarionetteFirefox(Path(root))
+            try:
+                browser.connection.settimeout(0.2)
+                with self.assertRaisesRegex(TimeoutError, r"last command WebDriver:ExecuteAsyncScript, waited [0-9.]+ s"):
+                    _ = browser.command("WebDriver:ExecuteAsyncScript", {"script": "return;", "args": []})
+            finally:
+                browser.close()
 
 
 class BrowserCleanupTests(unittest.TestCase):

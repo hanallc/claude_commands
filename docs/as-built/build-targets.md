@@ -182,8 +182,8 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 A Mac block lets each run that already started on the Mac or its Linux guest finish all its steps.
 The pending block shows how many of these runs remain. New work waits except for the holder’s own work.
 The watcher sends the free message once when the last run and any CI Mac job finish.
-Use `/build:hold clear mac` to stop Mac steps that the queue started.
-Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+Only on nate’s order, use `/build:hold clear mac` to stop Mac steps that the queue started.
+Only on nate’s order, use `/build:hold clear mac-linux` to stop guest gates that the queue started.
 
 ### The target command: `scripts/build_targets/build_targets.py`
 
@@ -238,6 +238,27 @@ The shared target reader resolves configured local and SSH targets, including `n
 An unknown or unsupported name returns exit 2 and lists the valid names.
 The commands have no `--target` option or trailing `target <name>` form.
 The Mac maintenance block remains available through `/build:mac block <why> hours N` and `/build:mac unblock`.
+
+Only nate can order a clear, including a renewal.
+Agents must give his exact words with `--words`, the tab with `--tab`, and the time with `--time`.
+Use `HH:MM` or `YYYY-MM-DDTHH:MM` in the zone of `--zone`.
+A time without a date means the most recent occurrence.
+The command refuses a future date and time.
+A user terminal needs no quote. An unproved caller needs all three values.
+The command cannot prove that the words are real.
+Each clear notifies the producer of the member with the `BUILD_QUEUE_ALERTS` duty.
+A delivery failure leaves the clear in force.
+
+The holder, a producer, or nate at a user terminal can end the hold.
+`--holder` selects the hold. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
 
 SSH holds use the same holder files and release cycles in `~/.local/state/build-hold-targets/<target>/`.
 The queue reads each hold before placement and checks it again under the release lock before it grants launch permission.

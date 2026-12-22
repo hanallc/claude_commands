@@ -13,7 +13,18 @@ The hold command does not verify those words.
 
 ## Clear existing work
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py clear [target] --for '<why>' --release-eta HH:MM --zone <IANA zone>`.
+Only nate can order a clear, including a renewal.
+Agents must give his exact words with `--words`, the tab with `--tab`, and the time with `--time`.
+Use `HH:MM` or `YYYY-MM-DDTHH:MM` in the zone of `--zone`.
+A time without a date means the most recent occurrence.
+The command refuses a future date and time.
+A user terminal needs no quote. An unproved caller needs all three values.
+The command cannot prove that the words are real.
+A repeated clear sets a new start time.
+Each clear notifies the producer of the member with the `BUILD_QUEUE_ALERTS` duty.
+A delivery failure leaves the clear in force.
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py clear [target] --words '<quote>' --tab '<tab>' --time HH:MM --for '<why>' --release-eta HH:MM --zone <IANA zone>`.
 2. Add `--keep <pid>` for each run that must continue.
 3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 4. Send the printed notice with `/notify_top_level --here`.
@@ -59,6 +70,17 @@ Completion prints `drained; <target> stays held until release` and returns 0.
 Ctrl-C returns 130 and retains the hold.
 
 ## Status and release
+
+The holder, a producer, or nate at a user terminal can end the hold.
+`--holder` selects the hold. The command checks the caller's staff ID separately.
+A worker has its own staff ID.
+A producer can release a hold in its own production without an answer.
+For another production, ask the holder's producer first.
+Give the answer with `--words '<answer>'`.
+Ask the holder directly if the holder is a producer.
+The command also requires an answer when it cannot find the producer.
+The command cannot prove that the words are real.
+When someone else ends the hold, the command tells the holder and its producer. It skips the caller.
 
 1. Run `/build:status` to inspect the holds by target.
 2. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py quiet` before a test that needs quiet builds.

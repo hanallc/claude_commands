@@ -363,6 +363,7 @@ class CliArguments(argparse.Namespace):
         self.wait: float = 0.0
         self.remote: str | NoRemoteJob = NO_REMOTE_JOB
         self.holder: str = ""
+        self.words: str = ""
         self.reason: str = ""
         self.hours: str = ""
         self.showrunner: str = ""
@@ -3410,12 +3411,20 @@ def command_unblock(
         if isinstance(block, NoMacBlock):
             print("no block")
             return 0
+        from scripts.build_hold import build_hold
+
         if block.holder != args.holder:
-            print(f"blocked by {holder_name(block.holder)}")
+            print(f"mac_test: {build_hold.release_refusal(holder_name(block.holder))}")
             return 1
+
+        permission = build_hold.release_permission(block.holder, args.words, mac=True)
+        if isinstance(permission, build_hold.ReleaseRefused):
+            print(f"mac_test: {permission.reason}")
+            return permission.status
         if not config.ci_repo:
             block = replace_ci(block, "not_configured")
         restore = end_block(paths, config, block)
+        build_hold.notify_release_actor(permission, paths.target, block.holder, block.since, args.words)
         if isinstance(restore, CiRestoreDue):
             start_watcher(paths)
             print(restore_notice(restore))
@@ -3655,6 +3664,7 @@ def parser() -> argparse.ArgumentParser:
 
     unblock = commands.add_parser("unblock")
     _ = unblock.add_argument("--holder", required=True)
+    _ = unblock.add_argument("--words", default="")
 
     free = commands.add_parser("free-now")
     _ = free.add_argument("--settings", default="")
