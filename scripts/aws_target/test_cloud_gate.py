@@ -2115,6 +2115,39 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(gate_box.decode_run(result['gate']).passed)
         self.assertEqual(self.lifetime_stops(), [])
 
+    def test_slow_result_and_changed_log_each_get_a_full_timeout_at_expiry(self) -> None:
+        self.fake.has_result = False
+        available = 0
+        finished: dict[threading.Thread, int] = {}
+        connection = threading.Lock()
+
+        def expire(_seconds: float) -> None:
+            self.now = ledger.instant(self.request, 'expires')
+            self.fake.has_result = True
+            self.fake.log += 'Final output\n'
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal available
+            if self.fake.has_result and 'get-object' in arguments:
+                key = arguments[arguments.index('--key') + 1]
+                # Each caller starts at expiry. Only the connection can serve one read at a time.
+                caller = threading.current_thread()
+                with connection:
+                    start = finished.get(caller, 0)
+                    available = max(start, available) + (25 if key.endswith('/gate.log') else 8)
+                    if available - start > 30:
+                        raise subprocess.TimeoutExpired('get-object', 30)
+                    finished[caller] = available
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 30, execute=transport),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=expire)
+        outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], 'complete', outcome.get('reason'))
+        self.assertEqual(cloud_gate_run.outcome_result(self.folder, outcome), self.fake.result)
+        self.assertEqual((self.folder / 'gate.log').read_text(), self.fake.log)
+        self.assertEqual(available, 33)
+
     def test_result_upload_can_finish_after_the_guest_time_limit(self) -> None:
         attempt = 'late-result'
         folder = self.root / attempt
@@ -2199,7 +2232,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if arrival == 'ec2-outage-limit':
                     fake.describe_errors = [AwsUnavailable('Could not connect to the endpoint')]
                 pauses: list[float] = []
-                downloads = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
 
                 def result_arrives(seconds: float) -> None:
                     self.advance(seconds)
@@ -2229,8 +2261,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                             and arguments[arguments.index('--key') + 1].endswith('/gate.log')
                             and not (folder / cloud_gate.RESULT_FILE).exists()):
                         raise subprocess.TimeoutExpired('aws s3api get-object', 1)
-                    if pauses and arrival == 'both-changed' and 'get-object' in arguments:
-                        _ = downloads.wait()
                     reply = fake(arguments, **options)
                     if pauses and arrival == 'during-final-log' and 'get-object' in arguments:
                         fake.has_result = True
@@ -2259,6 +2289,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if arrival in ('during-final-log', 'both-changed'):
                     keys = [Path(command[command.index('--key') + 1]).name for command in fake.commands if 'get-object' in command]
                     self.assertCountEqual(keys, ['gate.log', 'gate.log', 'result.json'])
+                    if arrival == 'both-changed':
+                        self.assertEqual(keys, ['gate.log', 'result.json', 'gate.log'])
                     self.assertEqual((folder / 'gate.log').read_text(), fake.log)
                 self.assertFalse(fake.describe_errors)
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands), 2)

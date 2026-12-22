@@ -2708,14 +2708,10 @@ class GateWorker:
             # The final log can arrive between the list and the result PUT.
             # Read the result immediately in that case. A missing key leaves the normal poll active.
             receipt = None
-            log_read = None
             if result_key in etags or final_log:
-                with ExitStack() as reads:
-                    if log_changed and poll.downloaded_log_etag and not final_log and not stop_reason:
-                        pool = reads.enter_context(ThreadPoolExecutor(max_workers=1))
-                        log_read = pool.submit(self.download, bucket, log_key, folder / 'gate.log')
+                with TemporaryDirectory(dir=folder) as directory:
                     # The trial coordinator reads only complete JSON during recovery.
-                    pending = Path(reads.enter_context(TemporaryDirectory(dir=folder))) / RESULT_FILE
+                    pending = Path(directory) / RESULT_FILE
                     if self.download(bucket, result_key, pending):
                         received_at = self.clock()
                         try:
@@ -2735,8 +2731,6 @@ class GateWorker:
                 guest_error = not paired and result.get('verdict') == 'error'
 
                 def read_final_log() -> bool:
-                    if log_read is not None:
-                        return log_read.result()
                     return final_log or self.download(bucket, log_key, folder / 'gate.log')
 
                 cargo = request.get('task') == 'cargo'
