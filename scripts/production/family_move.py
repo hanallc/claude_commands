@@ -123,6 +123,7 @@ class ItemWrite:
     """Keep the family history and its writer together until the backup completes."""
     save: Callable[[], None]
     summary: str
+    paths: tuple[Path, ...] = ()
 
 
 @final
@@ -137,6 +138,7 @@ class FamilyMove:
         describe: Callable[[History], str], change_source: Callable[[PlannedRecord], None],
         change_history: Callable[[staff.StaffId, str], None], moved_fields: frozenset[str],
         verify: Callable[[MoveContext, list_records.ListItem], HistoryCheck] | None = None,
+        paths: Callable[[History], tuple[Path, ...]] = lambda _: (),
     ) -> None:
         self.moved_fields = moved_fields
         self.records = records
@@ -164,7 +166,7 @@ class FamilyMove:
                 missing = difference(plan, planned, item, members, item).missing
                 if not isinstance(missing, HistoryComplete):
                     found[item.id] = join(found[item.id], missing) if item.id in found else missing
-            return {identity: ItemWrite(partial(save, plan.keeper, identity, words), describe(words))
+            return {identity: ItemWrite(partial(save, plan.keeper, identity, words), describe(words), paths(words))
                     for identity, words in found.items()}
 
         self.inspect = inspect
@@ -215,14 +217,14 @@ def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     old = {row["key"]: row for row in approved.records}
     new = {row["key"]: row for row in current.records}
     for key in sorted(old.keys() - new.keys()):
-        yield f"{key}: removed"
+        yield f"{key} ({old[key]['item']}): removed"
     for key in sorted(new.keys() - old.keys()):
-        yield f"{key}: added"
+        yield f"{key} ({new[key]['item']}): added"
     for key in sorted(old.keys() & new.keys()):
         for name in sorted(old[key].keys() | new[key].keys()):
             before, after = old[key].get(name), new[key].get(name)
             if before != after:
-                yield f"{key}: {name}: {before} -> {after}"
+                yield f"{key} ({old[key]['item']}): {name}: {before} -> {after}"
     for identity in sorted(set(approved.writes) ^ set(current.writes)):
         yield f"{identity}: {'added to' if identity in current.writes else 'removed from'} the writes"
 
@@ -576,6 +578,17 @@ def _change_investigation_history(keeper: staff.StaffId, identity: str) -> None:
     store.write(identity, {**fields, "record_details": "{}"}, body)
 
 
+def _question_paths(history: the_list.MovedQuestion) -> tuple[Path, ...]:
+    receipts = {state_root() / ".list-exchanges" / (sha256(row.source_key.encode()).hexdigest() + ".saved")
+                for row in history.exchanges}
+    paths = [path for path in receipts if path.is_file()]
+    if history.registration:
+        record = history.registration.record
+        paths.append(update_registration.question_link(record))
+        paths.append(update_registration.outstanding_path_for_owner(record.owner).with_suffix(".lock"))
+    return tuple(paths)
+
+
 FAMILY_MOVES = {
     Family.INVESTIGATIONS: FamilyMove(
         moved_fields=the_list.INVESTIGATION_FIELDS, records=lambda known: known.investigations, digest=_investigation_digest,
@@ -585,7 +598,7 @@ FAMILY_MOVES = {
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
         records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
-        join=_join_questions, save=the_list.save_moved_history, describe=_describe_question,
+        join=_join_questions, save=the_list.save_moved_history, describe=_describe_question, paths=_question_paths,
         change_source=_change_note_source, change_history=_change_question_history),
 }
 
@@ -784,17 +797,27 @@ def show_check(family: Family, *, before_route: bool = False) -> bool:
     return passed
 
 
+def backup_files(family: Family) -> list[Path]:
+    return [plan_path(family), inventory_path(family), report_path(family)]
+
+
 def move(family: Family, approved_map: Path) -> bool:
     """Move the family in one List stop. A failed check gives back the old data and releases the List."""
     approved = _read_map(family, approved_map)
-    with list_stop.list_stop(f"move of the {family}") as stop:
+
+    def checked_plan() -> tuple[Plan, dict[str, ItemWrite]]:
         if list_settings.is_moved(family):
             raise MoveFault(f"The {family} moved before. Use check.")
         plan, words = _prepare(family)
         if differences := list(_differences(approved, plan)):
             raise MoveFault("The approved map differs:\n" + "\n".join(differences))
+        return plan, words
+
+    _ = checked_plan()
+    with list_stop.list_stop(f"move of the {family}") as stop:
+        plan, words = checked_plan()
         before = inventory(plan)
-        stop.back_up([plan_path(family), inventory_path(family), report_path(family)])
+        stop.back_up(backup_files(family))
         stop.start_change()
         _private_file(inventory_path(family), before)
         write_plan(plan)
