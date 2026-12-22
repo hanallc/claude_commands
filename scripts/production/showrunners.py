@@ -535,7 +535,9 @@ def send_to_address(address: str, key: str, text: str, *, recipient: str,
                     sender: str = "showrunners", delivery_id: str = "") -> NoticeDelivery:
     """Send to a known session address with the same report as production notices."""
     identity = ("--delivery-id", delivery_id) if delivery_id else ()
-    sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
+    # A gate can lose the local save after the sender accepts the first notice.
+    once = ("--once-per-key",) if sender == "gate" and key.startswith("main-red:") else ()
+    sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key, *once,
                            "--text", text, *identity, send_script=SEND, urgent=False),
                           capture_output=True, text=True, check=False, env=session_send.notice_environment())
     if sent.returncode != 0:

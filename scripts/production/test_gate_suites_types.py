@@ -26,7 +26,7 @@ from scripts.direct import progress_history
 from scripts.lib import cancellation
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, TYPE_CHECK_BRANCH
 from scripts.production.nightly_test_support import nightly_gate
-from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
+from scripts.production import change_review, checkpoint_gate, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GateResultUnknown
@@ -410,6 +410,16 @@ class MergeGateTypesTests(GateSuitesFixture):
         self.assertEqual(self.module_events(), [])
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
         self.assert_not_pushed()
+
+    def test_merge_gate_consumes_the_mark_before_starting_test_modules(self) -> None:
+        mark = checkpoint_gate.MAIN_GATE_ENV
+        with (self.checkout / "scripts/hooks/test_first.py").open("a") as module:
+            _ = module.write(f'\n(state / "child-origin").write_text(os.getenv({mark!r}, "unmarked"))\n')
+        with (mock.patch.dict(os.environ, {**self.environment, mark: "1"}, clear=True),
+              mock.patch.object(gate, "_on_local_gate_host", return_value=False),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(prepared_gate_main(["--tests-only", "--repo", str(self.checkout)]), 0, output.getvalue())
+        self.assertEqual((self.state / "child-origin").read_text(), "unmarked")
 
     def test_tests_only_runs_modules_without_a_default_type_check(self) -> None:
         result = subprocess.run(
@@ -1282,11 +1292,74 @@ class MainRedTests(unittest.TestCase):
 
     def run_end(self, returncode: int, output: str = MAIN_RED_TRACEBACK, *, time_limit_report: str = "") -> None:
         job = gate.GateJobResult("message", "test_send.py", returncode, 0, output)
-        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report))
+        gate.record_main_red(self.repo, gate.GateRun((job,), 0, 0, time_limit_report=time_limit_report),
+                             origin=gate.GateOrigin.MAIN)
 
     def saved(self) -> Path:
         path, = (self.root / "state/main-red").glob("*.json")
         return path
+
+    def test_only_a_merge_gate_can_change_main_results(self) -> None:
+        first = self.commit("fast-track(fixes): add the send test", main=True)
+        arguments = ["--tests-only", "--repo", str(self.repo)]
+        folder = self.root / "state/main-red"
+        mark = checkpoint_gate.MAIN_GATE_ENV
+        red = gate.GateJobResult("message", "test_send.py", 1, 0, MAIN_RED_TRACEBACK)
+        passed = gate.GateJobResult("message", "test_send.py", 0, 0, "")
+        with (mock.patch.dict(os.environ), redirect_stdout(io.StringIO()),
+              mock.patch.object(copies, "source_owner", return_value="fixture"),
+              mock.patch.object(gate, "run_gate_suites", side_effect=[
+                  gate.GateRun((job,), 0, 0) for job in (red, red, red, passed)]),
+              mock.patch.object(showrunners, "tell", return_value="told builds") as notice):
+            _ = os.environ.pop(mark, None)
+            self.assertEqual(prepared_gate_main(arguments), 1)
+            with self.subTest(run="unmarked main failure"):
+                notice.assert_not_called()
+                self.assertEqual(list(folder.glob("*.json")), [])
+            os.environ[mark] = "1"
+            self.assertEqual(prepared_gate_main(arguments), 1)
+            notice.assert_called_once()
+            path = self.saved()
+            self.assertEqual(gate.read_main_red(path).commit, first)
+            _ = os.environ.pop(mark, None)
+            candidate = self.commit("next change", main=False)
+            self.assertEqual(prepared_gate_main(arguments), 1)
+            with self.subTest(run="unmarked candidate"):
+                self.assertEqual(list((folder / "pending").glob("*.json")), [])
+            _ = self.git("update-ref", gate.MAIN_REF, candidate)
+            self.assertEqual(prepared_gate_main(arguments), 0)
+            self.assertIsInstance(gate.read_main_red(path).closed, gate.MainRedOpen)
+            notice.assert_called_once()
+
+    def test_periodic_check_retries_the_original_notice_until_kept(self) -> None:
+        _ = self.commit("fast-track(fixes): add the send test", main=True)
+        attempts = self.root / "attempts"
+        sender = self.root / "send.py"
+        _ = sender.write_text(f"""import json, sys, pathlib
+path = pathlib.Path({str(attempts)!r})
+retry = path.exists()
+with path.open("a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+if not retry:
+    raise SystemExit("offline")
+print("KEPT: saved for a batch")
+""")
+        runners = showrunners.ShowrunnerDiscovery([showrunners.Showrunner(
+            name="builds", session="builds", socket="/fixture.sock", address="session:builds", zone="", doc="")])
+        with (mock.patch.object(showrunners, "SEND", sender),
+              mock.patch.object(showrunners, "current_address", return_value="session:builds"),
+              mock.patch.object(showrunners, "registered_showrunners", return_value=runners),
+              redirect_stdout(io.StringIO())):
+            self.run_end(1)
+            path = self.saved()
+            self.assertFalse(gate.read_main_red(path).notice_delivered)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+            self.assertTrue(gate.read_main_red(path).notice_delivered)
+            self.assertEqual(gate.main(["nightly-check"]), 0)
+        first, retry = attempts.read_text().splitlines()
+        self.assertEqual(first, retry)
+        self.assertIn("--once-per-key", first)
+        self.assertIn("AssertionError: red", first)
 
     def test_a_red_run_of_a_dirty_checkout_at_the_main_tip_does_not_count(self) -> None:
         commit = self.commit("fast-track(fixes): add the send test", main=True)
