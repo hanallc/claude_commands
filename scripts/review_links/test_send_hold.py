@@ -466,6 +466,19 @@ holds.result("f"*24, wait=10)
             after.expire()
         self.assertEqual(self.held_files(), [])
 
+    def test_a_confirmed_refusal_stays_for_another_tab_until_the_sweep(self) -> None:
+        refusal = HeldResponse(409, "application/json", b'{"reason":"The item changed."}')
+        holds = Holds(self.folder, lambda _path, _headers, _body: refusal)
+        hold_id = holds.hold("/list", {}, b"words", 0)["hold"]
+        self.assertEqual(holds.result(hold_id, wait=5), refusal)
+        holds.confirm(hold_id)
+        after = Holds(self.folder, Replays())
+        after.recover()
+        self.assertEqual(after.result(hold_id, wait=0), refusal)
+        with patch.object(send_hold, "result_keep_seconds", return_value=-1):
+            after.expire()
+        self.assertEqual(self.held_files(), [])
+
     def test_browser_body_identifies_the_review_retry(self) -> None:
         replays = Replays()
         holds = Holds(self.folder, replays)

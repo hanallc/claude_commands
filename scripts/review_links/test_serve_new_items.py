@@ -6589,8 +6589,8 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual((status, result), (400, json.loads(direct.body)))
                 for confirmation in range(2):
                     self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
-                self.assertEqual(self.held_http("GET", endpoint)[0], 404)
-        self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
+                self.assertEqual(self.held_http("GET", endpoint)[::2], (400, result))
+        self.assertCountEqual(self.hold_states(), ["released"] * 6)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
