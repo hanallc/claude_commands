@@ -4531,7 +4531,7 @@ def measure_split(unit: str, repo: Path, database: Path, measured_at: str,
         raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
     _ = deadline.remaining_seconds()
     cache = style_ledger.GitReadCache(repo)
-    with style_ledger.preview_ledger(repo, git_cache=cache) as ledger:
+    with style_ledger.preview_ledger(repo, git_cache=cache, cleanup=False) as ledger:
         _ = deadline.remaining_seconds()
         busy = busy_files(repo, doc, ledger, unit, board)
         definitions = {rule.rule_id: rule for rule in rules.load_rules(repo)}
@@ -4572,24 +4572,20 @@ class SplitMeasurementExpired(TypedDict):
 _SPLIT_PREFIX = "style-split-"
 
 
-def _remove_stopped_splits() -> None:
-    """Remove split folders only when their lease owners have exited."""
-    from scripts.lib import build_folders
+def _remove_stopped_splits(repo: Path) -> None:
+    """Check this session and the shared repository without opening the ledger."""
+    from scripts.lib import build_folders, git_files
 
     try:
-        parent = build_folders.inherited_temporary_parent()
-        names = os.listdir(parent)
-    except OSError:
-        return
-    for name in names:
-        if not name.startswith(_SPLIT_PREFIX) or not name.endswith(".lease.json"):
-            continue
-        try:
-            _ = build_folders.remove_build_folder(
-                parent / name.removesuffix(".lease.json"), wait=False,
-                prepare_locked=lambda lease: lease.owner_state() is build_folders.LeaseOwnerState.ENDED)
-        except (OSError, ValueError, RuntimeError):
-            continue
+        style_ledger.remove_stopped_folders(build_folders.inherited_temporary_parent(),
+                                            lambda name: name.startswith(_SPLIT_PREFIX))
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        repository = git_files.locate(repo).common_dir.parent.name
+        style_ledger.remove_stopped_previews(style_ledger.preview_capture(repository))
+    except (OSError, ValueError, RuntimeError):
+        pass
 
 
 def keep_split_measurement(unit: str, repo: Path, measured_at: str, deadline: SplitDeadline,
@@ -4730,7 +4726,7 @@ def main(argv: list[str]) -> int:
     _ = ticket_widen.add_argument("--session-dir", default="")
     args = cast(PlanArguments, parser.parse_args(argv))
     if args.command in ("split", "next-phase"):
-        _remove_stopped_splits()
+        _remove_stopped_splits(args.repo)
     if args.command == "split":
         began = time.monotonic()
         try:

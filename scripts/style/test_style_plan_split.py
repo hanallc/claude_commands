@@ -51,7 +51,7 @@ class SplitCleanupTests(unittest.TestCase):
 
     @property
     def args(self) -> list[str]:
-        return ["split", "--unit", "names", "--repo", str(self.parent.parent)]
+        return ["split", "--unit", "names", "--repo", str(self.parent.parent / "sample")]
 
     @override
     def setUp(self) -> None:
@@ -62,27 +62,44 @@ class SplitCleanupTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, TMPDIR=str(self.parent))))
         _ = self.enterContext(mock.patch.object(build_folders, "inherited_temporary_parent", return_value=self.parent))
 
+        repo = root / "sample"
+        (repo / ".git").mkdir(parents=True)
+        location = style_ledger.LedgerLocation(repo, repo / "ledger.sqlite")
+        _ = self.enterContext(mock.patch.object(style_ledger, "ledger_location", return_value=location))
+
+    @property
+    def capture(self) -> Path:
+        return self.parent.parent / "build/sample/sample-style/ledger-capture"
+
+    def run_next_phase(self) -> None:
+        with (mock.patch.object(style_plan, "next_phase", return_value=style_plan.RepairFirst()),
+              mock.patch.object(style_ledger, "record_refill"), redirect_stdout(io.StringIO())):
+            self.assertEqual(style_plan.main(["next-phase", "--plan", "plan", *self.args[1:]]), 0)
+
     def run_split_command(self) -> None:
         recorded = style_ledger.RecordedSplit(0, 0, 0, 0, "now")
         with mock.patch.object(style_plan, "split", return_value=recorded), redirect_stdout(io.StringIO()):
             self.assertEqual(style_plan.main(self.args), 0)
 
-    def test_split_removes_the_folder_after_sigkill_stops_all_split_processes(self) -> None:
+    def stop_split_after_backup(self) -> None:
         parent = self.parent
+        repo = parent.parent / "sample"
+        with closing(sqlite3.connect(repo / "ledger.sqlite")) as source:
+            _ = source.execute("CREATE TABLE sample (id INTEGER)")
 
         def run_split() -> int:
             caller = os.getpid()
 
             def stop_scan(*_arguments: object) -> None:
-                keeper = os.getppid()
-                os.kill(caller, signal.SIGSTOP)
-                os.kill(keeper, signal.SIGKILL)
-                os.kill(caller, signal.SIGKILL)
-                os.kill(os.getpid(), signal.SIGKILL)
+                with style_ledger.preview_ledger(repo, cleanup=False):
+                    keeper = os.getppid()
+                    os.kill(keeper, signal.SIGSTOP)
+                    os.kill(caller, signal.SIGKILL)
+                    os.kill(keeper, signal.SIGKILL)
+                    os.kill(os.getpid(), signal.SIGKILL)
 
-            location = style_ledger.LedgerLocation(parent, parent / "ledger.sqlite")
-            with (mock.patch.object(style_ledger, "ledger_location", return_value=location),
-                  mock.patch.object(style_plan, "measure_split", side_effect=stop_scan)):
+            with (mock.patch.object(style_ledger, "Ledger"),
+                  mock.patch.object(style_plan, "measure_split", new=stop_scan)):
                 return style_plan.main(self.args)
 
         def supervise() -> int:
@@ -91,9 +108,16 @@ class SplitCleanupTests(unittest.TestCase):
                 result = children.start(run_split).result()
                 self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
                 if adopted:
-                    for _ in range(2):
-                        _, status = os.waitpid(-1, 0)
+                    # The caller can collect the keeper. The supervisor always adopts the worker.
+                    collected = 0
+                    while True:
+                        try:
+                            _, status = os.waitpid(-1, 0)
+                        except ChildProcessError:
+                            break
                         self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                        collected += 1
+                    self.assertGreaterEqual(collected, 1)
             return 0
 
         with ForkChildren() as children:
@@ -102,23 +126,68 @@ class SplitCleanupTests(unittest.TestCase):
         entries = set(parent.iterdir())
         folder, = (path for path in entries if path.is_dir())
         self.assertEqual(entries, {folder, build_folders.lease_path(folder), folder.with_suffix(".lock")})
-        self.run_split_command()
-        self.assertEqual(list(parent.iterdir()), [])
+        copy = self.capture / "style-ledger-preview/ledger.sqlite"
+        self.assertGreater(copy.stat().st_size, 0)
+        self.assertEqual(list(self.capture.glob("*/ledger.sqlite")), [copy])
+
+    def test_split_removes_both_folders_before_the_next_backup(self) -> None:
+        self.stop_split_after_backup()
+
+        def scan(_unit: str, repo: Path, _minutes: float) -> style_ledger.RecordedSplit:
+            self.assertEqual(list(self.parent.iterdir()), [])
+            self.assertEqual(list(self.capture.iterdir()), [])
+            with mock.patch.object(style_ledger, "Ledger"), style_ledger.preview_ledger(repo, cleanup=False):
+                self.assertEqual(len(list(self.capture.glob("*/ledger.sqlite"))), 1)
+            return style_ledger.RecordedSplit(0, 0, 0, 0, "now")
+
+        with mock.patch.object(style_plan, "split", new=scan), redirect_stdout(io.StringIO()):
+            self.assertEqual(style_plan.main(self.args), 0)
+        self.assertEqual(list(self.capture.iterdir()), [])
+
+    def test_next_phase_removes_both_folders_after_sigkill(self) -> None:
+        self.stop_split_after_backup()
+        self.run_next_phase()
+        self.assertEqual(list(self.parent.iterdir()), [])
+        self.assertEqual(list(self.capture.iterdir()), [])
 
     def test_split_keeps_a_live_owner_with_a_free_lock(self) -> None:
         with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-split-"),
                                                  keep_on_exit=lambda: True) as folder:
             entries = set(self.parent.iterdir())
-        self.run_split_command()
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.run_split_command()
+        self.assertEqual(errors.getvalue(), "")
         self.assertTrue(folder.is_dir())
         self.assertEqual(set(self.parent.iterdir()), entries)
 
-    def test_split_keeps_an_unknown_owner(self) -> None:
-        folder = self.parent / "style-split-unknown"
-        folder.mkdir()
-        _ = build_folders.lease_path(folder).write_text("{}")
-        self.run_split_command()
-        self.assertTrue(folder.is_dir())
+    def test_next_phase_reports_each_bad_lease_once_even_when_removal_refuses(self) -> None:
+        self.capture.mkdir(parents=True)
+        expected: dict[Path, str] = {}
+        for parent, prefix in ((self.parent, "style-split"), (self.capture, "style-ledger-preview")):
+            for number, reason in enumerate(("missing", "unreadable", "owner"), start=2):
+                folder = parent / f"{prefix}-{number}"
+                folder.mkdir()
+                expected[folder] = reason
+                if reason != "missing":
+                    _ = build_folders.lease_path(folder).write_text("{" if reason == "unreadable" else "{}")
+        for refuse in (True, False):
+            errors = io.StringIO()
+            removal = mock.patch.object(build_folders, "remove_build_folder", return_value=False)
+            with self.subTest(refuse=refuse), redirect_stderr(errors), (removal if refuse else nullcontext()):
+                self.run_next_phase()
+                lines = errors.getvalue().splitlines()
+                self.assertEqual(len(lines), len(expected), lines)
+                for folder, reason in expected.items():
+                    self.assertTrue(folder.is_dir())
+                    self.assertTrue(any(str(folder) in line and reason in line for line in lines), lines)
+
+    def test_next_phase_keeps_a_live_preview_without_a_warning(self) -> None:
+        errors = io.StringIO()
+        with build_folders.tool_folder("style-ledger-preview", self.capture) as live, redirect_stderr(errors):
+            self.run_next_phase()
+            self.assertTrue(live.is_dir())
+        self.assertEqual(errors.getvalue(), "")
 
     def test_split_keeps_another_prefix_after_its_owner_exits(self) -> None:
         def allocate() -> int:
@@ -137,10 +206,8 @@ class SplitCleanupTests(unittest.TestCase):
         folder = self.parent / "style-split-stopped"
         folder.mkdir()
         build_folders.lease_path(folder).touch()
-        with (mock.patch.object(build_folders, "remove_build_folder", side_effect=OSError) as remove,
-              mock.patch.object(style_plan, "next_phase", return_value=style_plan.RepairFirst()),
-              mock.patch.object(style_ledger, "record_refill"), redirect_stdout(io.StringIO())):
-            self.assertEqual(style_plan.main(["next-phase", "--plan", "plan", *self.args[1:]]), 0)
+        with mock.patch.object(build_folders, "remove_build_folder", side_effect=OSError) as remove:
+            self.run_next_phase()
         remove.assert_called_once_with(folder, wait=False, prepare_locked=mock.ANY)
 
 
