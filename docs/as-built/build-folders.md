@@ -347,6 +347,10 @@ The stage needs a free, marked lock and a valid lease with the device and inode 
 A keep file, a protected folder, an unsafe mount or a busy child lease prevents removal.
 If the folder is gone, the same lock and lease checks protect removal of its metadata.
 The sweep never creates a missing lease for these stages.
+An empty stage lease protects that stage only.
+The sweep records the folder size when it removes the folder.
+If metadata cleanup fails, the sweep reports the reason and returns an error.
+A later sweep can remove the metadata without a second removal record.
 
 Run `scripts/lib/py scripts/lib/build_folders.py unfinished-removals` for a read-only list.
 It shows the allocated bytes and the reason each stage stays. It does not follow symbolic links.

@@ -6557,7 +6557,10 @@ class UnfinishedRemovals:
                 continue
             removed += 1
             print(f"removed {str(path)!r}: {UNFINISHED_REASON}")
-            if not record_sweep_removal(str(path), "copy release", size, "whole", time.time()):
+            if isinstance(result, build_folders.StageMetadataKept):
+                print(f"metadata stays for {str(path)!r}: {result.reason}", file=sys.stderr)
+                status = 1
+            if stage.has_folder and not record_sweep_removal(str(path), "copy release", size, "whole", time.time()):
                 status = 1
         print(f"unfinished removals: {removed} removed, {self.kept + len(self.ready) - removed} stay")
         return status
@@ -6625,23 +6628,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
             with steps.step("outputs"):
                 if finished.worktree_outputs:
                     digest = hashlib.sha256(listing.read_bytes()).hexdigest()
-                    if stages.ready:
-                        # Stage rows record earlier permission. The ordinary guard cannot complete them.
-                        selected = [row.path for row in plan.rows.values() if row.reason != UNFINISHED_REASON]
-                        try:
-                            guard = removal_guard.read()
-                        except removal_guard.Refused as error:
-                            if error.reason is removal_guard.RefusalReason.UNAVAILABLE_STAFF:
-                                print(f"removal list refused: {error}", file=sys.stderr)
-                                status = 1
-                            else:
-                                for path in selected:
-                                    print(f"kept {str(path)!r}: {error}")
-                        else:
-                            status = removal_guard.remove_listed_rows(
-                                listing, digest, selected, guard, removal_guard.print_row, stop_requested=stop_requested)
-                    else:
-                        status = removal_guard.remove_list(listing, digest, stop_requested=stop_requested)
+                    status = removal_guard.remove_list(
+                        listing, digest, select=lambda row: row.reason != UNFINISHED_REASON, stop_requested=stop_requested)
             if full_linux:
                 with steps.step("stages"):
                     status |= stages.finish()

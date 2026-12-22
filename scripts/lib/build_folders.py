@@ -3011,7 +3011,8 @@ def _is_configured_fixed_build_folder(path: Path, root: Path, *,
     return False
 
 
-def _has_fixed_build_lease(path: Path, parent: int, *, layout: Path, configured: bool) -> bool:
+def _has_fixed_build_lease(path: Path, parent: int, *, layout: Path, configured: bool,
+                           allow_empty: bool = False) -> bool:
     if not configured:
         # The marked sibling identifies lease metadata under a former build root.
         lock = path.name + ".lock"
@@ -3022,7 +3023,7 @@ def _has_fixed_build_lease(path: Path, parent: int, *, layout: Path, configured:
         except FileNotFoundError:
             return False
     try:
-        fields = _read_folder_lease(path, parent)
+        fields = _read_folder_lease(path, parent, allow_empty=allow_empty)
     except FileNotFoundError:
         return False
     except ValueError as error:
@@ -3168,7 +3169,11 @@ class FixedFolderRemovalLayout:
             if name.endswith(".lease.json"):
                 source = folder / name.removesuffix(".lease.json")
                 layout = original / source.name
-                if _has_fixed_build_lease(source, parent, layout=layout, configured=self.rules.configured(layout)):
+                # An empty sibling stage lease cannot name a fixed folder.
+                sibling_stage = (folder == self.source.parent and source != self.source
+                                 and _HIDDEN_REMOVAL.fullmatch(source.name) is not None)
+                if _has_fixed_build_lease(source, parent, layout=layout, configured=self.rules.configured(layout),
+                                          allow_empty=sibling_stage):
                     raise FixedBuildFolderRemovalRefused(layout, lease=lease_path(source))
 
     def check_root(self, tree: Path, parent: int, *, legacy_stage: bool) -> None:
@@ -4075,7 +4080,7 @@ def copy_unit_folders(root: Path, *,
     if isinstance(exclude_root_child, UseConfiguredValue):
         exclude_root_child = BUILD_ROOT_EXCEPTIONS.for_scan()
     for repo in repositories:
-        if exclude_root_child(repo.name) or is_temporary_build_folder(repo):
+        if _HIDDEN_REMOVAL.fullmatch(repo.name) or exclude_root_child(repo.name) or is_temporary_build_folder(repo):
             continue
         try:
             if not stat.S_ISDIR(repo.lstat().st_mode):
@@ -4085,7 +4090,7 @@ def copy_unit_folders(root: Path, *,
             yield UnknownFolderLease(repo, str(error))
             continue
         for unit in units:
-            if unit.name in ("ci", "main") or is_temporary_build_folder(unit):
+            if _HIDDEN_REMOVAL.fullmatch(unit.name) or unit.name in ("ci", "main") or is_temporary_build_folder(unit):
                 continue
             try:
                 mode = unit.lstat().st_mode
@@ -6854,10 +6859,12 @@ def remove_folder(path: Path) -> None:
 
 
 def _form_children(parent: Path) -> Iterator[Path]:
-    """List real child directories without following links."""
+    """Skip links and removal stages during the ordinary output scan."""
+    if _HIDDEN_REMOVAL.fullmatch(parent.name):
+        return
     with os.scandir(parent) as entries:
         for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
+            if not _HIDDEN_REMOVAL.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
                 yield Path(entry.path)
 
 
@@ -7512,6 +7519,13 @@ class StageKept:
         return cls(f"{check}: {type(error).__name__}: {detail}")
 
 
+@dataclass(frozen=True)
+class StageMetadataKept:
+    """The sweep removed the folder but could not retire its metadata."""
+
+    reason: str
+
+
 class _StageAction(Enum):
     RECOVER = auto()
     REVIEW = auto()
@@ -7527,7 +7541,8 @@ class ReadyStage:
 def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None = None, *, wait: bool,
                            action: _StageAction | ReadyStage = _StageAction.RECOVER,
                            staged: StagedRemoval | None = None, delete: RemovalTreeAction | None = None,
-                           check_absent: Callable[[], None] | None = None) -> StageRemoved | StageKept | ReadyStage:
+                           check_absent: Callable[[], None] | None = None,
+                           ) -> StageRemoved | StageMetadataKept | StageKept | ReadyStage:
     """A sweep supplies the stage itself. A recorded removal supplies the source and the stage identity."""
     review = action is _StageAction.REVIEW
     strict = action is not _StageAction.RECOVER
@@ -7648,18 +7663,24 @@ def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None 
                 return StageKept.error("cannot remove the stage", error)
         if _folder_exists(path, directory):
             return StageKept("the stage still exists after removal")
+
+        def metadata_failure(reason: str) -> StageMetadataKept | StageKept:
+            if isinstance(action, ReadyStage) and original is not None:
+                return StageMetadataKept(reason)
+            return StageKept(reason)
+
         if not build_folder_lock.lock_current(path, directory, stage.descriptor):
-            return StageKept("the lock file of the stage changed during removal")
+            return metadata_failure("the lock file of the stage changed during removal")
         if original is None and check_absent is not None:
             check_absent()
         try:
             _check_removal_sidecars(path, parent)
             stage.retire_removal_metadata(parent, expected)
             if _removal_metadata_exists(path, directory):
-                return StageKept("the stage still has removal metadata")
+                return metadata_failure("the stage still has removal metadata")
             return StageRemoved()
         except (OSError, ValueError) as error:
-            return StageKept.error("cannot remove the stage metadata", error)
+            return metadata_failure(StageKept.error("cannot remove the stage metadata", error).reason)
 
 
 def _stage_paths(root: Path) -> Iterator[Path]:
@@ -7675,25 +7696,26 @@ def _stage_paths(root: Path) -> Iterator[Path]:
             yield parent / name
 
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
     with ExitStack() as opened:
         directory = os.open(root, flags)
         _ = opened.callback(os.close, directory)
         yield from scan(root, directory)
         with os.scandir(directory) as entries:
             children = sorted(entry.name for entry in entries
-                              if not _HIDDEN_REMOVAL.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
+                              if not _HIDDEN_REMOVAL.fullmatch(entry.name) and not excluded(entry.name)
+                              and entry.is_dir(follow_symlinks=False))
         for name in children:
             try:
                 child = os.open(name, flags, dir_fd=directory)
+                try:
+                    yield from scan(root / name, child)
+                finally:
+                    os.close(child)
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as error:
                 print(f"cannot list stages in {root / name}: {error}", file=sys.stderr)
-                continue
-            try:
-                yield from scan(root / name, child)
-            finally:
-                os.close(child)
 
 
 def unfinished_removals(root: Path) -> Iterator[tuple[Path, ReadyStage | StageKept]]:
@@ -7703,11 +7725,11 @@ def unfinished_removals(root: Path) -> Iterator[tuple[Path, ReadyStage | StageKe
             result = _recover_staged_folder(path, wait=False, action=_StageAction.REVIEW)
         except (OSError, ValueError, RecursionError) as error:
             result = StageKept.error("cannot review the stage", error)
-        assert not isinstance(result, StageRemoved)
+        assert isinstance(result, (ReadyStage, StageKept))
         yield path, result
 
 
-def finish_removal(stage: ReadyStage) -> StageRemoved | StageKept:
+def finish_removal(stage: ReadyStage) -> StageRemoved | StageMetadataKept | StageKept:
     """Check the listed identity and all removal conditions again under the stage lock."""
     root = build_root()
     path = stage.path
