@@ -390,6 +390,11 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 **State:** List records, queue order files, queue map files, and the List stop state with its backup.
 
 **Constraints from prior phases:** a map file changes the work source. After the release, a fault is repaired forward and no backup is restored.
+- The owner is stopped for its move. The move does not detect a write to an old plan after the backup.
+- `owner_transfer.py run <owner>` leaves the List stopped. Read the report, then use `release <owner>` or `restore <owner>`.
+- An unmarked queue entry, an ended container, a question with no item or an existing `<plan stem>-list.md` gives "needs review". The move then writes nothing.
+- If the tool dies, `list_stop.py recover` gives back the old data. Then run the move again.
+- `owner_transfer.py answer <owner> <entry> --text "<answer>"` saves an answer that comes after the mapping.
 
 **Acceptance gate:** the report gives each entry its result, and no item is made twice. The representative owner takes its next work from the List and brings one full item from start to Delivered.
 
@@ -434,10 +439,12 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 5. Correct each document that names a removed source.
 6. `plan_tool.py` imports `unit_queue_map` for `format`. Remove that import, the `format` command and the format choice in each plan command. Each new plan is sequenced. Keep `show`, `save`, and the lines that `save` prints for the producer.
 7. The tickets of a style team keep their `### Phase` headings. Thus `work_order.py` and `plan_history.py` keep the phase grammar and the fence reader that tickets and `plan_sequence.py` use. Remove only what serves a phased plan of a usual owner.
-8. `docs/as-built/staff-accessors.md` has a row for each of the three removed queue programs and for `plan_tool.py`. Remove or correct these rows.
+8. `docs/as-built/staff-accessors.md` has a row for each of the three removed queue programs, for the two owner move programs and for `plan_tool.py`. Remove or correct these rows.
+9. Remove `owner_mapping.py` and `owner_transfer.py` after the last owner has moved. Keep each move report.
 
 **Files:**
 - `scripts/production/unit_queue.py`, `scripts/production/unit_queue_list.py`, `scripts/production/unit_queue_map.py` — removed, with their tests
+- `scripts/production/owner_mapping.py`, `scripts/production/owner_transfer.py` — removed, with their tests and `publish_in_stop` of `scripts/style/style_item.py`, because they read old sources
 - `scripts/production/unit_phases.py`, `scripts/hooks/stop-direct-continue.py`, `scripts/agents/shutdown.py`, `scripts/production/merge_checkpoint.py`, `scripts/production/proposals_table.py` — no read of an old source
 - `commands/unit/queue.md`, `commands/unit/add_ons.md` — removed
 - `scripts/direct/plan_tool.py`, `scripts/direct/test_plan_tool.py` — no format choice
