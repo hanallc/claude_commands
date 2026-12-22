@@ -794,7 +794,7 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
 The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
-It supplies no style item numbers yet. The org chart keeps the old read.
+It takes the style item numbers from `scripts/style/style_item.py`. The org chart keeps the old read.
 
 `the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.

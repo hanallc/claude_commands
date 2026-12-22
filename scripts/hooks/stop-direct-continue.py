@@ -99,7 +99,8 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
             from scripts.production.list_records import WorkStep
             from scripts.production.work_read import WorkAction
             for work in owner_work.read(row.id):
-                if work.action is not WorkAction.NOTHING and work.step not in (WorkStep.MERGING, WorkStep.PROVING):
+                if (work.action not in (WorkAction.NOTHING, WorkAction.TAKE_STYLE_TICKETS)
+                        and work.step not in (WorkStep.MERGING, WorkStep.PROVING)):
                     return UnitWorkFound(f"{work.item.id} {owner_work.action_text(work)}")
         except Exception as error:
             errors.append("List work: " + " ".join(str(error).splitlines()))

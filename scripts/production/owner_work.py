@@ -9,6 +9,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, queue_order, record_store, staff, the_list, work_read
 from scripts.production.list_records import AllItems, ItemMark, ListItem
 from scripts.production.work_read import WorkAction, WorkRow
+from scripts.style.style_item import style_item_numbers
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllI
             folder = list_records.list_folder_identity(keeper)
             records = tuple(row for row in records if list_records.list_folder_identity(row.keeper) == folder)
     items = tuple(record.item for record in records)
+    style_items = style_item_numbers(items)
     now, zone = the_list.now(), user_zone()
     results: dict[staff.StaffId, tuple[WorkRow, ...] | UnreadableOrder] = {}
     for owner in owners:
@@ -56,7 +58,8 @@ def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllI
         except (OSError, ValueError) as error:
             results[owner] = UnreadableOrder(error)
         else:
-            results[owner] = work_read.work_read(owner, items, order=order, now=now, zone=zone)
+            results[owner] = work_read.work_read(owner, items, order=order, now=now, zone=zone,
+                                                 style_items=style_items.get(owner, frozenset[int]()))
     return results
 
 

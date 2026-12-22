@@ -3885,17 +3885,9 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
-def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
-    plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
-    resolver = session_staff.RowResolver(staff.snapshot())
-    config = style_config.config_for_unit(unit, resolver.record)
+def _next_phase(row: UnitWorktree, plan: Path, repo: Path, run: Path | NoWorkerDispatch,
+                resolver: session_staff.RowResolver, config: style_config.StyleRepositoryConfig) -> NextPhase:
     doc = config.route.doc
-    row = next((row for row in unit_worktrees(doc, resolver=resolver) if row.unit == unit), None)
-    if row is None:
-        raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
-    expected = unit_plan_path(unit, row.worktree).resolve()
-    if plan != expected:
-        raise style_ledger.LedgerError(f"--plan must be the unit worktree's own copy: {expected}")
     original = plan.read_text()
     settings = unit_plan_settings(original, repo)
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
@@ -4332,20 +4324,28 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
 
 def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch = _NO_WORKER_DISPATCH) -> NextPhase:
     style_config.require_rust_selection()
-    original = plan.expanduser().read_text()
-    if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
-           for line in original.splitlines() if line.startswith("### Phase ")):
-        return RepairFirst()
+    plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
     resolver = session_staff.RowResolver(staff.snapshot())
     config = style_config.config_for_unit(unit, resolver.record)
+    doc = config.route.doc
+    row = next((row for row in unit_worktrees(doc, resolver=resolver) if row.unit == unit), None)
+    if row is None:
+        raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
+    expected = unit_plan_path(unit, row.worktree).resolve()
+    if plan != expected:
+        raise style_ledger.LedgerError(f"--plan must be the unit worktree's own copy: {expected}")
+    original = plan.read_text()
     limit = config.assignment(unit).open_tickets
-    row = next(row for row in unit_worktrees(config.route.doc, resolver=resolver) if row.unit == unit)
     unit_id = str(row.staff_id)
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
+        ledger.style_counts.refresh(row.staff_id, start=True)
+        if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
+               for line in original.splitlines() if line.startswith("### Phase ")):
+            return RepairFirst()
         resumed = ledger.assigned_ticket_ids(unit_id)
     written: list[str] = []
     unclassified = 0
-    result = _next_phase(unit, plan, repo, run)
+    result = _next_phase(row, plan, repo, run, resolver, config)
     while isinstance(result, PhaseWritten):
         written.append(result.ticket_id)
         unclassified = max(unclassified, result.unclassified)
@@ -4361,7 +4361,7 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
             assigned = len(ledger.assigned_ticket_ids(unit_id))
         if assigned >= limit:
             break
-        result = _next_phase(unit, plan, repo, run)
+        result = _next_phase(row, plan, repo, run, resolver, config)
     if limit == 1 and len(resumed) <= 1:
         return PhaseWritten(written[0], unclassified) if written else result
     if written or resumed and isinstance(result, Resumed):
