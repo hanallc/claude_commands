@@ -624,44 +624,59 @@ def build_plan(scope: Scope = PRODUCTION_SCOPE) -> RankingPlan:
             raise PlanningError(f"duplicate issue filename for wikilinks: {name}")
         issues_by_name[name] = ranked_by_path.get(path, path)
 
-    for issue in issues:
-        if not issue.is_valid_open:
-            continue
-        open_dependencies: list[Issue] = []
-        open_list_dependencies: list[str] = []
-        for dependency_name in issue.dependency_names:
-            dependency = issues_by_name.get(dependency_name)
-            if isinstance(dependency, Path):
-                from scripts.review_links import moved_saves
+    # Each round uses only the problems that earlier rounds found.
+    while True:
+        new_problems: list[tuple[Issue, list[str]]] = []
+        resolved: list[tuple[Issue, tuple[Issue, ...], tuple[str, ...]]] = []
+        for issue in issues:
+            if not issue.is_valid_open:
+                continue
+            problems: list[str] = []
+            open_dependencies: list[Issue] = []
+            open_list_dependencies: list[str] = []
+            for dependency_name in issue.dependency_names:
+                dependency = issues_by_name.get(dependency_name)
+                if isinstance(dependency, Path):
+                    from scripts.review_links import moved_saves
 
-                target = moved_saves.destination(f"proposal/{dependency.resolve()}")
-                if target is moved_saves.StoredRecord.WITHOUT_ITEM:
-                    del issues_by_name[dependency_name]
-                    dependency = None
-                else:
-                    dependency = target.item
-                    issues_by_name[dependency_name] = dependency
-            if dependency is None:
-                issue.problems.append(
-                    f"depends_on issue not found: [[{dependency_name}]]"
-                )
-                continue
-            if isinstance(dependency, list_records.ListItem):
-                if dependency.state is not list_records.ItemState.CLOSED:
-                    open_list_dependencies.append(dependency.id)
-                continue
-            if dependency is issue:
-                issue.problems.append("depends_on cannot refer to itself")
-                continue
-            if dependency.is_open and not dependency.is_valid_open:
-                issue.problems.append(
-                    f"depends_on open issue needs prioritization: [[{dependency.source.path.stem}]]"
-                )
-                continue
-            if dependency.is_valid_open:
-                open_dependencies.append(dependency)
-        issue.open_dependencies = tuple(open_dependencies)
-        issue.open_list_dependencies = tuple(open_list_dependencies)
+                    target = moved_saves.destination(f"proposal/{dependency.resolve()}")
+                    if target is moved_saves.StoredRecord.WITHOUT_ITEM:
+                        del issues_by_name[dependency_name]
+                        dependency = None
+                    else:
+                        dependency = target.item
+                        issues_by_name[dependency_name] = dependency
+                if dependency is None:
+                    problems.append(
+                        f"depends_on issue not found: [[{dependency_name}]]"
+                    )
+                    continue
+                if isinstance(dependency, list_records.ListItem):
+                    if dependency.state is not list_records.ItemState.CLOSED:
+                        open_list_dependencies.append(dependency.id)
+                    continue
+                if dependency is issue:
+                    problems.append("depends_on cannot refer to itself")
+                    continue
+                if dependency.is_open and not dependency.is_valid_open:
+                    problems.append(
+                        f"depends_on open issue needs prioritization: [[{dependency.source.path.stem}]]"
+                    )
+                    continue
+                if dependency.is_valid_open:
+                    open_dependencies.append(dependency)
+            if problems:
+                new_problems.append((issue, problems))
+            else:
+                resolved.append((issue, tuple(open_dependencies), tuple(open_list_dependencies)))
+        if not new_problems:
+            break
+        for issue, problems in new_problems:
+            issue.problems.extend(problems)
+
+    for issue, dependencies, list_dependencies in resolved:
+        issue.open_dependencies = dependencies
+        issue.open_list_dependencies = list_dependencies
 
     def sort_key(issue: Issue) -> tuple[int, str]:
         """Order by score, then by filename, and by nothing else.
