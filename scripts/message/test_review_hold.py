@@ -824,14 +824,14 @@ class MessageKeyTests(unittest.TestCase):
         self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.base: Path = self.root / "keys.json"
         self.changes: Path = self.root / "keys.changes"
-        _ = self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
+        _ = self.enterContext(mock.patch.object(review_hold, "APPEND_KEY_CHANGES", True))
         self.limit(512)
         self.initial: dict[str, object] = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
         review_hold.write_message_keys(self.root, self.initial)
         review_hold.prepare_message_keys(self.root)
 
     def limit(self, size: int) -> None:
-        _ = (self.root / "send.conf").write_text(f"# whole: 1..\nkey_file_join_bytes={size}\n")
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", size))
 
     def read(self) -> review_hold.MessageKeyRecords:
         records = review_hold.read_message_keys(self.root, require_readable=True)
@@ -976,14 +976,15 @@ class MessageKeyTests(unittest.TestCase):
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), fresh)
 
-    def test_install_without_a_join_limit_keeps_existing_changes(self) -> None:
+    def test_full_write_keeps_existing_changes(self) -> None:
         records = self.read()
         records["new"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
-        _ = (self.root / "send.conf").write_text("")
-        with redirect_stderr(io.StringIO()) as errors:
-            fresh = cast(dict[str, object], review_hold.read_message_keys(self.root, require_readable=True))
+        self.assertTrue(self.changes.exists())
+        with mock.patch.object(review_hold, "APPEND_KEY_CHANGES", False), redirect_stderr(io.StringIO()) as errors:
+            fresh = self.read()
             self.assertEqual(fresh["new"], records["new"])
+            fresh["second"] = {"last": {}}
             review_hold.write_message_keys(self.root, fresh)
         self.assertEqual(errors.getvalue(), "")
         self.assertFalse(self.changes.exists())

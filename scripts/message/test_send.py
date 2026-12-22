@@ -3725,10 +3725,7 @@ class SendTests(SendFixture):
         self.session("id-1", "recipient")
         base = send.STATE / "keys.json"
         changes = send.STATE / "keys.changes"
-        config = self.root / "config/send.conf"
-        _ = write_config_fixture(config)
-        lines = [line for line in config.read_text().splitlines() if not line.startswith("key_file_join_bytes=")]
-        _ = config.write_text("\n".join(lines) + "\n")
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
         for old_sends in (True, False):
             with self.subTest(old_sends=old_sends):
                 key = f"install-{old_sends}"

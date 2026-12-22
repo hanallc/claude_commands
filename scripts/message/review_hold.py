@@ -205,20 +205,8 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 # Keep the file a JSON object. A tab on its own line identifies the record layout.
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
-
-
-def key_file_join_bytes() -> int | None:
-    config = conf.read("send")
-    key = "key_file_join_bytes"
-    if not isinstance(config.settings, dict) or config.effective_key(key) not in config.settings:
-        return None
-    return config.whole(key)
-
-
-def _use_key_layout(size: int) -> bool:
-    # Keep the previous threshold for conversion outside the lock when Send uses full writes.
-    limit = key_file_join_bytes()
-    return size >= (limit if limit is not None else 1024 * 1024)
+LARGE_KEY_FILE = 1024 * 1024
+APPEND_KEY_CHANGES = False
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -299,15 +287,14 @@ class MessageKeyRecords(MutableMapping[str, object]):
 
     def save(self, directory: Path) -> None:
         updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
-        if not updates:
+        if not updates and APPEND_KEY_CHANGES:
             return
         base = directory / "keys.json"
         path = directory / "keys.changes"
         # A stop after the rename can leave both files. They must agree on the last edit.
-        limit = key_file_join_bytes()
-        pending = limit is not None or path.exists()
-        size = _append_changes(path, updates) if pending else 0
-        if limit is None or size >= limit or base.stat().st_size < limit:
+        pending = APPEND_KEY_CHANGES or path.exists()
+        size = _append_changes(path, updates) if pending and updates else 0
+        if not APPEND_KEY_CHANGES or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
             text = base.read_bytes()
             changes = _read_changes(path) if pending else updates
             if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
@@ -375,7 +362,7 @@ def prepare_message_keys(directory: Path) -> None:
     try:
         with path.open("rb") as stream:
             source = os.fstat(stream.fileno())
-            if not _use_key_layout(source.st_size) or stream.read(len(KEY_HEADER)) == KEY_HEADER:
+            if source.st_size < LARGE_KEY_FILE or stream.read(len(KEY_HEADER)) == KEY_HEADER:
                 return
             _ = stream.seek(0)
             records = cast(object, json.load(stream))
@@ -416,7 +403,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
                     continue
                 if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                     continue
-                if _use_key_layout(source.st_size) and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
                     return MessageKeyRecords(data, changes)
                 decoded = cast(object, json.loads(data))
                 if changes:

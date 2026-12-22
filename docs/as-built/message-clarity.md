@@ -216,8 +216,10 @@ If the wait expires before acceptance, Send checks the key again and saves the u
 Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
-Send replaces `keys.json` atomically when the size limit is absent or the base is below the limit.
-At or above the limit, Send appends one line to `keys.changes` under the shared lock.
+Send includes all changes in each full write of `keys.json`.
+With `APPEND_KEY_CHANGES` off, Send always writes the full file.
+With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
+Send appends one line under the shared lock.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.
