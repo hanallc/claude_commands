@@ -250,10 +250,15 @@ A record without a verified message order stays in the archive if the writer can
 See the history move instructions in `review-links.md`.
 
 Staff, Studio and refusal cards use the List writer when they create a question.
-The item stores the Q number and the first message together.
-If the system cannot assign a Q number, the refusal command reports the error and stops.
-The refusal stays pending. Retry the command after you correct the error.
-The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+The question route determines the number.
+
+- On the `source` route, the item stores a Q number with the first message.
+  If the system cannot assign a Q number, the refusal command reports the error and stops.
+  The refusal stays pending. Retry the command after you correct the error.
+- On the `moved` route, a new question uses its List number (`L<number>`) for the registration, saved submissions and replies.
+  The writer does not use the Q sequence. Each old Q number still identifies its original question.
+
+The owner index at `list-question-links/<owner>/<question number>` contains the store owner and filename.
 Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
 The same writer records replies there. Review gives no public List receipt while the keeper is absent.
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.

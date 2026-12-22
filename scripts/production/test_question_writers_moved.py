@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from unittest.mock import patch
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_send
@@ -75,6 +76,18 @@ class MovedQuestionTests(unittest.TestCase):
             row.records[key] = "Which plan?"
             self.assertTrue(row.save())
             self.assertIn("Which plan?", list_records.load(KEEPER.id, before.id).question_history)
+        scope = questions.ProducerQuestions(OWNER)
+        identities = questions.QuestionStaff.for_record(MEMBERS)
+        parts = questions.QuestionParts(ask="Which date?", context="", items=[], recommend="", choices=[])
+        outgoing = questions.KeyedStaffQuestion(reply_proofs.StaffQuestionRequestKey("choose-date"))
+        with accepting_console_text():
+            new = questions.ask(scope, "Choose a date", parts, "", questions.Ranking(),
+                                identities=identities, outgoing=outgoing)
+        questions.withdraw(scope, questions.ByQuestionKey(f"question/{OWNER.id}/{new.path.stem}"), identities=identities)
+        self.assertEqual(questions.read_question_record(new.path).status, "closed")
+        old = questions.numbered_question(OWNER.id, "Q1")
+        assert old is not None
+        self.assertEqual((old.path, old.status), (current.path, "open"))
         self.assertEqual(path.read_bytes(), original)
 
     def test_old_question_writers_find_no_open_question(self) -> None:
