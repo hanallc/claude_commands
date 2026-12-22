@@ -255,9 +255,14 @@ def prepare(folder: Path, pair: Pair, live: bool) -> None:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"Wrong SHA-256 for {name}")
     if live:
+        from scripts.production import staff
+
+        # The pinned checkout predates the trial fixture.
+        support = ROOT / "scripts/production/ticket_trial_test_support.py"
+        _ = shutil.copy(support, checkout / "scripts/production")
         real = Path.home()
         _ = shutil.copy(real / ".cargo/bin/cargo-berth", folder / "bin")
-        _ = shutil.copy(real / ".local/state/staff/staff.json", folder / "staff.original")
+        _ = (folder / "staff.original").write_text(staff.local_snapshot().encode())
         for file in (real / "rust/cargo-liner/.git/cargo-berth").iterdir():
             if file.is_file() and not file.is_symlink() and not file.name.endswith(".tmp"):
                 _ = shutil.copy2(file, folder / "board")
@@ -328,12 +333,9 @@ TICKETS: tuple[str, ...] = ("2125", "2126", "2127")
 
 def setup_claims() -> None:
     from scripts.direct import phase_reservation as reservation
+    from scripts.production.ticket_trial_test_support import setup_repositories
 
-    for repo in REPOS:
-        _ = git(Path.cwd(), "clone", "-q", "--shared", f"{repo}.git", f"rust/{repo}")
-    _ = shutil.copy("doc", REPO / "docs/cargo-port/cargo-liner-production-live.md")
-    for path, branch in ((TREE, UNIT), (INTEGRATION, "cargo-liner-merges-integration")):
-        _ = git(REPO, "worktree", "add", "-q", "-b", branch, str(path.resolve()), "origin/" + branch)
+    setup_repositories(REPOS, REPO, TREE, UNIT, INTEGRATION)
     _ = (TREE / ".unit.toml").write_text('plan = "plan.md"\nresponsibilities = []\n')
     _ = PLAN.write_text("# Standing style\n> **Standing:** style_plan.py\n\n## Delegation Context\n\n"
                         + "- **Project:** cargo-liner\n- **Test:** verify.sh test [<package>]\n\n## Phases\n")
