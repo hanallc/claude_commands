@@ -2274,7 +2274,7 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
 def efficiency_item(path: Path, index: int, line: str, review: efficiency_reviews.EfficiencyReview,
                     owner: staff.StaffId, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
     head, _, result = split_efficiency_line(line)
-    return efficiency_card(path, line, f'efficiency/{path}/{index}', f'E{index+1}', head[13:], result,
+    return efficiency_card(path, line, f'efficiency/{path}/{index}', f'E{index+1}', efficiency_reviews.efficiency_words(head), result,
                            candidates.open_candidate(head+' — proposed'), review, owner, members, zone)
 
 

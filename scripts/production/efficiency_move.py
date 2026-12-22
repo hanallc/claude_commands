@@ -125,7 +125,8 @@ def prepare_new(keeper: staff.StaffId, row: proposal_move.ProposalSource
                 ) -> tuple[str, record_store.RecordText, Callable[[], None]]:
     finding, = read(row)
     owner = decision_items.efficiency_owner(Path(row["path"]), staff.snapshot())
-    title = efficiency_reviews.split_efficiency_line(finding.details.get("line", ""))[0][13:]
+    head = efficiency_reviews.split_efficiency_line(finding.details.get("line", ""))[0]
+    title = efficiency_reviews.efficiency_words(head)
     report = ListReport(ReportKind.EFFICIENCY, finding.key, title)
     return the_list.prepare_efficiency_item(keeper, owner, report, finding.details, finding.messages)
 

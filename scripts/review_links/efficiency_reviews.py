@@ -39,7 +39,7 @@ class EfficiencyReview:
     waiting_why: str = ''
 
 
-EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d (?P<head>.*?) — (?P<status>.*)$')
+EFFICIENCY_LINE = re.compile(r'^- \d{4}-\d\d-\d\d(?:-[a-z]+)? (?P<head>.*?) — (?P<status>.*)$')
 EFFICIENCY_OUTCOME = re.compile(
     r' — (?=(?:proposed|deferred|accepted|declined|no proposal)\b'
     + r'|(?:done|relayed)(?: \d{4}-\d\d-\d\d\b|$))')
@@ -53,6 +53,11 @@ def split_efficiency_line(line: str) -> tuple[str, str, str]:
     return line[:match.start()], match[0], line[match.end():]
 
 
+def efficiency_words(head: str) -> str:
+    """Return the scope and title after the night, which can have a suffix."""
+    return head.split(' ', 2)[-1]
+
+
 class EfficiencyLedgerRow(NamedTuple):
     line_number: int
     offset: int
@@ -60,7 +65,7 @@ class EfficiencyLedgerRow(NamedTuple):
     outcome: str
 
 
-EFFICIENCY_INDEX = 'efficiency-ledger-rows-v1'
+EFFICIENCY_INDEX = 'efficiency-ledger-rows-v2'
 
 
 def _saved_efficiency_rows(path: Path, revision: record_store.FileStamp

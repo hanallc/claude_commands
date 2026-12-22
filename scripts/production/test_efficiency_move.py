@@ -283,6 +283,15 @@ class EfficiencyMoveTests(ListPageFixture):
         stored, = review_items.records_by_key(self.root / "reviews", self.key(2), snapshot.members)
         self.assertEqual((stored.title, stored.state), ("menu: Earlier work", review_items.ReviewState.DONE))
 
+    def test_stored_line_of_an_evening_opens(self) -> None:
+        evening = STORED.replace(" menu:", "-evening menu:", 1)
+        self.assertNotEqual(evening, STORED)
+        _ = self.sources([SHORT, evening], 1)
+        _ = self.approve_map()
+        self.move()
+        stored, = review_items.records_by_key(self.root / "reviews", self.key(1), staff.snapshot())
+        self.assertEqual((stored.title, stored.state), ("menu: Earlier work", review_items.ReviewState.DONE))
+
     def test_writers_keep_the_ledger_and_reviews(self) -> None:
         lines = [SHORT, LONG, MISSING, "- 2026-11-12 tools: Fix warnings — proposed",
                  "- 2026-11-13 menu: Check sizes — proposed", "- 2026-11-13 tools: Remove waits — proposed", STORED]

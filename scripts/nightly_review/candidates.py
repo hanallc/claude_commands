@@ -159,7 +159,7 @@ def ledger_candidate(line: str) -> Candidate:
     state = result.partition(" ")[0]
     parsed = open_candidate(head + " — proposed")
     if parsed is None:
-        return Candidate(head[2:12], "", "", head[13:], "", state)
+        return Candidate(head[2:12], "", "", efficiency_reviews.efficiency_words(head), "", state)
     return parsed._replace(state=state)
 
 
