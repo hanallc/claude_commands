@@ -326,6 +326,20 @@ window.fetch = async (url, options) => {
                                   "1 minute ago", "2 hours ago", "Cleanup starts below 300 GiB free (20%).",
                                   "The cleanup floor is unknown."])
 
+    def test_the_drive_bar_leaves_only_free_space_empty_and_meets_the_cleanup_mark(self) -> None:
+        rendered = cast(list[str], self.run_drive("""
+            result = [300, 200].map(free => headHtml({
+                mount: "/", total: 1000 * GIB, used: (950 - free) * GIB, free: free * GIB, floor: 200 * GIB
+            }));
+        """))
+        for markup, expected in zip(rendered, (70, 80), strict=True):
+            card = ElementTree.fromstring(f"<section>{markup}</section>")
+            fill = card.findall(".//div[@class='used']")[0].attrib["style"]
+            mark = card.findall(".//div[@class='floor']")[0].attrib["style"]
+            self.assertEqual(fill, f"width:{expected}.00%")
+            if expected == 80:
+                self.assertEqual(fill.removeprefix("width:"), mark.removeprefix("left:"))
+
     def test_the_slider_runs_on_a_log_scale_from_the_least_value_to_the_largest_top_folder(self) -> None:
         result = self.run_page("""(() => {
             const range = sliderRange(data.tree, data.settings);

@@ -240,7 +240,7 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 - The `unit` row in `[roles]` sets the unit director default. Unit directors launch on Claude.
 - `director_agent` resolves the unit profile and adds the model and effort to the launch. `--check` also validates the profile.
-- `/default_models production.director <model>:<effort>` updates the unit director default.
+- `/default_models unit <model>:<effort>` updates the unit director default.
 
 - **Resume** in `<LaunchUnits/>` uses `add_unit.py` and checks the live session and pane launch.
   It uses the model and effort from the latest real assistant turn.
@@ -382,9 +382,18 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The full gate includes the role terms audit and the model name scan.
      Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
-     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
-     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     The gate runs `verify.sh test alpha,beta` from the shared Cargo workspace root.
+     Both packages use one queue step and one nextest call. A land group keeps different known List items separate.
+     The gate uses nextest binary IDs to assign failures and retries to each package.
+     Only exit status zero proves a pass. A signal counts as a failure.
+     The gate tests packages separately for exit status 77, negative statuses, and statuses of 125 or more.
+     The gate ignores unfinished rows, including `SLOW`.
+     After a failure, the gate runs packages without a final failure row together again.
+     If no failure row identifies a selected package, the gate tests each package separately.
+     A land group joins only consecutive packages in the authorized order that share a folder.
+     It records each retry with its package. The first package receives retries without a matching package.
+     The checkpoint retries individual tests if it finds names in `FAIL` rows and all those names are known flakes.
+     Otherwise, it retries the whole failed package.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
      A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.

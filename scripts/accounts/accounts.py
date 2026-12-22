@@ -2174,7 +2174,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         raise AccountsError(str(error)) from error
             if tool == "codex":
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
-                    operation="interactive" if isinstance(codex_settings, member_launch.ConfiguredLaunch) else "options",
+                    operation="interactive",
                     environment=environment)
                 program, argv, environment = command.program, command.argv, command.environment
             else:
@@ -11195,6 +11195,7 @@ def _routing_status_lines(entries: list[moves.JournalEntry], zone: tzinfo) -> li
     return ["Codex work routing:", *lines] if lines else []
 
 
+@cache
 def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action")

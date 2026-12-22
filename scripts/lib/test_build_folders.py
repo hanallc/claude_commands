@@ -4754,6 +4754,37 @@ locks.probe_retry_seconds=0.005
         self.assertFalse((moved / folder.name).exists())
         self.assertFalse((moved / (folder.name + ".lock")).exists())
 
+    def test_scratch_recheck_accepts_only_the_configured_link_and_its_real_root(self) -> None:
+        real = self.root / "volume"
+        real.mkdir()
+        alias = self.root / "scratch"
+        alias.symlink_to(real, target_is_directory=True)
+        _ = write_config_fixture(conf.path("build_folders"), f"roots.scratch={alias}\n")
+        outside = self.root / "outside"
+        sibling = self.root / "scratch-other"
+        for folder in (real, outside, sibling):
+            folder.mkdir(exist_ok=True)
+            _ = (folder / "payload").write_text(folder.name)
+        other = self.root / "unconfigured"
+        other.symlink_to(real, target_is_directory=True)
+        (real / "escape").symlink_to(outside, target_is_directory=True)
+        with folders.authorized_removal_parent(alias / "payload") as parent:
+            for root in (alias, real):
+                parent.recheck(root / "payload")
+            for folder in (outside, sibling, alias / ".." / outside.name, alias / "escape", other):
+                path = folder / "payload"
+                with self.subTest(path=path):
+                    with self.assertRaises(OSError), folders.authorized_removal_parent(path, root=alias):
+                        self.fail("opened a path outside the scratch root")
+                    with self.assertRaises(OSError):
+                        parent.recheck(path)
+            alias.unlink()
+            alias.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(folders.RemovalTreeChanged):
+                parent.recheck(alias / "payload")
+        for folder in (real, outside, sibling):
+            self.assertEqual((folder / "payload").read_text(), folder.name)
+
     def test_removal_accepts_a_configured_root_alias(self) -> None:
         real = self.root / "volume"
         real.mkdir()
