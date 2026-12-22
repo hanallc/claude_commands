@@ -787,6 +787,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(restart, "profile_switch_pane", return_value="pilot-pane"))
             verify_screen = patches.enter_context(patch.object(restart, "verify_live_pane_profile"))
             _ = patches.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
+            _ = patches.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = patches.enter_context(patch.object(worker_panes, "worker_run", return_value=self.root / "run"))
             preview = accounts.preview_move(scope, target, request)
             self.assertEqual((preview["eligible"], preview["account"]), (True, account.label), preview)

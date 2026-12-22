@@ -4061,6 +4061,19 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
             yield UnknownFolderLease(path, str(error))
 
 
+def _copy_parent_still_absent(folder: Path, error: OSError) -> bool:
+    """Only a missing repository or unit rules out leases beside numbered copies."""
+    if not isinstance(error, FileNotFoundError):
+        return False
+    try:
+        _ = folder.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def copy_unit_folders(root: Path, *,
                       exclude_root_child: Callable[[str], bool] | UseConfiguredValue = UseConfiguredValue.CURRENT
                       ) -> Iterator[Path | UnknownFolderLease]:
@@ -4082,7 +4095,8 @@ def copy_unit_folders(root: Path, *,
                 continue
             units = list(repo.iterdir())
         except OSError as error:
-            yield UnknownFolderLease(repo, str(error))
+            if not _copy_parent_still_absent(repo, error):
+                yield UnknownFolderLease(repo, str(error))
             continue
         for unit in units:
             if unit.name in ("ci", "main") or is_temporary_build_folder(unit):
@@ -4090,7 +4104,8 @@ def copy_unit_folders(root: Path, *,
             try:
                 mode = unit.lstat().st_mode
             except OSError as error:
-                yield UnknownFolderLease(unit, str(error))
+                if not _copy_parent_still_absent(unit, error):
+                    yield UnknownFolderLease(unit, str(error))
                 continue
             if stat.S_ISDIR(mode):
                 yield unit
@@ -4318,7 +4333,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
         try:
             numbers = copy_numbers(unit, require_layout=True)
         except OSError as error:
-            yield UnreadableNumberedCopySource(unit, str(error))
+            if not _copy_parent_still_absent(unit, error):
+                yield UnreadableNumberedCopySource(unit, str(error))
             continue
         for number in sorted(numbers):
             path = unit / str(number)
@@ -5527,9 +5543,13 @@ class StageHandOff:
             return
         source, staged = self.source, self.staged
         stage = source.with_name(staged.name)
-        command = [sys.executable, "-u", str(Path(__file__).resolve()), "remove-stage", str(source), staged.name,
+        # Verify can remove its script copy and worktree before the service starts.
+        script = Path.home() / ".claude" / "scripts/lib/build_folders.py"
+        command = [sys.executable, "-u", str(script), "remove-stage", str(source), staged.name,
                    str(staged.device), str(staged.inode)]
         try:
+            if not script.is_file():
+                raise FileNotFoundError(f"cannot find the removal script at {script}")
             _ = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--", *command],
                                check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=repository_git_timeout())
             return
@@ -5537,8 +5557,9 @@ class StageHandOff:
             detail = " ".join(str(error).splitlines())
             print(f"build folders: the removal service for {stage} did not start ({detail}); removing it here",
                   file=sys.stderr)
-        if not recover_staged_folder(source, staged.name, staged.device, staged.inode, wait=True):
-            print(f"build folders: kept {stage}", file=sys.stderr)
+        result = _recover_staged_folder(source, staged=staged, wait=True)
+        if isinstance(result, StageKept):
+            print(f"build folders: kept {stage}: {result.reason}", file=sys.stderr)
 
 
 def _staging_identity(info: os.stat_result) -> dict[str, object]:
@@ -7487,29 +7508,49 @@ def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
                           delete: RemovalTreeAction | None = None,
                           check_absent: Callable[[], None] | None = None, wait: bool = False) -> bool:
     """Resolve the staging folder recorded in the source removal intent. With wait, wait the lock probe time."""
-    if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
-        return False
-    path = source.with_name(name)
-    if parent is not None:
-        return _recover_staged_folder(path, parent, wait=wait, identity=(device, inode), source=source, delete=delete,
-                                      check_absent=check_absent)
-    with ExitStack() as parents:
-        try:
-            parent = parents.enter_context(authorized_removal_parent(path))
-        except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
-            return False
-        return _recover_staged_folder(path, parent, wait=wait, identity=(device, inode), source=source, delete=delete,
-                                      check_absent=check_absent)
+    result = _recover_staged_folder(source, parent, staged=StagedRemoval(name, device, inode), wait=wait,
+                                    delete=delete, check_absent=check_absent)
+    return isinstance(result, StageRemoved)
 
 
-def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait: bool,
-                           identity: tuple[int, int] | None = None, source: Path | None = None,
-                           delete: RemovalTreeAction | None = None,
-                           check_absent: Callable[[], None] | None = None) -> bool:
-    """Hold the staging lock through deletion of the matching folder."""
-    parent = parent.for_target(path)
-    directory = parent.directory
+@dataclass(frozen=True)
+class StageRemoved:
+    """The stage and its metadata are gone."""
+
+
+@dataclass(frozen=True)
+class StageKept:
+    reason: str
+
+    @classmethod
+    def error(cls, check: str, error: Exception) -> StageKept:
+        detail = " ".join(str(error).splitlines())
+        return cls(f"{check}: {type(error).__name__}: {detail}")
+
+
+def _recover_staged_folder(target: Path, parent: AuthorizedRemovalParent | None = None, *, wait: bool,
+                           staged: StagedRemoval | None = None, delete: RemovalTreeAction | None = None,
+                           check_absent: Callable[[], None] | None = None) -> StageRemoved | StageKept:
+    """A sweep supplies the stage itself. A recorded removal supplies the source and the stage identity."""
+    path = target
+    source = None
+    identity = None
+    if staged is not None:
+        if _HIDDEN_REMOVAL.fullmatch(staged.name) is None:
+            return StageKept("the stage name is invalid")
+        if staged.name == target.name:
+            return StageKept("the stage name matches the source name")
+        source = target
+        path = source.with_name(staged.name)
+        identity = (staged.device, staged.inode)
     with ExitStack() as leases:
+        if parent is None:
+            try:
+                parent = leases.enter_context(authorized_removal_parent(path))
+            except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError) as error:
+                return StageKept.error("cannot authorize the parent folder", error)
+        parent = parent.for_target(path)
+        directory = parent.directory
         original: os.stat_result | None = None
         child_lease_fds: list[int] = []
         try:
@@ -7518,45 +7559,55 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
             _check_removal_sidecars(path, parent)
             stage = _hold_free_lease(path, directory, leases, wait=wait, authorized=parent)
             if isinstance(stage, UnreservedRemovalFolder):
-                if _folder_exists(path, directory) or _removal_metadata_exists(path, directory):
-                    return False
+                if _folder_exists(path, directory):
+                    return StageKept("the stage has no lock file")
+                if _removal_metadata_exists(path, directory):
+                    return StageKept("the stage has metadata but no lock file")
                 if check_absent is not None:
                     check_absent()
-                return True
+                return StageRemoved()
+            if isinstance(stage, RemovalLockHeld):
+                return StageKept("a program holds the lock of the stage")
+            if isinstance(stage, KeptCopyRemovalLease):
+                return StageKept("the stage has a keep file")
             if not isinstance(stage, HeldFolderRemovalLease):
-                return False
+                return StageKept("the lock file of the stage changed")
             lock_name = path.name + ".lock"
             lock = os.fstat(stage.descriptor)
-            if lock.st_uid != os.geteuid() or not build_folder_lock.is_marked_lock(lock_name, directory, lock):
-                return False
+            if lock.st_uid != os.geteuid():
+                return StageKept("another user owns the lock file of the stage")
+            if not build_folder_lock.is_marked_lock(lock_name, directory, lock):
+                return StageKept("the lock file of the stage changed or has no lock mark")
             try:
                 recorded = _read_folder_lease(path, directory, allow_empty=True, authorized=parent)
             except FileNotFoundError:
                 recorded = {}
             if _folder_exists(path, directory):
                 original = parent.check_entry(path.name)
-                if not stat.S_ISDIR(original.st_mode) or parent.protects(original):
-                    return False
+                if not stat.S_ISDIR(original.st_mode):
+                    return StageKept("the stage is not a folder")
+                if parent.protects(original):
+                    return StageKept("the parent protects this folder")
                 if identity is not None and identity != (original.st_dev, original.st_ino):
-                    return False
+                    return StageKept("the folder is not the recorded folder (device or inode)")
                 _check_preparation_mounts(path, parent, repair_access=True)
                 if not recorded and identity is None:
                     _publish_lease(path, directory, _staging_identity(original))
                 elif recorded != _staging_identity(original):
-                    return False
+                    return StageKept("the lease does not match the stage folder")
             elif identity is not None and recorded and recorded != {"device": identity[0], "inode": identity[1]}:
-                return False
+                return StageKept("the lease does not match the recorded device and inode")
             expected = stage.removal_metadata(parent)
             if original is not None:
                 layout = FixedFolderRemovalLayout.checked(source or path, parent)
                 refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, repair_access=True,
                                                legacy_stage=source is None, probe_fds=child_lease_fds)
                 if isinstance(refusal, RefusedRemovalLease):
-                    return False
+                    return StageKept("cannot obtain the removal lease of a child folder")
                 if stage.removal_metadata(parent) != expected:
-                    return False
-        except (OSError, ValueError):
-            return False
+                    return StageKept("the stage metadata changed during the check of child folders")
+        except (OSError, ValueError) as error:
+            return StageKept.error("cannot verify the stage", error)
         if original is not None:
             try:
                 source_record = source if source is not None else UnrecordedRemovalSource()
@@ -7566,19 +7617,22 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
                     tree.remove(repair_access=True)
                 else:
                     delete(tree)
-            except (FixedBuildFolderRemovalRefused, RemovalTreeChanged, ValueError):
-                return False
-        if (_folder_exists(path, directory)
-                or not build_folder_lock.lock_current(path, directory, stage.descriptor)):
-            return False
+            except (FixedBuildFolderRemovalRefused, RemovalTreeChanged, ValueError) as error:
+                return StageKept.error("cannot remove the stage", error)
+        if _folder_exists(path, directory):
+            return StageKept("the stage still exists after removal")
+        if not build_folder_lock.lock_current(path, directory, stage.descriptor):
+            return StageKept("the lock file of the stage changed during removal")
         if original is None and check_absent is not None:
             check_absent()
         try:
             _check_removal_sidecars(path, parent)
             stage.retire_removal_metadata(parent, expected)
-            return not _removal_metadata_exists(path, directory)
-        except (OSError, ValueError):
-            return False
+            if _removal_metadata_exists(path, directory):
+                return StageKept("the stage still has removal metadata")
+            return StageRemoved()
+        except (OSError, ValueError) as error:
+            return StageKept.error("cannot remove the stage metadata", error)
 
 
 def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
@@ -8050,11 +8104,16 @@ def _remove_stage(source: Path, name: str, device: int, inode: int) -> int:
     if not source.is_absolute():
         print(f"kept {stage}: the source path must be absolute", file=sys.stderr)
         return 1
-    if recover_staged_folder(source, name, device, inode, wait=True):
+    try:
+        result = _recover_staged_folder(source, staged=StagedRemoval(name, device, inode), wait=True)
+    except (OSError, ValueError):
+        raise
+    except Exception as error:
+        result = StageKept.error("cannot recover the stage", error)
+    if isinstance(result, StageRemoved):
         print(f"removed {stage}")
         return 0
-    print(f"kept {stage}: the stage, its identity, its lock or its root did not pass the removal checks",
-          file=sys.stderr)
+    print(f"kept {stage}: {result.reason}", file=sys.stderr)
     return 1
 
 

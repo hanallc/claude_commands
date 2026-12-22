@@ -82,6 +82,7 @@ from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            OutsideDailyLimit, daily_limit_scope)
 from scripts.lib import process_group
+from scripts.lib.python_startup.message_paths import MessagePaths
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
@@ -367,6 +368,7 @@ class RunningGateJob:
     kind: GateJobKind = GateJobKind.TEST_MODULE
     cpu_seconds: float = 0.0
     memory_stopped: bool = False
+    memory_at_stop_mib: float = 0.0
     folder_cleanup: ExitStack = field(default_factory=ExitStack)
     container: ContainerLaunch | None = None
 
@@ -696,10 +698,11 @@ def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
     try:
         branch = checked_git(repo, "branch", "--show-current")
         checkpoint = checked_git(repo, "rev-parse", "--short", "HEAD")
-        action = "runs again alone" if rerun else "the gate fails"
+        action = "the module runs again alone" if rerun else "the gate fails"
+        measure = "PSS" if job.kind is GateJobKind.TEST_MODULE else "resident and swap"
         text = (f"{mode.value} gate {branch} checkpoint {checkpoint}.\n"
-                f"{job.suite}/{job.module} stopped at {job.peak_memory_mib / 1024:.3f} GiB; "
-                f"limit {limit_gib:g} GiB; {action}.")
+                f"{job.suite}/{job.module} stopped at {job.memory_at_stop_mib / 1024:.3f} GiB ({measure}). "
+                f"Memory limit {limit_gib:g} GiB. After this stop, {action}.")
         recipient = duty_alert.recipient(staff.Duty.GATE_ALERTS)
         sent = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "gate", "--text", recipient.message(text), urgent=False),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -954,6 +957,24 @@ def process_memory_mib(roots: set[int]) -> dict[int, float]:
             swapped[pid] = swapped_kib(pid)
         totals[root] = sum(pages[pid] * page_kib + swapped[pid] for pid in owned) / 1024
     return totals
+
+
+def process_pss_mib(root: int) -> float:
+    """Count each process's share of resident and swapped pages in the module tree."""
+    page_kib = os.sysconf("SC_PAGE_SIZE") / 1024
+    total = 0.0
+    for pid in process_tree({root})[root]:
+        try:
+            lines = Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
+            fields = {line.split(":")[0]: int(line.split()[1]) for line in lines
+                      if line.startswith(("Pss:", "SwapPss:"))}
+            total += fields["Pss"] + fields["SwapPss"]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, KeyError, ValueError, IndexError):
+            # Count the full amount if the kernel denies access or omits a field.
+            total += resident_pages(pid) * page_kib + swapped_kib(pid)
+    return total / 1024
 
 
 def slower_than_recorded(seconds: float, recorded: float) -> bool:
@@ -1881,6 +1902,9 @@ raise SystemExit(99)
     # Keep an explicit queue owner. Otherwise, name the module as the owner of its requests.
     owner = admission_records.named_owner(inherited, GATE_MODULE_OWNER)
     roots = private_roots(root)
+    paths = MessagePaths(environment.get("HOME") or str(Path.home()), environment.get("XDG_STATE_HOME", ""))
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_STATE", str(Path(paths.state).parent.resolve()))
+    _ = inherited.setdefault("DEVTOOLS_TEST_LIVE_PAUSE", str(Path(paths.pause_holds).resolve()))
     return {**inherited, **owner, "PYTHONDONTWRITEBYTECODE": "1",
             build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
@@ -2272,7 +2296,12 @@ def placement_selection(ledger: PassedTreeLedger, paths: list[Path], dirty: set[
     names = {str(path.relative_to(repo)): path for path in paths}
     inputs = [os.environ["BUILDLOG_PLACEMENT_EPISODE"], str(repo), commit, routed.tree, sorted(dirty), sorted(names)]
     if not saved.exists():
-        selection = select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir())
+        # Main, the test records or the checkout can change during the wait. The selector then selects again.
+        from scripts.build_queue import first_step
+
+        early = affected_modules.read_early_selection(
+            first_step.early_selection_file(Path(os.environ["BUILDLOG_PLACEMENT_FILE"])))
+        selection = select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir(), early=early)
         result: object = selection.reason if isinstance(selection, FullSuite) else [
             selection.base.commit, selection.base.at, selection.changed_files,
             [str(path.relative_to(repo)) for path in selection.modules]]
@@ -3056,9 +3085,17 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             if (job.kind is not GateJobKind.TYPE_CHECK and not job.killed_for
                                     and (shared or isinstance(box_memory_stop, BoxModuleMemoryStop))
                                     and measured > module_memory_limit_mib):
+                                stop_mib = job.peak_memory_mib
+                                measure = ""
+                                if job.kind is GateJobKind.TEST_MODULE:
+                                    stop_mib = process_pss_mib(job.process.pid)
+                                    if stop_mib <= module_memory_limit_mib:
+                                        continue
+                                    measure = " (PSS)"
                                 job.memory_stopped = True
-                                job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
-                                                  f"exceeds {module_memory_limit_text}")
+                                job.memory_at_stop_mib = stop_mib
+                                job.killed_for = (f"killed: peak memory {stop_mib / 1024:.3f} GiB "
+                                                  f"exceeds {module_memory_limit_text}{measure}")
                                 print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                                 stop_gate_jobs([job])
                     while (pending and len(running) < max_running_jobs and (not rerunning or not running)
@@ -3628,8 +3665,8 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
         print("style sync: " + str(error).replace("\n", "; "), flush=True)
 
 
-# add_unit.commit_paths commits a production doc change on the merge branch and leaves its push to
-# this gate (user, 2026-10-08: a push of its own starts CI). Its subjects start with this.
+# On a separate merge branch, add_unit.commit_paths leaves production commits for this gate to push.
+# One push with the merge avoids a separate CI run (user, 2026-10-08). Main publishes directly.
 DOC_COMMIT_HEAD = "production("
 
 

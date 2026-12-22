@@ -506,10 +506,10 @@ unit.director=flex
 
         payload = codex_footer.footer_payload(snapshot)
         rendered = subprocess.run(
-            ["jq", "-nr", "--argjson", "payload", json.dumps(payload), "--arg", "pwd", payload["cwd"],
+            ["jq", "-r", "--arg", "pwd", payload["cwd"],
              "--arg", "account", "codex2", *(argument for name, value in fields.items() for argument in ("--arg", name, value)),
              "-f", str(Path(codex_footer.__file__).with_name("statusline.jq"))],
-            env={**os.environ, "TZ": "America/New_York"}, capture_output=True, text=True, check=True,
+            env={**os.environ, "TZ": "America/New_York"}, input=json.dumps(payload), capture_output=True, text=True, check=True,
         )
         lines = [line for row in rendered.stdout.rstrip("\n").split("\n") for line in wrap(codex_footer.SGR.sub("", row), 68)]
         self.assertGreater(len(lines), 3)

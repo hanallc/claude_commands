@@ -9,11 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from scripts.accounts import accounts, moves, refusal_watch, role_map
+from scripts.accounts import accounts, moves, refusal_watch, role_map, session_state
 from scripts.agents.worker_lifecycle import WorkerStateUnreadable
 from scripts.accounts.accounts import SessionMoveOutcome
 from scripts.herdr import herdr, herdr_types, worker_panes
-from scripts.direct import progress_history
+from scripts.direct import progress_history, recorder_state
+from scripts.lib import unit_runs
 from scripts.lib.resume_message import AccountMove, BusyPass, NO_OWN_PASS, resume_message
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
 from scripts.message import session_records
@@ -297,6 +298,59 @@ def _resume_destination(move: WorkerMove, decision: WorkerResume, hold: worker_p
     return WorkerMoveNeedsRollback(move, claim, source, role, policy, _failed(move.row, result), common)
 
 
+def _is_idle(state: worker_panes.WorkerPane,
+             tasks: tuple[progress_history.ActiveDispatch | progress_history.NoActiveDispatch
+                          | progress_history.ActiveDispatchUnavailable, ...], *, detached: bool) -> bool:
+    """A closed or stopped worker with an admitted move still has that move to finish."""
+    if detached or not all(isinstance(task, progress_history.NoActiveDispatch) for task in tasks):
+        return False
+    return (not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker))
+            or isinstance(moves.read_member_move_claims(state.row.id).admitted, moves.NoAdmittedMemberMove))
+
+
+def select_workers(rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> accounts.WorkerMoveSelection:
+    """Use shared evidence only to omit empty workers and order the remaining moves."""
+    workers = [row for row in rows if row.kind == "worker" and not row.is_document_worker]
+    if not workers:
+        return accounts.WorkerMoveSelection(rows, ())
+    parents = {parent.id: parent for row in workers if (parent := record.parent_of(row)) is not None}
+    try:
+        observed = worker_panes.observe_parents(tuple(parents.values()), record)
+        states = {state.row.id: state for group in observed.values() for state in group}
+        scanned = worker_panes.parent_run_index(record)
+        runs = worker_panes.PassRuns(record, scanned=scanned)
+        folders = {row.id: runs.of(row) for row in workers}
+        detached = session_state.running_detached_work(
+            record, worker_runs=unit_runs.LauncherRunDirectories(folders, scanned))
+    except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused, herdr_types.HerdrFailure):
+        return accounts.WorkerMoveSelection(rows, ())
+
+    busy: list[staff.StaffRow] = []
+    active: list[staff.StaffRow] = []
+    other: list[staff.StaffRow] = []
+    empty: list[staff.StaffRow] = []
+    for row in rows:
+        state = states.get(row.id)
+        if state is None or row.id not in folders:
+            other.append(row)
+            continue
+        try:
+            tasks = runs.dispatches(row)
+            if any(isinstance(task, progress_history.ActiveDispatch) for task in tasks):
+                (busy if worker_panes.worker_state(state) == "busy" else active).append(row)
+                continue
+            if (isinstance(state, worker_panes.ClosedWorker)
+                    and _is_idle(state, tasks, detached=row.id in detached.staff_ids or row.id in detached.unreadable_workers)
+                    and not isinstance(worker_panes.check_worker_lock(row, include_name=True), worker_panes.Kept)):
+                empty.append(row)
+                continue
+        except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused):
+            # The individual move checks the row again and reports any error.
+            pass
+        other.append(row)
+    return accounts.WorkerMoveSelection((*busy, *active, *other), tuple(empty))
+
+
 def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse =
                    worker_panes.WorkerLockAtUse.ACQUIRE
                    ) -> WorkerResume | accounts.IdleWorkerPaneClose | accounts.SessionMoveRefused | stop_results.ClaudeUp:
@@ -311,9 +365,7 @@ def _move_decision(move: WorkerMove, *, lock: worker_panes.WorkerLockHold | work
     if isinstance(active, progress_history.ActiveDispatchUnavailable):
         return accounts.SessionMoveRefused(move.row.id, f"anomaly: {' '.join(active.reason.splitlines())}")
     detached = detached_runs.resume_context(move.run / detached_runs.DETACHED_RUNS_DIR, move.row.name)
-    idle = not detached and isinstance(active, progress_history.NoActiveDispatch)
-    if idle and isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
-        idle = isinstance(moves.read_member_move_claims(move.row.id).admitted, moves.NoAdmittedMemberMove)
+    idle = _is_idle(state, (active,), detached=bool(detached))
     if idle and isinstance(state, worker_panes.ClosedWorker):
         return accounts.SessionMoveRefused(move.row.id, "nothing to move", 0)
     if isinstance(state, worker_panes.OpenWorker):
@@ -479,7 +531,7 @@ def run_for_worker(row: staff.StaffRow, record: staff.StaffSnapshot) -> Path:
     parent = record.parent_of(row)
     try:
         return worker_panes.worker_run(row, record=record) if parent is not None else Path()
-    except WorkerStateUnreadable as error:
+    except (WorkerStateUnreadable, recorder_state.OldRecorderState) as error:
         raise ValueError(f"anomaly: {error}") from error
 
 

@@ -1145,8 +1145,8 @@ class StylePlanTests(StylePlanFixture):
         run = self.root / "run"
         phase = run / "phases" / "17"
         phase.mkdir(parents=True)
-        worker = f"style-ticket-{ticket}"
-        state = {"pass": {worker: {"status": "active", "phase": {"id": "17", "title": ticket}}}}
+        worker = "impl"
+        state = {"pass": {worker: {"status": "active", "kind": "impl", "phase": {"id": "17", "title": ticket}}}}
         _ = (run / "progress_history_state.json").write_text(json.dumps(state))
         manifest = phase / "dispatch_1_paths.json"
         paths = phase / "ticket-paths.txt"
@@ -1186,8 +1186,8 @@ class StylePlanTests(StylePlanFixture):
         run = self.root / "run"
         phase = run / "phases" / "17"
         phase.mkdir(parents=True)
-        worker = f"style-ticket-{ticket}"
-        state = {"pass": {worker: {"status": "active", "phase": {"id": "17", "title": ticket}}}}
+        worker = "impl"
+        state = {"pass": {worker: {"status": "active", "kind": "impl", "phase": {"id": "17", "title": ticket}}}}
         _ = (run / "progress_history_state.json").write_text(json.dumps(state))
         manifest = phase / "dispatch_1_paths.json"
         original = {"worker": worker, "round": 1, "paths": [self.sources[0]]}

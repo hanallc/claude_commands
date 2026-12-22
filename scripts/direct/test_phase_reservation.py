@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import io
 import json
 import os
@@ -79,7 +80,8 @@ exit 1
 def record_unit(test: unittest.TestCase, run: Path, home: Path, phase: str, *,
                 configuration: Path, name: str = "reservation") -> None:
     """Record a private unit and its durable run owner."""
-    _ = test.enterContext(isolated_staff_file(run / "staff.json", {"CONF_DIR": str(configuration)}))
+    _ = test.enterContext(isolated_staff_file(
+        run / "staff.json", {"CONF_DIR": str(configuration)}, message_root=configuration.parent))
     _ = (run / "staff.json").write_text(json.dumps({"schema": 2, "rows": []}))
     owner = fixture_member("showrunner", name="reservation")
     row = fixture_unit_location(owner, name, home)
@@ -419,6 +421,15 @@ class WorktreeAttributionTests(unittest.TestCase):
         code, error, _ = self.claim_after_default_answer([holder], {}, exit_code=1, blocked=True, refuse=True)
         self.assertEqual(code, 1)
         self.assertIn("blocked_by_overlap", error)
+
+    def test_a_claim_that_must_record_no_order_refuses_an_overlap(self) -> None:
+        # List 6006: after a read, the check must not put this work after the holder.
+        holder = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        claim = functools.partial(phase_reservation._claim_work, may_order=False)  # pyright: ignore[reportPrivateUsage]
+        with mock.patch.object(phase_reservation, "_claim_work", claim):
+            code, error, _ = self.claim_after_default_answer([holder], {}, exit_code=1, refuse=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"order_needed: Overlapping holders are {holder}.", error)
 
     def test_active_phase_refuses_an_order(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")

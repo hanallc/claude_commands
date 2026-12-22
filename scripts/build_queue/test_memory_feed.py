@@ -143,6 +143,31 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def test_report_reuses_only_an_unchanged_index_before_the_deadline(self) -> None:
+        path = index.index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as writer, closing(memory_feed.ReportRefresh(7)) as reports, (
+            mock.patch.object(memory_feed, "report_reading", wraps=memory_feed.report_reading)
+        ) as read:
+            _ = writer.execute("CREATE TABLE events (at INTEGER)")
+            first, read_again = reports.current(scheduled=True)
+            self.assertTrue(read_again)
+            self.assertIn('"top":', first)
+            self.assertEqual(reports.current(scheduled=False), (first, False))
+            read.assert_called_once()
+            _ = writer.execute("INSERT INTO events VALUES (1)")
+            writer.commit()
+            _ = reports.current(scheduled=False)
+            self.assertEqual(read.call_count, 2)
+            _ = reports.current(scheduled=True)
+            self.assertEqual(read.call_count, 3)
+            replacement = path.with_suffix(".new")
+            with closing(sqlite3.connect(replacement)) as other:
+                _ = other.execute("CREATE TABLE replacement (at INTEGER)")
+            _ = replacement.replace(path)
+            _ = reports.current(scheduled=False)
+            self.assertEqual(read.call_count, 4)
+
     def test_outside_queue_counts_only_the_live_command_below_the_launcher(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root))
         set_outside_launcher(self.root)
@@ -1285,6 +1310,15 @@ document.getElementById("result").textContent =
                 tips, _ = self.render_assignment_table(payload)
                 hover = "\n".join(tips["waiters"][0])
                 self.assertIn(f"AWS: no lane set\nDetails\n{missing.key} in build_targets.conf", hover)
+
+    def test_kept_mac_run_shows_the_queue_reason_during_a_block(self) -> None:
+        for reason in ("", "busy"):
+            with self.subTest(kept_reason=reason):
+                page = self.macroute_page(mac_state="hold", mac_only=True, recorded_scope=True, placement_reason=reason)
+                rows = cast(list[dict[str, object]], json.loads(memory_feed.page_json(page))["waiters"])
+                kept = next(row for row in rows if row["pid"] == 8100)
+                self.assertNotIn("fixture owner", json.dumps(kept))
+                self.assertNotIn("build hold", json.dumps(kept))
 
     def test_mac_only_wait_row_names_the_run_that_holds_cleanup(self) -> None:
         reason = "held by submitting-session hana run (cleanup)"

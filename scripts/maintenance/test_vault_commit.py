@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.maintenance import vault_commit
 from scripts.maintenance.test_vault_save import job_config_fixture
 from scripts.maintenance.vault_commit import main as tool_main, subject
 
@@ -106,6 +107,62 @@ class Tool(Vault):
         self.assertEqual(code, 0)
         self.assertEqual(sh(self.repo, "status", "--porcelain"), "")
         self.assertEqual(sh(self.repo, "ls-files", "gen").splitlines(), ["gen/a b.md", "gen/c.md"])
+
+    def delete_before(self, step: str, *paths: str) -> None:
+        """Delete the files just before the first Git call of this step."""
+        real, pending = vault_commit.git, set(paths)
+
+        def racing(repo: str, *args: str) -> subprocess.CompletedProcess[str]:
+            if args[0] == step:
+                for path in pending:
+                    os.remove(path)
+                pending.clear()
+            return real(repo, *args)
+
+        _ = self.enterContext(patch.object(vault_commit, "git", racing))
+
+    def test_a_new_note_deleted_during_the_run_leaves_no_index_entry(self) -> None:
+        # List 5918: the failed commit left the intent-to-add entry in the index.
+        other = write(self.repo, "other.md", "another session marks this\n")
+        _ = sh(self.repo, "add", "--intent-to-add", "other.md")
+        _ = write(self.repo, "staged.md", "another session stages this\n")
+        _ = sh(self.repo, "add", "staged.md")
+        os.remove(other)
+        index = sh(self.repo, "ls-files", "--stage")
+        for step in ("add", "diff", "commit"):
+            with self.subTest(deleted_before=step):
+                new = write(self.repo, "gen/c.md", "body c\n")
+                self.delete_before(step, new)
+                code, out, err = self.run_tool(new)
+                self.assertEqual((code, self.commits(), err), (0, 1, ""))
+                self.assertIn("nothing to commit", out)
+                self.assertEqual(sh(self.repo, "ls-files", "--stage"), index)
+
+    def test_a_new_note_deleted_during_the_run_does_not_stop_the_other_notes(self) -> None:
+        for number, step in enumerate(("add", "diff", "commit"), 1):
+            with self.subTest(deleted_before=step):
+                gone = write(self.repo, "gen/gone.md", "body\n")
+                kept = write(self.repo, f"gen/kept {number}.md", "body\n")
+                _ = write(self.repo, "gen/b.md", f"body b {number}\n")
+                self.delete_before(step, gone)
+                code, _, err = self.run_tool(gone, kept, self.b)
+                self.assertEqual((code, self.commits(), err), (0, number + 1, ""))
+                self.assertEqual(sh(self.repo, "show", f"HEAD:gen/kept {number}.md"), "body\n")
+                self.assertEqual(sh(self.repo, "show", "HEAD:gen/b.md"), f"body b {number}\n")
+                self.assertEqual(sh(self.repo, "status", "--porcelain"), "")
+
+    def test_a_refused_commit_leaves_no_index_entry_and_the_next_run_commits(self) -> None:
+        hook = write(self.repo, ".git/hooks/pre-commit", "#!/bin/sh\nexit 1\n")
+        os.chmod(hook, 0o700)
+        new = write(self.repo, "gen/c.md", "body c\n")
+        code, _, err = self.run_tool(new)
+        self.assertEqual((code, self.commits()), (0, 1))
+        self.assertIn("commit failed, next run retries", err)
+        self.assertEqual(sh(self.repo, "status", "--porcelain"), "?? gen/c.md\n")
+        os.remove(hook)
+        code, _, _ = self.run_tool(new)
+        self.assertEqual((code, self.commits()), (0, 2))
+        self.assertEqual(sh(self.repo, "status", "--porcelain"), "")
 
     def test_a_held_lock_fails_softly_and_the_next_run_commits(self) -> None:
         _ = write(self.repo, "gen/b.md", "date_modified: 1\nbody b, changed\n")

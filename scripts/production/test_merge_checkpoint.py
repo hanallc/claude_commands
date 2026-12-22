@@ -359,6 +359,19 @@ class OriginFetchTests(MergeCheckpointBatchFixture):
         self.assertEqual(network, ["fetch"])
         return resolved[0].commit
 
+    def test_a_finished_group_member_needs_no_staff_row(self) -> None:
+        # List 5994: the unit pugsley retired after its row merged, and its open group could not continue.
+        merged = self.git("rev-parse", "HEAD")
+        batch = self.root / "batch.txt"
+        line = self.batch_line("departed", "2", merged)
+        _ = batch.write_text(line)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "departed: no unique staff entry"):
+                _ = merge_checkpoint.batch_requests(batch, "example", "")
+            requests = merge_checkpoint.batch_requests(batch, "example", "", finished=(line.strip(),))
+            request, = merge_checkpoint.resolve_batch_checkpoints(requests)
+        self.assertEqual((request.unit.name, request.phase, request.commit), ("departed", "2", merged))
+
     def test_narrow_fetch_updates_the_named_unit_ref(self) -> None:
         old = self.git("rev-parse", "origin/alpha-branch")
         _ = self.git("config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
@@ -390,6 +403,23 @@ class OriginFetchTests(MergeCheckpointBatchFixture):
 
 
 class MergeCheckpointTests(CheckpointMergeFixture):
+    def test_outside_plan_uses_the_repository_plan_folder_for_closing_commits(self) -> None:
+        plan = self.root / "outside.md"
+        _ = plan.write_text("# Outside plan\n")
+        config = self.unit / ".unit.toml"
+        _ = config.write_text(config.read_text().replace("docs/plans/alpha.md", str(plan)))
+        for kind, subject in (("shrink", "shrink(example): phase 2 — Example"),
+                              ("as-built", "docs(example): as-built")):
+            with self.subTest(kind=kind):
+                sha = self.checkpoint("docs/plans/example.md", subject + "\n", subject=subject)
+                args = merge_checkpoint.checkpoint_parser().parse_args([
+                    "--production", "example", "alpha", "2", sha, "--started", STARTED, "--" + kind])
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    request = merge_checkpoint.request_from(args)
+                    self.assertEqual(request.unit.plan, plan)
+                    self.assertEqual(merge_checkpoint.checkpoint_plan(request), Path("docs/plans/example.md"))
+                    merge_checkpoint.check_closing_scope(request, ("docs/plans/example.md",))
+
     def test_bump_places_a_gate_while_the_parent_keeps_the_copy_lease(self) -> None:
         self.prepare_bump_gate(blocked=False)
         self.env["BUILDLOG_DIR"] = str(self.root / "buildlog")

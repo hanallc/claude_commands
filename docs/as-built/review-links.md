@@ -694,6 +694,7 @@ Each result includes `live_value` from a fresh configuration read.
 An unavailable live value is `null`.
 
 Needs me in the Studio shows the rows that stop work now above its item rows (List 3193).
+For a question with fixed answers, name the answers with `ask --kind choice`.
 The console has no For you page and no For you or Go menu entry.
 The group heading says "Stops work now · <n> · oldest first". The oldest request comes first.
 The group has four row kinds: Go request, refused action, command and rebuild.
@@ -793,10 +794,7 @@ Review saves the delivery recipient with each pending follow-up.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
-The status line names waiting rebuilds and counts other open actions under `For you:`.
-`assignment.py` reads both rows before it replaces itself with jq.
-The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
-The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
+The New item command uses `for_you.host` in `console.conf` to find the console peer.
 `tailscale ip -4` returns the peer address.
 
 A navigation entry shows the Lucide `sparkle` icon when its page holds an item added after the user last opened that page.
@@ -900,7 +898,7 @@ The question cards show at the top of the open item, above the fields (List 1087
 
 The For you Type chip follows All.
 It uses the same action reader as the Needs me rows that stop work now.
-That reader excludes cleared rebuild cards from the Review chip and status line counts.
+That reader excludes cleared rebuild cards from the Review chip count.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
 The first row, **Asked at**, shows the original request time in the user's time zone.
@@ -980,7 +978,7 @@ A decision that still requires an action stays in Open after Mark read if Later 
 The List and Review keep their existing Later storage formats.
 Review keeps native Waiting and Validating states for records that still use the native reply path.
 The count readers and `/next` use this shared reader.
-Open items count in the status line.
+The count readers include open items.
 An open investigation and a deferred efficiency item do not count.
 Questions receive a stable, shared `Q<n>` ID in their registration records.
 The native writer assigns the ID under the question owner's lock.
@@ -1381,7 +1379,7 @@ If a refresh hides the focused Owner chip, focus moves to the selected Owner chi
 All types that wait on the user have the state Open.
 The Open view shows only Open records.
 Legacy For you Show values select Open.
-The records keep their actions and their totals in /next, footer counts and the status line.
+The records keep their actions and their totals in /next and footer counts.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
 The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
@@ -1875,9 +1873,31 @@ A malformed retry or any other response shows `The retry did not start. Try agai
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
 The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
-The first request waits for a render in a child process (`accounts_page.py`).
+The first request waits for a child process to render the page.
+The live server prepares one child at startup and loads one replacement after each render.
+The server owns the child across cache replacements.
+The private probe measured 58 MiB of resident memory (RSS) and 44 MiB of proportional memory (PSS) for one idle child.
+One program load used 0.47 seconds of CPU time.
+Test servers and the List fixture start a child on demand.
+
+The child has three states.
+
+1. **Loading.** The child imports the code for `accounts_page.py`. A request can use the child during this step.
+2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
+3. **Gone.** The request starts a new child on demand.
+
+The child compares the modification times and sizes of its loaded source files before it reads the page data.
+A changed or unreadable file makes the server use a fresh child within the same deadline.
+The render time excludes the work that the child completed before the request.
+The child exits without a page if its input pipe closes before a request.
+A server restart closes the pipes and the new server reaps the previous children.
+The server kills and reaps a child that exceeds the deadline.
+The child reads status in a separate process so its stderr capture cannot include the server's request log.
+A temporary file stores the prepared child's diagnostics.
+If the child exits before it signals readiness, the server starts a fresh child within the same deadline.
+
 The server records the data revision before it starts each render.
-The revision is the usage store file metadata plus the name, change time and size of each move progress record.
+The revision includes metadata for the usage store, the model registry and each move progress record.
 File absence is a revision.
 A request returns the kept page at once if its revision matches the data and its age is at most `page_refresh_seconds`.
 It starts a background render if no render is in progress.
@@ -1889,7 +1909,6 @@ The server reads `page_refresh_seconds` from `config/review_links.conf` when it 
 If the server cannot read this setting, it returns the last good page with a read error.
 It returns 503 if it has no good page.
 Only requests start renders.
-The child keeps the status read's stderr capture away from the server's request log.
 `accounts_page_seconds` in `config/review_links.conf` limits each render.
 A failed or late first render gives 503 with **The Accounts page is not available.**
 A failed render keeps the last good page and writes one line to stderr.
@@ -2459,7 +2478,9 @@ The question and reply chips use the saved exchanges, asks, and answers (List 22
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
 The Answered count and the New answer mark use the same unread reply check.
-New answer leaves the State label and its search and sort values unchanged.
+New answer leaves the State label and its sort value unchanged.
+A search for New answer finds each row that shows it, also beside a reply pill.
+The row and both searches read the shown marks from `row_marks` in Python and `rowMarks` in the script.
 The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
 For items without a saved conversation, an open approval puts the item under Needs me until an unread reply takes priority.
@@ -3314,10 +3335,16 @@ Closed items show no check text in the page or CLI.
 The page changes the item on the press. The request continues in the background.
 A failed request restores the item with the failure message and the draft.
 
-- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
-- Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
+- Tell, Ask and a follow-up hide the submitted words and show Answering at once.
+  The item stays in its place under each filter until the save result arrives. The priority button stays available.
+  Undo or a refused send restores the previous state and the words (List 5921).
+- Words for an item in Needs me hide the item.
+- Not fixed shows Working at once. The item stays in its place unless the selected filter excludes Working.
+- Works, Unpause and conversion to a work item hide the item.
 - Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
-- A verdict, a check request, a question or feedback hides the linked change.
+- A verdict or a check request on a linked change shows its result and the closed count at once. The change stays in its place.
+  Its verdict buttons are inactive until the save ends. A failed save or Undo restores the previous result (List 5921).
+- A question or feedback on a linked change also leaves the change in its place.
 - An answer, a question or Later hides the Studio question.
 - Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
 - Retry hides the failure message while Studio reads the List or the linked Review records.
@@ -3328,6 +3355,17 @@ After a linked change or Studio question saves, the old controls stay inactive u
 If a title save fails after you close the row, the editor shows your draft and the error when you reopen it.
 
 The server still controls the Undo period. A second press during the same save sends no duplicate request.
+
+#### Named answers in Needs me
+
+See the-list.md, Commands and callers, for the choice command and the Needs me sentence rule.
+The wide row and the open card show the same buttons.
+The Then line tells nate what happens next.
+A refresh keeps a draft and shows the current choices and approvals.
+A failed save returns focus to the button that nate pressed.
+The item keeps a refusal until the next press or until the row disappears.
+A repeated press shows the saved answer and retries delivery only for recipients who still need it.
+The server refuses a different answer. Withdraw the old choice before you ask a new question.
 
 #### Asks for nate's Go
 
@@ -3522,13 +3560,49 @@ The server also checks these links.
 - Console links with a Studio card in `at.studio`
 
 The server uses the List rows and native records from the Review snapshot.
-A key in `reviews` takes priority over a report destination, question source or submission key.
-The highest List number wins a tie.
+Studio groups the aliases of each old key. It checks every report, including its original key and submission scope.
+It also checks native questions, investigation destinations and the keys in `reviews`.
+
+1. Prefer an open item. Only Closed counts as closed.
+2. Prefer an item that names the key in `reviews`.
+3. Prefer the latest opening time.
+4. Prefer the highest List number.
+
 Text alone cannot link a record to an item.
 If a closed question has no matching item, Studio opens the stored question in the read-only item view.
 The question keeps its original record and gets no List number.
 Other records without a matching item keep their original link targets.
 Inline cards and embedded images still use their original content.
+
+The cache keeps the submission origin of each closed question. It reads the body only when necessary.
+Studio checks displayed numbers against active and completed records.
+If two owners share a number, the link needs the owner to select a record.
+
+The command `python -m scripts.production.obsolete_records destinations` prints a TSV row for each key and alias.
+An alias without an item uses the destination of its source. A stored closed question opens read only.
+The `import-closed` command reserves numbers for closed records.
+The join commands use existing items and keep the source records.
+The TSV columns are `kind`, `key`, `item`, `action` and `reason`. The only action is `join`.
+
+1. Run `python -m scripts.production.obsolete_records join-plan FILE` to check the rows without writes.
+2. Run `python -m scripts.production.obsolete_records join-apply FILE` to apply the joins.
+3. Keep the original list and `FILE.recovery.json` together.
+4. Repeat the apply command after an interruption.
+
+The first apply checks every row before it writes the single recovery file.
+A failed check prevents all writes. The tool never changes the recovery file.
+Each join takes the List lock separately and checks the live item.
+An existing link needs no write or source check.
+The tool reports a link that someone removed, a changed source or a change between open and closed.
+It continues with the other rows and returns a nonzero exit code.
+Check the changed source before you make a new list file with that row.
+
+Use `python -m scripts.production.obsolete_records join-undo FILE` to remove the links in reverse order.
+Undo removes a link only if the tool added it and nobody changed that link later.
+It skips missing links and links that existed before the first apply.
+Undo adds a log entry. It never restores the item text.
+A repeat undo makes no further change. Apply can add a link again after undo.
+Both commands keep other edits, the unread mark and the close time. They send no notices.
 
 Studio reads and saves linked cards at `/console/studio/card`.
 An inline Question read also supplies the key of its List item.
@@ -4415,11 +4489,8 @@ The page uses WebGL and loads three.js from cdnjs.
 ### Rebuilds page
 
 `/console/rebuilds.html` lists machines that require a rebuild and shows commit details.
-The status line names each waiting rebuild in the `For you:` row.
-The same row shows the count of other open actions or `Unavailable` when the count fails.
-Each render checks whether the rebuild cache needs a refresh.
-When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
-Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
+The status line on natedev starts the comparison refresh for Studio and the Rebuilds page.
+When the comparison expires, the shared read starts one refresh.
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.
@@ -5021,7 +5092,7 @@ After restart, the server restores saved results and resumes pending actions.
 The server retries pending actions in its existing maintenance cycle.
 The Builds page reads these results at `page_refresh_seconds` intervals through its existing refresh cycle.
 
-- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
+- At start, the server runs `tailscale ip -4` (10 s timeout) and parses the output as IPv4. It creates the root if it is missing and runs the sweep. Then it binds a `ThreadingHTTPServer` to that address and port, and prints `review-links: serving <root> on <address>:<port>`. A background worker then repairs the List index. The Delivered page keeps drafts until the first complete scan. A failure at start, for example no address or a failed bind, prints one `review-links: <error>` line to stderr, and the server exits 1.
 - The server repeats the address check after `tailscale_check_seconds`, which starts at 60 seconds.
   The server uses the monotonic clock. A failed lookup prints `tailscale address gone (was <address>)`. A different address prints `tailscale address changed (was <old>, now <new>)`. In both cases the server exits 1, and the service manager starts it again on the current address. If Tailscale stops but still reports the same address, the server keeps running, because its socket stays bound to that address.
 - The server checks loaded module files under its own checkout after `code_check_seconds`, which starts at five seconds.
@@ -5144,7 +5215,7 @@ The toast stays clear for the first half of the time and then fades out. The bar
 Mockups, Review, and List usually hide the item while the Undo toast is available.
 The page frame keeps this visibility in memory for the view that sent the request.
 Studio reads the current Review card when it refreshes an open Review window.
-A Studio row hides when the Tell Undo toast appears.
+A Studio row stays in its place during the Tell Undo time.
 Escape closes an open Studio row when focus is in the row. Menus and dialogs handle their own Escape keys.
 A Response follow-up in a List dialog stays open until the Undo toast appears.
 The Review save response uses the Boolean `words_saved` to confirm that it saved the submitted words.

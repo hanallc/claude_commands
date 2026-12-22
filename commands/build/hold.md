@@ -6,7 +6,7 @@ description: Clear, drain, or release builds by target.
 The shared `config/build_targets.conf` sets `default_target=natedev`.
 Use `natedev`, `mac`, or `mac-linux`, as listed in the target configuration.
 An unknown target returns exit 2 and lists the valid names.
-Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
+Use `/build:mac block <why> hours N` and `/build:mac unblock` for a Mac maintenance block.
 Take a hold only when Nate requests it.
 Quote Nate's words in the reason for `--for`.
 The hold command does not verify those words.
@@ -44,8 +44,10 @@ Other CI requests stay queued until release.
 
 On natedev, the command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
 A gate holds work when it has a cargo child, an admission reservation, a live Mac or AWS claim, or a remote waiter.
-On an SSH target, the command keeps the run of each started step on that target. `BUILDLOG_RUN` names the run, as on natedev.
-Every `verify.sh` call and step of a kept run finishes. A step with no recorded run keeps its outermost gate.
+On an SSH target, the command keeps runs that started a step there.
+On the Mac and its Linux guest, a saved launch permission identifies a started run even between steps.
+A direct claim keeps its owner's run.
+Every `verify.sh` call and step of a kept run finishes. A step with no recorded run keeps its outermost gate or its runner.
 The command publishes the hold and repeats discovery before it starts the enforcer.
 The second discovery adds only processes whose boot-relative start ticks do not exceed the publication bound.
 A concurrent release ends the command without restoring the hold.
@@ -65,9 +67,12 @@ Ctrl-C returns 130 and retains the hold.
 Status derives `draining (N runs left)` or `held` from live keep entries.
 It names each queued or running CI job and the time that state began.
 Clear and drain require a future release time in the named zone.
+The limit on natedev, mac and mac-linux is 2 hours from the command.
+This time includes the time that started runs need to finish.
 At that time, the hold ends by itself and the enforcer sends the holder one message.
 To end the hold earlier, release it.
-To extend the hold, repeat clear or drain with a later ETA.
+To renew without a gap, repeat the same command before the hold ends.
+Give a new end time at most 2 hours from the renewal.
 `quiet` waits up to ten minutes for every user's cargo and compiler processes to end.
 Load alone does not delay it.
 Exit 1 names remaining builds by user.
@@ -95,11 +100,10 @@ The existing Bash guard uses the same hold and caller check.
 Eligible `verify.sh` test steps can use the Mac while natedev remains held.
 
 Inspect any path named by `state unreadable`.
-Repeat the clear command for the target to repair your holder record.
-Use `release <target>` to remove the record.
+Use `release <target>` to remove your holder record.
 `/build:hold release` sets a damaged release record aside.
 For a damaged Mac claim, check its holder and running job before repairing the file.
-Use `/build:mac block` or `/build:mac unblock` for a Mac block.
+Use `/build:mac block <why> hours N` or `/build:mac unblock` for a Mac block.
 
 Installed scripts refuse hold-directory overrides and a changed `HOME`.
 Unset the override and use a shell with the user's writable `HOME`.

@@ -73,7 +73,7 @@ def main() -> None:
         if found.entries:
             for row in found.entries:
                 account = f", account {row.account.label}" if isinstance(row.account, roster.AccountLabel) else ""
-                address = row.reach.address if isinstance(row.reach, roster.Messageable) else row.reach.reason
+                address = row.reach.address if isinstance(row.reach, roster.Addressable) else row.reach.reason
                 lines.append(f"{row.name}: {row.kind} {row.role}{account}, {row.machine}, {address}.")
             target = shlex.quote(name)
             if len(found.entries) > 1:

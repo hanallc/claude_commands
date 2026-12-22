@@ -1645,10 +1645,22 @@ class LandQueueTests(unittest.TestCase):
         with (patch.object(merge_checkpoint, "batch_requests", return_value=requests) as read_batch,
               patch.object(merge_checkpoint, "run_batch", side_effect=resume) as run_batch):
             self.assertEqual(self.run_line("run-group", group.group_id), (0, "", ""))
-        read_batch.assert_called_once_with(claim.batch, "example", "")
+        read_batch.assert_called_once_with(claim.batch, "example", "", finished={group.members[0].line})
         run_batch.assert_called_once()
         self.assertEqual(claim.batch.read_text().splitlines(), [member.line for member in group.members])
         self.assertEqual(self._live_groups(), [group])
+
+    def test_a_member_is_finished_only_after_its_receipt(self) -> None:
+        self._private_list()
+        self._add_approved("first l1", "a" * 40)
+        self._add_approved("second l1", "b" * 40)
+        group = self._claim()
+        first, _ = (member.row for member in group.members)
+        self.assertEqual(group.finished_rows, frozenset())
+        group = group.set_outcome(first, merge_bisect.Outcome.MERGED, published_tip="1" * 40)
+        self.assertEqual(group.finished_rows, frozenset())
+        group = group.set_outcome(first, merge_bisect.Outcome.MERGED, published_tip="1" * 40, completion_receipt="merged")
+        self.assertEqual(group.finished_rows, {first})
 
     def test_stopping_a_group_resume_keeps_its_merged_result(self) -> None:
         self._private_list()
