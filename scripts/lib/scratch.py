@@ -3442,27 +3442,48 @@ def _checked_repos(path: Path, tree: build_folders.AuthorizedRemovalParent,
     return found
 
 
+@contextmanager
+def open_repository_folder(folder: Path) -> Generator[int]:
+    """Refuse a link that replaced a folder after the parent scan."""
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
 def _repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     found: list[Path] = []
-    if depth is RepositoryDepth.ALL and path.is_symlink():
-        raise ValueError(f"{path}: cannot inspect a symbolic link")
     pending = [(path, depth)]
     while pending:
         folder, limit = pending.pop()
         try:
-            try:
-                _ = (folder / ".git").lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                found.append(folder)
-                continue
-            if limit == 0:
-                continue
-            remaining = limit - 1 if isinstance(limit, int) else limit
-            with os.scandir(folder) as entries:
-                children = [Path(entry.path) for entry in entries
-                            if entry.name not in skipped and entry.is_dir(follow_symlinks=False)]
+            location = folder
+            if folder == path:
+                # Only the caller's top path can name a folder through a link.
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    try:
+                        location = path.resolve(strict=True)
+                    except (FileNotFoundError, NotADirectoryError):
+                        return []
+                    info = location.stat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return []
+            with open_repository_folder(location) as directory:
+                try:
+                    _ = os.lstat(".git", dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+                else:
+                    found.append(folder)
+                    continue
+                if limit == 0:
+                    continue
+                remaining = limit - 1 if isinstance(limit, int) else limit
+                with os.scandir(directory) as entries:
+                    children = [folder / entry.name for entry in entries
+                                if entry.name not in skipped and entry.is_dir(follow_symlinks=False)]
         except OSError:
             if depth is RepositoryDepth.ALL:
                 raise

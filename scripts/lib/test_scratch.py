@@ -3703,6 +3703,10 @@ scratch.remove_folder(Path(sys.argv[1]), scratch.TaskRemoval("gate:copy", time.t
                     self.assertTrue(scratch.ended(record.task, 1_000_020.0 + lifetime))
 
     def test_removal_keeps_unsaved_work_five_levels_down(self) -> None:
+        loose = self.base / "loose"
+        _ = loose.write_text("scratch")
+        with self.subTest(check="loose file"):
+            self.assertIsNone(scratch.unsaved_work(loose))
         root = self.base / "deep"
         repo = root / "a/b/c/d/repo"
         repo.mkdir(parents=True)

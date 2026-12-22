@@ -1619,29 +1619,41 @@ def git_folders(path: Path) -> Iterator[Path]:
     pending = [path]
     while pending:
         folder = pending.pop()
-        children: list[Path] = []
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if entry.name == ".git":
-                    yield folder
-                elif entry.is_dir(follow_symlinks=False):
-                    children.append(Path(entry.path))
+        with scratch.open_repository_folder(folder) as directory:
+            try:
+                marker = os.lstat(".git", dir_fd=directory)
+            except FileNotFoundError:
+                marker = None
+            else:
+                yield folder
+            children: list[Path] = []
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if marker is not None and entry.name.lower() == ".git" and entry.inode() == marker.st_ino:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append(folder / entry.name)
         pending.extend(reversed(children))
+
+
+def git_checks(path: Path, verified_repos: tuple[Path, ...] = ()) -> Iterator[tuple[Path, GitWork]]:
+    """Report each worktree so a caller can protect a specific removal path."""
+    try:
+        for repo in git_folders(path):
+            if stat.S_ISLNK((repo / ".git").lstat().st_mode):
+                yield repo, GitWork.UNREADABLE
+            elif repo not in verified_repos:
+                yield repo, repo_git_work(repo)
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        yield path, GitWork.UNREADABLE
 
 
 def git_work(path: Path, *, verified_repos: tuple[Path, ...] = ()) -> GitWork:
     """Check that each worktree has its work on a main branch."""
-    try:
-        for repo in git_folders(path):
-            if (repo / ".git").is_symlink():
-                return GitWork.UNREADABLE
-            if repo not in verified_repos:
-                result = repo_git_work(repo)
-                if result is not GitWork.SAVED:
-                    return result
-        return GitWork.SAVED
-    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
-        return GitWork.UNREADABLE
+    for _, result in git_checks(path, verified_repos):
+        if result is not GitWork.SAVED:
+            return result
+    return GitWork.SAVED
 
 
 def when(timestamp: float) -> str:

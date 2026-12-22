@@ -738,6 +738,26 @@ class FolderAuditTests(unittest.TestCase):
         _ = self.judge_clones([clone], mac=True, free_space=0)
         self.assertEqual((checkout / "asset").read_text(), "unsaved source")
 
+        for order in ("dirty-first", "unreadable-first", "dirty-only"):
+            with self.subTest(order=order):
+                clone = self.clone_folder(order, 0.25)
+                target = clone / "target"
+                for name in ("a", "z"):
+                    (target / name).mkdir()
+                first, second = [entry for entry in target.iterdir() if entry.is_dir()]
+                dirty, broken = (second, first) if order == "unreadable-first" else (first, second)
+                repo = folder(dirty / "b/c/repo")
+                git(repo, "init", "-q")
+                if order != "dirty-only":
+                    (broken / ".git").mkdir()
+                age(clone, 0.25 / 24)
+                expected = tmp_sweep.UNSAVED_WORK if order == "dirty-only" else tmp_sweep.UNREADABLE
+                for removing in (False, True):
+                    with self.subTest(removing=removing):
+                        result = self.judge_clones([clone], mac=True, free_space=0, removing=removing)
+                        self.assertEqual(result[clone], expected)
+                        self.assertEqual((repo / "file").read_text(), "x")
+
     def test_below_the_mac_floor_lists_external_cargo_output_without_freeing_space(self) -> None:
         clone = self.clone_folder("external-output-clone", 0.25, dirty=True)
         (clone / "target/build").unlink()

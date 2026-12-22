@@ -19,8 +19,8 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Generator, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3100,6 +3100,47 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         with self.subTest(check="clone tier"):
             self.assertTrue(tmp_sweep.holds_git(root))
 
+    def test_git_lookup_on_a_case_insensitive_disk(self) -> None:
+        root = self.tmp / "mixed-case"
+        (root / ".GIT").mkdir(parents=True)
+        lookup = os.lstat
+
+        def insensitive(name: str, *, dir_fd: int) -> os.stat_result:
+            return lookup(".GIT" if name == ".git" else name, dir_fd=dir_fd)
+
+        if not (root / ".git").exists():
+            self.assertFalse(tmp_sweep.holds_git(root))
+            (root / ".GIT/.git").mkdir()
+            self.assertEqual(list(tmp_sweep.git_folders(root)), [root / ".GIT"])
+            (root / ".GIT/.git").rmdir()
+        with mock.patch.object(os, "lstat", insensitive):
+            self.assertTrue(tmp_sweep.holds_git(root))
+
+    def test_a_link_that_replaces_a_listed_folder_keeps_the_tree(self) -> None:
+        outside = self.clone("outside")
+        scan = os.scandir
+        for check in ("sweep", "scratch", "holds_git"):
+            with self.subTest(check=check):
+                root = self.tmp / check
+                child = root / "child"
+                child.mkdir(parents=True)
+
+                @contextmanager
+                def replace_after_scan(directory: int | Path) -> Generator[Iterator[os.DirEntry[str]]]:
+                    with scan(directory) as entries:
+                        yield entries
+                    if not child.is_symlink():
+                        child.rmdir()
+                        child.symlink_to(outside)
+
+                with mock.patch.object(os, "scandir", replace_after_scan):
+                    if check == "sweep":
+                        self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.UNREADABLE)
+                    elif check == "scratch":
+                        self.assertIn("cannot inspect source", scratch.unsaved_work(root) or "")
+                    else:
+                        self.assertTrue(tmp_sweep.holds_git(root))
+
     def test_git_work_beyond_the_recursion_limit(self) -> None:
         root = self.tmp / "deep"
         root.mkdir()
@@ -3114,6 +3155,12 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 child.mkdir()
                 folder = child
             self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.SAVED)
+            marker = folder / ".git"
+            marker.mkdir()
+            try:
+                self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.UNREADABLE)
+            finally:
+                marker.rmdir()
         finally:
             while folder != root:
                 folder.rmdir()
