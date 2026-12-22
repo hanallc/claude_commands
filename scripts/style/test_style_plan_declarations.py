@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import unittest
+from collections.abc import Mapping
 from typing import final
 from unittest import mock
 
@@ -12,7 +13,7 @@ from unittest import mock
 from scripts.production.issues import frontmatter
 
 from scripts.style import rules
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_next_adapter
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -61,7 +62,7 @@ class StylePlanTests(StylePlanFixture):
     def test_decision_refill_waits_on_a_decision_the_declaration_step_skipped_and_does_not_waive_its_finding(self) -> None:
         issue, finding, output = self.refill_after_declaration_move(
             {"crates/alpha/src/parent.rs": "pub struct Parent {\n    old: u32,\n}\n"}, generated_body=False)
-        self.assertIn(f"skipped {issue}: missing generated decision body\n", output)
+        self.assertIn(f"skipped {issue}: {issue}: missing generated decision body\n", output)
         self.assertIn(f"waiting {issue}: skipped by the declaration step\n", output)
         self.assertNotIn("waived", output)
         self.assertEqual([(held.path, held.line, held.state, held.follow) for held in self.ledger().proposal_findings(issue)],
@@ -88,18 +89,17 @@ class StylePlanTests(StylePlanFixture):
         ledger.ticket_drop("3002")
         _ = self.git("rm", "-q", second)
         self.commit_files({"crates/alpha/src/moved.rs": "pub struct Other {\n    old: u32,\n}\n"})
-        compute = style_ledger.Ledger._compute_declaration_groups  # pyright: ignore[reportPrivateUsage]
+        add = style_next_adapter.add_ticket
         queued: list[int] = []
 
-        def declaration_read(ledger: style_ledger.Ledger, *args: object, **kwargs: object) -> style_ledger.DeclarationReading:
-            reading = compute(ledger, *args, **kwargs)  # pyright: ignore[reportArgumentType]
-            batches = ledger._refill_write_batches  # pyright: ignore[reportPrivateUsage]
-            if batches:
-                queued.append(len(batches[-1].operations))
-            return reading
+        def check_before_add(current: style_ledger.Ledger, row: Mapping[str, object]) -> None:
+            followed, = current.named_held((moves.finding_id,))
+            self.assertEqual((followed.path, followed.line), ("crates/alpha/src/moved.rs", 2))
+            batches = current._refill_write_batches  # pyright: ignore[reportPrivateUsage]
+            queued.append(sum(len(batch.operations) for batch in batches))
+            add(current, row)
 
-        # A declaration read inside the selection commits its queued results when it ends.
-        with mock.patch.object(style_ledger.Ledger, "_compute_declaration_groups", autospec=True, side_effect=declaration_read):
+        with mock.patch.object(style_next_adapter, "add_ticket", side_effect=check_before_add):
             self.assertNotIn("waived", self.refill_decisions())
         self.assertTrue(queued)
         self.assertEqual(set(queued), {0})
