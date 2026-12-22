@@ -33,7 +33,7 @@ class NameHit:
 
 
 def name_pattern(names: Iterable[str]) -> re.Pattern[str]:
-    """Match each name as a whole word: "brainstorm" and "morty-answering" are no match."""
+    """Match each name as a whole word: the name "harbor" does not match "harbors" or "harbor-answering"."""
     words = sorted({name.casefold() for name in names}, key=len, reverse=True)
     if not words:
         raise ValueError("no producer names to find")
