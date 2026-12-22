@@ -341,6 +341,28 @@ If the live file is missing, the reader uses the repository file.
 If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
 
+## Owner report
+
+Run `~/.claude/scripts/lib/py scripts/production/owner_report.py` from the repository root.
+The report reads the List and the staff file. It changes no records and proposes no owner.
+It counts each open item once. It excludes Delivered and Closed items.
+
+| Unit value | Count | Show the item |
+| --- | --- | --- |
+| Blank | empty | No |
+| The owner's staff ID or current name | owner | No |
+| A unit whose parent is the owner | own production | Yes |
+| Another staff ID or a unit outside the owner's production | other unit | Yes |
+| No unique match | not resolved | Yes |
+
+The report tries the staff ID first, then the owner's current name, then the current name of a unit.
+A unit name takes precedence over a worker name in the unit search.
+If several units share a name, exactly one must have the owner as its parent for a match.
+
+After the counts, the report groups items by producer and sorts each group by item number.
+Each entry shows the title, owner, Unit value, match and Next step.
+The producer reads the Next step to decide who does the work.
+
 ## List record format
 
 The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
