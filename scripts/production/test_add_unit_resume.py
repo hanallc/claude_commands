@@ -40,6 +40,18 @@ class AddUnitResumeTests(AddUnitTestCase):
         super().setUp()
         write_main_checkout_fixture(Path(self.env["CONF_DIR"]), "origin", self.checkout)
 
+    def test_resume_keeps_the_outside_plan(self) -> None:
+        worktree = self.unit_tree("alpha")
+        plan = self.root / "outside.md"
+        _ = plan.write_text("# Outside plan\n")
+        row = self.prepare_restored_worktree("alpha", worktree, plan=str(plan))
+        _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree))
+        saved = unit_config.read(worktree)
+        assert isinstance(saved, unit_config.UnitConfig)
+        self.assertEqual(saved.plan, unit_config.PlanFile(plan))
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+
     def test_resume_preserves_existing_config_settings_and_launches_with_the_same_staff_id(self) -> None:
         self.write_agent_config(director="sonnet:high")
         worktree = self.unit_tree("alpha")

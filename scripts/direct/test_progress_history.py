@@ -1804,6 +1804,25 @@ print('two homes isolated; recorder lock retained; caller restored')
             at=at,
         )
 
+    def test_start_run_saves_an_outside_plan_only_if_the_file_exists(self) -> None:
+        unit = recorded_unit("Example", "unit-a", self.working_dir,
+                             self.root / "example-production.md", plan="docs/old.md")
+        plan = self.root / "outside.md"
+        arguments = ("start-run", "--session-dir", str(unit_runs.RUN_ROOT / "outside-plan"),
+                     "--working-dir", str(self.working_dir), "--plan-doc", str(plan),
+                     "--main-family", "codex", "--main-model", "gpt-main", "--main-effort", "xhigh",
+                     "--main-session-id", str(unit.current_session))
+        refused = self.run_failing_command(*arguments, at=1_700_000_000)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(str(plan), refused.stderr)
+        _ = plan.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        _ = self.run_command(*arguments, at=1_700_000_001)
+        state = self.read_state(unit_runs.RUN_ROOT / "outside-plan")
+        self.assertEqual(state["project_plan_doc"], str(plan.resolve()))
+        config = unit_config.read(self.working_dir)
+        assert isinstance(config, unit_config.UnitConfig)
+        self.assertEqual(config.plan, unit_config.PlanFile(plan.resolve()))
+
     def test_start_run_assigns_its_plan_to_the_registered_unit(self) -> None:
         unit = recorded_unit("Example", "unit-a", self.working_dir,
                              self.root / "example-production.md", plan="docs/old.md")

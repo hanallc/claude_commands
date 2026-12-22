@@ -1568,7 +1568,8 @@ The group files its remaining intermittent and unexplained failures before it ar
 The gate logs stay with the group evidence.
 Exit 0 reports a fully merged group. Exit 1 reports a hold, a return or a failure. Exit 77 reports a tree change.
 
-Shrink and as-built items use their commit subject's plan slug within the configured plan folder.
+Shrink and as-built items use the plan slug from the commit subject in the configured plan folder.
+For a plan outside the repository, the merge gate uses `docs/plans` for these items.
 Subjects without the closing-item format retain the configured plan.
 Ancestry uses each pending commit's first parent as the test merge base.
 It skips the commit if a clean test merge leaves the fetched `origin/main` tree unchanged.

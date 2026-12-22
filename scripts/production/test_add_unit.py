@@ -578,6 +578,18 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
         self.assertEqual(stub.read_bytes(), source)
 
+    def test_launch_keeps_an_outside_plan_off_the_merge_branch(self) -> None:
+        plan = self.root / "outside.md"
+        refused = self.cli("alpha", str(plan))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(str(plan), refused.stderr)
+        _ = plan.write_bytes(self.plan.read_bytes())
+        _ = self.successful("alpha", str(plan))
+        saved = unit_config.read(self.unit_tree("alpha"))
+        assert isinstance(saved, unit_config.UnitConfig)
+        self.assertEqual(saved.plan, unit_config.PlanFile(plan))
+        self.assertIn(f"/unit:direct {plan}", self.opening_prompt())
+
     def test_name_only_uses_the_plan_in_unit_config(self) -> None:
         worktree = self.unit_tree("alpha")
         _ = self.git("worktree", "add", "-b", "alpha-worktree", str(worktree), "build-followups")

@@ -94,7 +94,9 @@ Loop/verbose only:
    or `CARGO_BERTH_RUN`. Exit `6` has already spent the engine's single
    ten-second deadline: invoke no retry.
 6. Stage the phase, its plan doc, and `${NEXT_ITEMS_PATH}` when
-   approved and changed. Every code checkpoint uses this message:
+   approved and changed. If the plan is outside the repository, edit it in place.
+   Do not stage that plan or make a shrink commit for it.
+   Every code checkpoint uses this message:
 
    ```
    checkpoint(<plan-slug>): phase N — <title>

@@ -836,6 +836,17 @@ class LifecycleTests(LifecycleFixture):
                 "this showrunner has no admission receipt. New productions require Merge checkout."), result.stdout)
         self.assertFalse(receipt.exists())
 
+    def test_open_reports_an_outside_plan_without_committing_it(self) -> None:
+        _ = self.git("switch", "-c", "production")
+        plan = self.root / "outside.md"
+        self.write(plan, "# Outside plan\n")
+        self.write(self.alpha / ".unit.toml", f'plan = "{plan}"\nresponsibilities = []\n')
+        result = self.run_lifecycle("open")
+        self.assert_step(result, "ok")
+        self.assertEqual(sum(str(plan) in line for line in result.stdout.splitlines()), 1, result.stdout)
+        self.assertEqual(self.git("show", "--pretty=format:", "--name-only", "HEAD"),
+                         "docs/plans/example-production.md")
+
     def test_open_skips_missing_plan_then_commits_it_on_rerun(self) -> None:
         _ = self.git("rm", "--cached", "docs/plans/alpha.md")
         _ = self.git("rm", "docs/plans/beta.md")
