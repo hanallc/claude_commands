@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from datetime import date
 
 from scripts.lib.showrunner_state import state_root
-from scripts.list_copy.proof import wait_for
+from scripts.list_copy.wait import wait_for
 from scripts.list_stop import admission, list_stop
 from scripts.list_stop.proof import Proof
 from scripts.prioritize import renumber, writer_lock
