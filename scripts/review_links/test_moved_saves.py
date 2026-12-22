@@ -131,6 +131,39 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_recovery_of_a_moved_change_sends_the_item_words_until_an_answer(self) -> None:
+        case, _, row = self.filed_studio_team_question(changes=1)
+        key, path = "page-owner/C1", case.fixture.review_list
+        before = change_review.review_rows(path)[0]["Change"]
+        delivery, _ = review_page.submit(case.root, case.body(key, "question", "Which colors stay?"), case.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        case.status.release_owned_claims((delivery.attempt,))
+        original = path.read_bytes()
+        self.move_change(case, row)
+        item_changes.edit_change(path, "C1", lambda item, held: replace(item_changes.changed_cells(
+            item, held, {**item_changes.cells(item, held), "Change": "The page keeps two colors."}),
+            state=list_records.ItemState.CLOSED, closing_words="The item is complete.",
+            closed=datetime.now(UTC)))
+        self.assertIs(list_records.load(row.keeper, row.item.id).state, list_records.ItemState.CLOSED)
+        question = case.status.slots(delivery.page, "C1").question
+        assert isinstance(question, change_page.OpenQuestion)
+        with patch.object(change_page, "send_to_staff", side_effect=OSError("The console is not available.")):
+            change_page.recover_pending(change_page.DeliveryStatus(case.root))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            change_page.recover_pending(change_page.DeliveryStatus(case.root))
+            self.assertTrue(sent.called, "A Closed item keeps its open question.")
+            for call in sent.call_args_list:
+                message = cast(str, call.args[2])
+                self.assertIn("Change: The page keeps two colors.", message)
+                self.assertNotIn(before, message)
+            sent.reset_mock()
+            status = change_page.DeliveryStatus(case.root)
+            self.assertTrue(status.answer_question(delivery.page, "C1", question.question_id, "Blue and green."))
+            change_page.recover_pending(status)
+            sent.assert_not_called()
+        self.assertIs(list_records.load(row.keeper, row.item.id).state, list_records.ItemState.CLOSED)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_undo_keeps_a_change_cancelled_after_release(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)
         path = case.fixture.review_list
