@@ -1016,6 +1016,21 @@ class StopResumeTests(unittest.TestCase):
                         arguments = world.arguments[-1]
                         window = arguments.index("--autocompact")
                         self.assertEqual(arguments[window + 1], "300000")
+                    elif interruption == "complete":
+                        activity = case.client.pane_activity
+                        reads: list[str] = []
+
+                        def delayed_shell(pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
+                            if pane == old_pane and not world.active:
+                                reads.append(pane)
+                                if len(reads) == 1:
+                                    return herdr.PaneRunning(("python3",))
+                            return activity(pane)
+
+                        with (patch.object(case.client, "pane_activity", side_effect=delayed_shell),
+                              patch.object(herdr, "time", Mock(wraps=time, monotonic=lambda: case.clock.elapsed, sleep=case.advance))):
+                            result = resume_dwight()
+                        self.assertEqual(reads, [old_pane, old_pane])
                     else:
                         result = resume_dwight()
                     self.assertIsInstance(result, stop_resume.ClaudeUp, result)

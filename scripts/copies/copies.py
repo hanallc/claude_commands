@@ -1600,6 +1600,7 @@ def frozen_at_head(source: Path, policy: SourcePolicy, merge: MergePolicy) -> bo
 
 @contextmanager
 def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
+                     prepare_code: Callable[[Path], None] | None = None,
                      release: Callable[[Path], None] | None = None,
                      validate: Callable[[Path], None] | None = None,
                      command_use: build_folders.CommandFolderUse | Literal["prepare"] = "prepare") -> Generator[Path]:
@@ -1608,7 +1609,7 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
 
     with ExitStack() as lifetime, ExitStack() as claims:
         with ExitStack() as preparing:
-            # Keep the allocation hold until the source is ready: a run that takes free names cannot take this one (List 2887).
+            # Keep the name until both the snapshot and the command code are ready (List 2887).
             use = (command_use if isinstance(command_use, build_folders.AllocateCommandFolder)
                    else build_folders.AllocatePreparedFolder(preparing))
             # The snapshot is a full checkout, so it goes in the build root, not in the session temporary folder.
@@ -1622,6 +1623,8 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
                 tree.mkdir()
                 origin = prepare_requested_source(tree, source, policy, merge)
                 write_snapshot_origin(tree, origin, policy)
+            if prepare_code is not None:
+                prepare_code(tree)
         token = ADMISSION_SOURCE_COPIES.set((*ADMISSION_SOURCE_COPIES.get(),
             AdmissionSourceCopy(tree, copy_source(source))))
         try:
@@ -2204,6 +2207,7 @@ def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
     check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.RunIdentity, ...] = (),
+    prepare_code: Callable[[Path], None] | None = None,
     release_source: Callable[[Path], None] | None = None,
     hold_command: bool = False,
     no_handoff: bool = False,
@@ -2222,7 +2226,7 @@ def _command_copy(
             if release_source is not None:
                 source = Path(repo).expanduser().resolve()
                 repo = scope.enter_context(requested_source(source, policy, merge, release=release_source,
-                                                            validate=check_source))
+                                                            prepare_code=prepare_code, validate=check_source))
                 check_source = None
                 policy = CommittedSource(commit_at(repo, "HEAD"))
                 merge = NO_MERGE
@@ -4868,14 +4872,17 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
         releases = scope.enter_context(build_folders.capture_folder_releases()) if wait_args is not None else {}
         original = Path(__file__).resolve()
 
+        def copy_run_code(snapshot: Path) -> None:
+            pin = snapshot.parent / "run-code"
+            root = original.parents[2]
+            with build_folders.hold_path_changes((pin,)):
+                _ = shutil.copytree(root / "scripts", pin / "scripts", symlinks=True,
+                                    ignore=shutil.ignore_patterns("__pycache__"))
+                _ = shutil.copytree(root / "config", pin / "config", symlinks=True)
+
+        prepare_code = copy_run_code if wait_args is not None else None
+
         def release_source(snapshot: Path) -> None:
-            if wait_args is not None:
-                pin = snapshot.parent / "run-code"
-                root = original.parents[2]
-                with build_folders.hold_path_changes((pin,)):
-                    _ = shutil.copytree(root / "scripts", pin / "scripts", symlinks=True,
-                                        ignore=shutil.ignore_patterns("__pycache__"))
-                    _ = shutil.copytree(root / "config", pin / "config", symlinks=True)
             os.chdir(snapshot)
             _ = scope.callback(restore_copy_cwd)
             if os.environ.get("UNIT_DETACHED_RECORD"):
@@ -4895,7 +4902,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 git_dir = ""
             command_use = build_folders.AllocateCommandFolder()
             tree = scope.enter_context(requested_source(source, policy, merge, release=release_source,
-                                                        command_use=command_use))
+                                                        prepare_code=prepare_code, command_use=command_use))
             prepared = DirectCommandCopy(tree)
             environment = {"COPIES_STEP_SOURCE": str(tree), "COPIES_STEP_POOL": str(copy_source(tree)),
                            "COPIES_STEP_REPOSITORY": str(source), "COPIES_STEP_GIT_DIR": git_dir,
@@ -4930,7 +4937,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 targets = targets.restrict(direct, reason, retained_labels=gate_reason_labels(direct))
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, no_handoff=no_handoff, check_source=check_source,
-                                                         replaces=replaces, release_source=release_source,
+                                                         replaces=replaces, prepare_code=prepare_code,
+                                                         release_source=release_source,
                                                          place_unnamed_gate=prepares_gate,
                                                          hold_command=True, run_kind=run_kind))
             tree = prepared.tree

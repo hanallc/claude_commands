@@ -7387,6 +7387,10 @@ class RunnerAuthorizationTests(unittest.TestCase):
                 with self.subTest(operation=operation, access=access), AdmissionFixture() as fixture:
                     request = fixture.request(step="build")
                     grant = only_admitted(fixture.server.handle_request(request))
+                    # The grant clears the source alert on another thread, and the state keeps that entry until it ends.
+                    for job in fixture.server.source_alert_jobs:
+                        assert job.future is not None
+                        self.assertTrue(job.future.result(test_hang_guard.TEST_HANG_GUARD_SECS))
                     home = fixture.root / "guard-home"
                     state = home / ".local/state"
                     state.mkdir(parents=True)

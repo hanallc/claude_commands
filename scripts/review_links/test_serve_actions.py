@@ -453,6 +453,32 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.hold_states(), [])
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
+    def test_studio_load_gets_an_old_page_at_once_but_never_without_a_save(self) -> None:
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        keeper, item = self.list_keeper_item("First title")
+        first = self.request(studio_page.PAGE_PATH, headers=navigation)
+        _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
+        item_link = studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{item.id}"})
+        with patch.object(self.server.studio_cache, "build", side_effect=OSError("A load must not render.")):
+            for path in (studio_page.PAGE_PATH, item_link):
+                old = self.request(path, headers=navigation)
+                self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
+                self.assertIn(b"data-page-facts data-studio-old data-studio-etag=", old.body)
+        refreshed = self.request(studio_page.PAGE_PATH, headers={"If-None-Match": first.headers["etag"]})
+        self.assertIn(b"Second title", refreshed.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", refreshed.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", self.request(studio_page.PAGE_PATH, headers=navigation).body)
+
+        def save(_handler: serve.ReviewLinksHandler, _route: object) -> None:
+            _ = the_list.update(keeper.id, item.id, {"title": "Title from the page"}, source="nate")
+            _handler.redirect(studio_page.PAGE_PATH)
+
+        with patch.object(serve.ReviewLinksHandler, "_post_route", save):
+            self.assertEqual(self.post(studio_page.PAGE_PATH, "")[0], 303)
+        saved = self.request(studio_page.PAGE_PATH, headers=navigation)
+        self.assertIn(b"Title from the page", saved.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", saved.body)
+
     def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="layout")
@@ -3336,7 +3362,7 @@ const until=async(test,message)=>{
         page = self.server.studio_cache.read("")
         count = record_table.MAX_WINDOW_ROWS + 1
         screen = studio_cache.StudioScreen(0, 0, (), ((0, 1),) * count, b"")
-        with patch.object(self.server.studio_cache, "read", return_value=replace(page, screen=screen)):
+        with patch.object(self.server.studio_cache, "kept_version", return_value=replace(page, screen=screen)):
             for positions in ("", ",".join(map(str, range(count)))):
                 with self.subTest(positions=positions):
                     reply = self.request(studio_page.PAGE_PATH, headers={"X-Studio-Rows": positions, "If-Match": page.etag})
