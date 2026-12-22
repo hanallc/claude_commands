@@ -336,6 +336,7 @@ Ctrl-G clears unfinished shell input.
 If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
 For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
 If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
+The error names the missing step.
 A selected caller hands off the batch before any signal.
 Linux uses a user systemd service.
 macOS uses a detached process.

@@ -1934,6 +1934,7 @@ class Herdr(pane_reader.HerdrReader):
 
     def _clear_shell_input(self, pane: str, deadline: float) -> None:
         # Ctrl-G clears unfinished input even before zsh shows a continuation prompt.
+        failure = "Herdr did not confirm the keyboard reset of the pane in time"
         try:
             send_ctrl_g = True
             while time.monotonic() < deadline:
@@ -1941,6 +1942,7 @@ class Herdr(pane_reader.HerdrReader):
                     if not self._reset_keyboard(pane, deadline) or time.monotonic() >= deadline:
                         break
                     self._send_keys(pane, "ctrl+g")
+                    failure = "no clean shell prompt after Ctrl-G"
                 screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
                 send_ctrl_g = screen.rstrip().endswith("3;5u")
                 if not send_ctrl_g and not _continuation_prompt(screen):
@@ -1951,7 +1953,7 @@ class Herdr(pane_reader.HerdrReader):
                 time.sleep(min(PANE_POLL_SECONDS, remaining))
         except HerdrFailure as error:
             raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
-        raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
+        raise HerdrFailure(f"{self.session}:{pane}: {failure}")
 
     @_target_check_retries()
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:

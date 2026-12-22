@@ -1636,7 +1636,9 @@ class ShellKeyboardTests(unittest.TestCase):
                 self.assertEqual(len(keys), 2)
                 self.assertAlmostEqual(clock.elapsed, 3 * herdr.PANE_POLL_SECONDS)
             else:
-                with self.assertRaisesRegex(herdr_types.HerdrFailure, "no clean shell prompt after Ctrl-G"):
+                error = ("Herdr did not confirm the keyboard reset of the pane in time" if case == "missing"
+                         else "no clean shell prompt after Ctrl-G")
+                with self.assertRaisesRegex(herdr_types.HerdrFailure, error):
                     client.run_in_pane("worker", ["echo", "clean"])
                 self.assertEqual(commands, [])
                 self.assertEqual(len(keys), 0 if case == "missing" else 2)
