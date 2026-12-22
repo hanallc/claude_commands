@@ -972,6 +972,8 @@ _GATE_ATTEMPT_ERRORS = (OSError, ValueError, KeyError, TypeError, AwsUnavailable
 @dataclass
 class _GatePoll:
     instance: str
+    region: str
+    zone: str
     owner: ledger.GateWorkerOwner
     bucket: str
     unreachable_wait_s: float
@@ -986,6 +988,7 @@ class _GatePoll:
     interruption_code: str = ''
     result_seen_at: int | None = None
     guest_error: bool = False
+    outcome: dict[str, object] | None = None
 
     def completed(self) -> dict[str, object]:
         return {'status': 'complete', 'instance': self.instance, 'result_file': RESULT_FILE}
@@ -2470,15 +2473,17 @@ class GateWorker:
             if isinstance(poll, dict):
                 return poll
             try:
-                try:
-                    self.announce_poll(folder, request)
-                    while (result := self.observe_box(folder, request, poll)) is None:
+                self.announce_poll(folder, request, poll)
+                while poll.outcome is None:
+                    poll.outcome = self.observe_box(folder, request, poll)
+                    if poll.outcome is None:
                         self.pause(settings().number('result_poll_s'))
-                    return result
-                finally:
-                    self.finish_poll(folder, request, poll)
             except _GATE_ATTEMPT_ERRORS as error:
-                return poll.failure(error, paired=request.get('task') == 'paired')
+                poll.outcome = poll.failure(error, paired=request.get('task') == 'paired')
+            finally:
+                self.finish_poll(folder, request, poll)
+            assert poll.outcome is not None
+            return poll.outcome
         finally:
             if request.get('source_form') == gate_source.SOURCE_FORM and request.get('task') != 'paired':
                 discard_settled_source_archive(folder, self.book, ledger.text(request, 'attempt'))
@@ -2584,16 +2589,21 @@ class GateWorker:
                 return worker_declined(launched)
             start.owner = None
             now = time.monotonic()
-            return _GatePoll(launched, owner, ledger.text(deployment, 'bucket'),
+            return _GatePoll(launched, self.box_region, self.box_zone, owner, ledger.text(deployment, 'bucket'),
                              unreachable_wait_s, now, now)
         except _GATE_ATTEMPT_ERRORS as error:
             self.settle_unlaunched(folder, request, start)
             return {'status': 'fallback', 'reason': str(error)}
 
-    def announce_poll(self, folder: Path, request: dict[str, object]) -> None:
+    def poll_launch(self, folder: Path, poll: _GatePoll) -> dict[str, object]:
+        self.box_region, self.box_zone = poll.region, poll.zone
         launch = read(folder / 'launch.json')
         size = ledger.text(ledger.mapping(launch['arguments']), 'InstanceType')
         self.size_vcpus = ledger.gate_vcpus(size) or CPU_TRIAL_VCPUS.get(size, 0)
+        return launch
+
+    def announce_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
+        launch = self.poll_launch(folder, poll)
         cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
             stage='launch', region=self.box_region, zone=self.box_zone))
         self.publish_use()
@@ -2602,7 +2612,7 @@ class GateWorker:
 
     def observe_box(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> dict[str, object] | None:
         launch_path = folder / 'launch.json'
-        launch = read(launch_path)
+        launch = self.poll_launch(folder, poll)
         arguments = ledger.mapping(launch['arguments'])
         limit = float(str(launch.get('gate_time_limit_s', 0)))
         attempt = ledger.text(request, 'attempt')
@@ -2797,22 +2807,26 @@ class GateWorker:
     def finish_poll(self, folder: Path, request: dict[str, object], poll: _GatePoll) -> None:
         attempt = ledger.text(request, 'attempt')
         paired = request.get('task') == 'paired'
+        self.box_region = poll.region
         seen_at = poll.result_seen_at if poll.result_seen_at is not None else ledger.GATE_RESULT_NOT_RECEIVED
-        with cancellation.defer_cleanup_signals():
-            try:
-                if poll.result_seen_at is not None and not paired:
-                    save(folder / 'outcome.json', poll.completed())
-            finally:
+        try:
+            with cancellation.defer_cleanup_signals():
                 try:
-                    cause = self.terminate(attempt, poll.instance, poll.owner, result_seen_at=seen_at)
-                    if cause is not None:
-                        print(booking_close_pending_message(cause), file=sys.stderr)
-                except GateTerminationUnconfirmed as error:
-                    if paired:
-                        raise
-                    print(str(error), file=sys.stderr, flush=True)
-                    alert_gate_fault(f'aws-gate-stop-{attempt}',
-                        f'AWS gate {attempt}: termination of {poll.instance} in {self.box_region} is unconfirmed.')
+                    if poll.result_seen_at is not None and not paired:
+                        save(folder / 'outcome.json', poll.completed())
+                finally:
+                    try:
+                        cause = self.terminate(attempt, poll.instance, poll.owner, result_seen_at=seen_at)
+                        if cause is not None:
+                            print(booking_close_pending_message(cause), file=sys.stderr)
+                    except GateTerminationUnconfirmed as error:
+                        if paired:
+                            raise
+                        print(str(error), file=sys.stderr, flush=True)
+                        alert_gate_fault(f'aws-gate-stop-{attempt}',
+                            f'AWS gate {attempt}: termination of {poll.instance} in {self.box_region} is unconfirmed.')
+        except _GATE_ATTEMPT_ERRORS as error:
+            poll.outcome = poll.failure(error, paired=paired)
 
 
 def record_history_limit_stop(request: dict[str, object], launch: dict[str, object]) -> None:

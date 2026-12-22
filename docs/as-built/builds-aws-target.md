@@ -732,9 +732,11 @@ It compares log ETags and downloads the log when it changes.
 The worker signs each read for the bucket region and sends it over one shared HTTPS connection.
 It reads one response at a time. It reconnects once if S3 closes an idle connection.
 The worker makes up to three attempts for connection failures and HTTP 500, 502, 503 and 504.
-All attempts share one request deadline.
+One deadline covers the wait for the connection and all attempts.
 If S3 rejects the credentials, the worker reads them again and retries once.
-A download replaces the destination only after the worker receives the complete body.
+The worker accepts a complete chunked response or a body that matches `Content-Length`.
+It rejects a response that uses only the connection close to mark the end.
+It replaces the destination only after it receives the complete body.
 
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.

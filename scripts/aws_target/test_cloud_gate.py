@@ -70,7 +70,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import atomic_file, conf, file_lock, limit_stops, process_stop, waits
+from scripts.lib import atomic_file, cancellation, conf, file_lock, limit_stops, process_stop, waits
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
 )
@@ -269,7 +269,7 @@ class ArtifactReadTests(unittest.TestCase):
                 raise result
             return result
 
-        return SimpleNamespace(host=host, timeout=timeout, sock=None, request=request, getresponse=reply, close=lambda: None)
+        return SimpleNamespace(host=host, timeout=timeout, sock=mock.Mock(), request=request, getresponse=reply, close=lambda: None)
 
     def test_signed_listing_and_concurrent_downloads_share_a_connection(self) -> None:
         url = s3_presign.presign('GET', 'bucket.s3.us-east-1.amazonaws.com', '', 'us-east-1',
@@ -314,6 +314,82 @@ class ArtifactReadTests(unittest.TestCase):
         self.assertIn('Credential=access1%2F', self.requests[0])
         self.assertIn('Credential=access2%2F', self.requests[1])
 
+    def test_unknown_refusal_hides_signature_and_previous_access_key(self) -> None:
+        signature = 'd636fcf462db6e3b52330d4f76e10951f35e87621293169197816520e1c4a4c2'
+        for code in ('X' + signature, 'Badaccess1Value'):
+            with self.subTest(code=code):
+                self.replies = [S3Reply(403, f'<Error><Code>{code}</Code></Error>'.encode())]
+                if code.startswith('Bad'):
+                    self.replies.insert(0, S3Reply(403, b'<Error><Code>ExpiredToken</Code></Error>'))
+                with self.assertRaises(cloud_gate.AwsServiceFailure) as caught:
+                    _ = self.reader.etags('bucket', 'prefix')
+                self.check_chain(caught.exception)
+                self.assertEqual(str(caught.exception), 'list-objects-v2: 403')
+                self.assertIsNone(caught.exception.__context__)
+                self.assertIsNone(caught.exception.__cause__)
+
+    def test_lock_timeout_leaves_the_active_connection_open(self) -> None:
+        self.replies = [S3Reply(404, b''), S3Reply(200, b'first'), S3Reply(200, b'<ListBucketResult/>')]
+        self.assertFalse(self.reader.download('bucket', 'key', self.folder / 'missing'))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            active = pool.submit(self.reader.download, 'bucket', 'x', self.folder / 'x')
+            self.assertTrue(self.first.wait(2))
+            connection = self.reader.connection
+            try:
+                with mock.patch.object(self.reader.api, 'timeout_s', .15):
+                    start = time.monotonic()
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        _ = self.reader.etags('bucket', 'prefix')
+                    self.assertGreaterEqual(time.monotonic() - start, .12)
+                    self.assertLess(time.monotonic() - start, 1)
+                self.assertIs(self.reader.connection, connection)
+                self.assertEqual(len(self.requests), 2)
+            finally:
+                self.second.set()
+            self.assertTrue(active.result())
+        self.assertEqual((self.folder / 'x').read_bytes(), b'first')
+        self.assertEqual(self.reader.etags('bucket', 'prefix'), {})
+        self.assertEqual(self.connections, 1)
+
+    def test_reader_helpers_block_cancellation_signals(self) -> None:
+        masks: list[frozenset[int]] = []
+
+        def mask() -> None:
+            masks.append(frozenset(signal.pthread_sigmask(signal.SIG_BLOCK, set())))
+
+        def credentials() -> s3_presign.SigningKey:
+            mask()
+            return self.credentials()
+
+        def header(_name: str) -> str:
+            mask()
+            return str(reply.length)
+
+        self.reader.credentials = credentials
+        reply = S3Reply(200, b'<ListBucketResult/>')
+        self.replies = [reply]
+        previous = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
+        try:
+            with mock.patch.object(reply, 'getheader', side_effect=header):
+                _ = self.reader.etags('bucket', 'prefix')
+        finally:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        self.assertEqual(len(masks), 2)
+        for blocked in masks:
+            self.assertTrue(set(cancellation.CANCELLATION_SIGNALS) <= blocked)
+
+    def test_fresh_connection_after_close_gets_three_attempts(self) -> None:
+        self.replies = [S3Reply(404, b''), *(ConnectionResetError() for _ in range(3)), S3Reply(200, b'ok')]
+        path = self.folder / 'log'
+        self.assertFalse(self.reader.download('bucket', 'key', path))
+        connection = self.reader.connection
+        assert connection is not None
+        connection.sock = None  # HTTPConnection clears the socket after Connection: close.
+        with self.assertRaises(AwsUnavailable):
+            _ = self.reader.download('bucket', 'key', path)
+        self.assertEqual(len(self.requests), 4)
+        self.assertFalse(path.exists())
+
     def test_retries_share_the_budget_except_for_an_idle_reset(self) -> None:
         path = self.folder / 'log'
         for status in (500, 502, 503, 504):
@@ -337,7 +413,7 @@ class ArtifactReadTests(unittest.TestCase):
         self.assertTrue(cloud_gate.aws_down(str(caught.exception)))
 
     def check_chain(self, error: BaseException) -> None:
-        self.assertNotRegex(repr(error), 'access|secret|token|private|X-Amz')
+        self.assertNotRegex(repr(error), 'access|secret|token|private|X-Amz|d636fcf462db6e3b')
         for other in (error.__cause__, error.__context__):
             if other is not None:
                 self.check_chain(other)
@@ -372,6 +448,8 @@ class ArtifactReadTests(unittest.TestCase):
                     self.send_response(403 if mode == 'error' else 200)
                     if mode == 'chunked':
                         self.send_header('Transfer-Encoding', 'chunked')
+                    elif mode != 'close':
+                        self.send_header('Content-Length', str(len(b'<ListBucketResult/>')))
                     self.end_headers()
                     if mode in ('chunked', 'close'):
                         _ = self.wfile.write(b'2\r\nok\r\n0\r\n\r\n' if mode == 'chunked' else b'ok')
@@ -392,7 +470,12 @@ class ArtifactReadTests(unittest.TestCase):
                     path = self.folder / mode
                     connection = HTTPConnection('127.0.0.1', server.server_port)
                     with self.subTest(mode=mode), mock.patch.object(s3_presign, 'HTTPSConnection', return_value=connection):
-                        if mode in ('chunked', 'close'):
+                        if mode == 'close':
+                            _ = path.write_bytes(b'previous')
+                            with self.assertRaises(AwsUnavailable):
+                                _ = reader.download('bucket', 'key', path)
+                            self.assertEqual(path.read_bytes(), b'previous')
+                        elif mode == 'chunked':
                             self.assertTrue(reader.download('bucket', 'key', path))
                             self.assertEqual(path.read_bytes(), b'ok')
                         else:
@@ -7612,6 +7695,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertIs(module['all_passed'], False)
         self.assertEqual(set(summary), {'total_cost_usd', 'cost_basis', 'cleanup_complete'})
         self.assertIs(summary['cleanup_complete'], True)
+
+    def check_cancelled_poll(self, request: dict[str, object], failure: Exception) -> None:
+        cloud_gate.save(self.folder / 'launch.json', {'instance': 'i-attempt', 'region': 'fixture-region',
+                                                       'arguments': {'InstanceType': 'm7a.8xlarge'}})
+        self.record_running_gate('attempt', 'm7a.8xlarge', 'fixture-region')
+        outcome = self.folder / 'outcome.json'
+        pause = mock.Mock(side_effect=KeyboardInterrupt('stop poll'))
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=pause)
+        with (mock.patch.object(worker, 'observe_box', return_value=None),
+              mock.patch.object(worker, 'terminate', side_effect=failure) as terminate,
+              self.assertRaisesRegex(KeyboardInterrupt, 'stop poll')):
+            _ = worker.execute(self.folder, request, self.deployment, outcome_path=outcome)
+        pause.assert_called_once()
+        terminate.assert_called_once()
+        self.assertFalse(outcome.exists())
+
+    def test_poll_interrupt_survives_ledger_failure(self) -> None:
+        self.check_cancelled_poll(self.request, ledger.LedgerUnavailable('ledger failed'))
+
+    def test_paired_poll_interrupt_survives_unconfirmed_termination(self) -> None:
+        self.check_cancelled_poll({**self.request, 'task': 'paired'}, cloud_gate.GateTerminationUnconfirmed('unknown'))
 
     def test_paired_worker_resume_keeps_a_missing_job(self) -> None:
         request = {**self.request, 'task': 'paired', 'base': {'commit': 'base', 'tree': 'base-tree'},
