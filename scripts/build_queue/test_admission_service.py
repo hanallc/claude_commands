@@ -7374,6 +7374,17 @@ class ReplyPublicationTests(unittest.TestCase):
             saved = cast(dict[str, dict[str, object]], json.loads((fixture.state_dir / "state.json").read_text()))
             self.assertEqual(saved["ledger"], json.loads(encode(dict(server.ledger))))
 
+    def test_the_state_without_replies_keeps_every_other_field(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            _ = fixture.connect(fixture.request()).replies()
+            server.ledger["fixture-reply"] = admission_state.ReplayEntry(wire.Ok(), fixture.clock.now())
+            server.persist()
+            saved = admission_state.read_state(fixture.state_dir)
+            self.assertTrue(saved.places)
+            self.assertTrue(saved.ledger)
+            self.assertEqual(admission_state.read_state_without_replies(fixture.state_dir), replace(saved, ledger={}))
+
 
 class RunnerAuthorizationTests(unittest.TestCase):
     def test_imported_mutations_validate_shared_state_and_each_reservation_path(self) -> None:
@@ -7593,6 +7604,8 @@ class RunnerAuthorizationTests(unittest.TestCase):
             self.assertIsInstance(reply, wire.BuildHistoryReply)
             start = records.process_start_time(os.getpid())
             self.assertEqual(fixture.server.caller_versions[records.run_owner(os.getpid(), str(start))], "allowed-version")
+            # A version alone starts no write (List 203); the save before a reload has it.
+            fixture.server.persist(before_reload=True)
             self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions, fixture.server.caller_versions)
 
     def test_ci_estimates_reject_incomplete_label_templates(self) -> None:
@@ -18057,7 +18070,7 @@ class AdmissionConfigurationTests(unittest.TestCase):
             write_memory_config(fixture.root / "build_admission.conf", estimate_refresh_seconds="invalid")
             _ = fixture.server.run_pass()
             with mock.patch.object(fixture.proc, "owner_start", side_effect=current_start):
-                fixture.server.persist()
+                fixture.server.persist(before_reload=True)
             self.assertFalse(fixture.server.reservations)
             self.assertEqual(admission_state.read_state(fixture.state_dir).caller_versions,
                              {f"{live.owner.pid}-{live.owner.start_time}": live.code_version})

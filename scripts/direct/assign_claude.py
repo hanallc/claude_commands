@@ -221,7 +221,7 @@ def _run(launch: ClaudeLaunch) -> int:
     summary = directory / f"impl_summary_{launch.slot}.txt"
     status = directory / f"impl_status_{launch.slot}"
     log = directory / f"impl_agent_{launch.slot}.log"
-    task = f"direct.{launch.role}"
+    task = models_registry.recorded_role_name(launch.role)
     tag = f"{launch.role}:{launch.slot}"
     worker: NewClaudeWorker | ClaudeDeliveryRetry | ClaudeFollowUp = launch.worker
     if isinstance(worker, ClaudeFollowUp):

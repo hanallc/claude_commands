@@ -39,7 +39,7 @@ MESSAGE = Path(__file__).resolve().parent.parent / "message"
 from scripts.message import roster  # noqa: E402
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
-from scripts.message import send_result, session_send, sessions, unit_labels
+from scripts.message import codex_daemon, send_result, session_send, sessions, unit_labels
 from scripts.message.broadcast_notices import (
     PEER_NOTICE as PEER_NOTICE, completed_peer_notices as completed_peer_notices,
     peer_proof_path as _peer_proof_path, save_peer_notices as save_peer_notices,
@@ -328,14 +328,16 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
         outcome = result.header.outcome
         detail = result.header.detail
         if outcome == "sent":
+            arrival = codex_daemon.reported_arrival(done.stderr)
+            warning = arrival.warning if isinstance(arrival, codex_daemon.UnknownClient) else ""
             if announcement:
                 prefix = f"send.py: staff lookup for {session!r}: "
                 for line in done.stderr.splitlines():
                     if line.startswith(prefix):
                         _ = sys.stderr.write(line + "\n")
                         reason = " ".join(line.removeprefix(prefix).split())
-                        return SendAttempt("sent", "", staff_problem=STAFF_PROBLEM + reason)
-            return SendAttempt("sent", "")
+                        return SendAttempt("sent", warning, staff_problem=STAFF_PROBLEM + reason)
+            return SendAttempt("sent", warning)
         if qualified and outcome == "skipped":
             from scripts.message.send import BROADCAST_RECIPIENT_CHANGED, is_once_accepted_skip
             if is_once_accepted_skip(detail) or ("--broadcast-retry" in options and detail == BROADCAST_RECIPIENT_CHANGED):
@@ -411,7 +413,7 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
             return True
         if roster.is_closed_worker(entry):
             return False
-        if isinstance(entry.reach, roster.Messageable):
+        if isinstance(entry.reach, roster.Addressable):
             return bool(entry.reach.address)
         if entry.role == "worker":
             if entry.reach.reason == "blind reviewer":
@@ -423,18 +425,18 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
         if entry.kind == "codex" and not entry.name:
             return bool(_native_id(entry))
         return True
-    return entry.role != "worker" or isinstance(entry.reach, roster.Messageable)
+    return entry.role != "worker" or isinstance(entry.reach, roster.Addressable)
 
 
 def _session_key(entry: roster.RosterEntry, *, recorded_test: bool) -> tuple[str, str]:
-    address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
+    address = entry.reach.address if isinstance(entry.reach, roster.Addressable) else ""
     return entry.kind, (entry.staff_address if recorded_test else _native_id(entry)) or address
 
 
 def _worker_key(entry: roster.RosterEntry) -> tuple[str, ...]:
     assignment = entry.assignment
     run = assignment.session_dir if isinstance(assignment, roster.WorkerAssignment) else ""
-    address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
+    address = entry.reach.address if isinstance(entry.reach, roster.Addressable) else ""
     name = entry.name or (assignment.slot if isinstance(assignment, roster.WorkerAssignment) else "")
     if name:
         unit = unit_labels.unit_of(entry.director)
@@ -620,7 +622,7 @@ def _broadcast(
                 if entry.staff_address in staff_recipients:
                     continue
                 staff_recipients.add(entry.staff_address)
-            elif is_producer and isinstance(entry.reach, roster.Messageable):
+            elif is_producer and isinstance(entry.reach, roster.Addressable):
                 if entry.reach.address in producer_addresses:
                     continue
                 producer_addresses.add(entry.reach.address)
@@ -661,7 +663,7 @@ def _broadcast(
                 return DeliveryAttempt(Delivery(recipient, "no live session", _unreachable(entry, entry.reach)))
             case roster.Messageable("") if announcement:
                 return DeliveryAttempt(Delivery(recipient, "not reached", "no roster address"), True)
-            case roster.Messageable(address):
+            case roster.Messageable(address) | roster.WaitingForCodexClient(address):
                 try:
                     options = ("--here",)
                     if receipt:
@@ -691,7 +693,7 @@ def _broadcast(
     with ThreadPoolExecutor(max_workers=AT_ONCE) as pool:
         attempts = list(pool.map(deliver, chosen))
         for (entry, body, _, _), attempt in zip(chosen, attempts, strict=True):
-            if attempt.reader_notice and isinstance(entry.reach, roster.Messageable):
+            if attempt.reader_notice and isinstance(entry.reach, roster.Addressable):
                 failures.setdefault(body, []).append(entry.reach.address)
         results = [attempt.delivery for attempt in attempts]
         if refresh_workers:
@@ -801,7 +803,10 @@ def _report_announcement(deliveries: list[Delivery]) -> bool:
                 peers[host] = peers.get(host, 0) + count
             case PeerOutput(host, line, session=session):
                 if outcome in ("sent", SENT_AFTER_START):
-                    peers[host] = peers.get(host, 0) + 1
+                    if detail:
+                        peer_rows.setdefault(host, []).append(line)
+                    else:
+                        peers[host] = peers.get(host, 0) + 1
                     continue
                 if outcome == "no live session":
                     print(f"{host}: {line}", file=sys.stderr)
@@ -1117,7 +1122,10 @@ def _remote_broadcast(sender: str, texts: Mapping[BroadcastGroup, str], message_
         outcome = _peer_outcome(line)
         if announcement:
             if outcome in ("sent", SENT_AFTER_START):
-                sent += 1
+                if f" - {outcome}: " in line:
+                    deliveries.append(Delivery(PeerOutput(origin, line, receipt), outcome, line))
+                else:
+                    sent += 1
             if outcome in ("kept", "held"):
                 label, _, detail = line.rpartition(f" - {outcome}")
                 reason = outcome + detail

@@ -3501,15 +3501,51 @@ fi
                   offload.LeftoverObservation(offload_folder_record.LeftoverCheckFailed("fixture unreachable"), ""),
                   offload.LeftoverObservation(ended, answer))) as observe,
               mock.patch.object(eligibility, "read_connection_settings")):
-            self.assertTrue(mac_test.watch_lost_mac_fences(self.paths, (saved,)))
+            holds = mac_test.KeptFenceHolds({})
+            self.assertTrue(mac_test.watch_lost_mac_fences(self.paths, (saved,), holds))
             self.assertTrue(saved.path.exists())
             self.assertTrue(pending.exists())
-            self.assertFalse(mac_test.watch_lost_mac_fences(self.paths, (saved,)))
+            self.assertFalse(mac_test.watch_lost_mac_fences(self.paths, (saved,), holds))
         self.assertEqual(observe.call_count, 2)
         relative = str(remote.relative_to(self.root).with_suffix(""))
         self.assertIn(relative.encode().hex(), cast(str, observe.call_args.args[2]))
         self.assertEqual(claim_state.read_lost_mac_fences(self.paths), ())
         self.assertFalse(pending.exists())
+
+    def saved_lost_claim(self) -> claim_state.HeldClaim:
+        """Save and retire the claim of a run that an outage ended."""
+        path, _ = self.saved_mirror_claim()
+        claim, = claim_state.read_claims(self.paths)
+        pending = claim_state.claim_pending_start(self.paths, path, claim.record)
+        pending.parent.mkdir(parents=True)
+        pending.touch()
+        owner = claim_state.ClaimProcessOwner(os.getpid(), "owner-start")
+        identity = claim_state.claim_identity(claim.record)
+        self.assertTrue(claim_state.save_lost_mac_fence(self.paths, identity, owner))
+        self.assertTrue(claim_state.retire_lost_mac_claim(self.paths, identity, owner))
+        saved, = claim_state.read_lost_mac_fences(self.paths)
+        return saved
+
+    def test_watcher_prints_each_new_reason_that_keeps_a_lost_claim(self) -> None:
+        from scripts.copies import copies
+        from scripts.mac_test import offload
+
+        saved = self.saved_lost_claim()
+        holds = mac_test.KeptFenceHolds({})
+        held = mac_test.ClaimReleaseRefused("the build folder is still held")
+        answers = (held, held, copies.BusyRemoteMirror("the mirror is in use"), held, mac_test.ClaimsReleased(1, ()))
+        output = io.StringIO()
+        with (mock.patch.object(offload, "mac_cleanup_lease"),
+              mock.patch.object(mac_test, "release_exact_claims", side_effect=answers), redirect_stdout(output)):
+            kept = [mac_test.claim_watch_pass(self.paths, mac_test.read_config(), holds) for _ in answers]
+        self.assertEqual(kept, [True, True, True, True, False])
+        name = f'claim_id={saved.record["claim_id"]} what={json.dumps(saved.record["what"])}'
+        self.assertEqual(output.getvalue().splitlines(), [
+            f"Lost Mac claim stays: {name} reason: the build folder is still held",
+            f"Lost Mac claim stays: {name} reason: the mirror is in use",
+            f"Lost Mac claim stays: {name} reason: the build folder is still held",
+            f"Lost Mac claim released: {name}",
+        ])
 
     def interrupt_retirement(self) -> tuple[claim_state.HeldClaim, claim_state.HeldClaim]:
         path, _ = self.saved_mirror_claim()

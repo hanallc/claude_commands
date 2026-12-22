@@ -219,7 +219,10 @@ def command_name(arguments: Sequence[str]) -> str:
         if argument.startswith("--"):
             continue
         if argument.endswith("c"):
-            module = first_import(next(options, "")) if python else ""
+            source = next(options, "")
+            if python and source.startswith("# devtools guarded script\n"):
+                return f"{program} {next(options, '')}".rstrip()
+            module = first_import(source) if python else ""
             return f"{program} -c {module}".rstrip()
         if python and argument.endswith("m"):
             return f"{program} -m {next(options, '')}".rstrip()
