@@ -3725,6 +3725,11 @@ class SendTests(SendFixture):
         self.session("id-1", "recipient")
         base = send.STATE / "keys.json"
         changes = send.STATE / "keys.changes"
+
+        # Row 1a reads both files and writes the full snapshot under the same lock.
+        def save_snapshot(records: review_hold.MessageKeyRecords, directory: Path) -> None:
+            review_hold.write_message_keys(directory, dict(records))
+
         for old_sends, field in ((True, "once_accepted"), (False, "notice_failures"), (False, "delay_notice_attempted")):
             with self.subTest(old_sends=old_sends, field=field):
                 key = f"install-{field}"
@@ -3741,16 +3746,19 @@ class SendTests(SendFixture):
                             states[key]["notice_failures"] = 1
                         else:
                             states[key]["delay_notice_attempted"] = True
-                self.assertFalse(changes.exists())
-                old = cast(send.KeyStates, json.loads(base.read_bytes()))
+                self.assertTrue(changes.exists())
+                stored = cast(send.KeyStates, json.loads(base.read_bytes()))
+                self.assertTrue(stored[key].get("once_accepted"))
                 if not old_sends:
-                    del old[key]["once_accepted"]
-                old["unrelated"] = {"last": {}}
-                write_text_atomic(base, json.dumps(old))
+                    with (mock.patch.object(review_hold.MessageKeyRecords, "save", save_snapshot),
+                          send.key_states(require_readable=True) as old):
+                        del old[key]["once_accepted"]
+                        old["unrelated"] = {"last": {}}
+                    self.assertFalse(changes.exists())
+                    review_hold.prepare_message_keys(send.STATE)
                 with ExitStack() as stack:
                     if old_sends:
-                        # The previous reader sees only the base. Use the real send decision.
-                        _ = stack.enter_context(mock.patch.object(review_hold, "read_message_keys", return_value=old))
+                        _ = stack.enter_context(mock.patch.object(review_hold.MessageKeyRecords, "save", save_snapshot))
                     result = send.send(local_options([
                         "--to", "session:id-1", "--from", "test", "--text", key, "--key", key, "--once-per-key",
                     ]))

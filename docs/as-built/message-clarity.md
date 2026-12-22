@@ -218,12 +218,8 @@ Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 Send includes all changes in each full write of `keys.json`.
 Send writes the full file when the base is smaller than `LARGE_KEY_FILE`.
-Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
-Send checks each changed key in the base under the shared lock.
-If the base record has a recipient in `last`, `once_accepted` or `once_confirmed`, Send joins both files immediately.
-Send also joins both files after it decodes the entire base. A required join reports errors to the caller.
-If a required join fails, send again because Send may have saved the change.
-Otherwise, Send appends one line under the shared lock.
+For a base at or above `LARGE_KEY_FILE`, Send appends one line to `keys.changes` under the shared lock.
+This rule also applies after a full read and when a delivery mark changes.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.

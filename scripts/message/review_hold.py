@@ -236,13 +236,6 @@ def _read_changes(path: Path) -> dict[str, object]:
     return changes
 
 
-def _has_delivery_mark(record: object) -> bool:
-    if not isinstance(record, dict):
-        return False
-    fields = cast(dict[str, object], record)
-    return bool(fields.get("last") or fields.get("once_accepted") or fields.get("once_confirmed"))
-
-
 class MessageKeyRecords(MutableMapping[str, object]):
     """Read a changed key first. Decode a base record only when a caller needs it."""
 
@@ -251,23 +244,20 @@ class MessageKeyRecords(MutableMapping[str, object]):
         self.changes: dict[str, object] = changes
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
-        self.marked: set[str] = set()
+        self.base_size: int = len(text)
         self.positions: dict[str, int] = {}
 
     def _locate(self, key: str) -> None:
         if key in self.before:
             return
-        value: object = None
-        if self.text:
+        value = self.changes.get(key)
+        if self.text and key not in self.changes:
             prefix = _key_prefix(key)
             start = self.text.find(prefix)
             self.positions[key] = start
             if start >= 0:
                 end = self.text.index(b"\n", start + 1)
                 value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
-                if _has_delivery_mark(value):
-                    self.marked.add(key)
-        value = self.changes.get(key, value)
         self.before[key] = value
         if value is not None:
             self.loaded[key] = deepcopy(value)
@@ -306,25 +296,21 @@ class MessageKeyRecords(MutableMapping[str, object]):
         updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
         if not updates:
             return
-        base = directory / "keys.json"
         path = directory / "keys.changes"
-        # A reader of the base alone must see each change to a marked record.
-        required = not self.text or not self.marked.isdisjoint(updates)
-        if required:
-            pending = _read_changes(path)
-            # After a stop between replacement and removal, replay must keep the latest edits.
-            edits = {key: value for key, value in updates.items() if key in pending}
-            if edits:
-                _ = _append_changes(path, edits)
-            self._join(base, path, {**pending, **updates})
-        else:
-            size = _append_changes(path, updates)
-            if size >= LARGE_KEY_FILE or len(self.text) < LARGE_KEY_FILE:
-                try:
-                    self._join(base, path, _read_changes(path))
-                except OSError as error:
-                    print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
+        size = _append_changes(path, updates)
         self.before.update(deepcopy(updates))
+        if size < LARGE_KEY_FILE and self.base_size >= LARGE_KEY_FILE:
+            return
+        try:
+            data = self._render_base(_read_changes(path))
+            write_bytes_atomic(directory / "keys.json", data)
+            self.text = data
+            self.base_size = len(data)
+            self.positions.clear()
+            self.changes.clear()
+            _remove_changes(path)
+        except OSError as error:
+            print(f"Send saved the changes but could not join {path}: {error}", file=sys.stderr)
 
     def _render_base(self, changes: dict[str, object]) -> bytes:
         """Replace changed lines and copy each unchanged range once."""
@@ -360,16 +346,6 @@ class MessageKeyRecords(MutableMapping[str, object]):
             prefix = _key_prefix(key)
             self.positions[key] = self.text.find(prefix)
         return sorted(self.positions[key] + 1 for key in changes if self.positions[key] >= 0)
-
-    def _join(self, base: Path, path: Path, changes: dict[str, object]) -> None:
-        data = self._render_base(changes)
-        write_bytes_atomic(base, data)
-        self.text = data
-        self.positions.clear()
-        self.changes.clear()
-        self.marked = {key for key, value in self.loaded.items() if _has_delivery_mark(value)}
-        if path.exists():
-            _remove_changes(path)
 
 
 def _apply_changes(records: dict[str, object], changes: dict[str, object]) -> None:
