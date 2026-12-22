@@ -7633,10 +7633,15 @@ class AdmissionServer:
             hold, holder = self._target_hold(destination, session, owner)
             if (isinstance(hold, placement.AllowedHost)
                     and (destination.provider == "mac" or is_mac_linux_guest(destination))):
-                from scripts.mac_test import mac_test
+                from scripts.mac_test import claim_state, mac_test
 
                 paths = mac_test.state_paths() if is_mac_linux_guest(destination) or destination.target == "mac" else mac_test.state_paths(destination.target)
-                block = mac_test.blocking_claim_block(paths, session, self.owner_lineage(owner))
+                try:
+                    block = mac_test.blocking_claim_block(paths, session, self.owner_lineage(owner))
+                except claim_state.StateReadError as error:
+                    # An unreadable block closes this host only. The run can use another host.
+                    return placement.TemporaryExclusion(
+                        f"The guest block file is unreadable. {error}" if destination.provider == "ssh" else "state"), holder
                 if not isinstance(block, mac_test.NoMacBlock):
                     return placement.TemporaryExclusion("blocked"), holder
             return hold, holder

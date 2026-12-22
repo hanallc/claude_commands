@@ -4260,6 +4260,7 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(worker.probe_next(), evidence_key)
             _ = fixture.run_pass()
             self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+            _ = publish_candidate(fixture, other)
             self.assertEqual(assignment_for(fixture, other).destination, destination)
 
     def test_a_guest_gate_that_took_no_run_after_its_consume_closes_for_a_retry(self) -> None:
