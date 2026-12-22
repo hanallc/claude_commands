@@ -1106,8 +1106,14 @@ class _BindingScan:
                 if any(self.words[j] in names and j not in binding_indexes
                        for j in range(i + 1, end)):
                     return True
-            # Type annotations, casts and explicit generic arguments. Including uncertain colon
-            # expressions is deliberate: this is a refusal, not an attempt to parse Rust types.
+            # A literal field has a value after the colon. A declared field has a type.
+            if word == ":" and i >= 2 and self.words[i - 2] in {"{", ","}:
+                parent = self.parents.get(i)
+                if parent is not None and self.words[parent] == "{" and not any(
+                        self.words[start] in {"struct", "union", "enum"} and start < parent < end
+                        for start, end in self.named_items):
+                    continue
+            # Check type annotations, casts and explicit generic arguments.
             if word in {":", "->", "as"} or word == "<" and i and self.words[i - 1] == "::":
                 end = next((j for j in self.level(i + 1, len(self.words), True)
                             if self.words[j] in {"=", ";", ",", "{", "}", ")", "=>", "|", ">", ">>"}), len(self.words))
@@ -1138,7 +1144,8 @@ class _BindingScan:
         return any(self.words[bang - 2:bang - 1] == ("::",) and self.words[bang - 1] in names
                    for bang, _ in self.macros)
 
-    def binding_comments(self, scope: BindingScope, rename: BindingRename) -> BindingComments | NoBindingScope:
+    def binding_comments(self, scope: BindingScope, rename: BindingRename, *,
+                         current: tuple[_SourceComment, ...] = ()) -> BindingComments | NoBindingScope:
         indexes = {i for i, comment in enumerate(self.comments)
                    if any(start <= comment.gap < end or comment.gap == end and self.words[end - 1] != "}"
                           for start, end in scope.ranges)}
@@ -1176,6 +1183,8 @@ class _BindingScan:
                 link = (comment.text[start - 1:start] == "[" and comment.text[end:end + 1] == "]"
                         or comment.text[max(0, start - 2):start] == "](" and comment.text[end:end + 1] == ")")
                 if (start, end) not in code and not link:
+                    if i < len(current) and comment.text == current[i].text:
+                        continue
                     return NoBindingScope("prose names the binding")
                 edits.append(CommentRename(comment.start + start, comment.start + end, rename.new))
         return BindingComments(tuple(edits), frozenset(indexes), tuple(functions))
@@ -1670,7 +1679,7 @@ def binding_rename_check(path: str, before: str, after: str, renames: tuple[Bind
         elif not alignment:
             reason = "tokens do not align as approved renames"
         else:
-            comments = original.binding_comments(scope, rename)
+            comments = original.binding_comments(scope, rename, current=edited.comments)
             own = tuple(edit for edit in edits if (edit.old, edit.new) == (rename.old, rename.new)
                         and _contains(scope.ranges, edit.before))
             if not own:
@@ -1712,9 +1721,13 @@ def binding_rename_check(path: str, before: str, after: str, renames: tuple[Bind
                 # Expansion inserts a value token; collapse maps its old value to the surviving shorthand token.
                 visible.update(edit.after for edit in own)
                 targets = {edit.after for edit in own if edit.form != "capture"}
-                if any(i in visible and edited.name_word(i) and (name == rename.old or i not in targets)
-                       for name in (rename.old, rename.new) for i in edited.name_indexes.get(name, ())):
-                    reason = "scope holds a missed use or an unexplained new name"
+                if any(i in visible and edited.name_word(i) for i in edited.name_indexes.get(rename.old, ())):
+                    checks[rename] = RenameNotApplied(path)
+                    refusals[rename] = "scope holds a missed use"
+                    continue
+                if any(i in visible and i not in targets and edited.name_word(i)
+                       for i in edited.name_indexes.get(rename.new, ())):
+                    reason = "scope holds an unexplained new name"
                 elif any(edited.words[i][start:end] == rename.old for i in edited.formats & visible
                          for start, end in _captures(edited.words[i])):
                     reason = "scope holds a missed format capture"

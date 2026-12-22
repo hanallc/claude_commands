@@ -74,10 +74,13 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path, *,
     return environment, arguments
 
 
-def _role_server(role: staff.DocumentJobRole, folder: Path) -> tuple[str, str]:
-    if role == "designer":
-        return plan_write.SERVER_NAME, plan_write.codex_config(folder)
-    return host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
+def _role_servers(job: astra_work.DocumentJob, folder: Path, caller_kind: staff.Kind) -> dict[str, str]:
+    servers: dict[str, str] = {}
+    if job.brief.role == "reviewer":
+        servers[host_diagnostics.SERVER_NAME] = host_diagnostics.codex_config()
+    if job.brief.role == "designer" or plan_write.producer_job(job, caller_kind):
+        servers[plan_write.SERVER_NAME] = plan_write.codex_config(folder)
+    return servers
 
 
 def _enabled_servers(checkout: Path, arguments: list[str], environment: dict[str, str]) -> list[str]:
@@ -126,7 +129,7 @@ def _disable_server(name: str) -> str:
     return f"mcp_servers.{key}.enabled=false"
 
 
-def restrict_servers(home: Path, checkout: Path, arguments: list[str], keep: str) -> None:
+def restrict_servers(home: Path, checkout: Path, arguments: list[str], keep: set[str]) -> None:
     """Disable inherited servers for this launch and verify the final server list."""
     from scripts.lib import nix_env
 
@@ -135,25 +138,27 @@ def restrict_servers(home: Path, checkout: Path, arguments: list[str], keep: str
         raise ValueError(str(loaded))
     environment = {**loaded.env, "CODEX_HOME": str(home)}
     for name in _enabled_servers(checkout, arguments, environment):
-        if name != keep:
+        if name not in keep:
             arguments.extend(("-c", _disable_server(name)))
     enabled = _enabled_servers(checkout, arguments, environment)
-    if enabled != [keep]:
-        others = ", ".join(name for name in enabled if name != keep)
-        failure = f"The Codex account must enable only the {keep} server."
+    if sorted(enabled) != sorted(keep):
+        names = ", ".join(sorted(keep))
+        others = ", ".join(name for name in enabled if name not in keep)
+        noun = "server" if len(keep) == 1 else "servers"
+        failure = f"The Codex account must enable only the {names} {noun}."
         if others:
             raise ValueError(f"{failure} Still on: {others}. Remove them from the account config.toml.")
-        raise ValueError(f"{failure} Check the {keep} setting in the account config.toml.")
+        raise ValueError(f"{failure} Check the {names} setting in the account config.toml.")
 
 
-def _server_disable(setting: str, keep: str) -> bool:
+def _server_disable(setting: str, keep: set[str]) -> bool:
     key = setting.removeprefix("mcp_servers.").removesuffix(".enabled=false")
     if key.startswith('"'):
         try:
             key = cast(str, json.loads(key))
         except ValueError:
             return False
-    return key != keep and setting == _disable_server(key)
+    return key not in keep and setting == _disable_server(key)
 
 
 def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
@@ -191,8 +196,8 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
             source = folder / name
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
-        keep, setting = _role_server(job.brief.role, folder)
-        options = ["-c", setting]
+        servers = _role_servers(job, folder, caller_kind)
+        options = [word for setting in servers.values() for word in ("-c", setting)]
         if documents:
             context = "\n\n".join(documents)
             _ = atomic_file.create_text_atomic(context_path, context)
@@ -201,12 +206,12 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
         arguments = member_launch.codex_command(options, settings=settings, sandbox="read-only",
                                                  trust_folder=checkout).arguments
-        restrict_servers(home, checkout, arguments, keep)
+        restrict_servers(home, checkout, arguments, set(servers))
     return profile, {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
 def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, account_home: str, environment: dict[str, str],
-                               arguments: list[str]) -> None:
+                               arguments: list[str], *, caller_kind: staff.Kind) -> None:
     from scripts.agents import member_launch
     profile = job.profile
     key = "CLAUDE_CONFIG_DIR" if profile.family == "claude" else "CODEX_HOME"
@@ -219,7 +224,8 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
         context = folder / "context.md"
         if context.is_file() and f"model_instructions_file={json.dumps(str(context))}" not in arguments:
             raise ValueError("The native client did not select the saved document job context.")
-        keep, setting = _role_server(job.brief.role, folder)
+        settings = _role_servers(job, folder, caller_kind)
+        keep = set(settings)
         servers: list[str] = []
         for arg in arguments:
             option = arg.removeprefix("--config=").removeprefix("-c").lstrip(" =")
@@ -228,9 +234,11 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
                 raise ValueError(f"The Codex document job cannot set {key} globally.")
             if option.startswith(("mcp_servers", '"mcp_servers"', "'mcp_servers'")):
                 servers.append(arg)
-        if (servers.count(setting) != 1 or ("-c", setting) not in zip(arguments, arguments[1:])
-                or any(not _server_disable(arg, keep) for arg in servers if arg != setting)):
-            raise ValueError(f"The {job.brief.role} requires only the {keep} server for this job.")
+        if (any(servers.count(setting) != 1 or ("-c", setting) not in zip(arguments, arguments[1:])
+                for setting in settings.values())
+                or any(not _server_disable(arg, keep) for arg in servers if arg not in settings.values())):
+            names = ", ".join(settings)
+            raise ValueError(f"The {job.brief.role} requires only the {names} server{'' if len(keep) == 1 else 's'} for this job.")
         if f"model_reasoning_effort={json.dumps(profile.effort)}" not in arguments:
             raise ValueError("The native client did not select the job's effort.")
     else:
@@ -250,29 +258,48 @@ def _job_pending_path(job_id: str) -> Path:
     return astra_work.document_jobs_root() / "pending" / job_id
 
 
+def configured_job_profile(brief: astra_work.DocumentBrief, caller: staff.StaffRow, *,
+                           explicit_astra: bool) -> astra_work.JobProfile:
+    if is_test_kind(caller.kind):
+        return document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
+    return document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra, test_account=False)
+
+
 def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: staff.StaffRow, *,
-                      explicit_astra: bool = False) -> astra_work.DocumentJob:
+                      explicit_astra: bool = False,
+                      selected_profile: astra_work.JobProfile | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
+                      ) -> astra_work.DocumentJob:
     """Save the request and brief before the native launcher can start."""
     try:
         profile = astra_work.read_document_job(folder).profile
     except FileNotFoundError:
-        if is_test_kind(caller.kind):
-            profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
-        else:
-            profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra, test_account=False)
+        profile = (configured_job_profile(brief, caller, explicit_astra=explicit_astra)
+                   if selected_profile is conf.UseConfiguredValue.CURRENT else selected_profile)
     else:
         if explicit_astra:
             settings = explicit_astra_review_settings()
             if (profile.family, profile.model, profile.effort, profile.service_tier) != settings:
                 raise ValueError("The saved profile does not match the explicit Astra review profile. "
                                  + "Run `/astra_review <document path>` to start a review with the current profile.")
+    if brief.role == "reviewer" and brief.plan_paths and profile.family == "claude":
+        raise ValueError("Claude reviewers cannot use --paths. Select a Codex reviewer.")
     job = astra_work.reserve_document_job(folder, brief, profile)
     guide = (Path(__file__).resolve().parents[2] / "config/designer.md").read_text(encoding="utf-8") if brief.role == "designer" else ""
-    task = ("Produce a high-end design. Edit only the named plan paths." if brief.role == "designer" else
-            "This job asks for a high end review. Use read-only access.")
+    producer = plan_write.producer_job(job, caller.kind)
+    writable = brief.role == "designer" or (producer and bool(brief.plan_paths))
+    task = "Produce a high-end design." if brief.role == "designer" else "This job asks for a high end review."
+    task += " Edit only the named plan paths." if writable else " Use read-only access."
     context = json.dumps({"caller": brief.caller, "documents": [item.path for item in brief.documents],
                           "allowed_plan_paths": brief.plan_paths, "prior_findings": brief.prior_findings,
                           "rulings": brief.rulings, "nate_decisions": brief.nate_decisions}, indent=2)
+    if job.profile.family == "codex" and writable:
+        task += " Edit them with the plan_write tools write_plan and edit_plan. These tools work in the read-only sandbox."
+    if producer:
+        task += (" Send staff messages with the plan_write tool send_message."
+                 " If a question blocks the work, send it and end the turn without the DONE line."
+                 " The answer arrives as a user message."
+                 " If a reminder arrives before the answer, end the turn without the DONE line again."
+                 " Use the DONE line only when the work is complete.")
     if job.profile.family == "codex" and brief.documents:
         documents_path = folder / "documents.md"
         bodies: list[str] = []
@@ -283,11 +310,12 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
             if hashlib.sha256(content).hexdigest() != item.digest:
                 raise ValueError("A document revision changed before launch.")
             bodies.append(f"{item.path}\n{content.decode('utf-8')}")
-        documents = "\n\n".join(bodies)
-        _ = atomic_file.create_text_atomic(documents_path, documents)
-        if documents_path.read_text(encoding="utf-8") != documents:
-            raise ValueError("The saved document job inputs changed.")
-        task += " Use the named documents supplied with this prompt."
+        if bodies:
+            documents = "\n\n".join(bodies)
+            _ = atomic_file.create_text_atomic(documents_path, documents)
+            if documents_path.read_text(encoding="utf-8") != documents:
+                raise ValueError("The saved document job inputs changed.")
+            task += " Use the named documents supplied with this prompt."
     finish = f"End your final reply with DONE {job.id}.\nPut the marker on a line by itself. Omit the period.\n"
     header = ""
     request = brief.prompt
@@ -357,7 +385,8 @@ def _bind_client(folder: Path, job: astra_work.DocumentJob, caller: staff.StaffR
     native = staff.native_id(observed.process.current_identity)
     if Path(observed.cwd).resolve() != Path(job.brief.checkout):
         raise ValueError("The native client started in a different checkout.")
-    verify_document_job_policy(job, folder, attempt.account_home, observed.process.environment, observed.arguments)
+    verify_document_job_policy(job, folder, attempt.account_home, observed.process.environment, observed.arguments,
+                               caller_kind=caller.kind)
     submitting = astra_work.JobBriefSubmitting(attempt.host, attempt.started_at, attempt.herdr_session,
         attempt.account_home, native, pane, terminal, "", observed.pid, observed.process.started)
     proof = staff.NativeOwnerStart(job.profile.family, attempt.host, datetime.fromisoformat(attempt.started_at))

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from contextvars import Context
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
 from typing import ClassVar, NamedTuple, TextIO, cast, final, override
 from unittest import mock
 from unittest.mock import Mock, patch
@@ -33,24 +34,26 @@ import zoneinfo
 
 from scripts.agents import pane_record, remote
 from scripts.agents.remote import local_machine
-from scripts.build_queue import first_step
+from scripts.build_queue import admission_records, first_step, queue_place, step_estimator
+from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.herdr import pane_launch
 from scripts.lib import (
-    build_folders, code_pin, conf, conf_reads, file_lock, folder_publication, main_push_lock, names as runtime_names,
-    process_group, step_report, unit_runs,
+    build_folders, code_pin, conf, conf_reads, copy_record, file_lock, folder_publication, main_push_lock,
+    names as runtime_names,
+    build_steps, process_group, process_supervisor, step_report, unit_runs,
 )
 from scripts.lib.checkout_test_support import copy_test_runner, write_stdlib_tool
-from scripts.lib.fork_test_support import GroupStreams, forked_main
+from scripts.lib.fork_test_support import ForkLeader, GroupStreams, forked_main
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib.testing_marker import TEST_RUN_FOLDER_ENV
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
-from scripts.message import process_table
+from scripts.message import process_table, session_records, session_send, sessions
 from scripts.production import (
-    change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, land_queue,
+    bump_gate, change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, gate, land_queue,
     delivery_store, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
     production_doc, record_store, showrunners, staff, the_list, unit_lookup,
 )
@@ -79,6 +82,11 @@ _PUBLISHER_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy()
     staff, production_doc, showrunners, unit_lookup, process_group, list_records, record_store,
     delivery_store, image_store, conf, conf_reads, file_lock, main_push_lock, build_folders, the_list, process_table,
     folder_publication, runtime_names, land_queue, pane_record,
+))
+_BUMP_GATE = [merge_checkpoint.PYTHON, str(Path(bump_gate.__file__).resolve()), "--record"]
+_GATE_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy())) for module in (
+    bump_gate, copies, copy_record, gate, first_step, admission_records, queue_place, step_estimator,
+    merge_bisect, land_runs, sessions, session_records, session_send,
 ))
 # Both functools.cache and functools.lru_cache use this wrapper.
 _CACHE_TYPE = type(change_review.git_step_timeout)
@@ -111,14 +119,18 @@ def _reset_publisher_runtime() -> None:
     zoneinfo.ZoneInfo.clear_cache()
 
 
-def _reset_publisher() -> None:
-    """Restore the production functions and discard the parent process's cached reads and lock records."""
-    _reset_publisher_runtime()
-    for module, bindings in _PUBLISHER_BINDINGS:
+def _restore_bindings(saved: Iterable[tuple[ModuleType, dict[str, object]]]) -> None:
+    for module, bindings in saved:
         vars(module).update(bindings)
         for value in bindings.values():
             if isinstance(value, _CACHE_TYPE):
                 value.cache_clear()
+
+
+def _reset_publisher() -> None:
+    """Restore the production functions and discard the parent process's cached reads and lock records."""
+    _reset_publisher_runtime()
+    _restore_bindings(_PUBLISHER_BINDINGS)
     os.fsync = _REAL_FSYNC
     os.execv = _REAL_EXECV
     fcntl.flock = _REAL_FLOCK
@@ -151,6 +163,10 @@ def _reset_publisher() -> None:
     showrunners.SCRATCH_ROOT = Path(os.environ.get("SHOWRUNNER_SCRATCH_ROOT") or "/tmp")
 
 
+type PublisherFixture = Callable[[], AbstractContextManager[object]]
+_publisher_fixture = ContextVar[PublisherFixture]("publisher_fixture", default=nullcontext)
+
+
 def _publisher_child() -> int:
     sys.argv = sys.argv[3:]
     sys.dont_write_bytecode = True
@@ -158,18 +174,54 @@ def _publisher_child() -> int:
     for sig in (signal.SIGHUP, signal.SIGALRM, signal.SIGQUIT):
         _ = signal.signal(sig, signal.SIG_DFL)
     _reset_publisher()
-    with production_paths(os.environ):
+    fixture = _publisher_fixture.get()
+    with production_paths(os.environ), fixture():
         return Context().run(merge_checkpoint._publish_review_command, sys.argv[2:])  # pyright: ignore[reportPrivateUsage]
 
 
+_fork_gate = ContextVar("fork_gate", default=False)
+
+
+@contextmanager
+def forked_bump_gate() -> Generator[None]:
+    token = _fork_gate.set(True)
+    try:
+        yield
+    finally:
+        _fork_gate.reset(token)
+
+
+def _bump_gate_child() -> int:
+    _reset_publisher()
+    _restore_bindings(_GATE_BINDINGS)
+    for module, name in (
+        (copy_record, "_ROOTS"), (gate, "_reported_foreign_gate_refusals"),
+        (admission_records, "_warned_configuration_diagnostics"), (queue_place, "_held_grants"),
+        (step_estimator, "_GIT_IDENTITIES"),
+    ):
+        cast(dict[object, object] | set[object], vars(module)[name]).clear()
+    with production_paths(os.environ):
+        # The parent still holds the record lock. A fresh context makes the gate take its own lock.
+        return Context().run(bump_gate.main)
+
+
 class _CheckpointProcesses:
-    """Fork only the ordinary publisher. A fixture that installs other code needs exec."""
+    """Fork the ordinary publisher and the bump gates that the case selects."""
 
     def __getattr__(self, name: str) -> object:
         return cast(object, getattr(subprocess, name))
 
     @staticmethod
     def Popen(command: list[str], **options: object) -> object:
+        if _fork_gate.get() and len(command) == 4 and command[:3] == _BUMP_GATE:
+            assert options["start_new_session"] is True
+            assert options["stdin"] == subprocess.DEVNULL and options["stderr"] == subprocess.STDOUT
+            output = cast(TextIO, options["stdout"])
+            environment = cast(Mapping[str, str], options["env"])
+            with open(os.devnull) as empty:
+                streams = GroupStreams(empty, output, output, (), start_new_session=True)
+                return forked_main(_bump_gate_child, command[1:], environment, cast(Path, options["cwd"]),
+                                   group=streams)
         if command[:len(_PUBLISHER)] != _PUBLISHER:
             return cast(Callable[..., object], subprocess.Popen)(command, **options)
         assert options["start_new_session"] is True and options["text"] is True
@@ -681,6 +733,17 @@ if Path({marker!r}).is_file() and not (state / "validation-green").exists():
     raise SystemExit(1)
 """)
 
+    def wait_in_validation_while(self, marker: str) -> None:
+        """Keep the push validation in its wait while the tested tree holds the marker file."""
+        self.push = "validate_and_push"
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + f"""
+if Path({marker!r}).is_file():
+    import time
+    time.sleep(30)
+    _ = (state / "validation-waited").write_text("", encoding="utf-8")
+""")
+
     def legacy_refusal(self, *rows: GroupRow) -> AbstractContextManager[object]:
         """Refuse the merge record of each row whose commit names no item, at the gate merge.
 
@@ -870,11 +933,19 @@ os.execv(shim, [shim, "-c", {FIXTURE_GATE_RUNNER!r}, "--repo", checkout, *sys.ar
 '''
 
 
-def fixture_cli(*arguments: str) -> list[str]:
+def fixture_cli(*arguments: str, real_gate: bool = False) -> list[str]:
     launcher = f"""import sys
 sys.path.insert(0, {str(REPOSITORY)!r})
 from scripts.production import fast_track
-raise SystemExit(fast_track.main())
+"""
+    if real_gate:
+        launcher += "raise SystemExit(fast_track.main())"
+    else:
+        # The concurrent restore case starts its second CLI outside FastTrackFixture.command.
+        launcher += """
+from scripts.production.checkpoint_run_test_support import fork_fast_checks
+with fork_fast_checks():
+    raise SystemExit(fast_track.main())
 """
     return [sys.executable, "-IB", "-c", launcher, *arguments]
 
@@ -896,6 +967,120 @@ if Path(sys.argv[0]).name == "fast_track.py" and sys.argv[1:2] == ["check-gate"]
     if reason.exists():
         fixture.enter_context(patch.object(first_step, "gate_targets", side_effect=first_step.FirstStepRefused(reason.read_text())))
 '''
+
+
+class ForkedCheck(ForkLeader):
+    """Keep the leader until the fixture can stop the rest of its group."""
+
+    @contextmanager
+    def exit_watch(self) -> Generator[Callable[[float], None]]:
+        if self.returncode is None:
+            with process_group.watch_process_exit(self.pid, self.args) as watch:
+                yield watch
+        else:
+            yield lambda timeout: None
+
+    @override
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            with self.exit_watch() as watch:
+                watch(float("inf") if timeout is None else timeout)
+            self.send_group_signal(signal.SIGKILL)
+            return super().wait(float("inf"))
+        return self.returncode
+
+    def poll(self) -> int | None:
+        with suppress(subprocess.TimeoutExpired):
+            return self.wait(0)
+        return None
+
+    def send_signal(self, signum: int) -> None:
+        if self.returncode is None:
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, signum)
+
+    def send_group_signal(self, signum: int) -> None:
+        if self.returncode is None:
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(self.pid, signum)
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+    def stop(self, grace: float) -> None:
+        self.send_group_signal(signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            _ = self.wait(grace)
+        self.close()
+
+    def close(self) -> None:
+        if self.returncode is None:
+            self.send_group_signal(signal.SIGKILL)
+            _ = self.wait(TEST_HANG_GUARD_SECS)
+
+
+def run_fixture_gate() -> None:
+    os.chdir(REPOSITORY)
+    exec(FIXTURE_GATE_RUNNER, {"__name__": "__main__"})
+
+
+def run_fixture_check() -> int:
+    # A fork leaves the test command in procfs. Supply the actual check arguments for this PID only.
+    owner = os.getpid()
+    argv = sys.argv.copy()
+    read = build_steps.process_arguments
+
+    def arguments(process: Path) -> list[str]:
+        return argv if process.name == str(owner) else read(process)
+
+    with patch.object(build_steps, "process_arguments", arguments):
+        startup: dict[str, object] = {"__name__": "sitecustomize"}
+        exec(CHECK_FIXTURE_STARTUP, startup)
+        with cast(ExitStack, startup["fixture"]):
+            return fast_track.main()
+
+
+def fork_check(main: Callable[[], int | None], argv: Sequence[str], folder: Path,
+               environment: Mapping[str, str], descriptors: tuple[int, ...]) -> ForkedCheck:
+    def child() -> int | None:
+        _reset_publisher()
+        _restore_bindings(_GATE_BINDINGS)
+        with production_paths(os.environ):
+            return Context().run(main)
+
+    # invoke_cli captures Python output in memory. The real commands inherit descriptors 0, 1 and 2.
+    with (open(0, closefd=False) as stdin, open(1, "w", closefd=False) as stdout,
+          open(2, "w", closefd=False) as stderr):
+        streams = GroupStreams(stdin, stdout, stderr, descriptors)
+        leader = forked_main(child, argv, environment, folder, group=streams)
+    return ForkedCheck(leader.pid, leader.args)
+
+
+@contextmanager
+def fork_fast_checks() -> Generator[None]:
+    for name in ("aws_target.cloud_gate", "aws_target.cloud_gate_run", "build_queue.admission_client",
+                 "build_queue.admission_wire", "build_queue.placement", "production.gate_modules", "test_times.gate_record"):
+        _ = importlib.import_module("scripts." + name)
+    launch = process_supervisor.launch
+
+    def start(command: Sequence[str], **options: object) -> object:
+        words = list(command)
+        if words[:3] == [str(REPOSITORY / "scripts/lib/py"), str(COMMAND), "check-gate"]:
+            main, argv, folder = run_fixture_check, words[1:], Path.cwd()
+        elif words[:3] == ["./scripts/lib/py", "scripts/production/gate.py", "--tests-only"] and (
+                copies.PREPARED_GATE_FD in cast(Mapping[str, str], options.get("env", {}))):
+            folder = cast(Path, options["cwd"])
+            main, argv = run_fixture_gate, ["-c", "--repo", str(folder), *words[2:]]
+        else:
+            return cast(Callable[..., object], launch)(command, **options)
+        return fork_check(main, argv, folder, cast(Mapping[str, str], options["env"]),
+                          cast(tuple[int, ...], options["pass_fds"]))
+
+    with patch.object(process_supervisor, "launch", start):
+        yield
 
 
 CHECK_PROBE = '''import fcntl
@@ -1251,7 +1436,7 @@ enabled.mac-linux=off
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         if process_boundary_for_case(self):
-            return managed_run(fixture_cli(*arguments), cwd=self.unit, env=self.env,
+            return managed_run(fixture_cli(*arguments, real_gate=True), cwd=self.unit, env=self.env,
                                timeout=TEST_HANG_GUARD_SECS)
         if (self.control / "stop-git").exists():
             return self.interrupted_command(arguments)
@@ -1290,7 +1475,7 @@ enabled.mac-linux=off
         """Run the CLI with the fixture environment and real Git commands."""
         args = list(arguments)
         routed = self.git_shim.routed() if self.git_shim is not None else nullcontext()
-        with LauncherHangGuard("fast-track CLI").protect(), routed:
+        with LauncherHangGuard("fast-track CLI").protect(), routed, fork_fast_checks():
             return invoke_cli(fast_track, lambda: fast_track.main(args), args, self.env, self.unit)
 
     def fast_track(self, *paths: str) -> subprocess.CompletedProcess[str]:
@@ -1519,20 +1704,14 @@ class CheckpointRerunFixture(MergeCheckpointFixture):
         self.env["GIT_COMMITTER_DATE"] = "2026-11-06T12:00:00-05:00"
         self.env["GIT_AUTHOR_DATE"] = self.env["GIT_COMMITTER_DATE"]
 
-    def review_publisher(self, fixture: str) -> AbstractContextManager[object]:
-        root = self.root.parent / "review-publisher"
-        self.write(root, "scripts/production/merge_checkpoint.py", f"""\
-import os
-import sys
-from datetime import datetime
-from unittest.mock import patch
-
-sys.path.insert(0, {str(code_pin.CODE_ROOT)!r})
-from scripts.production import change_review, merge_checkpoint, staff
-
-{fixture}
-""")
-        return patch.object(code_pin, "CODE_ROOT", root)
+    @contextmanager
+    def review_publisher(self, fixture: PublisherFixture) -> Generator[None]:
+        """Select a fixture for the child to enter after it resets the parent patches."""
+        token = _publisher_fixture.set(fixture)
+        try:
+            yield
+        finally:
+            _publisher_fixture.reset(token)
 
     def after_input(self, change: Callable[[Path], object]) -> AbstractContextManager[object]:
         """Change the staff file after the checkpoint reads its unit from that file."""
@@ -1561,14 +1740,15 @@ from scripts.production import change_review, merge_checkpoint, staff
         else:
             snapshot, checkpoint, review = baseline.snapshot, baseline.checkpoint, baseline.review
         self.freeze_merge_date()
-        # One clock for every row time: the rows added before the push (this process) and the
-        # publisher (its own process) both read GIT_COMMITTER_DATE, so a minute boundary changes no row.
+
+        def publisher_clock() -> AbstractContextManager[object]:
+            stamp = datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])
+            return patch.object(change_review, "now", return_value=stamp)
+
+        # The parent adds rows before the push. The child resets that patch before it sets its clock.
         _ = self.enterContext(patch.object(change_review, "now",
                                            return_value=datetime.fromisoformat(self.env["GIT_COMMITTER_DATE"])))
-        _ = self.enterContext(self.review_publisher("""\
-with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
-    raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
-"""))
+        _ = self.enterContext(self.review_publisher(publisher_clock))
         if baseline is None:
             uninterrupted = self.run_checkpoint(checkpoint).process
         else:

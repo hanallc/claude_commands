@@ -454,7 +454,7 @@ class FolderAuditTests(unittest.TestCase):
         self.assertEqual(row.path, cache.resolve())
         self.assertFalse(row.fingerprint)
 
-    def clone_folder(self, name: str, hours: float, *, dirty: bool = False) -> Path:
+    def clone_folder(self, name: str, hours: float, *, dirty: bool = False, build: bool = False) -> Path:
         source = self.root / "clone-source"
         if not source.exists():
             source.mkdir()
@@ -463,7 +463,17 @@ class FolderAuditTests(unittest.TestCase):
             _ = (source / ".gitignore").write_text("target/\n")
             git(source, "add", "asset", ".gitignore")
             git(source, "commit", "-qm", "source")
-        checkout = copies.clone(source, f"gate:{name}", name)
+        task = f"gate:{name}"
+        if build:
+            checkout = copies.clone(source, task, name)
+            _ = scratch.end(task)
+        else:
+            # Older scratch clones have no session hold.
+            spec = build_folders.BuildFolderSpec(kind="legacy-unique", parent=copy_record.root(),
+                                                  suffix_length=0, suffix=name)
+            with unittest.mock.patch.object(scratch, "task_spec", return_value=spec):
+                checkout = copies.clone(source, task, name)
+            self.assertTrue(scratch.release(checkout))
         if dirty:
             _ = (checkout / "asset").write_text("unsaved source")
         (checkout / "target").mkdir()
@@ -836,6 +846,20 @@ class FolderAuditTests(unittest.TestCase):
             free_space=lambda _: 0, clone_roots=[self.root / "scratch"])
         self.assertIn((clone, folder_audit.REMOVED), [(entry.path, entry.outcome) for entry in found])
         self.assertFalse(clone.exists())
+
+        ended = self.clone_folder("ended", 3, build=True)
+        self.assertEqual(ended.parent, self.root / "build")
+        self.assertEqual(tmp_sweep.git_work(ended), tmp_sweep.GitWork.SAVED)
+        self.assertGreater(scratch.holds()[str(ended)]["ended"], 0)
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                found = folder_audit.audit(
+                    self.rust, [], frozenset[str](), time.time() + DAY, files=[], removing=True,
+                    proc=str(self.root / "proc"), sockets=str(self.root / "unix"), mac=mac,
+                    free_space=lambda _: 0)
+                self.assertIn((ended, folder_audit.listed()), [(entry.path, entry.outcome) for entry in found])
+                self.assertEqual((ended / "asset").read_text(), "saved source")
+                self.assertEqual((ended / "target/build").read_text(), "build output")
 
     def test_canonical_clone_paths_keep_private_tmp_lsof_and_hold_guards(self) -> None:
         private_tmp = self.root / "macfs" / "private" / "tmp"

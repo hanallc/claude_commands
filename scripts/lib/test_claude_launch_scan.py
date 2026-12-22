@@ -15,6 +15,7 @@ import re
 import tempfile
 import unittest
 
+from scripts.lib.ast_walk import append_children, walk_nodes
 from scripts.lib.code_kind import is_test_code
 
 
@@ -54,7 +55,7 @@ def scope_nodes(scope: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef) -> l
         if node is not scope and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         nodes.append(node)
-        pending.extend(ast.iter_child_nodes(node))
+        append_children(node, pending)
     return nodes
 
 
@@ -81,7 +82,7 @@ def module_guard_functions(tree: ast.Module) -> set[str]:
             if any(isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
                    and part.func.id == "import_module" and part.args
                    and isinstance(part.args[0], ast.Constant) and isinstance(part.args[0].value, str)
-                   and part.args[0].value.endswith("nix_env") for part in ast.walk(value)):
+                   and part.args[0].value.endswith("nix_env") for part in walk_nodes(value)):
                 loaders.update(targets)
         if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                and isinstance(node.func.value, ast.Name) and node.func.value.id in loaders
@@ -99,7 +100,7 @@ def python_launches(path: Path, source: str, relative: str, tree: ast.Module | N
     guards = module_guard_functions(tree)
     found: list[UnguardedLaunch] = []
     scopes: list[ast.Module | ast.FunctionDef | ast.AsyncFunctionDef] = [tree]
-    scopes.extend(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    scopes.extend(node for node in walk_nodes(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     for scope in scopes:
         nodes = scope_nodes(scope)
         assignments: dict[str, ast.AST] = {target.id: node.value for node in nodes if isinstance(node, ast.Assign)

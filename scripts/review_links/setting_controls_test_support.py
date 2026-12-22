@@ -127,6 +127,10 @@ new_item.max_page_url_chars=8192
 new_item.max_capture_bytes=1048576
 # whole: 1..1048576
 new_item.max_capture_document_bytes=1048576
+# whole: 240..4096
+new_item.max_capture_width=4096
+# whole: 200..2160
+new_item.max_capture_height=2160
 # whole: 1..8
 page_capture.max_active=8
 """,

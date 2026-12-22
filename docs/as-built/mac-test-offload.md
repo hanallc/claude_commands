@@ -712,15 +712,15 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 ### `verify.sh test` — `scripts/direct/verify.sh`
 
-`test [<package>] --run-ignored only` runs only ignored tests on the selected target.
+`test [<package>[,<package>...]] --run-ignored only` runs only ignored tests on the selected target.
 It accepts repeated `--filter <name>` flags and `--features <list>`, but refuses `--test <name>`.
 Use `--gpu-tests only` for ignored tests in the Hana GPU groups.
 Use `--gpu-tests none` for ignored tests outside those groups.
-Omit the package to select named tests across two packages in one call.
+Separate package names with commas. Omit the package list to select the workspace.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
 
-A producer's Mac permission makes `test [<package>]` run only on the Mac. The permission's words appear only in the first routing line.
+A producer's Mac permission makes `test [<package>[,<package>...]]` run only on the Mac. The permission's words appear only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
 Each poll reads the runner result again. All other declines refuse the call with exit 2 and name the cause.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.
@@ -933,13 +933,12 @@ Busy refusals can name the unit director's session.
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 
-Remove the four historical Mac mirrors once from natedev.
-Start removal after this change is live on natedev and the Mac.
-Wait until all coordinators that started before this change have ended.
-A Part 2 coordinator can still copy hand-made and probe recovery source to the old root.
+No run copies source to the historical mirrors below `mirror_root`.
+Three of them still have a registration on natedev: `cargo-liner`, `hana`, and `.claude`.
+Remove them once from natedev with these steps.
 
 1. Select the exact `RemoteMirror` registrations from `copies.remote_mirrors()`.
-   Match the Mac host and the paths for `bevy_brp`, `cargo-liner`, `hana`, and `.claude` below `mirror_root`.
+   Match the Mac host and the three paths below `mirror_root`.
 2. Enter `copies.remote_lease(mirror)` for each selected registration.
 3. Read `copies.read_remote_registration(copies.remote_record_path(mirror))` again while you hold the lease.
 4. Skip the mirror if the registration is missing or changed.

@@ -7,7 +7,7 @@ from scripts.production.staff_test_support import (
     ClaudeBackendFixture, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, unit_membership,
 )
 
-from scripts.lib import build_folders, names
+from scripts.lib import build_folders, models_registry, names
 from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_names import fixture_names
@@ -211,6 +211,13 @@ class NativeClaudeUnitTests(StaffTestCase):
                     for path in (old, newest):
                         _ = compressed_copy(path)
                 self.assertEqual(add_unit.transcript_model(native), "saved-model")
+
+    def test_codex_director_starts_without_the_daemon(self) -> None:
+        settings = models_registry.LaunchSettings("codex", "gpt-test", "medium", "")
+        for resume in ("", fixture_runtime_id("director")):
+            with self.subTest(resume=resume):
+                arguments = add_unit.codex_director_arguments(settings, self.root, resume, {})
+                self.assertEqual(arguments.count("--no-daemon"), 1)
 
     def test_resume_uses_the_renamed_native_owner_for_arguments_and_tab(self) -> None:
         document = self.production("demo")

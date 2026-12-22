@@ -128,6 +128,11 @@ Each row states its reason and its lifetime. The test fails on a stale row.
 `scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
 It refuses a branch that removes a key that the same source on main still reads.
 
+## workflow.conf
+
+`scripts/production/workflow.py` reads the shown words for List states, marks and types.
+No page or tool uses the reader yet.
+
 ## accounts.conf
 
 `trust.folders` lists the folders to trust in Claude homes.
@@ -186,6 +191,25 @@ Hosts without a report path show only capacity for the mounts in `drives`.
 The page checks the report every `page.poll_seconds` seconds.
 `cache_seconds` sets the maximum age for capacity and triggers a new walk for an old report.
 `measure.timeout_seconds` limits the time the page waits for a walk.
+
+## list_copy.conf
+
+`scripts/list_copy/list_copy.py` reads this file. `docs/as-built/list-copy.md` describes the sealed copy.
+Each `store.<name>` row copies one file or folder of the List to the same path in the box.
+A store with no row is missing in the box. Add the row in the change that adds the store.
+`leave_out.<name>` lists the patterns that the copy of a store leaves out.
+Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<branch>:<path>`.
+`library_address` is the one address that the box browser answers, from a file.
+The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
+
+## list_stop.conf
+
+`scripts/list_stop/list_stop.py` reads this file. `docs/as-built/list-stop.md` describes the List stop.
+Each `store.<name>` row names one file or folder that the backup of a stop holds and a restore gives back.
+`only.<name>` lists the patterns of the paths that the backup holds from that folder. Without it, the backup holds the whole folder.
+`leave_out.<name>` lists the patterns that the backup leaves out. A restore does not change these paths.
+`backup_folder` must be outside each store.
+A stop ends with no change when an operation in flight runs longer than `drain_limit_seconds`.
 
 ## machines.conf
 
@@ -560,6 +584,7 @@ Each machine entry gives its instance type, kind and vCPUs.
 Add `off` as the fourth word to exclude the type from new launches.
 The ledger still reads the kind and vCPUs of an off type.
 The gate reads `needs.claude-aws.claude_commands` and `cap.claude-aws.claude_commands` from `build_targets.conf`.
+The cargo-liner merge test uses enabled.cargo-aws, lanes.cargo-aws.cargo-liner, needs.cargo-aws.cargo-liner and cap.cargo-aws.cargo-liner.
 Hana routes read `needs.hana-gpu.*` and `cap.hana-gpu.*` from the same file.
 If the live file lacks one of these keys, the reader uses the value from the tested checkout.
 This also applies to `machines`, `test_machines`, and `cap.trial` in `cloud_gate.conf`.
@@ -573,6 +598,7 @@ It uses the cheapest live Spot offer within the cap.
 List order breaks an exact price tie.
 Test machine trials use `test_machines` and `cap.trial=1.00`.
 They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
+The source pack upload uses the time left until the gate deadline, with `api_timeout_s` as the minimum.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and 8 more vCPUs.
 The gate records its own bid and allowance in each reservation.
@@ -1088,6 +1114,10 @@ The routing proof writes its crate from `scripts/aws_target/routing_proof.py` in
 The folder uses task `gate:aws-routing-proof`.
 The next `up` removes a folder left by a dead run.
 Its `default` development shell uses the host tools.
+
+Only the Cargo test box reads `cargo_test.debug_info` in `cloud_gate.conf`.
+The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0` for nextest.
+Set `on` to keep the project profile.
 
 Paired trials use the installed scaler service and the existing `cloud_gate.conf` settings.
 Run `python3 -m scripts.aws_target.aws_trial --base <ref> --changed <ref> --modules <folder>/<file.py> --rounds 3`.

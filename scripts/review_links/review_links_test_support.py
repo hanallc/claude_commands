@@ -1775,6 +1775,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
         self.assertIn(words, message)
 
+    def assert_closed_studio_question(self, arguments: tuple[object, ...], row: list_page.ListRecord, words: str) -> None:
+        """The owner gets the words of a question that closed before its delivery."""
+        recipient, sender, message = cast(tuple[str, str, str], arguments)
+        self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
+        self.assertIn(words, message)
+        self.assertIn("This question no longer accepts a reply.", message)
+        self.assertNotIn("answer-question", message)
+
     def save_studio_question_for_recovery(self, case: ReviewPageFixture, key: str,
                                           row: list_page.ListRecord, action: Literal["question", "answer"],
                                           words: str) -> change_page.MessageDelivery:
@@ -1826,7 +1834,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             restarted = change_page.DeliveryStatus(case.status.root)
             if mode == "new-alert":
                 change_page.recover_question_answers(restarted)
-                sent.assert_not_called()
+                sent.assert_called_once()
+                self.assert_closed_studio_question(sent.call_args.args, row, first_words)
                 alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
                 self.assertIn(first_words, alert["message"])
                 self.assertIn("This question no longer accepts a reply.", alert["message"])
@@ -1836,10 +1845,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 team = fixture_member("showrunner", name="alert-team")
                 with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
                     change_page.recover_pending(restarted)
-                sent.assert_called_once()
-                self.assertEqual(sent.call_args.args[:2], (team.id, change_page.SENDER))
-                self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
-                message = cast(str, sent.call_args.args[2])
+                alert_call, question_call = sent.call_args_list
+                self.assert_closed_studio_question(question_call.args, row, first_words)
+                self.assertEqual(alert_call.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(alert_call.kwargs["purpose"], "alert")
+                message = cast(str, alert_call.args[2])
                 self.assertIn(first_words, message)
                 self.assertIn("This question no longer accepts a reply.", message)
                 self.assertNotIn("answer-question", message)

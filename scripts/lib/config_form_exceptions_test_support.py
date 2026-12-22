@@ -385,9 +385,18 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "The registry omits cargo-aws until Nate enables the lane.", ExceptionLifetime.NO_REMOVAL_PHASE, (
+            "enabled.cargo-aws",
+            "kind.cargo-aws",
+            "platform.cargo-aws",
+            "settings.cargo-aws",
+        )),
         ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "cap.cargo-aws.cargo-liner",
+            "lanes.cargo-aws.cargo-liner",
             "lanes.mac.cargo-liner",
             "lanes.natedev.cargo-liner",
+            "needs.cargo-aws.cargo-liner",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
             "peak_hold_seconds.test-affected",

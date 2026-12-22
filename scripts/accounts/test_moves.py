@@ -1213,7 +1213,11 @@ class MoveRegistryTests(unittest.TestCase):
         member = moves.MoveMemberProgress(moves.MoveMember(self.identity, "alpha"), failure, moves.MoveMemberKind.NATIVE)
         progress = moves.MoveProgress("b" * 32, "sessions", "claude6", "", moves.MoveInitiator.HAND, now, (member,))
         moves.finish_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(21, "move process"), now))
-        with patch.object(moves, "_live_claude_targets", side_effect=lambda wanted: wanted):
+
+        def live_targets(wanted: set[moves.ClaudeMoveTarget]) -> set[moves.ClaudeMoveTarget]:
+            return wanted
+
+        with patch.object(moves, "_live_claude_targets", side_effect=live_targets):
             visible, = moves.read_move_progress()
         self.assertEqual(visible.members[0].state, failure)
         self.assertEqual(visible.moved_count, 0)

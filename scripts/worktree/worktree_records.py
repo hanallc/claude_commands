@@ -348,6 +348,10 @@ def worktree_branches(repo: Path) -> dict[Path, str]:
 
 
 def main_checkout(repo: Path) -> Path:
+    try:
+        return git_files.standard_checkout(repo)[0].common_dir.parent
+    except git_files.GitFilesError:
+        pass
     first = git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0", 1)[0]
     return Path(first.removeprefix("worktree ")).resolve()
 

@@ -189,7 +189,7 @@ class MacLinuxRouteFixture(MacLinuxRouteBase):
             'FIXTURE_SOURCE_TREE': str(CHECKOUT),
             'FIXTURE_SOURCE_BYTES': str(self.root / 'source.bytes'),
             'FIXTURE_BUNDLE_FORMS': str(self.root / 'bundle.forms'),
-            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass',
+            'FIXTURE_GUEST_USER': account, 'FIXTURE_GUEST_RESULT': 'pass', 'FIXTURE_FORK_RUN_COPY': '1',
             'FIXTURE_RUN_SECONDS': '7', 'FIXTURE_RUN_GROUP': str(self.root / 'run.group'),
             'FIXTURE_TRANSFER_SECONDS': str(execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS),
             'BUILDLOG_UNIT': 'caller', 'FIXTURE_EXPECTED_UNIT': 'caller',
@@ -1084,6 +1084,8 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
 
     def test_valid_guest_reply_uses_completed_run_once(self) -> None:
         (self.root / 'bin/dbus-run-session').unlink()
+        # This test keeps the real start of the run copy, with the arguments of the interpreter.
+        del os.environ['FIXTURE_FORK_RUN_COPY']
         with patch.object(mac_linux, 'completed_run', wraps=mac_linux.completed_run) as validate:
             result = self.route()
         assert isinstance(result, GateRun), result

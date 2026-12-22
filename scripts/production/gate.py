@@ -86,7 +86,7 @@ from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import caller_env
 from scripts.herdr import pane_env
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, file_lock, git_files, run_result, session_folder, waits
+from scripts.lib import build_folders, cancellation, conf, file_lock, git_files, index_move, run_result, session_folder, waits
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.command_locks import COMMAND_LOCKS
 from scripts.lib.copy_record import CopyError
@@ -799,14 +799,15 @@ def fetch_branches(repo: Path, *branches: str) -> None:
     _ = checked_git(repo, "fetch", "origin", *(f"+refs/heads/{branch}:refs/remotes/origin/{branch}" for branch in dict.fromkeys(branches)))
 
 
-def command(arguments: Sequence[str], repo: Path) -> subprocess.CompletedProcess[str]:
+def command(arguments: Sequence[str], repo: Path,
+            environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     with ExitStack() as cleanup:
         recovery = ACTIVE_GATE_RECOVERY.get()
         process: subprocess.Popen[str] | None = None
         try:
             with cancellation.defer_cleanup_signals():
                 process = cleanup.enter_context(subprocess.Popen(
-                    arguments, cwd=repo, stdin=subprocess.DEVNULL,
+                    arguments, cwd=repo, stdin=subprocess.DEVNULL, env=environment,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, errors="replace", start_new_session=True, pass_fds=COMMAND_LOCKS.get()))
                 if isinstance(recovery, GateRecovery):
@@ -826,12 +827,12 @@ def command(arguments: Sequence[str], repo: Path) -> subprocess.CompletedProcess
                 recovery.remove_group(process.pid)
 
 
-def git(repo: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
-    return command(["git", *arguments], repo)
+def git(repo: Path, *arguments: str, environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return command(["git", *arguments], repo, environment)
 
 
-def checked_git(repo: Path, *arguments: str) -> str:
-    result = git(repo, *arguments)
+def checked_git(repo: Path, *arguments: str, environment: dict[str, str] | None = None) -> str:
+    result = git(repo, *arguments, environment=environment)
     if result.returncode:
         raise GateRefused(f"git {' '.join(arguments)}: {failure_detail(result)}")
     return result.stdout.strip()
@@ -3571,13 +3572,13 @@ def rollback_failure(repo: Path, merged: str, detail: str) -> GateRefused:
     return GateRefused(f"merge NOT undone; merge commit {merged}; blocking files: {blocking or detail}; {detail}")
 
 
-def restore_rollback_files(repo: Path, merged: str) -> None:
-    staged = checked_git(repo, "diff", "--cached", merged, "--no-renames", "--name-only", "-z")
-    dirty = checked_git(repo, "diff", "--no-renames", "--name-only", "-z")
+def restore_rollback_files(repo: Path, merged: str, environment: dict[str, str] | None = None) -> None:
+    staged = checked_git(repo, "diff", "--cached", merged, "--no-renames", "--name-only", "-z", environment=environment)
+    dirty = checked_git(repo, "diff", "--no-renames", "--name-only", "-z", environment=environment)
     tracked = sorted(set(staged.split("\0") + dirty.split("\0")) - {""})
     if tracked:
         _ = checked_git(repo, "--literal-pathspecs", "restore", f"--source={merged}",
-                        "--staged", "--worktree", "--", *tracked)
+                        "--staged", "--worktree", "--", *tracked, environment=environment)
 
 
 @contextmanager
@@ -3604,22 +3605,23 @@ def rollback_merge(repo: Path, baseline: str, *, checkpoint: str = "", recorded_
         if head != baseline and isinstance(recovery, GateRecovery) and recovery.rollback_head != merged:
             recovery.rollback_head = merged
             recovery.save()
-        with hold_rollback_head(repo, baseline, head):
-            pending = git(repo, "rev-parse", "--verify", "MERGE_HEAD")
+        pending = git(repo, "rev-parse", "--verify", "MERGE_HEAD")
+        # The index lock stays held until HEAD moves back (List 5889).
+        with index_move.one_lock_move(repo, baseline) as private, hold_rollback_head(repo, baseline, head):
             if pending.returncode == 0:
                 if pending.stdout.strip() != checkpoint or git(repo, "rev-parse", "--verify", "MERGE_AUTOSTASH").returncode == 0:
                     raise GateRefused("rollback kept the pending merge: the gate cannot undo it")
-                restore_rollback_files(repo, merged)
-            result = git(repo, "read-tree", "-m", "-u", merged, baseline)
+                restore_rollback_files(repo, merged, private)
+            result = git(repo, "read-tree", "-m", "-u", merged, baseline, environment=private)
             if result.returncode:
                 # Remove tracked edits from the gate before Git tries the tree update again.
-                restore_rollback_files(repo, merged)
-                result = git(repo, "read-tree", "-m", "-u", merged, baseline)
+                restore_rollback_files(repo, merged, private)
+                result = git(repo, "read-tree", "-m", "-u", merged, baseline, environment=private)
             if result.returncode:
                 raise rollback_failure(repo, merged, failure_detail(result))
-            _ = checked_git(repo, "read-tree", "--reset", baseline)
-            if pending.returncode == 0:
-                _ = checked_git(repo, "merge", "--quit")
+            _ = checked_git(repo, "read-tree", "--reset", baseline, environment=private)
+        if pending.returncode == 0:
+            _ = checked_git(repo, "merge", "--quit")
 
 
 def notify_style(repo: Path, branch: str, tip: str) -> None:

@@ -298,7 +298,7 @@ def _completion_notice_details(completion: progress_history.HookCompletion) -> s
     return "\n".join(detail for detail in completion.details if not scratch.is_retained_task_folder_notice(detail))
 
 
-def _stopped_notice(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
+def stopped_notice(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
                     completion: progress_history.HookCompletion, *, defer_notice: bool = False) -> TurnDecision:
     return _prepare_notice(row.name, parent, run, {**passed, "hook_completion": asdict(completion)},
                            str(passed["instance_id"]), TurnOutcome.STOPPED, Path(completion.reply_file),
@@ -657,7 +657,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                 return worker.CompletionRecovery.WAITING_ON_REAP
             completion = recovered if isinstance(recovered, progress_history.HookCompletion) else saved
             close = isinstance(pane, worker_panes.CloseCompletedPane)
-            _ = _stopped_notice(row, parent, run, passed, completion, defer_notice=not close).send_notice()
+            _ = stopped_notice(row, parent, run, passed, completion, defer_notice=not close).send_notice()
             if close and (reply_ended or isinstance(recovered, progress_history.HookCompletion)):
                 state = worker_panes.observe_worker(parent.id, row, record)
                 return _finalize_stopped(row, parent, run, instance, pass_recorder.dispatch_delivery(passed),
@@ -1008,7 +1008,7 @@ def _record_stopped_close_diagnostic(row: staff.StaffRow, parent: staff.StaffRow
     return message
 
 
-def _close_stopped_after_notice(row: staff.StaffRow, parent: staff.StaffRow, run: Path, instance: str,
+def close_stopped_after_notice(row: staff.StaffRow, parent: staff.StaffRow, run: Path, instance: str,
                                 expected: progress_history.HookCompletion, decision: TurnDecision,
                                 event_kind: EventKind) -> TurnDecision:
     def report(reason: str) -> None:
@@ -1175,7 +1175,7 @@ def recover_stopped_in_run(run: Path, identity: staff.StaffId, *,
             elif isinstance(wait := _stopped_reply_wait(prepared, state, receipt, pane, ownership),
                             worker.CompletionRecovery):
                 return wait
-            _ = _stopped_notice(current, parent, run, passed, completion).send_notice()
+            _ = stopped_notice(current, parent, run, passed, completion).send_notice()
             recovery = _finalize_stopped(current, parent, run, receipt.instance_id, delivery, receipt,
                                          completion, state, locked, pane, ownership=ownership)
             if recovery != worker.CompletionRecovery.RECOVERED:
@@ -1341,8 +1341,8 @@ def _recover_replaced_stops(event: WorkerEvent, row: staff.StaffRow, parent: sta
             if result in (StoppedReplyRecovery.SAVED, StoppedReplyRecovery.ALREADY_SAVED):
                 completion = replace(completion, reply_file=str(path), stopped_reply=progress_history.StoppedReplyDisposition.SAVED)
                 progress_history.save_hook_completion(directory, receipt.instance_id, completion)
-            decision = _stopped_notice(row, parent, directory, passed, completion)
-            finalize = _close_stopped_after_notice(row, parent, directory, receipt.instance_id, completion, decision,
+            decision = stopped_notice(row, parent, directory, passed, completion)
+            finalize = close_stopped_after_notice(row, parent, directory, receipt.instance_id, completion, decision,
                                                   event.kind)
             _ = after_unlock.callback(finalize.send_notice)
         if marker:
@@ -1649,11 +1649,11 @@ def _handle_locked(event: WorkerEvent,
                             return TurnOutcome.WAITING_ON_REPLY
                         if recovered == StoppedReplyRecovery.WAITING_ON_REAP:
                             return TurnOutcome.WAITING_ON_REAP
-                    decision = _stopped_notice(row, parent, run, passed, stopped)
+                    decision = stopped_notice(row, parent, run, passed, stopped)
                     notice_handled_here = True
-                    return _close_stopped_after_notice(row, parent, run, instance, stopped, decision, event.kind)
+                    return close_stopped_after_notice(row, parent, run, instance, stopped, decision, event.kind)
                 notice_handled_here = True
-                return _stopped_notice(row, parent, run, passed, stopped)
+                return stopped_notice(row, parent, run, passed, stopped)
             return _ignored(event, "the recorder has not ended the stopped pass", row.name)
         client = herdr.Herdr(herdr.shared_session())
         assert state is not None and receipt is not None

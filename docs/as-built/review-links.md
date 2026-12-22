@@ -700,7 +700,8 @@ The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
-An old `?page=for-you` link opens the Studio at `#show=needs-me`.
+A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
+An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
@@ -811,6 +812,10 @@ While the Rebuilds page is open, it posts an empty `open=`, which records no pag
 A window without focus also posts an empty `open=`.
 Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
 It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
+The answer also names the version of the menu, a hash of the console document without the owner names of unavailable pages.
+An open console with another version loads again at its address, so the open page and its place stay.
+It waits while a page in a frame, or a frame in that page, holds typed words, an open dialog or a send without a result.
+It loads one time for each new version.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -2328,7 +2333,9 @@ A Blocked row shows **Waits for item N** below the mark in the Blocked color.
 Two dependencies show as **items N and M**.
 With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
-A Closed row shows — as its next step.
+The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
+Two cases show — in the title line and put the next step below Description.
+A Closed item uses **Next step**. A report that waits for nate to check it uses **How to try**.
 The ETA cell shows the date on one line and the time under it (List 1088).
 On desktop, each ETA line shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
@@ -2493,7 +2500,7 @@ A selected Show chip that the question rule does not hide falls back to All when
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
-The expanded row shows the saved state, status, next step, ETA, and done condition.
+The expanded row keeps the title line visible. The panel shows the status and the done condition.
 It also shows the questions, answers, actions, and log.
 Open Details in a log row to see its evidence.
 The address identifies the open item or the target of its link.
@@ -2677,12 +2684,12 @@ One match function ignores case for every field.
 Parked items also match the word `Parked`.
 The address retains the owner, producer, status chip, search, column, and direction.
 
-A row opens to show one column (List 1084, 1087 and 1088):
-1. the latest status card or the newest question card;
-2. the description, Next step and Done when;
-3. the Sequence, the Links, and the other sections
-4. the words box and the buttons;
-5. the folded log.
+The open panel has one column (List 1084, 1087 and 1088).
+1. The latest status card or the newest question card.
+2. Description, the next step when the title line shows —, and Done when.
+3. Sequence, Links and the other sections.
+4. The words box and the buttons.
+5. The folded log.
 The Log row spans the open item and uses the same chevron as the rows.
 The latest status card is the only accent card. The description has no box border.
 The open item shows its creation time beside **Latest status** (List 2238).
@@ -2701,7 +2708,7 @@ The parking note stands next to **Unpark** and **Park**.
 In the Studio, write `Run this command:` in its own Next step paragraph.
 Leave a blank line and put one command in the final paragraph.
 Use one code fence to include blank lines in the command.
-The row and the open item show the command in a code block with a copy button.
+The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
 A long command scrolls inside its block.
 HTTP and HTTPS links in the open row's item text and log open in a new tab.
@@ -2829,7 +2836,11 @@ Send, answer, Close and replacement use the same question lock.
 The server stores question locks in the shared showrunner state folder.
 The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
-At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
+The server sends a saved List, Mockups or Review question until the recipient has it. A failed or unconfirmed send goes again each minute.
+At startup, the server sends each question that has no accepted send.
+Each send uses the same message ID or key, so the recipient gets one copy.
+A question that fails again sends no second alert.
+A Review question ends without another send in two conditions: the relay used all its tries, or the saved words do not match the record.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -2999,8 +3010,8 @@ A missing confirmation leaves the outcome `unknown`.
 Recovery takes the row lock, the saved attempt lock, and the lock named by the saved job ID without waiting.
 Recovery creates missing lock files.
 Recovery skips a busy lock. If a lock fails to open, recovery logs one line.
-Recovery verifies the saved question before it reports an unsent attempt.
-A send marker prevents another send.
+Recovery verifies the saved question before it sends the question again.
+A live sender holds its locks, so recovery starts no second send beside it.
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
@@ -3672,7 +3683,10 @@ The Studio uses the List status age limit and has no `status.studio` key.
 
 #### Org chart view
 
-The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
+The **List** and **Org** buttons switch between the List and the org chart (Lists 1103 and 1239).
+The buttons have equal widths in a 32 px high switch.
+The switch sits at the right end of the Live status row.
+In a narrow window, the switch has its own row below the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
 The Org chart uses the same sticky header as the List. At phone widths, only the title stays in view.
@@ -4289,6 +4303,14 @@ The browser keeps editable drafts separate from saved answer attempts.
 The tab saves drafts with words or a pending action, including approval without words.
 An empty feedback or question field shows its error on the open card.
 The error alone does not create a draft when the picture disappears.
+The Feedback field uses the shared paste script in `pasted_image.py`.
+A paste shows a thumbnail at once. Each saved image adds an `Image: <path>` line to the draft and the message.
+A refresh keeps pending uploads and failed uploads with the editable draft.
+The paste status shows why the browser refused a file.
+Delete image removes one attachment. Retry starts the failed upload again.
+Approved, Send Feedback and Ask question hide the form at the press and wait for pending uploads.
+A failed upload restores the form and prevents the send.
+A read-only box keeps saved previews and drops failed and pending uploads.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
@@ -4870,10 +4892,11 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
+Recovery sends List, Mockups and Review questions again.
+`resend_questions` sends each failed question again while the server runs. An answered or replaced question does not go again.
+Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
-For an unsent List or Images question, the server saves the failure in the closeout record if the attempt write fails.
-The next startup uses the attempt ID to restore the result without another report or alert.
+If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.
@@ -5226,8 +5249,11 @@ If the server cannot write the result after a replay, the page reads that result
 After a restart, that page reads "may have left".
 If the server cannot write the undone mark, the Undo answers 503 and the send still leaves.
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
-A New item that waited through a restart gets the stale token answer. The Studio shows it.
-Other pages load a new token and send again, with a new Undo time.
+The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
+The token stays the same after a restart, so an open page can save and a held New item can leave.
+If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
+A page with an old token then gets the stale token answer. The Studio shows it.
+Other pages load the new token and send again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.

@@ -2397,6 +2397,60 @@ unit.director=flex
             '{"staff-morty": ["confirmed", ""]}',
         ])
 
+    def closed_pane_result(self, second: session_staff.SessionLabelObservations) -> tuple[int, str, str]:
+        """Update three sessions when the middle pane has no row after the first observation."""
+        FakeHerdr.calls.clear()
+        panes = tuple(self.row(name, FakePane("codex", "Fixture history")) for name in ("alpha", "brain", "morty"))
+        first = session_staff.SessionLabelObservations(tuple(pane for _, pane in panes))
+        read_row = FakeHerdr.pane_row
+
+        def pane_row(client: FakeHerdr, pane: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
+            return pane_reader.NoPane(pane) if pane == "brain" else read_row(client, pane)
+
+        record = staff.StaffSnapshot(tuple(row for row, _ in panes))
+        out, err = io.StringIO(), io.StringIO()
+        with (staff.supplied_snapshot(record), patch.object(FakeHerdr, "pane_row", pane_row),
+              patch.object(unit_lookup, "observed_session_labels", side_effect=[first, second]),
+              redirect_stdout(out), redirect_stderr(err)):
+            code = shutdown.main([set_model.COMMAND, "producers", "sol", "high"])
+        command = "/model gpt-6.2-sol --reasoning=high"
+        self.assertEqual(FakeHerdr.calls, [(name, f"native-{name}", command) for name in ("alpha", "morty")])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_pane_that_closes_during_the_update_is_not_a_failure(self) -> None:
+        self.assert_panes(self.closed_pane_result(session_staff.SessionLabelObservations(())), 0, "100 percent\n")
+
+    def test_a_live_session_with_an_unknown_terminal_fails_alone(self) -> None:
+        _, live = self.row("brain", FakePane("codex", "Fixture history"))
+        self.assert_panes(self.closed_pane_result(session_staff.SessionLabelObservations((live,))),
+                          1, "brain: brain: the terminal is unknown\n")
+
+    def test_an_unknown_second_observation_keeps_the_first_failure(self) -> None:
+        unknown = session_staff.SessionLabelObservations((), registry_failures=("the registry is unreadable",))
+        self.assert_panes(self.closed_pane_result(unknown), 1, "brain: brain: the terminal is unknown\n")
+
+    def test_a_pane_that_closes_on_the_peer_is_not_a_failure(self) -> None:
+        row, pane = self.row("brain", FakePane("codex", "Fixture history"))
+        live, closed = session_staff.SessionLabelObservations((pane,)), session_staff.SessionLabelObservations(())
+        for label, observations in (("before the update", [live, closed]), ("during the update", [live, live, closed])):
+            with self.subTest(closed=label):
+                reads = iter(observations)
+
+                def run_peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+                    del limit
+                    out = io.StringIO()
+                    with (staff.supplied_snapshot(staff.StaffSnapshot((row,))), redirect_stdout(out),
+                          patch.object(FakeHerdr, "pane_row", return_value=pane_reader.NoPane("brain")),
+                          patch.object(unit_lookup, "observed_session_labels", side_effect=reads)):
+                        status = set_model.on_remote(arguments[1:])
+                    return status, out.getvalue()
+
+                with patch.object(remote, "run_remote", side_effect=run_peer) as peer:
+                    self.assert_panes(self.invoke("producers", "sol", absent=(row,)), 0, "100 percent\n")
+                self.assertEqual(peer.call_count, 2)
+                self.assertEqual(list(reads), [])
+        self.assertEqual(FakeHerdr.calls, [])
+
     def test_f010_publication_failure_keeps_local_saves_and_pane_results(self) -> None:
         panes = tuple(self.row(name, FakePane("codex", "Fixture history", refuses=refuses))
                       for name, refuses in (("new", False), ("morty", True)))

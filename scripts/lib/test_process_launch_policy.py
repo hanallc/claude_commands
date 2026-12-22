@@ -11,6 +11,7 @@ from typing import NamedTuple
 import unicodedata
 import unittest
 
+from scripts.lib.ast_walk import child_nodes, walk_nodes
 from scripts.lib.source_scan_test_support import parse_module, selected_nodes
 
 
@@ -58,6 +59,18 @@ ALLOWED_LAUNCHES = (
                     "The child leads its own session so the pty is its controlling terminal and its hangup is SIGHUP."),
     LaunchException(LaunchSite("lib/fork_test_support.py", "forked_main", "os.fork"),
                     "The helper runs the test child in the warm interpreter and kills and reaps it at the deadline."),
+    LaunchException(LaunchSite("lib/fork_test_support.py", "_fork_session", "os.fork"),
+                    "_fork_session kills and reaps the child if startup fails. "
+                    + "run_with_descendant_cleanup stops and reaps survivors at the module deadline or exit."),
+    LaunchException(LaunchSite("lib/fork_test_support.py", "_fork_session", "os.setsid"),
+                    "_fork_session kills and reaps the child if session setup fails. "
+                    + "run_with_descendant_cleanup adopts, stops and reaps survivors across sessions."),
+    LaunchException(LaunchSite("lib/test_fork_test_support.py", "test_failed_session_start_reaps_the_child_and_closes_the_pipe",
+                               "fork_test_support.GroupStreams"),
+                    "_fork_session kills and reaps each failed start. The test checks that no child remains."),
+    LaunchException(LaunchSite("production/checkpoint_run_test_support.py", "Popen", "GroupStreams"),
+                    "stop_bump_gates stops and reaps recorded live gates. "
+                    + "run_with_descendant_cleanup stops and reaps survivors even before the fixture records a gate."),
     LaunchException(LaunchSite("lib/test_hang_guard_behavior.py", "test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree", "subprocess.Popen"),
                     "The tree under test needs this process as the direct parent of the group leader."),
     LaunchException(LaunchSite("lib/test_hang_guard_behavior.py", "test_process_tree_names_an_orphan_that_keeps_a_group_of_the_tree", "subprocess.run"),
@@ -119,7 +132,7 @@ def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
             continue
 
         if parents is None:
-            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+            parents = {child: node for node in walk_nodes(tree) for child in child_nodes(node)}
         scope: ast.AST = call
         while scope in parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope = parents[scope]

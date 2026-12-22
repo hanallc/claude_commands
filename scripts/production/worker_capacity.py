@@ -92,8 +92,6 @@ class WorkerRunsUnread:
 @dataclass(frozen=True)
 class WorkerWithUnknownPane(WorkerNotStopped):
     pane: str
-    # False: an unread pane anywhere on the herdr server keeps the cleanup open; it is not proved to be this worker's.
-    owned: bool = True
 
 
 @dataclass(frozen=True)
@@ -175,12 +173,12 @@ def _observe(parent: staff.StaffRow, row: staff.StaffRow, record: staff.StaffSna
 
 
 def _observe_account_worker(parent: staff.StaffRow, row: staff.StaffRow, record: staff.StaffSnapshot,
-                            client: herdr.Herdr) -> worker_panes.WorkerPane | herdr.UnknownPane:
+                            client: herdr.Herdr) -> worker_panes.WorkerPane:
     read = worker_panes._read_panes(record, client)  # pyright: ignore[reportPrivateUsage]
     if isinstance(read, worker_panes.PaneReadUnavailable):
         return worker_panes.UncertainWorker(row, read.reason)
-    if read.scan.unknown:
-        return read.scan.unknown[0]
+    # List 2953: only an unread pane that this worker launched, or one in its parent's tabs, keeps the stop unproved.
+    # An unread pane of another session is not tied to this worker.
     evidence = worker_panes._parent_evidence(  # pyright: ignore[reportPrivateUsage]
         parent.id, record, read, client, selection=worker_panes.SelectedWorkerRows(frozenset({row.id})))
     return next(iter(evidence.states), worker_panes.UncertainWorker(row, "the worker has no observation"))
@@ -215,10 +213,6 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 return StopSkipped.WORKER_MOVED
             row = current
             state = _observe_account_worker(parent, row, record, client)
-            if isinstance(state, herdr.UnknownPane):
-                # List 2953: the alert names the unread pane apart from the worker, so no one stops its process.
-                return WorkerWithUnknownPane(row.name, f"pane {state.pane} is unread ({state.reason}); "
-                                             + "it is not proved to hold this worker", state.pane, owned=False)
             if isinstance(state, worker_panes.ProcessUnknownWorker):
                 return WorkerWithUnknownPane(row.name, state.reason, state.pane)
             killed = target.get("killed") is True
@@ -521,9 +515,7 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, 
         elif director and isinstance(outcome, WorkerStopped) and (text := report_text([outcome])):
             notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
         if isinstance(outcome, WorkerWithUnknownPane) and director:
-            text = (f"Codex worker {name} has unknown process evidence in pane {outcome.pane}. Cleanup will retry."
-                    if outcome.owned else f"Codex worker {name} is not proved stopped: pane {outcome.pane} is unread, "
-                    + "and it is not proved to hold this worker. Cleanup will retry.")
+            text = f"Codex worker {name} has unknown process evidence in pane {outcome.pane}. Cleanup will retry."
             notices.append(CleanupNotice(director, text, f"{request}:{identity}:unknown-pane"))
     if faults:
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."

@@ -1688,7 +1688,7 @@ def publish_unit_director(request: UnitLaunch, transcript: herdr.SessionTranscri
 def codex_director_arguments(settings: models_registry.LaunchSettings, folder: Path, resume: str,
                              fields: dict[str, str]) -> list[str]:
     """Bind the first turn to the new process through its launch arguments."""
-    options = member_launch.codex_command(settings=settings, trust_folder=folder).arguments
+    options = member_launch.codex_command(settings=settings, trust_folder=folder, operation="start").arguments
     marker = f"profiles.unit_launch_{uuid4().hex}.model={json.dumps(settings.model)}"
     fields["launch_marker"] = marker
     options.extend(("-c", marker))
@@ -1715,7 +1715,7 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     _ = herdr.start_server(host, timeout_ms)
     fields = {"resume": resume}
     if resume:
-        options = member_launch.codex_command(settings=settings, trust_folder=folder).arguments
+        options = member_launch.codex_command(settings=settings, trust_folder=folder, operation="start").arguments
         options.extend(("resume", resume))
     else:
         options = codex_director_arguments(settings, folder, resume, fields)

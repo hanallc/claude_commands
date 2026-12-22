@@ -19,7 +19,8 @@ folder mtimes and each git repo's HEAD, index and HEAD log, so a commit counts. 
 change-time scan also checks mtime and ctime throughout the tree, so copying files with preserved
 mtimes starts a new idle period. Removal uses lint.conf folder_remove_after_seconds.
 
-A registered test clone uses clone_max_hours from hana_instances.conf.
+The audit only lists registered clones in the build root. It keeps their targets.
+Other registered test clones use clone_max_hours from hana_instances.conf.
 Other folders use folder_remove_after_seconds from lint.conf.
 On the Mac, free_floor_gib from mac_test.conf can select younger idle clones too, oldest first.
 Under that floor, unsaved clones lose only target. These rules share all of the following keeps:
@@ -129,6 +130,8 @@ def clone_policy() -> ClonePolicy:
 
 def is_clone(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
     """Use the clone maker's record to identify a test clone, including a partial clone."""
+    if path.parent == copy_record.build_root():
+        return copy_record.is_build_clone(path)
     record = scratch.task_of(path, scratch_settings=scratch_settings)
     return (isinstance(record, copy_record.Registered) and record.fields.get("test_hana_clone") is True
             and record.fields.get("clone_path") == str(path.resolve()))
@@ -569,6 +572,8 @@ def judge(found: list[tuple[Path, float]], now: float, removing: bool, proc: str
         if held(path, holds):
             outcomes[path] = HELD
             continue
+        if copy_record.is_build_clone(path):
+            continue
         if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
             outcomes[path] = tmp_sweep.NO_PROC
             continue
@@ -727,7 +732,9 @@ def audit(rust: Path, temps: list[Path], expected: frozenset[str] | None, now: f
         lint_settings = conf.read("lint")
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    discovered = candidates(rust, temps, expected, clone_roots=[copy_record.root()] if clone_roots is None else clone_roots,
+    if clone_roots is None:
+        clone_roots = [copy_record.root(), copy_record.build_root()]
+    discovered = candidates(rust, temps, expected, clone_roots=clone_roots,
                             scratch_settings=scratch_settings)
     if removing:
         resume_pending_prunes(lint_settings=lint_settings)
@@ -765,8 +772,8 @@ def message(folders: list[Loose], *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> str:
     shown = "; ".join(f"{folder.path} ({folder.outcome})" for folder in folders)
-    return (f"folder audit: loose folder(s) you made: {shown}. The audit uses hana_instances.conf clone_max_hours "
-            + f"for clones and {tmp_sweep.wide_idle_seconds(lint_settings=lint_settings) / 86400:g} idle days for other folders. The Mac floor can remove idle clones sooner, "
+    return (f"folder audit: loose folder(s) you made: {shown}. The audit keeps build clones and their targets. It uses hana_instances.conf clone_max_hours "
+            + f"for other clones and {tmp_sweep.wide_idle_seconds(lint_settings=lint_settings) / 86400:g} idle days for other folders. The Mac floor can remove idle clones sooner, "
             + "or just their targets when source is unsaved. Holds and live processes keep them. Move each you need into a "
             + "task's scratch (`~/.claude/scripts/lib/py ~/.claude/scripts/lib/scratch.py adopt <path> --task "
             + "<task>`) or hold it (`scratch.py hold <path> --reason <why>`). Make new scratch only with "

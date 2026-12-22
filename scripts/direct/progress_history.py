@@ -2090,7 +2090,7 @@ def recorded_dispatch_runs(worker_ids: Iterable[staff.StaffId]) -> dict[staff.St
     return found
 
 
-def _link_dispatch_state(worker_id: staff.StaffId, session_dir: Path) -> None:
+def link_dispatch_state(worker_id: staff.StaffId, session_dir: Path) -> None:
     link = _dispatch_state_link(worker_id)
     link.parent.mkdir(parents=True, exist_ok=True)
     temporary = link.with_name(f".{worker_id}.{uuid.uuid4().hex}")
@@ -2107,7 +2107,7 @@ def move_dispatch_links(old: Path, new: Path) -> None:
     links = _dispatch_state_links()
     for link in sorted(links.iterdir()) if links.is_dir() else ():
         if not link.name.startswith(".") and link.is_symlink() and os.readlink(link) == target:
-            _link_dispatch_state(staff.StaffId(link.name), new)
+            link_dispatch_state(staff.StaffId(link.name), new)
 
 
 @dataclass(frozen=True)
@@ -2145,7 +2145,7 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
             instance_id = _start_pass(args, selection)
-            _link_dispatch_state(worker_id, session_dir)
+            link_dispatch_state(worker_id, session_dir)
             from scripts.message import send
 
             send.reconcile_run_results(worker_id)

@@ -2666,6 +2666,103 @@ class FailureGuidanceTests(HanaShotTest):
 
 
 class ViewsTests(HanaShotTest):
+    def test_refused_view_does_not_block_other_views(self) -> None:
+        path = self.scratch / "views.toml"
+        margin = math.nextafter(conf.read("hana_shot").number("max_margin"), math.inf)
+        _ = path.write_text(f'[views.wide]\ntarget = "name:Log"\nmargin = {margin}\n[views.front]\nmode = "home"\n')
+        check = ("check", "--port", str(self.port), "--out", str(self.scratch / "check"))
+        for command, result in (
+            ("shot", self.shot("--views-file", str(path), "--view", "front", "--view", "wide")),
+            ("show", self.views("show", "wide")),
+            ("check", self.views(*check, "--view", "wide")),
+            ("list", self.views("list")),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("wide", result.stderr)
+                self.assertIn(str(margin), result.stderr)
+                if command == "list":
+                    self.assertEqual([line.split()[0] for line in result.stdout.splitlines()], ["front"])
+        self.assertEqual(self.fake.calls, [])
+
+        for name, status in (("front", 0), ("all", 2)):
+            with self.subTest(view=name):
+                result = self.shot("--views-file", str(path), "--view", name)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [str(self.scratch / "shot.png")])
+                self.assertEqual(result.stderr.count("wide"), int(name == "all"))
+                if name == "all":
+                    self.assertIn(str(margin), result.stderr)
+
+        fake_magick = self.scratch / "bin" / "magick"
+        fake_magick.parent.mkdir()
+        _ = fake_magick.write_text("#!/bin/sh\necho 0.5\n")
+        fake_magick.chmod(0o755)
+        checked = self.views(*check)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertIn("PASS front", checked.stdout)
+        self.assertEqual(checked.stderr.count("FAIL wide:"), 1)
+        self.assertIn("1 passed, 1 failed", checked.stderr)
+        self.assertIn(str(margin), checked.stderr)
+        self.fake.screenshot = "error"
+        failed = self.shot("--views-file", str(path), "--view", "all")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            address = cast(tuple[str, int], unused.getsockname())
+            offline = self.views("check", "--port", str(address[1]), "--out", str(self.scratch / "check"))
+        self.assertEqual(offline.returncode, 1, offline.stderr)
+        self.assertIn("FAIL wide:", offline.stderr)
+        self.assertEqual(self.timing_lines()[-1]["failure_reason"], "no_app")
+
+    def test_add_and_check_keep_refused_views_until_replacement(self) -> None:
+        path = self.scratch / "views.toml"
+        margin = math.nextafter(conf.read("hana_shot").number("max_margin"), math.inf)
+        _ = path.write_text(
+            f'[views.wide]\ntarget = "name:Log"\nmargin = {margin}\nnote = "keep this"\n'
+            + '[views.front]\nmode = "home"\n'
+            + '[views.future]\n"extra.key" = { "new field" = [2026-11-03, "text", true] }\n'
+        )
+        original = cast(dict[str, object], tomllib.loads(path.read_text())["views"])
+        fake_magick = self.scratch / "bin" / "magick"
+        fake_magick.parent.mkdir()
+        _ = fake_magick.write_text("#!/bin/sh\necho 0.5\n")
+        fake_magick.chmod(0o755)
+        for args in (
+            ("add", "other", "--mode", "home"),
+            ("check", "--view", "front", "--port", str(self.port), "--out", str(self.scratch / "check")),
+        ):
+            with self.subTest(args=args):
+                result = self.views(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = cast(dict[str, dict[str, object]], tomllib.loads(path.read_text())["views"])
+                self.assertEqual(list(saved), ["wide", "front", "future", "other"])
+                for name in ("wide", "future"):
+                    self.assertEqual(saved[name], original[name])
+                if args[0] == "check":
+                    self.assertIn("verified", saved["front"])
+        repair = ("add", "wide", "--mode", "home")
+        refused = self.views(*repair)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("--replace", refused.stderr)
+        repaired = self.views(*repair, "--replace")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        after = cast(dict[str, object], tomllib.loads(path.read_text())["views"])
+        self.assertEqual(list(after), ["wide", "front", "future", "other"])
+        self.assertEqual(after["wide"], {"mode": "home", "crop": "none"})
+        self.assertEqual(after["future"], original["future"])
+
+        malformed = b'[views]\nwide = 17\n[views.front]\nmode = "home"\n'
+        _ = path.write_bytes(malformed)
+        blocked = self.views("add", "other", "--mode", "home")
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertIn("view wide must be a table, got 17", blocked.stderr)
+        self.assertIn("views add wide --replace", blocked.stderr)
+        self.assertEqual(path.read_bytes(), malformed)
+        fixed = self.views(*repair, "--replace")
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        self.assertEqual(tomllib.loads(path.read_text())["views"]["wide"], {"mode": "home", "crop": "none"})
+
     def test_empty_registry_records_a_refused_invocation(self) -> None:
         _ = (self.scratch / "views.toml").write_text("")
         shot = self.run_script(
@@ -2725,6 +2822,9 @@ class ViewsTests(HanaShotTest):
         self.assertIn("never verified", listed.stdout)
         shown = self.views("show", "log-back")
         self.assertTrue(shown.stdout.startswith("[views.log-back]\n"))
+        missing_name = self.views("show")
+        self.assertEqual(missing_name.returncode, 2, missing_name.stderr)
+        self.assertIn("view name", missing_name.stderr)
         self.assertRegex(shown.stdout, r'(?m)^target += "name:Log"$')
         again = self.views("add", "log-back", "--target", "name:Log")
         self.assertEqual(again.returncode, 2)

@@ -30,7 +30,7 @@ from unittest import mock
 from scripts.alerts import switch
 from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
-from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
+from scripts.aws_target import aws_page, cloud_gate, gate_retirement, gate_source, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
 from scripts.aws_target import machines
 from scripts.aws_target.test_machines import machine_entries
@@ -708,6 +708,42 @@ class CloudTrailExportTests(CostFixture):
                     self.assertEqual(arguments[:5], ['aws', '--region', region, 'cloudtrail', 'lookup-events'])
                     self.assertNotIn('--profile', arguments)
                     self.assertNotIn('--next-token', arguments)
+
+
+class PublicCloneTests(CostFixture):
+    def run_command(self) -> tuple[int, str, str]:
+        argv = ['deploy.py', 'use-public-clone', '--directory', str(self.state)]
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(admin_secrets, 'credentials_file', side_effect=AssertionError('admin credentials')),
+              mock.patch.object(admin_secrets, 'read_hidden', side_effect=AssertionError('passphrase prompt')),
+              mock.patch.object(deploy.Deployment, '_api', side_effect=AssertionError('AWS call')),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+            status = deploy.main()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_use_public_clone_without_credentials(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        saved: dict[str, object] = {'deployment_id': 'fixture', 'regions': [{'region': 'us-east-2'}]}
+        cloud_gate.save(path, {**saved, 'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-tool']})
+        self.assertEqual(self.run_command(), (0, 'Gates now use the public clone. The next gate takes the public clone.\n', ''))
+        manifest = remote.read_record(path)
+        self.assertEqual(manifest, saved)
+        self.assertIs(gate_source.deployment_source(manifest), gate_source.PUBLIC_CLONE_SOURCE)
+        with mock.patch.object(cloud_gate, 'save') as save:
+            self.assertEqual(self.run_command(), (0, 'Gates already use the public clone.\n', ''))
+            save.assert_not_called()
+
+    def test_use_public_clone_busy_lock(self) -> None:
+        path = self.state / 'gate-deployment.json'
+        cloud_gate.save(path, {'source_tool_paths': ['fixture']})
+        before = path.read_bytes()
+        with account_stack_lock(self.state, shared=True) as access:
+            self.assertIs(access, file_lock.LockResult.ACQUIRED)
+            self.assertEqual(self.run_command(), (1, '', 'aws_deploy: use-public-clone: Gate launches hold the AWS account lock. Try again in a minute.\n'))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_use_public_clone_missing_deployment(self) -> None:
+        self.assertEqual(self.run_command(), (1, '', 'use-public-clone: no gate deployment\n'))
 
 
 class DeploymentTests(CostFixture):
@@ -1545,6 +1581,8 @@ sys.exit(7)
         _ = self.enterContext(mock.patch.object(subject, '_api', return_value=self.gate_admin_api))
         _ = self.enterContext(mock.patch.object(subject, '_stack', return_value=outputs))
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value='fixture-revision'))
+        _ = self.enterContext(mock.patch.object(gate_source, 'prepare_tools',
+                                               return_value=('/nix/store/' + 'a' * 32 + '-fixture',)))
 
         def scaler(arguments: Sequence[str], *, env: dict[str, str] | None = None,
                    **_options: object) -> subprocess.CompletedProcess[str]:
@@ -2259,7 +2297,7 @@ sys.exit(7)
         subject, commands = self.gate_fixture()
         text_setting(self.root / 'cloud_gate.conf', 'regions', 'us-east-2 us-west-2')
         write_text_atomic(self.state / 'gate-deployment.json', json.dumps({
-            'source_tool_paths': ['/nix/store/' + 'a' * 32 + '-fixture'],
+            'source_tool_paths': ['/nix/store/' + 'b' * 32 + '-previous'],
         }))
         west: dict[str, object] = {'region': 'us-west-2', 'image': 'ami-west', 'subnets': [],
             'template': 'lt-west', 'version': '1', 'security_group': 'sg-west', 'stack': 'fixture-west'}
@@ -2284,7 +2322,10 @@ sys.exit(7)
         self.assertTrue(vpcs[1].endswith(':vpc/vpc-fixture-west'))
         self.assertTrue(ledger.text(passed['GateRegionImages'], 'ParameterValue').endswith(':ec2:us-west-2::image/ami-west'))
         saved = remote.read_record(self.state / 'gate-deployment.json')
-        self.assertNotIn('source_tool_paths', saved)
+        cast(mock.Mock, gate_source.prepare_tools).assert_called_once_with(
+            'fixture-revision', list(cloud_gate.settings().words('packages')))
+        self.assertNotIn('/nix/store/' + 'b' * 32 + '-previous', gate_source.tool_paths(saved['source_tool_paths']))
+        self.assertEqual(saved['source_tool_paths'], ['/nix/store/' + 'a' * 32 + '-fixture'])
         self.assertEqual([row['region'] for row in ledger.rows(saved, 'regions')], ['us-east-2', 'us-west-2'])
         self.assertEqual(ledger.rows(saved, 'regions')[1], west)
         self.assertEqual(saved['instance_types'], ['m7a.8xlarge', 'm7a.4xlarge'])
@@ -4178,7 +4219,9 @@ sys.exit(7)
                 self.assertEqual(commands, ['describe-stacks', 'create-change-set', 'wait', 'describe-change-set',
                                             'execute-change-set', 'wait'])
                 self.assertEqual(parameters['GateInstanceTypes'], ','.join(installed))
-                self.assertEqual(remote.read_record(manifest), {**saved, 'instance_types': installed})
+                updated = remote.read_record(manifest)
+                self.assertNotIn('source_tool_paths', updated)
+                self.assertEqual(updated, {**saved, 'instance_types': installed})
         policy_change['LogicalResourceId'] = 'GateLaunchTemplate'
         commands.clear()
         with self.assertRaisesRegex(deploy.DeploymentRefused, 'must only modify GateScalerPolicy'):

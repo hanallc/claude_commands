@@ -177,7 +177,8 @@ A comparison without a request shows **Found by the system check**.
 An old time without a UTC offset uses UTC.
 An old request with no reason shows `No reason given`.
 The card uses the oldest open request for its age.
-When only the comparison calls for a rebuild, the card has no request age.
+Without a request, the card uses the time when the system check first found the rebuild need.
+A new comparison card gets a new time.
 The card reports an unknown running revision when neither embedded metadata nor an active switch confirms it.
 The requests stay open until the background refresh or the clear command confirms completion.
 Completed requests appear on Rebuild details in order of completion, newest first.

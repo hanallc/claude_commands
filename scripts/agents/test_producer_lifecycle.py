@@ -18,6 +18,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.production import list_records
+from scripts.agents import cast as producer_cast
 from scripts.agents import pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, shutdown_record, stop_resume
 from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture
 from scripts.herdr import pane_reader, herdr, pane_launch
@@ -232,6 +233,42 @@ class CreateProducerTests(unittest.TestCase):
                 self.assertEqual(world.arguments[-1][world.arguments[-1].index("--model") + 1], model)
                 self.assertEqual(readme.read_text(), "# dwight\n\nPlan the next work\n")
                 self.assertEqual(sent, [OPENING_TEXT[world.kind]] * (2 if rollout == "malformed-only" else 1))
+
+    def test_adoption_records_the_proved_home_before_pane_publication(self) -> None:
+        name = "i1716-adoption"
+        for account_changes in (False, True):
+            with self.subTest(account_changes=account_changes), producer_first_fixture("codex") as world:
+                world.folder = world.folder.rename(world.folder.with_name(name))
+                registry = world.case.root / "configuration/models.conf"
+                _ = write_registry(registry, {"roles": {f"producer.{name}": "codex:gpt-test:"}}, update=True)
+                configuration = models_registry.launch_snapshot()
+                settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
+                _ = world.open_tab("agents", "producers", name, str(world.folder), {"CODEX_HOME": str(world.home)})
+                world.record_start(world.pane, ["--model", settings.model])
+                arguments = [world.kind, *world.arguments[-1]]
+                process = pane_reader.native_process(456, world.kind)
+                foreground = herdr.ForegroundLaunch(process, 456, str(world.folder), arguments)
+                if account_changes:
+                    # The publication reads the process again after the initial proof.
+                    world.environment = {**world.environment, "CODEX_HOME": str(world.case.root / ".codex2")}
+
+                def adopt() -> stop_resume.ClaudeUp:
+                    return stop_resume.adopt_named_producer(
+                        stop_resume.ProducerFirstStart(name, world.folder), world.identity, world.pane, world.case.client,
+                        settings=settings, configured_home=world.home, configuration=configuration)
+
+                with (patch.object(world.case.client, "foreground_launch", return_value=foreground),
+                      patch.object(pane_record, "process_arguments", return_value=arguments),
+                      redirect_stderr(io.StringIO()) as errors):
+                    if account_changes:
+                        with self.assertRaisesRegex(ValueError, "producer publication uses another account"):
+                            _ = adopt()
+                    else:
+                        self.assertEqual(adopt().session_id, world.identity)
+                        self.assertNotIn("session home is unknown", errors.getvalue())
+                row = staff.initial_snapshot().by_current_session(world.identity)
+                assert row is not None
+                self.assertEqual(row.home, staff.SessionHome(world.home))
 
     def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
@@ -849,6 +886,31 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(record.by_id(row.id))
         self.assertEqual(staff.duty_holder(record, duty), replace(cleaner, duties=(duty,)))
         self.assertEqual(list_records.load(keeper.id, item.id).producer, list_recipient.id)
+
+    def test_retirement_removes_only_the_admitted_cast_for_this_producer(self) -> None:
+        keeper = self.list_producer()
+        for match in ("started", "admitted", "resumed", "other"):
+            with self.subTest(match=match):
+                row = self.producer("dwight-" + match)
+                journal = producer_creation.cast_path(row.name)
+                settings = models_registry.LaunchSettings("codex", "gpt-test", "medium", "")
+                target = producer_cast.Target("w1:p1", row.name, row.current_session, settings, self.root, "codex1")
+                if match == "started":
+                    target.record(journal, row.name, "", producer_cast.CastStage.STARTED)
+                else:
+                    stage = producer_cast.CastStage.ADMITTED if match == "admitted" else producer_cast.CastStage.RESUMED
+                    owner = keeper.id if match == "other" else row.id
+                    target.record(journal, row.name, "", producer_cast.StaffCast(stage, owner))
+                saved = producer_creation.read_record(journal)
+                if match == "admitted":
+                    replacement = staff.native_id(fixture_runtime_id("new conversation"))
+                    _ = staff.update_current_session(row.current_session, replacement)
+                _ = (self.root / "documents" / row.name / "handoff.md").write_text("No work.")
+                with (patch.object(producer_lifecycle, "_machinery_stop"), patch.object(staff, "require_stopped"),
+                      patch.object(restart_support, "send_message", return_value={"kind": "sent"})):
+                    code, _, errors = command("retire", row.name)
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(producer_creation.read_record(journal), saved if match == "other" else {})
 
     def test_retirement_requests_handoff_once_moves_open_items_and_removes_the_record(self) -> None:
         row, morty = self.producer("dwight"), self.producer("morty")

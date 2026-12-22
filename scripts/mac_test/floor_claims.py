@@ -93,9 +93,13 @@ def mirror_lock_path(tree: Path) -> Path:
 
 def mirror_parent_lock_path(tree: Path) -> Path:
     """Keep the mirror lease outside a task parent that removal can delete."""
+    from scripts.lib import copy_record
+
     real = tree.resolve()
-    identity = hashlib.sha256(str(real).encode()).hexdigest()
-    return real.parent.parent / (".copy-parent-lease-" + identity)
+    # A direct clone has no removable task parent. The build root can be directly under /.
+    folder = real.parent if real.parent == copy_record.build_root() else real.parent.parent
+    identity = hashlib.sha256(os.fsencode(real)).hexdigest()
+    return folder / (".copy-parent-lease-" + identity)
 
 
 def removal_authority_path(tree: Path) -> Path:

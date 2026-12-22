@@ -151,25 +151,52 @@ sleep() { exit 2; }
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, "finished\n")
 
+    def run_waiter(self, record: Path, command: str, finish: str, *, path: str | None = None) -> subprocess.CompletedProcess[str]:
+        environment = dict(os.environ, DETACHED_WAIT_COMMAND=command, DETACHED_SCOPED_COMMAND="",
+                           DETACHED_WAIT_LOCALE="unset", DETACHED_WAIT_SIGNAL=str(record.with_suffix(".signaled")),
+                           DETACHED_FINISH_COMMAND=finish)
+        if path is not None:
+            environment["PATH"] = path
+        with ExitStack() as files:
+            descriptors: list[int] = []
+            for name in ("REPORT", "RELEASE", "WATCH", "DONE"):
+                stream = files.enter_context(open(os.devnull, "r+"))
+                descriptors.append(stream.fileno())
+                environment["DETACHED_WAIT_" + name] = str(stream.fileno())
+            return subprocess.run([str(SCRIPT.with_name("detached_wait.sh")), str(record), "0.05"],
+                                  env=environment, pass_fds=descriptors, text=True, capture_output=True,
+                                  timeout=TEST_HANG_GUARD_SECS)
+
     def test_launcher_retries_only_one_temporary_finish_failure(self) -> None:
         for first, second, expected in ((75, 75, "75\n75\n"), (75, 0, "75\n0\n"), (0, 75, "0\n")):
-            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as folder, ExitStack() as files:
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as folder:
                 record = Path(folder) / "run with spaces.json"
                 finish = 'if test -f "$1"; then status=$3; else touch "$1"; status=$2; fi; echo "$status"; exit "$status"'
-                environment = dict(os.environ, DETACHED_WAIT_COMMAND="true", DETACHED_SCOPED_COMMAND="",
-                                   DETACHED_WAIT_LOCALE="unset", DETACHED_WAIT_SIGNAL=str(record.with_suffix(".signaled")),
-                                   DETACHED_FINISH_COMMAND=shlex.join(
-                                       ["sh", "-c", finish, "finish", str(record), str(first), str(second)]))
-                descriptors: list[int] = []
-                for name in ("REPORT", "RELEASE", "WATCH", "DONE"):
-                    stream = files.enter_context(open(os.devnull, "r+"))
-                    descriptors.append(stream.fileno())
-                    environment["DETACHED_WAIT_" + name] = str(stream.fileno())
-                result = subprocess.run([str(SCRIPT.with_name("detached_wait.sh")), str(record), "0.05"],
-                                        env=environment, pass_fds=descriptors, text=True, capture_output=True,
-                                        timeout=TEST_HANG_GUARD_SECS)
+                result = self.run_waiter(record, "true", shlex.join(
+                    ["sh", "-c", finish, "finish", str(record), str(first), str(second)]))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected, result.stderr)
+
+    def test_the_waiter_saves_the_exit_status_without_another_program(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            record = Path(folder) / "run.json"
+            programs = Path(folder) / "programs"
+            programs.mkdir()
+            started = Path(folder) / "started"
+            for name in ("mv", "cp", "ln"):
+                program = programs / name
+                _ = program.write_text(f'#!/bin/sh\necho "$0" >> {shlex.quote(str(started))}\nexit 1\n')
+                program.chmod(0o755)
+            result = self.run_waiter(record, "sh -c 'exit 23'", "true", path=f"{programs}:{os.environ['PATH']}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(started.exists())
+            self.assertEqual(record.with_suffix(".exit").read_text(), "23\n")
+
+    def test_an_empty_exit_file_is_not_a_saved_status(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = self.saved_exit(Path(folder), "empty")
+            write_text_atomic(path.with_suffix(".exit"), "")
+            self.assertIn("remains live", detached_runs.resume_context_for_staff(path.parent, staff.StaffId("fixture"))[0])
 
     def test_a_gate_module_and_its_waiter_use_private_run_roots(self) -> None:
         from scripts.production import gate

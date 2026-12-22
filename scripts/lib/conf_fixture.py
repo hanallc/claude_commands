@@ -296,7 +296,15 @@ TEST_CONFIG_DEFAULTS = {
         "about.build-step=Runs a build step\n"
     ),
     "build_targets.conf": (
-        "targets=mac,mac-linux,natedev\n"
+        "targets=cargo-aws,mac,mac-linux,natedev\n"
+        "kind.cargo-aws=ssh\n"
+        "platform.cargo-aws=linux\n"
+        "settings.cargo-aws=cloud_gate.conf\n"
+        "enabled.cargo-aws=off\n"
+        "lanes.cargo-aws.cargo-liner=4\n"
+        "# range: 0.01..10\n"
+        "cap.cargo-aws.cargo-liner=0.157\n"
+        "needs.cargo-aws.cargo-liner=cpu\n"
         "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
         "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
@@ -367,6 +375,7 @@ TEST_CONFIG_DEFAULTS = {
         "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
+        "cargo_test.debug_info=off\n"
         "execution_transport=hana-gpu\n"
         "gpu_setup_dry_run_retry_timeout_s=30\n"
         "gpu_setup_dry_run_retry_interval_s=5\n"

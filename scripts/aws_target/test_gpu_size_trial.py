@@ -139,6 +139,22 @@ class GpuTrialTests(unittest.TestCase):
                 'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets'),
                 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})))
 
+    def test_standard_spot_requires_gpu_exclusion_after_the_whole_package_union(self) -> None:
+        _ = write_config_fixture(conf.path('build_targets'), f'gpu_test_filter={GPU_GROUP_FILTER}\n')
+        exclusion = f'not ({GPU_GROUP_FILTER})'
+        packages = '(package(=tui_pane) | package(=cargo-port))'
+        for names in ('', ' & test(one)', ' & (test(one) | test(two))'):
+            trial.require_standard_nextest_filter(('--workspace', '-E', f'{packages}{names} & {exclusion}'))
+        for expression in (packages, f'package(=a) | package(=b) & {exclusion}', f'(all() | package(=b)) & {exclusion}'):
+            with self.assertRaises(ValueError):
+                trial.require_standard_nextest_filter(('--workspace', '-E', expression))
+
+    def test_empty_package_list_result_needs_zero_test_evidence(self) -> None:
+        args = ('--workspace', '-E', '(package(=a) | package(=b))', '--no-tests=warn')
+        trial.check_nextest_pass('', '    Starting 0 tests across 2 binaries\n', args)
+        with self.assertRaises(ValueError):
+            trial.check_nextest_pass('', '', args)
+
     def test_limits_follow_live_configuration(self) -> None:
         before = trial.settings()
         self.assertEqual(before.limit_usd, conf.decimal(conf.read('cloud_gate').text('gpu_size_trial_limit_usd')))

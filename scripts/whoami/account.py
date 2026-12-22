@@ -332,9 +332,9 @@ class HomeAccountUnchecked:
 _HOME_ACCOUNT_UNCHECKED = HomeAccountUnchecked()
 
 
-def home_account_state() -> LegacyHomeLogin | ConfigOnlyHome:
+def home_account_state(*, read: Callable[[Path], Account | None] | None = None) -> LegacyHomeLogin | ConfigOnlyHome:
     """Read the legacy home once for a pass that attributes several processes."""
-    identity = claude_account(_default_claude_config_dir())
+    identity = (read or claude_account)(_default_claude_config_dir())
     return LegacyHomeLogin(identity) if identity is not None else ConfigOnlyHome()
 
 
@@ -349,14 +349,19 @@ def process_account_directory(setting: ConfiguredClaudeFolder | NoAccountSetting
     return setting
 
 
-def account_of(pid: int, *, home_state: LegacyHomeLogin | ConfigOnlyHome | HomeAccountUnchecked = _HOME_ACCOUNT_UNCHECKED) -> Account | None:
+def account_of(pid: int, *, home_state: LegacyHomeLogin | ConfigOnlyHome | HomeAccountUnchecked = _HOME_ACCOUNT_UNCHECKED,
+               read: Callable[[Path], Account | None] | None = None) -> Account | None:
     """The login selected by a readable process, including pre-cutover sessions."""
     setting = process_config_dir(pid)
-    state = home_account_state() if isinstance(setting, NoAccountSetting) and isinstance(home_state, HomeAccountUnchecked) else home_state
+    state = home_state
+    if isinstance(setting, NoAccountSetting) and isinstance(state, HomeAccountUnchecked):
+        state = home_account_state(read=read)
     setting = process_account_directory(setting, home_state=state)
     if isinstance(setting, ConfiguredClaudeFolder) and setting.path == _default_claude_config_dir() and isinstance(state, LegacyHomeLogin):
         return state.account
-    return claude_account(setting.path) if isinstance(setting, ConfiguredClaudeFolder) else None
+    if not isinstance(setting, ConfiguredClaudeFolder):
+        return None
+    return (read or claude_account)(setting.path)
 
 
 def write_label(config_dir: Path, account: Account) -> None:
