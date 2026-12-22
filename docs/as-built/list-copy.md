@@ -7,8 +7,6 @@ The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`
 ## The copy
 
 `box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
-The copy is a tool folder with the name `list-copy` in the build root. `--parent <folder>` selects another folder.
-A machine with no build root uses the temporary folder.
 The folder has two parts. `root` holds each store at its real path. `work` holds the outbox and the results.
 Each `store.<name>` row selects a file or folder.
 The copy reads its private staff file once. It includes each local showrunner's live document at its real path.

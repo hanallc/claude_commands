@@ -12,13 +12,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from scripts.lib import build_folders
 from scripts.list_copy.manifest import CopySettings, Store, with_productions
 
 CODE = Path(__file__).resolve().parents[2]
@@ -165,16 +165,11 @@ def make_checkouts(copy: SealedCopy, settings: CopySettings) -> None:
 @contextmanager
 def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None = None,
                with_library: bool = True) -> Generator[SealedCopy]:
-    """Make a copy from the manifest and remove it at the end of the block.
-
-    Without a parent, the copy goes in the build root. A machine with no build root uses the temporary folder.
-    """
-    if parent is None and (root := build_folders.build_root()).is_dir():
-        parent = root
-    with build_folders.tool_folder("list-copy", parent) as folder:
-        copy = SealedCopy(folder, code)
-        for part in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
-            part.mkdir(parents=True)
+    """Make a copy from the manifest and remove it at the end of the block."""
+    with tempfile.TemporaryDirectory(prefix="list-copy-", dir=parent) as name:
+        copy = SealedCopy(Path(name), code)
+        for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
+            folder.mkdir(parents=True)
         _ = shutil.copytree(code / DOCUMENTS, copy.path(INSTALLED / DOCUMENTS), symlinks=True)
         for store in settings.stores:
             if store.name == "staff":
