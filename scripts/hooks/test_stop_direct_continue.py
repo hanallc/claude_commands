@@ -497,6 +497,10 @@ class DirectorStopTests(unittest.TestCase):
         _ = the_list.update(test_session_work.KEEPER, item.id,
                             {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="nate")
         self.assertEqual(read(root, OWNER), idle())
+        _ = the_list.add(test_session_work.KEEPER, "Style tickets", owner=OWNER.id, source="style",
+                         changes={"item_type": list_records.ItemType.TASK, "state": list_records.ItemState.WORKING,
+                                  "tags": (list_records.Tag("style team"),)})
+        self.assertEqual(read(root, OWNER), idle())
         working = the_list.add(test_session_work.KEEPER, "Check the text", owner=OWNER.id, source="nate",
                                changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
         self.assertEqual(read(root, OWNER), found(f"{working.id} continue"))

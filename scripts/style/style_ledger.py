@@ -57,7 +57,7 @@ from scripts.style import finding_sites
 from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingEligibleWithoutHistory,
                            FindingAnchor as FindingAnchor, NeedsJudgment as NeedsJudgment,
                            SiteEvidence as SiteEvidence, UnchangedSite as UnchangedSite)
-from scripts.style import style_rules
+from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
@@ -3540,6 +3540,7 @@ class Ledger:
                 raise
             if access == LedgerAccess.READ_ONLY:
                 return
+        self.style_counts: style_item.TicketCounts = style_item.TicketCounts(self._connection)
         try:
             _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -3601,7 +3602,7 @@ class Ledger:
     @contextmanager
     def selection_write(self) -> Generator[None]:
         """Hold the write lock and commit completed effects even if a later effect fails."""
-        with self._write_transaction(immediate=True):
+        with self.style_counts.selection(), self._write_transaction(immediate=True):
             self._publishing_selection = True
             try:
                 yield
@@ -6744,9 +6745,10 @@ class Ledger:
             return tuple(not_built)
 
         result = retry_on_change(attempt)
-        if target == "dropped" and required_state != "queued":
+        if target in ("assigned", "merged", "dropped"):
             ticket = self._ticket(id)
-            if ticket["branch"]:
+            self.style_counts.changed(staff.StaffId(ticket["unit"]))
+            if target == "dropped" and required_state != "queued" and ticket["branch"]:
                 self._drop_ticket_phases(ticket)
         return result
 
@@ -7323,13 +7325,13 @@ class Ledger:
             now = _now()
             if self._ticket_source is style_config.ReaderSource.RUST:
                 self._apply_rust_ticket("restore-checkpoint", {"id": id, "revision": self.revision(), "recorded_at": now})
-                self._check_ticket_pipelines(ticket["unit"])
-                return
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
-                [(id, now, finding_id) for finding_id in ticket["finding_ids"]])
-            _ = self._connection.execute("UPDATE tickets SET state='checkpointed',updated_at=? WHERE id=?", (now, id))
+            else:
+                _ = self._connection.executemany(
+                    "UPDATE held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
+                    [(id, now, finding_id) for finding_id in ticket["finding_ids"]])
+                _ = self._connection.execute("UPDATE tickets SET state='checkpointed',updated_at=? WHERE id=?", (now, id))
             self._check_ticket_pipelines(ticket["unit"])
+        self.style_counts.changed(staff.StaffId(ticket["unit"]))
 
     def _check_restorable_checkpoint(self, ticket: TicketRecord) -> None:
         """Check the retained ticket and its rule withdrawal evidence."""
@@ -9380,7 +9382,7 @@ class Ledger:
                                                     text(row["current_blob"]), tuple(map(number, json_list(row["fresh_judgments"])))))
             return Withdrawal(withdrawn, kept), (), tuple(changes)
 
-        def attempt() -> Withdrawal:
+        def attempt() -> tuple[Withdrawal, tuple[str, ...]]:
             rust = (self._ticket_snapshot_available() and not self._rule_checkouts
                     and definitions == {rule.rule_id: rule for rule in self._load_rules()})
             reply = None
@@ -9402,7 +9404,7 @@ class Ledger:
             identities = (tuple(map(text, json_list(reply["cancelled"]))) if reply is not None
                           else tuple(ticket["id"] for ticket in cancelled))
             if not plan.withdrawn and not identities and not generations:
-                return plan
+                return plan, identities
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
                 if rust:
@@ -9433,7 +9435,7 @@ class Ledger:
                                                   else {"rule_body_changed": item.verdict.rule_blob})}
                                       for item in plan.withdrawn],
                     })
-                    return plan
+                    return plan, identities
                 # Drop obsolete tickets before withdrawing their findings in the same transaction.
                 _ = self._connection.executemany("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?",
                                                  [(now, ticket["id"]) for ticket in cancelled])
@@ -9455,12 +9457,14 @@ class Ledger:
                         _ = self._connection.execute(
                             "INSERT INTO rule_body_withdrawals VALUES (?,?) ON CONFLICT(finding_id) DO UPDATE SET rule_blob=excluded.rule_blob",
                             (item.finding.finding_id, item.verdict.rule_blob))
-            return plan
+            return plan, identities
 
         # Read the catalog again under the lock through the same process.
         writer = self._ticket_writer if self._ticket_snapshot_available() and not self._rule_checkouts else None
         with _rule_request.session(_requirements(writer)) if writer is not None else nullcontext():
-            plan = retry_on_change(attempt)
+            plan, cancelled_ids = retry_on_change(attempt)
+        for unit in {self._ticket(identity)["unit"] for identity in cancelled_ids}:
+            self.style_counts.changed(staff.StaffId(unit))
         if self._has_berth_table("pending_ticket_drops"):
             pending = cast(list[tuple[str]], self._connection.execute(
                 "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())
