@@ -379,10 +379,11 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
 
 
 def _recorded_index(candidate: Candidate, lines: list[str]) -> int | None:
-    complete = re.compile(re.escape(candidate.head)
-                          + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
-                          + r"(?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
-    return next((index for index, line in enumerate(lines) if complete.fullmatch(line)), None)
+    """Find the line of this candidate, with any outcome words."""
+    complete = re.compile(re.escape(candidate.head) + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — .+")
+    # A longer title can start with this title and a dash.
+    return next((index for index, line in enumerate(lines) if complete.fullmatch(line)
+                 and ((found := open_candidate(line)) is None or found.head == candidate.head)), None)
 
 
 def record(report: Path) -> int:

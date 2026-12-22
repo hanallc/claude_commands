@@ -336,6 +336,7 @@ class ProposalMoveTests(ListPageFixture):
         target = self.root / "map.json"
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(family_move.main(["map", FAMILY, "--out", str(target)]), 0)
+        self.assertEqual(output.getvalue().splitlines()[0], "6 lines, 6 destinations, 0 new items")
         self.assertIn(f"proposal/{current}", output.getvalue())
         self.assertIn("title only", output.getvalue())
         self.assertTrue(family_move.move(FAMILY, target))
@@ -487,6 +488,23 @@ class ProposalMoveTests(ListPageFixture):
         self.assertNotIn(path, sources)
         selected, = proposals_folder.proposal_issues(document, select=lambda issue: issue.value("style_rule") == "Old")
         self.assertNotEqual(proposals_table.proposal_score(selected), proposals_table.UNSCORED)
+
+    def test_next_and_the_counts_stay_the_same_after_the_move(self) -> None:
+        document = self.root / "production.md"
+
+        def shown() -> tuple[int, int, list[str]]:
+            members = staff.snapshot()
+            return (len(review_items.next_queue("proposal", document, False, members)[1]),
+                    review_items.proposals(document, record=members),
+                    [item.key for item in review_items.read_open(self.root / "reviews")])
+
+        _, item = self.source("Style", held=CURRENT, history=("moved to List item 1",))
+        self.assertEqual(item.number, 1)
+        self.assertEqual(shown(), (0, 0, []))
+        _ = self.move_records()
+        self.assertEqual(shown(), (0, 0, []))
+        moved, = [card for card in review_items.read(self.root / "reviews") if card.type is review_items.ReviewType.PROPOSAL]
+        self.assertTrue(review_items.on_list(moved))
 
     def test_renumber_writes_only_active_files(self) -> None:
         scope = renumber.Scope(self.folder.parent, self.folder, self.root / "goals.md")

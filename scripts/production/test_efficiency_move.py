@@ -271,6 +271,23 @@ class EfficiencyMoveTests(ListPageFixture):
                         assert isinstance(added.report, ListReport)
                         self.assertEqual(added.report.words, f"{scope}: {title} [gain/week: 8 min]")
 
+    def test_record_knows_each_stored_line_by_its_title(self) -> None:
+        list_settings.write_routes(list_records.folder(MORTY.id), {FAMILY: list_settings.Route.MOVED})
+        report = self.root / "2026-09-29" / "menu.md"
+        report.parent.mkdir()
+        _ = report.write_text("# Save tokens\n**Target:** menu\n**Gain per week:** 8 min\n")
+        head = "- 2026-09-29 menu: Save tokens"
+        for ending in ("accepted: the rule is live", "shown; on hold", "superseded by 2026-10-19 Save more", "declined. No use",
+                       "done (as 10-03)", "no proposal", "accepted 2026-10-01, applied (abc)"):
+            for tags in ("", " [gain/week: 8 min] [by: menu]"):
+                with self.subTest(ending=ending, tags=tags):
+                    _ = self.ledger.write_text(f"{head}{tags} — {ending}\n")
+                    self.assertEqual(self.command("record", str(report)), "nothing new to record")
+                    self.assertEqual(self.items(), [])
+        _ = self.ledger.write_text(f"{head} again — shown; on hold\n{head} — proposed by the team — proposed\n")
+        self.assertIn("menu: Save tokens", self.command("record", str(report)))
+        self.assertEqual(len(self.items()), 1)
+
     def test_moved_page_reads_items_without_opening_the_ledger(self) -> None:
         _ = self.sources([SHORT, LONG, STORED], 2)
         _ = self.approve_map()
@@ -301,6 +318,7 @@ class EfficiencyMoveTests(ListPageFixture):
         self.assertCountEqual([entry.item for entry in entries], lines[:-1])
         items = self.sources(lines, 6)[1:]
         original = self.original()
+        self.assert_hidden()
         self.assertEqual(self.command("next"), LONG)
         urgency.pin(candidates.QUEUE, "- 2026-11-12 menu: Save tokens")
         _ = self.approve_map()
@@ -318,6 +336,15 @@ class EfficiencyMoveTests(ListPageFixture):
                 finally:
                     self.assertEqual(self.original(), original)
 
+    def assert_hidden(self) -> None:
+        """A candidate on the List stays out of /next and out of the counts of nate on both routes."""
+        members = staff.snapshot()
+        self.assertEqual(review_items.next_queue("efficiency", self.document, False, members)[1], [])
+        self.assertEqual(next_item.show("efficiency", urgency.URGENT, self.document), "no efficiency is waiting for you")
+        self.assertEqual(review_items.efficiency(self.document, record=members), 0)
+        self.assertEqual([item.key for item in review_items.read_open(self.root / "reviews")
+                          if item.type is review_items.ReviewType.EFFICIENCY], [])
+
     def check_writer(self, writer: str, index: int, before: ListItem, lines: list[str]) -> None:
         key = self.key(index)
 
@@ -330,13 +357,12 @@ class EfficiencyMoveTests(ListPageFixture):
         match writer:
             case "next":
                 self.assertIn(SHORT, self.command("next"))
-                _, entries = review_items.next_queue("efficiency", self.document, False, staff.snapshot())
-                self.assertIn(f"{before.id} {SHORT}", [entry.item for entry in entries])
+                self.assert_hidden()
                 self.assertEqual(urgency.pinned(candidates.QUEUE), "- 2026-11-12 menu: Save tokens")
-                self.assertIn(SHORT, next_item.show("efficiency", urgency.URGENT, self.document))
             case "move-to-end":
-                _ = next_item.move_to_end("efficiency", self.document)
-                self.assertIn(LONG, next_item.show("efficiency", urgency.URGENT, self.document))
+                with self.assertRaisesRegex(next_item.NextError, "no efficiency that /next showed is waiting"):
+                    _ = next_item.move_to_end("efficiency", self.document)
+                urgency.move_to_end(candidates.QUEUE, "- 2026-11-12 menu: Save tokens", NOW.replace(tzinfo=None))
                 self.assertIn(LONG, self.command("next"))
             case "table":
                 table = self.command()

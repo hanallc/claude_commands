@@ -892,6 +892,14 @@ def release(family: Family) -> bool:
     return True
 
 
+def map_summary(plan: Plan) -> str:
+    """Name the size of the map and each item that the move makes."""
+    new = [row["key"] for row in plan.records if row["item"] == "new"]
+    items = {row["item"] for row in plan.moved() if row["item"] != "new"}
+    return (f"{len(plan.records)} lines, {len(items) + len(new)} destinations, {len(new)} new items"
+            + (": " + ", ".join(new) if new else ""))
+
+
 def show_plan(family: Family) -> None:
     plan, writes = _prepare(family)
     items = Counter(planned["item"] for planned in plan.moved())
@@ -920,6 +928,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             case "map":
                 plan = make_plan(family)
                 write_map(plan, cast(Path, options.path))
+                print(map_summary(plan))
                 if FAMILY_MOVES[family].grouped:
                     print(json.dumps(group_counts(plan), ensure_ascii=False, indent=2))
                 return 0

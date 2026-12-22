@@ -17,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
@@ -35,10 +36,10 @@ from scripts.list_copy.box import BOX_ADDRESS, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
+from scripts.production import family_move, list_exchange, list_records, list_settings, next_item, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
-from scripts.review_links import review_link, review_page, send_hold, serve
+from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, list_page, moved_saves, page_frame
+from scripts.review_links import review_items, review_link, review_page, send_hold, serve
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -626,6 +627,42 @@ def old_forms(proof: Proof) -> None:
         cache.close()
 
 
+@dataclass(frozen=True)
+class NateView:
+    """What nate sees of a family: the /next answers, the status line, the Review page and the For you count."""
+    next_answers: dict[str, str]
+    status_line: dict[str, int]
+    review_page: frozenset[str]
+    for_you: int
+    hidden: int
+
+    @classmethod
+    def read(cls, family: Family) -> NateView:
+        kind = review_items.ReviewType.PROPOSAL if family is Family.PROPOSALS else review_items.ReviewType.EFFICIENCY
+        count = review_items.proposals if family is Family.PROPOSALS else review_items.efficiency
+        members = staff.snapshot()
+        answers: dict[str, str] = {}
+        status: dict[str, int] = {}
+        for row in staff.active(members, "showrunner"):
+            doc = record_store.local_document(row)
+            if doc is None or not doc.is_file():
+                continue
+            answers[row.name] = next_item.show(kind, "urgent", doc)
+            status[row.name] = count(doc, record=members)
+        root = review_link.review_root()
+        cards = review_items.read(root, members=members, kinds=(kind,), show="active")
+        payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(root))
+        if payload["available"] is not True:
+            raise ValueError("The For you count is not available.")
+        return cls(answers, status, frozenset(item.key for item in review_items.read_open(root) if item.type is kind),
+                   payload["count"], sum(review_items.on_list(item) for item in cards))
+
+    def show(self, step: str) -> None:
+        print(f"NATE SEES | {step} | /next {dict(Counter(self.next_answers.values()))}"
+              + f" | status line {sum(self.status_line.values())} | Review page {len(self.review_page)}"
+              + f" | For you {self.for_you} | hidden cards on the List {self.hidden}")
+
+
 def main() -> int:
     if not SEALED.is_dir():
         print("family_move_proof: run this file on a sealed copy (list_copy.py run)", file=sys.stderr)
@@ -648,6 +685,8 @@ def main() -> int:
         first = efficiency_move_proof.command("next")
     claim = stop_answer(family_move.make_plan(family))
     plan = family_move.make_plan(family)
+    seen = None if family is Family.QUESTIONS else NateView.read(family)
+    new = {row["key"] for row in plan.records if row["item"] == "new"}
     before = content(family)
     states: dict[str, list_records.ItemState] = {}
     place: tuple[str, str, tuple[str, ...]] = ("", "", ())
@@ -751,6 +790,22 @@ def main() -> int:
     proof.check("release keeps the claim for server recovery", claim.intact(plan.keeper), 0)
     if not proof.passed:
         return 1
+    if seen is not None:
+        # A record with no item shows before the move. Its new item hides it after the move, as each other item does.
+        after_move = NateView.read(family)
+        seen.show("before the move")
+        after_move.show("after the release")
+        print(f"Records with no item before the move: {sorted(new)}")
+        proof.check("The For you count stays the same", seen.for_you == after_move.for_you, 0)
+        proof.check("The Review page shows the same cards", seen.review_page - new == after_move.review_page, 0)
+        if new:
+            proof.check("/next and the status line hide each record on the List",
+                        all(answer.startswith("no ") for answer in after_move.next_answers.values())
+                        and not any(after_move.status_line.values()), 0)
+        else:
+            proof.check("/next gives the same answer in each production", seen.next_answers == after_move.next_answers, 0)
+            proof.check("The status line gives the same counts", seen.status_line == after_move.status_line, 0)
+        proof.check("The List still holds the hidden cards", after_move.hidden == seen.hidden + len(new) > 0, 0)
     moved_parent = list_records.load(plan.keeper, claim.parent)
     check_released(family, proof)
     if family is Family.QUESTIONS:

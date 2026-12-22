@@ -94,6 +94,18 @@ def after_release(plan: family_move.Plan, proof: Proof, first: str,
     check("one new night report", record)
     added = created()
     check("a repeated report", lambda: command("record", str(report)) == "nothing new to record" and created() == added)
+
+    def stored_again(report: Path) -> bool:
+        """Read an old report again. Its other findings can be new, but its own finding is a stored line."""
+        found = candidates.report_candidates(report.parent.name, candidates.read_lines(report))[0]
+        earlier = created()
+        output = command("record", str(report))
+        items = [candidates.efficiency_item(path.stem).candidate.head for path in created() - earlier]
+        print(f"{report.parent.name}/{report.name}: {len(items)} new items for its other findings")
+        return found.head not in items and found.title not in output and command("record", str(report)) == "nothing new to record"
+
+    for name in ("2026-09-29/rust.md", "2026-09-29-evening/config.md", "2026-09-29-evening/rust.md", "2026-10-04/config.md"):
+        check(f"the stored report {name}", lambda name=name: stored_again(ledger.parent / name))
     rows = iter(row for row in plan.moved() if row.get("state") == ItemState.NEW)
 
     def outcome(state: str) -> bool:
