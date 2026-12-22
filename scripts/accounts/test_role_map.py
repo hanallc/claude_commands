@@ -120,7 +120,6 @@ class RoleMapTests(unittest.TestCase):
         saved = path.read_bytes()
         cases = (
             ("claude2", "codex3", "the live units group uses this account"),
-            ("claude3", "codex1", "the live workers group uses this account"),
             ("claude4", "codex3", "a live member pin uses this account"),
         )
         with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
@@ -135,6 +134,13 @@ class RoleMapTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(reason, error)
                 self.assertEqual(path.read_bytes(), saved)
+            self.assertEqual(role_map.read_role_map().workers, "codex1")
+            for codex in ("codex1", "codex3"):  # The Codex test account can be the live workers account.
+                for action in ("preview", "submit"):
+                    code, _, error = self.cli("test-accounts", action, "claude3", codex)
+                    self.assertEqual((code, error), (0, ""))
+                routes = role_map.read_role_map()
+                self.assertEqual((routes.workers, routes.test), ("codex1", role_map.TestAccounts("claude3", codex)))
             selections: tuple[tuple[role_map.Role, str], ...] = (("units", "claude3"), ("workers", "codex3"))
             now = datetime.now(timezone.utc)
             for group, label in selections:

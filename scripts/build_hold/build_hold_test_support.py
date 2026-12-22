@@ -50,7 +50,7 @@ def fixture_hold_words() -> hold_words.HoldWords:
 
 
 def hold_cli_arguments(arguments: list[str]) -> list[str]:
-    if arguments[0] not in {"clear", "drain", "block"} or "--quote" in arguments or "--source" in arguments:
+    if arguments[0] != "block" or "--quote" in arguments or "--source" in arguments:
         return arguments
     words = fixture_hold_words()
     return [*arguments, "--quote", words.quote, "--source", str(words.source)]
@@ -77,16 +77,14 @@ with fixture_words_patch():
 
 
 def fixture_hold_main(arguments: list[str]) -> int:
-    with fixture_words_patch():
-        return build_hold.main(hold_cli_arguments(arguments))
+    return build_hold.main(arguments)
 
 
-def invoke_hold(arguments: list[str], environment: dict[str, str], *,
-                verified: bool = True) -> subprocess.CompletedProcess[str]:
+def invoke_hold(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
     output, errors = io.StringIO(), io.StringIO()
     with mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(output), redirect_stderr(errors):
         try:
-            status = fixture_hold_main(arguments) if verified else build_hold.main(arguments)
+            status = build_hold.main(arguments)
         except SystemExit as error:
             status = error.code if isinstance(error.code, int) else 0 if error.code is None else 1
     return subprocess.CompletedProcess(["python3", str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())

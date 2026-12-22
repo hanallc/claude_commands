@@ -31,6 +31,7 @@ nate's rule limits each phase to three repair rounds. These rare cases are no wo
   - Target: `scripts/whoami/quota_alert.py` (near line 4096), `scripts/herdr/turn_end.py`
   - Why needed: under manual family selection, a failed phone push leaves the refusal unmarked, so the turn-end watcher retries it.
   - Completion condition: decide the retry rule for a failed push in manual mode, and prove that one refusal gives one phone push and one director relay.
+  - State on main (2026-12-22, read in the code): only a private test role repeats the push. For a live role, `report_quota_refusals()` marks the pass after one attempt. If that push fails, `blocked()` returns before the director relay, so the director gets no message.
   - Revealed by: brain review of checkpoint ab2bff120c (phase 6b), 2026-12-07.
 - [ ] **`production codex` omits the legacy kept line** (brain, part A review)
   - Target: `scripts/agents/models_config.sh`, `scripts/agents/test_models_config.sh`

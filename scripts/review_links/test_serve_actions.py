@@ -2556,10 +2556,15 @@ const until=async(test,message)=>{
   check(names.length===roles.length && roles.every(([,name,color],i)=>
    names[i].textContent===name && getComputedStyle(names[i]).color===color),
    'The row has incorrect staff names or colors: '+key);
-  check(row.querySelector('.stop-owner').textContent===roles[0][1] &&
-   row.querySelector('.stop-producer').textContent===roles.at(-1)[1],'The row has an incorrect owner or producer: '+key);
+  const owner=row.querySelector('.stop-owner .staff-name');
+  check(owner.textContent===roles[0][1] && getComputedStyle(owner).color===roles[0][2] &&
+   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height<=1,
+   'The row has an incorrect owner or producer: '+key);
+  const main=row.querySelector('.stop-main'),facts=row.querySelector('.stop-facts');
+  check(main.getBoundingClientRect().right<=facts.getBoundingClientRect().left && row.scrollWidth<=row.clientWidth,
+   'The facts must fit beside the controls: '+key);
   const link=row.querySelector('.stop-number a');
-  check(linked ? link?.textContent==='2403' && link.ariaHasPopup==='dialog' : !link,
+  check(linked ? link?.textContent==='#2403' && link.ariaHasPopup==='dialog' : !link,
    'The row has an incorrect item link: '+key);
  }
  const dialog=document.querySelector('[data-list-review-dialog]'),overlay=dialog.querySelector('[data-list-linked-overlay]');
@@ -2925,12 +2930,12 @@ const until=async(test,message)=>{
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
         self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-        self.assertEqual(json.loads(body), {**payload, "go_count": 0, "needs_me_count": 0})
+        self.assertEqual(json.loads(body), payload)
         self.assertEqual(read.call_count, 1)
         with patch.object(console, "for_you_payload", side_effect=OSError("Fixture read failed.")):
             reply = self.request("/console/for-you.json")
         self.assertEqual(reply.status, 503)
-        self.assertEqual(json.loads(reply.body), {"available": False, "go_count": 0, "needs_me_count": 0})
+        self.assertEqual(json.loads(reply.body), {"available": False})
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,
