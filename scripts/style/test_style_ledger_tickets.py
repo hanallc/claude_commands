@@ -32,7 +32,7 @@ from scripts.style import style_plan
 from scripts.style import mechanical_classes
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.style import coverage_report
-from scripts.style import style_proposals
+from scripts.style import style_proposals, style_next_adapter
 from scripts.style import unit_files
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -203,6 +203,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self._check_writer_rollback(copy, "INSERT ON tickets",
                     lambda: copy.ticket_add("1", owner, "read", "names", ".", [self.sources[0]], [rule]))
                 add("1")
+                with mock.patch.object(copy, "ticket_add"), self.assertRaisesRegex(style_next_adapter.StaleSelection, "pinned"):
+                    style_next_adapter.add_ticket(copy, {
+                        "id": "1", "unit": owner, "kind": "read", "family": "names", "crate": ".",
+                        "files": [self.sources[0]], "rules": [rule], "rule": "", "sites": [], "cells": [],
+                        "rule_blobs": {rule: "0" * 40}})
                 add("1")
                 add("1", "different fields", "--family", "other")
                 add("1", "different proposal decisions", "--proposal", "new")
@@ -2152,6 +2157,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_follow(self) -> None:
+        sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
         ledger = self.ledger()
         identity = self.renamed_parent(ledger)
         initial = ledger.synced_commit()
@@ -2160,9 +2166,60 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         outside = self.commit_tip(ledger, {MOVED_FILE: PARENT.replace("Parent", "External")})
         renamed = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed"), MOVED_FILE: None})
         comparisons: list[list[style_ledger.DeclarationReading]] = []
+        refills: list[list[tuple[str, str, str]]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
             comparisons.append([])
+            refills.append([])
+            with closing(sqlite3.connect(copy.database)) as cache:
+                for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
+                                           (True, style_ledger.DeclarationRenamed)):
+                    reading = copy.declaration_reading([identity], lambda _: approved)
+                    self.assertIsInstance(reading.outcomes[0], expected)
+                    comparisons[-1].append(reading)
+                    rows = cast(list[tuple[str, str, str]], cache.execute(
+                        "SELECT result,objects,approvals FROM refill_findings WHERE finding_id=? AND view='synced'",
+                        (identity,)).fetchall())
+                    if style_config.finding_source() == style_config.ReaderSource.RUST:
+                        # The Rust finding reader bypasses the maintained refill.
+                        self.assertEqual(rows, [])
+                    else:
+                        saved, = rows
+                        finding = reading.outcomes[0].finding
+                        assert isinstance(finding.state, style_ledger.Filed)
+                        self.assertEqual(saved[2], json.dumps([[str(finding.state.proposal), approved]], ensure_ascii=False))
+                        refills[-1].append(saved)
+                    self.assertEqual(copy.declaration_reading([identity], lambda _: approved), reading)
+            stale = style_next_adapter.StaleSelection
+            context = style_next_adapter.EffectContext(copy, self.repo)
+            observed = style_next_adapter.Observation(initial, renamed, None, {}, style_next_adapter.NoLedgerRevision())
+            style_next_adapter.check_current(observed, observed)
+            with self.assertRaisesRegex(stale, "the synced tip changed"):
+                style_next_adapter.check_current(observed, replace(observed, synced_tip=initial))
+            with self.assertRaisesRegex(stale, "next ticket id"), mock.patch.object(copy, "next_ticket_id", return_value="4"):
+                style_next_adapter.apply_effect(context, {"kind": "advance_ticket_counter", "value": 5})
+            with self.assertRaisesRegex(stale, "candidate IDs"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": renamed,
+                                                          "finding_ids": [identity], "outcomes": []})
+            claim = {"finding_id": identity, "anchor": {"status": "anchored", "commit": initial,
+                                                        "path": PARENT_FILE, "line": 1},
+                     "declaration": {"status": "declaration_renamed", "path": PARENT_FILE, "line": 2,
+                                     "declaration": {"keyword": "struct", "name": "Parent", "owner": {"kind": "module_item"}},
+                                     "renamed": {"keyword": "struct", "name": "Renamed", "owner": {"kind": "module_item"}}}}
+            with self.assertRaisesRegex(stale, "candidate IDs"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": renamed,
+                                                          "finding_ids": [identity, identity], "outcomes": [claim, claim]})
+            with self.assertRaisesRegex(stale, "synced tip moved"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": initial,
+                                                          "finding_ids": [identity], "outcomes": [claim]})
+            with mock.patch.object(style_proposals, "approved_decision", return_value=True), self.assertRaisesRegex(stale, "follow proof"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": renamed,
+                                                          "finding_ids": [identity], "outcomes": [claim]})
+            with self.assertRaisesRegex(stale, "synced tip moved"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": initial,
+                                                          "finding_ids": [identity]})
+            with self.assertRaisesRegex(style_ledger.LedgerError, "does not match"):
+                _ = copy.follow_declarations([], renamed, lambda _: True, reading=comparisons[-1][-1])
             with copy.selection_write(), copy.selection_effect():
                 db = cast(sqlite3.Connection, getattr(copy, "_connection"))
                 _ = db.execute("SAVEPOINT follow_inputs")
@@ -2191,8 +2248,40 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = self.follow_approved(copy, [identity])
             self.assertEqual(self.built_time(copy, identity), first)
 
-        self.compare_ticket_writers(ledger, ("follow",), exercise)
-        self.assertEqual(comparisons[0], comparisons[1])
+        for source in sources:
+            with self.subTest(finding_source=source), mock.patch.object(style_config, "finding_source", return_value=source):
+                comparisons.clear()
+                refills.clear()
+                self.compare_ticket_writers(ledger, ("follow",), exercise)
+                self.assertEqual(comparisons[0], comparisons[1])
+                self.assertEqual(refills[0], refills[1])
+
+        missing = "crates/alpha/src/z.rs"
+        tip = self.commit_tip(ledger, {missing: "fn unrelated_to_the_rename() {}\n",
+                                       "crates/beta/src/mention.rs": "// Parent\n"})
+        oid = self.git("rev-parse", f"{tip}:{missing}")
+        blob = self.repo / self.git("rev-parse", "--git-path", f"objects/{oid[:2]}/{oid[2:]}")
+        readings: list[style_ledger.DeclarationReading] = []
+
+        def without_blob(copy: style_ledger.Ledger) -> None:
+            copy.tip_done(tip)
+            result = copy.declaration_reading([identity], lambda _: True)
+            self.assertIsInstance(result.outcomes[0], style_ledger.DeclarationRenamed)
+            readings.append(result)
+            with closing(sqlite3.connect(copy.database)) as db:
+                saved = cast(tuple[int] | None, db.execute(
+                    "SELECT 1 FROM refill_findings WHERE finding_id=? AND view='synced'", (identity,)).fetchone())
+                self.assertIsNone(saved)
+
+        held_blob = blob.rename(self.root / "unrelated-blob")
+        try:
+            for source in sources:
+                with self.subTest(finding_source=source), mock.patch.object(style_config, "finding_source", return_value=source):
+                    readings.clear()
+                    self.compare_ticket_writers(ledger, ("tip-done",), without_blob)
+                    self.assertEqual(readings[0], readings[1])
+        finally:
+            _ = held_blob.rename(blob)
 
     def _held_output(self, copy: style_ledger.Ledger) -> tuple[int, str, str]:
         location = style_ledger.LedgerLocation(self.repo, copy.database)
