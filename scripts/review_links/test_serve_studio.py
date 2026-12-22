@@ -3689,6 +3689,38 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                                      (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
         self.assertEqual(self.save_alerts[1:], ['Review saves work again since 7:30 AM.'])
 
+    def test_a_retry_cannot_get_a_hold_while_a_refusal_ends_it(self) -> None:
+        attempts = self.server.review_attempts
+        first, second = secrets.token_hex(16), secrets.token_hex(16)
+        hold_id = send_hold.new_hold_id()
+        accepted: list[str] = []
+
+        def accept(hold: str) -> send_hold.HeldFields:
+            accepted.append(hold)
+            return {'hold': hold, 'seconds': 30}
+
+        with self.assertRaises(send_hold.HoldsStopped):
+            _ = attempts.hold(first, hold_id, Mock(side_effect=send_hold.HoldsStopped))
+        retry = threading.Thread(target=attempts.hold, args=(second, hold_id, accept))
+
+        def start_retry(_: str) -> bool:
+            retry.start()
+            # A retry that does not wait for the lock ends here.
+            retry.join(0.2)
+            return bool(accepted)
+
+        finish = attempts.finish
+
+        def finish_after_retry(attempt: str, outcome: serve.ReviewSaveOutcome) -> None:
+            retry.join()
+            finish(attempt, outcome)
+
+        with patch.object(attempts, 'finish', finish_after_retry):
+            attempts.refuse_hold(first, hold_id, serve.RefusedReviewSave(503, 'Send again.', first), start_retry)
+        retry.join()
+        self.assertEqual(accepted, [])
+        self.assertIsInstance(attempts.outcome(second, self.server.delivery_status), serve.RefusedReviewSave)
+
     def test_a_send_with_two_request_ids_does_not_follow_a_hold(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')

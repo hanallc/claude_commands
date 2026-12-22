@@ -1472,10 +1472,13 @@ class ReviewSaveAttempts:
     def finish(self, attempt: str, outcome: ReviewSaveOutcome) -> None:
         if attempt:
             with self._lock:
-                record, receipt = self._record(attempt)
-                if (receipt in (ReviewSaveAdmission.UNRECORDED, ReviewSaveAttemptState.PENDING)
-                        or isinstance(receipt, (HeldReviewSave, ReservedResponseSave))):
-                    self._remember(record, outcome)
+                self._finish_locked(attempt, outcome)
+
+    def _finish_locked(self, attempt: str, outcome: ReviewSaveOutcome) -> None:
+        record, receipt = self._record(attempt)
+        if (receipt in (ReviewSaveAdmission.UNRECORDED, ReviewSaveAttemptState.PENDING)
+                or isinstance(receipt, (HeldReviewSave, ReservedResponseSave))):
+            self._remember(record, outcome)
 
     def refuse_hold(self, attempt: str, request_id: str, refused: RefusedReviewSave,
                     has_hold: Callable[[str], bool]) -> None:
@@ -1489,7 +1492,8 @@ class ReviewSaveAttempts:
                 if record != attempt and has_hold(record):
                     # An accepted hold still saves. A late refusal must not replace its record.
                     return
-        self.finish(attempt, refused)
+                # Keep the lock. A retry must not get the hold between the check and this write.
+                self._finish_locked(attempt, refused)
 
     def reserve_response(self, attempt: str, reservation: ReservedResponseSave) -> None:
         with self._lock:
