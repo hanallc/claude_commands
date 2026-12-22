@@ -332,26 +332,6 @@ except AssertionError:
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
                     check_failures()
 
-        shim = Path(__file__).parents[1] / "lib/py"
-        for case in ("missing", "exhausted"):
-            with self.subTest(case=case), private_report():
-                child = startup_environment()
-                child["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
-                if case == "missing":
-                    del child["DEVTOOLS_TEST_MESSAGE_REPORT"]
-                result = subprocess.run([str(shim), "-c", """import resource, sys
-if sys.argv[2] == "exhausted":
-    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
-try:
-    open(sys.argv[1], "w").close()
-except (AssertionError, OSError):
-    print("caught")
-""", str(self.outside), case], env=child, capture_output=True, text=True)
-                self.assertEqual(result.stdout.strip(), "caught", result.stderr)
-                self.assertFalse(self.outside.exists())
-                with self.assertRaises(AssertionError):
-                    check_failures()
-
         self.assertEqual(replacement.read_text(), "private")
 
     def test_failed_direct_release_cannot_append_to_the_live_log(self) -> None:

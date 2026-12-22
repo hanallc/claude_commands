@@ -3031,8 +3031,6 @@ print(detached_runs.prune_finished(path.parent))
         # Bind the parent so that the test can detect removal of the outside folder itself.
         command = [bwrap, "--ro-bind", "/", "/", "--bind", str(external), str(external),
                    "--bind", str(self.session), str(self.session)]
-        if report := os.environ.get("DEVTOOLS_TEST_MESSAGE_REPORT"):
-            command.extend(["--bind", report, report])
         for name in (CONF_READ_LOG, CONF_SHIFT_READ_LOG):
             if log := os.environ.get(name):
                 folder = str(Path(log).absolute().parent)
@@ -3505,8 +3503,6 @@ from unittest.mock import patch
 sys.argv = sys.argv[1:]
 sys.argv[0] = str(Path(sys.argv[0]).resolve())
 sys.path.insert(0, {str(script.parents[2])!r})
-from scripts.lib.python_startup import message_guard_test_support
-message_guard_test_support.install()
 from scripts.agents import detached_runs
 from scripts.message import review_hold, send
 

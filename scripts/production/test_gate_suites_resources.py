@@ -242,9 +242,8 @@ class MergeGateResourcesTests(GateSuitesFixture):
 
     def test_interrupt_after_reaping_preserves_status_and_cpu_and_allows_cleanup(self) -> None:
         jobs: list[gate.RunningGateJob] = []
-        ready = self.state / "running.ready"
-        running_source = f"import pathlib, signal; pathlib.Path({str(ready)!r}).touch(); signal.pause()"
-        for name, source in (("finished", "raise SystemExit(7)"), ("running", running_source)):
+        for name, source in (("finished", "raise SystemExit(7)"),
+                             ("running", "import signal; signal.pause()")):
             job = gate.start_gate_job(
                 "hooks", Path(f"test_{name}.py"), [sys.executable, "-c", source],
                 self.checkout, self.environment, self.state / f"{name}.log")
@@ -252,7 +251,6 @@ class MergeGateResourcesTests(GateSuitesFixture):
             self.addCleanup(gate.kill_job_group, job)
             jobs.append(job)
         finished, running = jobs
-        wait_for_file(ready)
         _ = os.waitid(os.P_PID, finished.process.pid, os.WEXITED | os.WNOWAIT)
         wait4 = os.wait4
 

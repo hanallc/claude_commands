@@ -1043,7 +1043,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         folder.mkdir()
         child_script = folder / child
         if child == "gate.py":
-            _ = child_script.write_text("import signal, pathlib\npathlib.Path(__file__).with_suffix('.ready').touch()\nsignal.pause()\n")
+            _ = child_script.write_text("import signal\nsignal.pause()\n")
             child_command = [sys.executable, str(child_script)]
         else:
             _ = child_script.write_text("trap 'kill $step; wait $step; exit 143' TERM\nsleep 300 & step=$!\nwait $step\n")
@@ -1085,8 +1085,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             processes = memory_admit.process_table(kill_action.PROC)
             started = [pid for pid, process in processes.items()
                        if process.parent == copies.pid and kill_action.program(pid, processes) == child]
-            if started and (child_script.with_suffix(".ready").exists() or any(
-                    process.parent == started[0] and runs_sleep(pid, process) for pid, process in processes.items())):
+            if started and (child == "gate.py" or any(process.parent == started[0] and runs_sleep(pid, process)
+                                                      for pid, process in processes.items())):
                 return copies
             if time.monotonic() > deadline:
                 raise AssertionError(f"the {child} fixture did not start")

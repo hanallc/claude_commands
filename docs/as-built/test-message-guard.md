@@ -25,19 +25,13 @@ The guard checks Python file operations, extended attributes, Unix socket paths 
 It checks the link location for operations that do not follow the link.
 The staff and send fixtures also check release and failed notice paths against the active fixture folder.
 
-The runner creates a private report before it loads test modules.
-The launcher registers a pending record for each guarded Python command.
-The child opens the ledger before it runs the command.
-A fork shares the open descriptor and the failure flag. A replacement interpreter gets a new ticket.
-A child records each refusal before it raises an error.
-Each child records readiness and holds a shared lock until it exits.
-The runner records completion only after it obtains the exclusive lock and checks the shared failure flag.
-The owner rejects missing, invalid, failed or incomplete records.
-Test cleanup checks the report even if the child caught the error.
-The suite checks the report again after the final class and module cleanup.
-The Linux runner checks the report after it reaps descendants.
-A refusal stays in the report until the owner removes it.
-Guard regressions use separate reports for expected refusals.
+The runner uses a private report for refused writes.
+The guard stops the write and raises an error even if it cannot write the report.
+Test cleanup fails if it finds a refusal in the report.
+The runner also checks the report after module cleanup.
+A child that catches a refusal and cannot write the report leaves no record.
+The live file stays safe.
+A missing or unreadable report does not stop a correct test.
 
 The guard fails closed only for supported Python operations.
 It refuses unsupported Python command forms within that boundary.

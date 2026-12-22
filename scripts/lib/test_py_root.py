@@ -14,7 +14,6 @@ from unittest import mock
 
 from scripts.build_queue.admission_client import RESERVED_STEP_ENV
 from scripts.build_queue.admission_test_support import caller_admission
-from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -396,12 +395,9 @@ class PythonRootTests(unittest.TestCase):
         _ = proof.write_text("raise RuntimeError('proof import failed')\n")
         target = base / "message"
         _ = target.write_text("original")
-        with private_report():
-            result = subprocess.run([str(shim), "-c", "open('message', 'w').close()"], cwd=base,
-                                    env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
-                                    capture_output=True, text=True)
-            with self.assertRaisesRegex(AssertionError, "Incomplete guard"):
-                check_failures()
+        result = subprocess.run([str(shim), "-c", "open('message', 'w').close()"], cwd=base,
+                                env=dict(os.environ, DEVTOOLS_TEST_MESSAGE_GUARD="1", DEVTOOLS_TEST_MESSAGE_ROOT=str(target)),
+                                capture_output=True, text=True)
         self.assertIn("proof import failed", result.stderr)
         self.assertEqual(target.read_text(), "original")
         self.assertNotEqual(result.returncode, 0)

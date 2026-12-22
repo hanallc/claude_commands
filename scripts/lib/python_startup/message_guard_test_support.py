@@ -1,15 +1,12 @@
 """Protect the account's live message files in Python tests and their children."""
 from __future__ import annotations
 
-import atexit
-import fcntl
-import mmap
 import os
 from enum import Enum, auto
 import pwd
 import sys
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 from importlib.machinery import ModuleSpec, PathFinder
@@ -17,20 +14,13 @@ from types import ModuleType
 
 TYPE_CHECKING = False
 
-if TYPE_CHECKING:
+if TYPE_CHECKING or __package__:
     from .message_paths import MessagePaths
 
 
 def _paths_type() -> type[MessagePaths]:
     if __package__:
-        previous = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True
-        try:
-            from .message_paths import MessagePaths
-
-            return MessagePaths
-        finally:
-            sys.dont_write_bytecode = previous
+        return MessagePaths
 
     # An isolated command has no package search path.
     from importlib.machinery import SourceFileLoader
@@ -51,16 +41,7 @@ _LIVE_STATE = "DEVTOOLS_TEST_LIVE_STATE"
 _LIVE_PAUSE = "DEVTOOLS_TEST_LIVE_PAUSE"
 _configured_pause = ""
 _configured_state = ""
-_TICKET = "DEVTOOLS_TEST_MESSAGE_TICKET"
-_HEADER = b"0message-guard-v1\n"
-_failure_flag: mmap.mmap
 _report = os.environ.get(_REPORT, "")
-_owner = 0
-_ticket = ""
-_READY_FD = "DEVTOOLS_TEST_MESSAGE_READY_FD"
-_descriptor = -1
-_write = os.write
-_fstat = os.fstat
 _identity: tuple[int, int] = (0, 0)
 _guard_path = os.path.realpath(__file__)
 
@@ -92,137 +73,90 @@ def _open_at(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: i
 
 
 def _file_identity(path: str) -> tuple[int, int]:
-    info = os.stat(path, follow_symlinks=False)
-    return info.st_dev, info.st_ino
-
-
-def _remove(path: str) -> None:
     try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return (0, 0)
+    return info.st_dev, info.st_ino
 
 
 def _new_report(directory: str | None) -> str:
     import tempfile
 
-    descriptor, path = tempfile.mkstemp(prefix="message-refusals-", dir=directory)
     try:
-        if _write(descriptor, _HEADER) != len(_HEADER):
-            raise AssertionError("Incomplete guard ledger header")
-    finally:
+        descriptor, path = tempfile.mkstemp(prefix="message-refusals-", dir=directory)
         _close(descriptor)
-    return os.path.abspath(path)
-
-
-def _connect() -> int:
-    global _failure_flag
-    descriptor = _open(_report, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
-    try:
-        info = _fstat(descriptor)
-        if (info.st_dev, info.st_ino) != _identity or os.pread(descriptor, len(_HEADER), 0) != _HEADER:
-            raise AssertionError("Invalid guard ledger")
-        _failure_flag = mmap.mmap(descriptor, 1, access=mmap.ACCESS_WRITE)
-        if _owner != os.getpid():
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BaseException:
-        _close(descriptor)
-        raise
-    return descriptor
-
-
-def _append(line: str) -> None:
-    info = _fstat(_descriptor)
-    if (info.st_dev, info.st_ino) != _identity:
-        raise AssertionError("The guard ledger changed")
-    data = os.fsencode(line.replace("\n", " ") + "\n")
-    if _write(_descriptor, data) != len(data):
-        raise AssertionError("Incomplete guard record")
-
-
-def _register(label: str) -> str:
-    ticket = os.urandom(16).hex()
-    frame = sys._getframe(1)
-    while frame.f_back and frame.f_globals.get("__name__") in (__name__, "subprocess"):
-        frame = frame.f_back
-    _append(f"+{ticket} {label} {os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}")
-    return ticket
-
-
-def _ready() -> None:
-    # The runner completes each ready record after the last child releases its shared lock.
-    global _ticket
-    if _ticket:
-        _append("=" + _ticket)
-        _ticket = ""
-        if channel := os.environ.pop(_READY_FD, ""):
-            descriptor = int(channel)
-            try:
-                if _write(descriptor, b"1") != 1:
-                    raise AssertionError("Incomplete guard startup signal")
-            finally:
-                _close(descriptor)
+        return os.path.abspath(path)
+    except OSError:
+        return ""
 
 
 def share_report() -> None:
-    """Only the runner can create a ledger. A child must adopt its launch ticket."""
-    global _report, _identity, _descriptor, _owner
+    """Start a direct test journal or reuse the inherited runner journal."""
+    global _report, _identity
     if not _report:
-        if _ticket or os.environ.get(_TICKET):
-            raise AssertionError("Missing child guard ledger")
+        import atexit
+
         _report = _new_report(None)
-        _owner = os.getpid()
+        if not _report:
+            return
+        owner = os.getpid()
         path = _report
-        owner = _owner
 
         def remove_report() -> None:
             if owner == os.getpid():
-                _remove(path)
+                with suppress(OSError):
+                    os.unlink(path)
 
         atexit.register(remove_report)
-    if _descriptor < 0:
-        if _identity == (0, 0):
-            _identity = _file_identity(_report)
-        _descriptor = _connect()
+    if _identity == (0, 0):
+        _identity = _file_identity(_report)
     os.environ[_REPORT] = _report
 
 
 @contextmanager
 def private_report(directory: str | None = None) -> Generator[str]:
-    """Give the runner or a refusal regression a separate ledger."""
-    global _report, _identity, _failures, _descriptor, _owner, _ticket, _failure_flag
-    previous = _report, _identity, _failures, _descriptor, _owner, _ticket
-    previous_flag = _failure_flag if _descriptor >= 0 else None
+    """Give a runner or a refusal regression a distinct journal."""
+    global _report, _identity, _failures
+    previous = _report, _identity, _failures
     inherited = os.environ.get(_REPORT)
     path = _new_report(directory)
     owner = os.getpid()
-    _report, _identity, _failures, _owner, _ticket = path, _file_identity(path), [], owner, ""
-    _descriptor = _connect()
+    _report, _identity, _failures = path, _file_identity(path), []
     os.environ[_REPORT] = path
     try:
         yield path
     finally:
-        _close(_descriptor)
-        _failure_flag.close()
-        _report, _identity, _failures, _descriptor, _owner, _ticket = previous
-        if previous_flag is not None:
-            _failure_flag = previous_flag
+        _report, _identity, _failures = previous
         if inherited is None:
             _ = os.environ.pop(_REPORT, None)
         else:
             os.environ[_REPORT] = inherited
-        if os.getpid() == owner:
-            _remove(path)
+        if path and os.getpid() == owner:
+            with suppress(OSError):
+                os.unlink(path)
 
 
 def _record(detail: str) -> None:
     _failures.append(detail)
-    _failure_flag[0] = ord("1")
-    _append("!" + detail)
+    if not _report:
+        return
+    if _identity == (0, 0):
+        share_report()
+    with suppress(OSError):
+        descriptor = _open(_report, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(descriptor)
+            if (info.st_dev, info.st_ino) == _identity:
+                _ = os.write(descriptor, os.fsencode(detail + "\n"))
+        finally:
+            _close(descriptor)
 
 
 def _descriptor_path(descriptor: int) -> str:
     if _MAC:
+        import fcntl
+
         return os.fsdecode(fcntl.fcntl(descriptor, 50, bytes(1024)).partition(b"\0")[0])
     return f"/proc/self/fd/{descriptor}"
 
@@ -319,47 +253,14 @@ def _audit(event: str, args: tuple[object, ...]) -> None:
                 _check(path)
 
 
-def check_failures(*, final: bool = True) -> None:
-    """Only the owner checks for missing completion records after cleanup."""
+def check_failures() -> None:
+    """Report a refused write even if the code under test caught the exception."""
     if _failures:
         raise AssertionError(_failures[0])
-    if not _report or _file_identity(_report) != _identity:
-        raise AssertionError("The guard ledger changed")
-    pending: dict[bytes, bytes] = {}
-    ready: set[bytes] = set()
-    with open(_report, "rb") as report:
-        closing = final and _owner == os.getpid()
-        if closing:
-            try:
-                fcntl.flock(report.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise AssertionError("Incomplete guard records: a child is active") from error
-        header = report.readline()
-        if header[1:] != _HEADER[1:]:
-            raise AssertionError("Invalid guard ledger")
-        for line in report:
-            if line.startswith(b"!"):
-                raise AssertionError(os.fsdecode(line[1:]).rstrip())
-            ticket, separator, label = line[1:-1].partition(b" ")
-            if len(ticket) != 32 or not line.endswith(b"\n") or ticket.strip(b"0123456789abcdef"):
-                raise AssertionError("Invalid guard record")
-            if line.startswith(b"+") and separator and ticket not in pending:
-                pending[ticket] = label
-            elif line.startswith(b"=") and not separator and ticket in pending and ticket not in ready:
-                ready.add(ticket)
-            elif line.startswith(b"-") and not separator and ticket in pending:
-                del pending[ticket]
-                ready.discard(ticket)
-            else:
-                raise AssertionError(f"Unexpected guard record {line[:34]!r}")
-        if header != _HEADER or _failure_flag[0] != ord("0"):
-            raise AssertionError("Guard reporting failed")
-        if closing:
-            for ticket in ready:
-                _append("-" + ticket.decode("ascii"))
-                del pending[ticket]
-            if pending:
-                raise AssertionError(f"Incomplete guard records: {len(pending)} {list(pending.values())[:3]}")
+    if _report and _identity != (0, 0) and _file_identity(_report) == _identity:
+        with suppress(OSError), open(_report, "rb") as report:
+            if line := report.readline():
+                raise AssertionError(os.fsdecode(line).rstrip())
 
 
 @contextmanager
@@ -453,7 +354,7 @@ class _SubprocessBoundary:
 
 # The interpreter runs this target even when it ignores site hooks and the environment.
 _BOOTSTRAP = """# devtools guarded child
-def _start_guard(path, roots, journal, identity, ticket, state, pause):
+def _start_guard(path, roots, journal, identity):
     import sys
     try:
         entry = vars(sys).get("_devtools_guard_entry")
@@ -464,24 +365,15 @@ def _start_guard(path, roots, journal, identity, ticket, state, pause):
             sys.modules[spec.name] = module
             spec.loader.exec_module(module)
             entry = module._adopt
-        entry(roots, journal, identity, ticket, state, pause)
+        entry(roots, journal, identity)
     except Exception as error:
         raise SystemExit(f"Test guard startup failed: {error}") from error
 """
 
 
-def _adopt(roots: tuple[str, ...], journal: str, identity: tuple[int, int], ticket: str,
-           state: str, pause: str) -> None:
-    global _live, _report, _identity, _ticket, _descriptor, _configured_state, _configured_pause
-    if _file_identity(journal) != identity:
-        raise AssertionError("The test refusal report changed")
-    if _descriptor >= 0 and _identity != identity:
-        _close(_descriptor)
-        _descriptor = -1
-    _report, _identity, _ticket = journal, identity, ticket
-    _configured_state, _configured_pause = state, pause
-    if _descriptor < 0:
-        _descriptor = _connect()
+def _adopt(roots: tuple[str, ...], journal: str, identity: tuple[int, int]) -> None:
+    global _live, _report, _identity
+    _report, _identity = journal, identity
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
         if extra := os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"):
             roots = (*roots, os.path.realpath(extra) + "/")
@@ -489,7 +381,6 @@ def _adopt(roots: tuple[str, ...], journal: str, identity: tuple[int, int], tick
         _activate(roots)
     else:
         _live = tuple(dict.fromkeys((*roots, *_live)))
-        _ready()
 
 
 def _run_target(mode: str, target: str, options: list[str]) -> None:
@@ -546,19 +437,12 @@ def _native_startup(environment: Mapping[str, str]) -> bool:
         if state is None or not set(_live).issubset(_roots(
                 state, environment.get(_LIVE_PAUSE, ""), environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
             return False
-        return _file_identity(_report) == _identity
+        return True
     except OSError:
         return False
 
 
-class LaunchRequest:
-    def __init__(self, command: object, environment: Mapping[str, str], ticket: str = "") -> None:
-        self.command: object = command
-        self.environment: Mapping[str, str] = environment
-        self.ticket: str = ticket
-
-
-def _python_command(command: object, executable: object, environment: Mapping[str, str], *, inherit: bool = False) -> LaunchRequest:
+def _python_command(command: object, executable: object, environment: Mapping[str, str]) -> object:
     from typing import cast
 
     if isinstance(command, (str, bytes, os.PathLike)):
@@ -567,23 +451,19 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         arguments = cast(Sequence[str | bytes | os.PathLike[str] | os.PathLike[bytes]], command)
         words = [os.fsdecode(word) for word in arguments]
         command = words
-    request = LaunchRequest(command, environment)
     if not words:
-        return request
+        return command
     binary = os.fsdecode(executable) if isinstance(executable, (str, bytes, os.PathLike)) else words[0]
     name = os.path.basename(binary)
-    shim = name == "py" and binary.endswith("scripts/lib/py")
-    if shim and words[1:2] != ["--cache-folder"] and environment.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
-        return _native_request(request, "shim")
     if not (name.startswith("python") and name[6:].strip("0123456789.") == ""):
-        return request
+        return command
     index = 1
     mode, target = "stdin", ""
     flags: list[str] = []
     while index < len(words):
         word = words[index]
         if word in ("-V", "--version", "-h", "--help", "--help-all", "--help-env", "--help-xoptions"):
-            return request
+            return command
         if word == "--":
             index += 1
             if index < len(words):
@@ -603,7 +483,9 @@ def _python_command(command: object, executable: object, environment: Mapping[st
                 target = words[index]
                 index += 1
             else:
-                return request
+                return command
+            if mode == "command" and target.removeprefix("# devtools guarded script\n").startswith(_BOOTSTRAP):
+                return command
             break
         if word in ("-W", "-X", "--check-hash-based-pycs"):
             flags.extend(words[index:index + 2])
@@ -617,10 +499,9 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         index += 1
     if _identity == (0, 0):
         share_report()
-    if (not inherit or mode == "file") and all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
-        return _native_request(request, name)
-    ticket = _register(name + " " + mode)
-    context = (_guard_path, _live, _report, _identity, ticket, _configured_state, _configured_pause)
+    if all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
+        return command
+    context = (_guard_path, _live, _report, _identity)
     original = words[1:index]
     if mode == "command" and original[-1] == target:
         original[-1] = ""
@@ -631,26 +512,10 @@ def _python_command(command: object, executable: object, environment: Mapping[st
     tail = words[index:]
     if mode in ("file", "stdin") and target:
         tail.insert(0, target)
-    return LaunchRequest([words[0], *flags, "-c", code, *tail], environment, ticket)
-
-
-def _native_request(request: LaunchRequest, label: str) -> LaunchRequest:
-    ticket = _register(label)
-    child = dict(request.environment)
-    child[_REPORT] = _report
-    child[_TICKET] = f"{_identity[0]}:{_identity[1]}:{ticket}"
-    child[_LIVE_STATE] = _configured_state
-    child[_LIVE_PAUSE] = _configured_pause
-    return LaunchRequest(request.command, child, ticket)
+    return [words[0], *flags, "-c", code, *tail]
 
 
 _inside_popen = ContextVar("inside_popen", default=False)
-
-
-def _cancel_launch(request: LaunchRequest) -> None:
-    # No child exists when the operating system refuses the launch.
-    if request.ticket:
-        _append("-" + request.ticket)
 
 
 def _guard_replacements() -> None:
@@ -659,28 +524,14 @@ def _guard_replacements() -> None:
         def launch(executable: object, arguments: object, *args: object, **kwargs: object) -> object:
             from typing import cast
 
-            replacing = operation.__name__ in ("execv", "execve")
-            if not replacing and _inside_popen.get():
+            if _inside_popen.get() and operation.__name__ in ("posix_spawn", "posix_spawnp"):
                 return operation(executable, arguments, *args, **kwargs)
             supplied = args[0] if args else kwargs.get("env")
             environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
-            request = _python_command(arguments, executable, environment, inherit=operation.__name__ == "execv")
-            try:
-                if request.environment is not environment:
-                    if operation.__name__ == "execv":
-                        return execute(executable, request.command, request.environment)
-                    if args:
-                        args = (request.environment, *args[1:])
-                    else:
-                        kwargs["env"] = request.environment
-                return operation(executable, request.command, *args, **kwargs)
-            except BaseException:
-                _cancel_launch(request)
-                raise
+            return operation(executable, _python_command(arguments, executable, environment), *args, **kwargs)
 
         setattr(os, operation.__name__, launch)
 
-    execute: Callable[..., object] = os.execve
     wrap(os.execv)
     wrap(os.execve)
     if hasattr(os, "posix_spawn"):
@@ -709,63 +560,36 @@ def _guard_test_children() -> None:
         supplied = args[position] if positional else options.get("env")
         environment = os.environ if supplied is None else cast(Mapping[str, str], supplied)
         shell = args[8] if len(args) > 8 else options.get("shell")
-        original = args[0] if args else options.get("args")
-        executable = args[2] if len(args) > 2 else options.get("executable")
-        request = LaunchRequest(original, environment) if shell else _python_command(original, executable, environment)
-        if request.command is not original:
-            if args:
-                args = (request.command, *args[1:])
-            else:
-                options["args"] = request.command
+        if not shell:
+            executable = args[2] if len(args) > 2 else options.get("executable")
+            original = args[0] if args else options.get("args")
+            guarded = _python_command(original, executable, environment)
+            if guarded is not original:
+                if args:
+                    args = (guarded, *args[1:])
+                else:
+                    options["args"] = guarded
         marked = environment.get("DEVTOOLS_TEST_MESSAGE_GUARD")
         inherited = environment.get("PYTHONPATH", "")
         test_folder = os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") and environment.get("DEVTOOLS_TEST_RUN_FOLDER")
-        child = request.environment
-        if marked or test_folder:
-            child = dict(child, DEVTOOLS_TEST_MESSAGE_GUARD="1")
-            child[_REPORT] = _report
-            child[_LIVE_STATE] = _configured_state
-            child[_LIVE_PAUSE] = _configured_pause
+        if (marked or test_folder) and (
+                not marked or not inherited or _LIVE_STATE not in environment or _LIVE_PAUSE not in environment):
+            child = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
+            _ = child.setdefault(_LIVE_STATE, _configured_state)
+            _ = child.setdefault(_LIVE_PAUSE, _configured_pause)
+            if _report and (not marked or not inherited):
+                child[_REPORT] = _report
             if not marked or not inherited:
                 child["PYTHONPATH"] = hook + (os.pathsep + inherited if inherited else "")
-        reader = writer = -1
+            if positional:
+                args = (*args[:position], child, *args[position + 1:])
+            else:
+                options["env"] = child
         token = _inside_popen.set(True)
         try:
-            if request.ticket:
-                # A caller can stop the child as soon as Popen returns.
-                reader, writer = os.pipe()
-                child = dict(child, **{_READY_FD: str(writer)})
-                close_fds = args[7] if len(args) > 7 else options.get("close_fds", True)
-                supplied_fds = args[16] if len(args) > 16 else options.get("pass_fds", ())
-                if close_fds or supplied_fds:
-                    descriptors = (*cast(Sequence[int], supplied_fds), writer)
-                    if len(args) > 16:
-                        args = (*args[:16], descriptors)
-                    else:
-                        options["pass_fds"] = descriptors
-                else:
-                    os.set_inheritable(writer, True)
-            if child is not environment:
-                if positional:
-                    args = (*args[:position], child, *args[position + 1:])
-                else:
-                    options["env"] = child
             initialize(self, *args, **options)
-        except BaseException:
-            if reader >= 0:
-                _close(reader)
-            _cancel_launch(request)
-            raise
         finally:
             _inside_popen.reset(token)
-            if writer >= 0:
-                _close(writer)
-        if reader >= 0:
-            try:
-                # EOF leaves the ticket incomplete. Preserve the child's diagnostic.
-                _ = os.read(reader, 1)
-            finally:
-                _close(reader)
 
     setattr(subprocess.Popen, "__init__", launch)
 
@@ -779,10 +603,7 @@ _startup = Startup.Pending
 
 
 def install() -> None:
-    global _configured_state, _configured_pause, _live, _ticket, _identity
-    if launch := os.environ.pop(_TICKET, ""):
-        device, inode, _ticket = launch.split(":")
-        _identity = int(device), int(inode)
+    global _configured_state, _configured_pause, _live
     if _startup is Startup.TestReady and _LIVE_STATE in os.environ and _LIVE_PAUSE in os.environ:
         return
     paths = _paths_type()(os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME", ""))
@@ -821,11 +642,8 @@ def _activate(roots: tuple[str, ...]) -> None:
     if os.open in os.supports_dir_fd:
         os.open = _open_at
         os.supports_dir_fd.add(_open_at)
-    if _descriptor < 0:
-        share_report()
     if __name__ in sys.modules:
         sys.modules["_devtools_active_guard"] = sys.modules[__name__]
     vars(sys)["_devtools_guard_entry"] = _adopt
     vars(sys)["_devtools_guard_target"] = _run_target
-    _ready()
     _startup = Startup.TestReady

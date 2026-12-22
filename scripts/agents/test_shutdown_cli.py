@@ -968,8 +968,6 @@ class ShowrunnerStateTests(unittest.TestCase):
             script = ("import sys; from scripts.agents.test_shutdown_cli import ShowrunnerStateTests; "
                       "ShowrunnerStateTests().check_state_removal(sys.argv[1])")
             command = [bwrap, "--ro-bind", "/", "/", "--bind", root, root]
-            if report := os.environ.get("DEVTOOLS_TEST_MESSAGE_REPORT"):
-                command.extend(["--bind", report, report])
             if mount:
                 source = Path(root) / fixture_runtime_id("live") / "list"
                 target = Path(root) / fixture_runtime_id(mount)

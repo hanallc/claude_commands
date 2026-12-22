@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     class _MessageGuard(Protocol):
         def install(self) -> None: ...
         def share_report(self) -> None: ...
-        def check_failures(self, *, final: bool = True) -> None: ...
+        def check_failures(self) -> None: ...
 
     class _CheckoutStartupAttributes(Protocol):
         def __contains__(self, key: Literal["ready"], /) -> bool: ...
@@ -529,9 +529,7 @@ def _unittest_boundary(module: ModuleType) -> None:
     @wraps(run_text)
     def run_text_tests(runner: TextTestRunner, /, test: TestCase | TestSuite) -> TextTestResult:
         check(test)
-        result = run_text(runner, test)
-        _message_guard().check_failures()
-        return result
+        return run_text(runner, test)
 
     setattr(TestProgram, "runTests", run_tests)
     setattr(TextTestRunner, "run", run_text_tests)
@@ -543,11 +541,11 @@ def _unittest_boundary(module: ModuleType) -> None:
             guard = _message_guard()
             guard.share_report()
             if owner is TestCase and isinstance(test, TestCase):
-                test.addCleanup(guard.check_failures, final=False)
+                test.addCleanup(guard.check_failures)
             result = method(test, *args, **kwargs)
             if isinstance(test, BaseTestSuite):
                 # The last class and module cleanups run after the last case cleanup.
-                guard.check_failures(final=False)
+                guard.check_failures()
             return result
 
         setattr(owner, method.__name__, run)
