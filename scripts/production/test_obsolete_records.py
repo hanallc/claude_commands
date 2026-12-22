@@ -15,6 +15,7 @@ from unittest.mock import patch
 from scripts.lib import atomic_file
 from scripts.message import session_send
 from scripts.production import change_review, investigation, list_records, obsolete_records as archive, record_store, staff, the_list
+from scripts.production.list_destination import ListDestination
 from scripts.production.staff_rows_test_support import OTHER
 from scripts.review_links import change_page, list_page, settings_page
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY
@@ -131,6 +132,21 @@ class ObsoleteRecordsTests(unittest.TestCase):
         with (patch.object(atomic_file, "create_text_atomic", journal), patch.object(the_list, "save_item", publish),
               self.assertRaisesRegex(RuntimeError, "interrupted")):
             _ = archive.run_joins(path)
+
+    def test_investigation_and_submission_open_the_saved_destination(self) -> None:
+        request = f"r1-{'b' * 32}-investigation-{OTHER.id}"
+        submission = json.dumps({"request_id": request, "request_digest": "b" * 64, "images": [], "evidence": {"kind": "none"}})
+        report = investigation.folder(OTHER.id) / "I1.md"
+        destination = ListDestination(OTHER.id, 1).encode()
+        fields = f"list_destination: {json.dumps(destination)}\nreview_submission: {json.dumps(submission)}\n"
+        _ = report.write_text(report.read_text().replace("id: ", fields + "id: ", 1))
+
+        records = archive.old_records()
+        key = f"investigation/{OTHER.id}/I1"
+        for name in (key, f"submission/{key}/{request}"):
+            with self.subTest(name=name):
+                self.assertEqual(records.targets[name].item.id, "L1")
+                self.assertEqual(records.sources[name].path, report)
 
     def test_join_recovery_and_undo(self) -> None:
         before = list_records.load(OTHER.id, "L1")

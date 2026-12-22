@@ -1,12 +1,10 @@
 """Find the record family of an old key and the route of that family in the List."""
 from __future__ import annotations
 
-import re
-
 from scripts.production import list_settings
+from scripts.review_links import review_keys
 
 
-CHANGE_KEY = re.compile(r"[^/]+/C\d+")
 FAMILY_PREFIXES = {
     "question": list_settings.Family.QUESTIONS,
     "investigation": list_settings.Family.INVESTIGATIONS,
@@ -17,9 +15,10 @@ FAMILY_PREFIXES = {
 
 def family_of(key: str) -> list_settings.Family | None:
     """Give the family of a record key. An action and an unknown key have no family."""
-    if family := FAMILY_PREFIXES.get(key.partition("/")[0]):
-        return family
-    return list_settings.Family.CHANGES if CHANGE_KEY.fullmatch(key) else None
+    if review_keys.split_row_key(key):
+        return list_settings.Family.CHANGES
+    prefix, _, record = key.partition("/")
+    return FAMILY_PREFIXES.get(prefix) if record else None
 
 
 def is_moved(key: str) -> bool:

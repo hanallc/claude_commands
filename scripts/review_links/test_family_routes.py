@@ -11,17 +11,43 @@ from urllib.parse import urlencode
 from scripts.production import change_review, list_records, list_settings, staff, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import family_routes, page_frame, review_items, review_page, send_hold, studio_page
-from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, retained_body
 
 
 class FamilyRouteTests(ReviewLinksServerFixture):
     def test_each_old_key_has_one_family(self) -> None:
-        for key, family in (
+        _, _, row = self.filed_studio_team_question()
+        folder = list_records.folder(row.keeper)
+        keys = (
                 ("question/01a18dbb/L3103.md", Family.QUESTIONS), ("investigation/01a18dbb/I10", Family.INVESTIGATIONS),
                 ("proposal//home/user/proposals/one file.md", Family.PROPOSALS), ("efficiency//home/user/ledger.md/0", Family.EFFICIENCY),
-                ("cargo-liner/C330", Family.CHANGES), ("action/one", None), ("C330", None), ("", None)):
+                ("cargo-liner/C330", Family.CHANGES), ("question/C330", Family.CHANGES),
+                ("action/one", None), ("C330", None), ("", None), ("question", None), ("proposal/", None))
+        for key, family in keys:
             with self.subTest(key=key):
                 self.assertIs(family_routes.family_of(key), family)
+        for selected in Family:
+            for route in (Route.MOVED, Route.SOURCE):
+                list_settings.write_routes(folder, {selected: route})
+                for key, family in keys:
+                    with self.subTest(selected=selected, route=route, key=key):
+                        self.assertEqual(family_routes.is_moved(key), family is selected and route is Route.MOVED)
+
+    def test_source_routes_keep_the_same_cards_and_item_links(self) -> None:
+        case, question, row = self.filed_studio_team_question(changes=1)
+        proposal, efficiency = case.decisions()
+        investigation = review_items.investigation_record_key(case.legacy_investigation())
+        before = review_page.build_snapshot(case.root)
+        list_settings.write_routes(list_records.folder(row.keeper), {family: Route.SOURCE for family in Family})
+        after = review_page.build_snapshot(case.root)
+        self.assertEqual(after.entries, before.entries)
+        for key in (question, investigation, proposal, efficiency, "page-owner/C1"):
+            with self.subTest(key=key):
+                self.assertEqual(after.saved_item_url(key), before.saved_item_url(key))
+                self.assertEqual(after.filed_item_url(case.root, key), before.filed_item_url(case.root, key))
+                body = retained_body(before, key)
+                self.assertNotEqual(body, review_page.CARD_ERROR)
+                self.assertEqual(retained_body(after, key), body)
 
     def test_an_old_form_opens_the_item_after_its_family_moves(self) -> None:
         case, key, row = self.filed_studio_team_question()
