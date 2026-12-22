@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+from scripts.style.ledger_test_support import TICKET_OPERATIONS
 from scripts.style.ledger_test_support import has_ticket_extension as _has_ticket_extension, python_coverage_fact as _python_coverage_fact
 from scripts.style.ledger_test_support import MOVED_FILE, PARENT, PARENT_FILE, TWIN, TWIN_FILE
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
+import ast
 import unittest
 import io
 import json
@@ -41,6 +43,211 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 
 from scripts.style.ledger_test_support import (remove_finding_anchor_schema, remove_generation_schema, LedgerTestCase, LedgerStatus, style_unit_id)
+
+
+_UNPROVED = frozenset("""
+ack-sync add assign base berth-claims-index berth-claims-table berth-clear-phase berth-drop-claim berth-drops-table
+berth-finish-drop berth-finish-phase berth-finish-release berth-pending-phase berth-queue-drop berth-release-claim
+berth-releases-table berth-save-claim berth-save-release berth-save-work berth-save-worktree berth-work-table
+berth-worktrees-table build-change candidate checkpoint clear-sync correct decide-add decide-add-scope
+decide-build-inputs/mark_built decide-build-inputs/mark_built_at_merge decide-build-inputs/named
+decide-checkpoint/arrived decide-checkpoint/base decide-checkpoint/binding_start decide-checkpoint/bindings
+decide-checkpoint/latest decide-checkpoint/missing decide-checkpoint/probe decide-checkpoint/publication
+decide-checkpoint/removals decide-checkpoint/require decide-claim-branch decide-claim-current decide-claim-drop
+decide-claim-drop-checkpoint decide-claim-drop-id decide-claim-drop-open decide-claim-drop-phases
+decide-claim-drop-queue decide-claim-drop-recover decide-claim-drop-release decide-claim-drop-runs
+decide-claim-dropped decide-claim-exact decide-claim-exclusions decide-claim-holder decide-claim-holders
+decide-claim-id decide-claim-live decide-claim-merged decide-claim-owner decide-claim-phase decide-claim-reference
+decide-claim-release-board decide-claim-release-clear decide-claim-release-confirmed decide-claim-release-current
+decide-claim-release-exact decide-claim-release-exclusions decide-claim-release-folder decide-claim-release-group
+decide-claim-release-match decide-claim-release-next decide-claim-release-path decide-claim-release-peer
+decide-claim-release-reference decide-claim-release-retry decide-claim-release-root decide-claim-release-save
+decide-claim-release-ticket decide-claim-release-worktree decide-claim-repository decide-claim-save
+decide-claim-sessions decide-claim-staff-tree decide-claim-work decide-coverage/counts decide-coverage/history
+decide-coverage/lint decide-coverage/members decide-coverage/tools decide-coverage/workspace decide-finding-actor
+decide-finding-anchor/candidates decide-finding-anchor/judgment decide-finding-anchor/proof decide-finding-build
+decide-finding-builds decide-finding-cell decide-finding-current decide-finding-decline decide-finding-decline-cells
+decide-finding-destination decide-finding-duplicate decide-finding-file decide-finding-fold decide-finding-hold
+decide-finding-indices/open decide-finding-indices/state decide-finding-inputs decide-finding-later
+decide-finding-links decide-finding-list/all decide-finding-list/open decide-finding-list/reservation
+decide-finding-list/state decide-finding-list/structure decide-finding-live decide-finding-marks/mark_unbuilt
+decide-finding-marks/record_person_applied decide-finding-marks/return_to_filed decide-finding-move
+decide-finding-moves decide-finding-newest decide-finding-open-build decide-finding-origin decide-finding-paths
+decide-finding-proposal decide-finding-recheck decide-finding-replace decide-finding-restore-cells
+decide-finding-restore-check decide-finding-retained decide-finding-row decide-finding-site decide-finding-unfold
+decide-finding-waive decide-follow-cache decide-follow-candidates decide-follow-effects decide-follow-proof
+decide-follow-publication decide-follow-reservations decide-follow-reuse decide-handoff/branch decide-handoff/merge
+decide-handoff/plan/actions decide-handoff/plan/candidates decide-handoff/plan/first_merge decide-handoff/plan/open
+decide-handoff/plan/order decide-handoff/plan/reconcile decide-handoff/proposal decide-handoff/release
+decide-handoff/reroute decide-handoff/send decide-handoff/sync decide-handoff/unsynced decide-history/ancestor
+decide-history/carry decide-history/changed decide-history/deleted decide-history/gaps decide-history/merge_branch
+decide-history/progress decide-history/restamp decide-listed-sites decide-listing decide-merge-pending decide-pin
+decide-pipeline-assign decide-pipeline-base decide-pipeline-batch decide-pipeline-cleanup decide-pipeline-drop
+decide-pipeline-merge decide-pipeline-merged decide-pipeline-pairs decide-pipeline-release decide-pipeline-snapshots
+decide-plan/classify decide-plan/population decide-proof-rows/binding_renames decide-proof-rows/build/checkpoint
+decide-proof-rows/build/mark_built decide-proof-rows/build/mark_built_at_merge decide-proof-rows/build/superseding
+decide-proof-rows/bulk_release decide-proof-rows/recheck_merged decide-proof-rows/rename_proofs
+decide-proof-rows/ticket_refuse decide-proof-rows/yield_path decide-proof-share decide-publication
+decide-record-begin decide-record-candidate decide-record-cell decide-record-components decide-record-conflicts
+decide-record-correctable decide-record-correction decide-record-deletion-scope decide-record-draft
+decide-record-generation decide-record-inputs decide-record-latest-held decide-record-listed decide-record-listing
+decide-record-lock decide-record-paths decide-record-pins decide-record-proposal decide-record-proposal-cells
+decide-record-removed decide-record-rules decide-record-site-paths decide-record-source decide-reservation-approved
+decide-reservation-at-tip decide-reservation-authorize decide-reservation-base decide-reservation-blocked
+decide-reservation-commits decide-reservation-finding-paths decide-reservation-findings decide-reservation-finish
+decide-reservation-need decide-reservation-open decide-reservation-overlap decide-reservation-plan
+decide-reservation-publication decide-reservation-widen decide-reservation-widened-plan decide-restore
+decide-revision decide-rule-changes decide-rule-checkout decide-rule-code decide-rule-inputs decide-rule-missing
+decide-rule-pin decide-rule-schema decide-rule-scope decide-rule-select decide-rule-state decide-rule-survivors
+decide-rule-tree-crate decide-rule-tree-files decide-rule-tree-ignore decide-rule-tree-ignored
+decide-rule-tree-inputs decide-rule-tree-members decide-rule-tree-owner decide-rule-tree-owners
+decide-rule-unclassified decide-search-domain decide-search-follow decide-search-identity decide-search-maintain
+decide-search-matches decide-search-paths decide-search-plan decide-search-references decide-search-roots
+decide-shared/assigned decide-shared/files decide-shared/issues decide-shared/last_issued decide-shared/merged
+decide-shared/open decide-shared/origin decide-shared/pending decide-shared/proposals decide-shared/queued
+decide-shared/require_split_table decide-shared/run_references decide-shared/seen decide-shared/unit_open
+decide-shared/unit_report decide-staff-bulk decide-staff-current decide-staff-kind decide-staff-location
+decide-staff-owners decide-staff-ownership decide-staff-plan decide-staff-reference decide-staff-sources
+decide-staff-target decide-style-branch decide-summary decide-sync decide-texts decide-withdrawal-pins
+decide-withdrawal/checked decide-withdrawal/select drop drop-candidates duplicate file-held finding-need
+finish-publication fold follow generation handoff/add handoff/branch_point handoff/merge handoff/reroute
+handoff/send hold lint listed-sites lookup-cell lookup-cells lookup-counts lookup-fact lookup-footprint
+lookup-footprint-dependencies lookup-footprint-edges lookup-footprint-follow-outcome lookup-footprint-objects
+lookup-footprint-paths lookup-footprint-valid lookup-input lookup-lint lookup-membership lookup-partition
+lookup-partitions lookup-sources lookup-traits lookup-tree lookup-versions merge migrate-staff move-issue
+prepare-publication record recover refuse release-berth replace-held reservation reserve-id restore-checkpoint
+save-ancestor save-cell save-counts save-domain save-fact save-footprint save-history save-input save-lint
+save-membership save-partition save-removal save-result save-traits save-tree save-versions schema set-tip
+share-checkpoint split tip-done unfold unwaive-held wait-sync waive-held widen withdraw-superseded yield-findings
+yield-path
+""".split())
+
+
+def _tags(node: ast.expr) -> set[str]:
+    if isinstance(node, ast.IfExp):
+        return _tags(node.body) | _tags(node.orelse)
+    if isinstance(node, ast.Dict) and node.keys and node.keys[0] is not None:
+        return _tags(node.keys[0])
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    return set()
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return call.func.id if isinstance(call.func, ast.Name) else ""
+
+
+def _writer_actions() -> set[str]:
+    """Read the tags at the call sites that supply the SQL arguments."""
+    root = Path(__file__).parent
+    actions: set[str] = set()
+    # Rust returns one of these names to the ancestor callback in style_ledger.
+    actions.update(("save-ancestor", "save-removal"))
+    selectors = {
+        "_plan_read": ("decide-plan", 0), "_ticket_list": ("decide-shared", 0),
+        "_shared_read": ("decide-shared", 0), "_history": ("decide-history", 1),
+        "_write_handoff": ("handoff", 0), "_handoff_plan": ("decide-handoff/plan", 0),
+        "_rust_build": ("decide-build-inputs", 0), "_rust_marks": ("decide-finding-marks", 1),
+        "_anchor_read": ("decide-finding-anchor", 2), "_proof_read": ("decide-proof-rows", 0),
+        "_rust_release": ("decide-proof-rows", 1),
+    }
+    for path in [*root.glob("*.py"), root.parent / "production/style_units.py", root.parent / "direct/move_to_unit_folder.py"]:
+        if path.name.startswith("test_") or "test_support" in path.name:
+            continue
+        tree = ast.parse(path.read_text())
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not call.args:
+                continue
+            name = _call_name(call)
+            args = call.args
+            first = _tags(args[0])
+            if name == "_selection_check":
+                actions.update("decide-follow-" + tag for tag in first)
+            if name in ("_request", "request", "rust", "footprint_writer", "write", "_execute"):
+                actions.update(tag for tag in first if tag.startswith(("lookup-", "save-")))
+            if (name == "write" and path.name in ("style_ledger.py", "style_units.py", "style_plan.py")
+                    and ast.unparse(call.func) in ("writer.write", "self._ticket_writer.write")):
+                actions.update(first - {"decide-plan", "decide-shared"})
+                if "decide-shared" in first and isinstance(args[1], ast.Tuple):
+                    actions.update("decide-shared/" + tag for tag in _tags(args[1].elts[0]))
+            if path.name == "style_reader.py" and name == "_execute":
+                actions.update(first)
+            if path.name == "refill_findings.py" and name == "rust" and isinstance(args[0], ast.Name):
+                for item in ast.walk(tree):
+                    if isinstance(item, ast.Assign) and args[0].id in [ast.unparse(t) for t in item.targets]:
+                        actions.update(_tags(item.value))
+            if name == "_plan_read" or (path.name == "style_ledger.py" and name in selectors):
+                action, index = selectors[name]
+                for tag in _tags(args[index]):
+                    if name == "_proof_read" and tag in ("build_proof", "build"):
+                        continue
+                    actions.add(f"{action}/{tag}")
+                    if name == "_rust_build":
+                        actions.add(f"decide-proof-rows/build/{tag}")
+                if name == "_proof_read":
+                    for key in call.keywords:
+                        if key.arg == "decision":
+                            actions.update("decide-proof-rows/build/" + tag for tag in _tags(key.value))
+            if path.name != "style_ledger.py":
+                continue
+            if name in ("_apply_rust_ticket", "_ensure_rust_ticket", "_write_rust_ticket", "_write_row"):
+                actions.update(first - {"handoff"})
+            elif name == "_rust_ticket_edit":
+                actions.update(_tags(args[1]))
+            elif name == "_ticket_decision":
+                actions.update("decide-" + tag for tag in first)
+            elif name == "_decision":
+                for tag in _tags(args[1]):
+                    action = "decide-" + tag
+                    if action not in TICKET_OPERATIONS:
+                        actions.add(action)
+                    elif tag not in ("history", "proof-rows", "finding-anchor", "finding-marks"):
+                        for op in _tags(args[-1]):
+                            if (tag, op) != ("handoff", "plan"):
+                                actions.add(f"{action}/{op}")
+        if path.name == "style_ledger.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.IfExp) and "open" in _tags(node.value):
+                    if "state" in _tags(node.value):
+                        actions.update("decide-finding-list/" + tag for tag in _tags(node.value))
+                        actions.update("decide-finding-indices/" + tag for tag in _tags(node.value) - {"all"})
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                    if any(isinstance(t, ast.Name) and t.id == "change" for t in node.targets):
+                        actions.update("decide-handoff/" + tag for tag in _tags(node.value) & {"send", "reroute"})
+                    if "structure" in _tags(node.value):
+                        actions.add("decide-finding-list/structure")
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and "json_object('reservation'," in node.value:
+                    actions.add("decide-finding-list/reservation")
+    return actions
+
+
+def _named_proofs() -> set[str]:
+    named: set[str] = set()
+    for path in Path(__file__).parent.glob("test_*.py"):
+        text = path.read_text()
+        if "compare_ticket_writers" not in text:
+            continue
+        for call in ast.walk(ast.parse(text)):
+            if isinstance(call, ast.Call) and _call_name(call) == "compare_ticket_writers":
+                for key in call.keywords:
+                    if key.arg == "proves":
+                        if not isinstance(key.value, ast.Tuple):
+                            raise AssertionError(f"{path}:{call.lineno} needs a tuple of action names")
+                        for item in key.value.elts:
+                            if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                                raise AssertionError(f"{path}:{call.lineno} needs literal action names")
+                            named.add(item.value)
+    return named
+
+
+class TicketActionTests(unittest.TestCase):
+    def test_ticket_action_inventory(self) -> None:
+        actions = _writer_actions()
+        named = _named_proofs()
+        self.assertFalse(named & _UNPROVED, sorted(named & _UNPROVED))
+        self.assertSetEqual(actions, named | _UNPROVED)
 
 
 @final
@@ -766,6 +973,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("set-tip",) * 3, exercise)
         self.assertEqual(replies[0], replies[1])
+
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
+    def test_ticket_writer_waits(self) -> None:
+        first, _second = self.fixed_style_units()
+        seed = self.ledger()
+        seed.wait_for_sync(str(first.id))
+        self.compare_ticket_writers(seed, (), lambda copy: copy.sync_waits(), read_only=True,
+                                    proves=("decide-shared/waits",))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_sync(self) -> None:

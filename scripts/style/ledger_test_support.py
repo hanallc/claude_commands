@@ -296,8 +296,8 @@ def has_ticket_extension() -> bool:
     return bool(binary and Path(binary).resolve().with_name("libcargo_style_ticket" + suffix).is_file())
 
 
-_OPERATIONS = frozenset({
-    "decide-build-inputs", "decide-checkpoint", "decide-coverage", "decide-finding-indices",
+TICKET_OPERATIONS = frozenset({
+    "decide-build-inputs", "decide-finding-anchor", "decide-checkpoint", "decide-coverage", "decide-finding-indices",
     "decide-finding-list", "decide-finding-marks", "decide-handoff", "decide-history",
     "decide-plan", "decide-proof-rows", "decide-shared", "decide-withdrawal", "handoff",
 })
@@ -308,10 +308,10 @@ def _ticket_action(sql: str) -> str:
     if not match:
         raise AssertionError(f"Cannot read ticket SQL {sql[:120]}")
     action, value = match.groups()
-    if action not in _OPERATIONS:
+    if action not in TICKET_OPERATIONS:
         return action
     if value.startswith("json_array(json_object('reservation'"):
-        return f"{action}:reservation"
+        return f"{action}/reservation"
     payload = cast(object, json.loads(value[1:value.rindex("'")].replace("''", "'")))
     if action == "handoff":
         payload = style_reader.json_object(payload)["change"]
@@ -322,8 +322,18 @@ def _ticket_action(sql: str) -> str:
         operation = payload
     else:
         row = style_reader.json_object(payload)
-        operation = str(row["operation"]) if action == "decide-proof-rows" else next(iter(row))
-    return f"{action}:{operation}"
+        if action == "decide-proof-rows":
+            operation = str(row["operation"])
+            if operation == "build":
+                operation += "/" + next(iter(style_reader.json_object(row["decision"])))
+        elif action == "decide-finding-anchor":
+            operation = str(row["read"])
+        elif action == "decide-handoff" and "plan" in row:
+            plan = row["plan"]
+            operation = "plan/" + (plan if isinstance(plan, str) else next(iter(style_reader.json_object(plan))))
+        else:
+            operation = next(iter(row))
+    return f"{action}/{operation}"
 
 
 @contextmanager
