@@ -4183,7 +4183,6 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
    if(!reviewReceiptSavedWords(result)){
-    draft.saveFault=typeof result.save_fault==='string' ? result.save_fault : '';
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message=result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';
     if(result.outcome==='saved'){
@@ -4405,12 +4404,12 @@ function rememberReviewDraft(form,edited=false){
  draft.choice=draft.choice || previous?.draft.choice || '';
  if(!edited && previous && Object.keys(draft).every(field=>draft[field]===previous.draft[field])) return previous;
  if(!previous && !draft.feedback && !draft.later && !draft.choice && !draft.assignee) return;
- const edit={draft};
+ const edit={draft,itemKey:window.frameElement?.studioItemKey ?? row?.dataset.key};
  const record=stored ?? {cardId:cardId || key,title:row?.querySelector('.review-title')?.title,message:'',notice:null};
  if(previous?.draft.feedback!==draft.feedback){
   record.message='';
   delete record.failureAttempt;
-  delete record.saveFault;
+  if(!draft.feedback) delete record.previousBody;
  }
  record.edit=edit;
  reviewDrafts.set(key,record);
@@ -4549,15 +4548,47 @@ function reviewRequestSeconds(){
  return cardSettings ? JSON.parse(cardSettings.textContent).requestTimeoutSeconds :
   Number(page?.dataset.requestTimeoutSeconds) || 10;
 }
+const appendWords=(current,returned)=>[current,returned].filter(Boolean).join('\n\n');
+// Only the outbox owns submitted words. A second reload keeps their original IDs.
+function followSentWords(sent,settle){
+ for(const entry of [...sent]) void (async()=>{
+  const response=await saveOutbox.resumeHold(entry[1].requestId);
+  const result=await response.json().catch(()=>null);
+  const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state===reviewHeldUndone;
+  const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
+  sent.splice(sent.indexOf(entry),1);
+  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || reviewUnreadableSave,result);
+ })();
+}
+function returnReviewWords(map,key,sent,message){
+ const record=map.get(key) ?? {};
+ const draft=record.edit?.draft;
+ const feedback=appendWords(draft?.feedback,sent.draft.feedback);
+ const later=draft?.later || sent.draft.later;
+ record.edit={itemKey:sent.itemKey,draft:{...sent.draft,...draft,feedback,later}};
+ record.message=message;
+ map.set(key,record);
+ return record;
+}
+function showReturnedReview(form,record){
+ restoreReviewDraft(form,record.edit.draft);
+ reviewFormEdits.set(form,record.edit);
+ form.syncSendLabels();
+ const status=reviewFormScope(form).querySelector('[data-send-status]');
+ if(status) showActionFailure(status,record.message);
+}
 const reviewRequestSignal=()=>AbortSignal.timeout(reviewRequestSeconds()*1000);
 function reviewSaveOutcomeChanged(key,draft,result){
- presentReviewSaveOutcome(key,draft,result);
- const row=document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
- const form=row?.querySelector('[data-review-form]');
- if(reviewReceiptSavedWords(result) && reviewFormEdits.get(form)===draft.edit){
-  form.elements.feedback.value='';
-  reviewFormEdits.delete(form);
+ const form=[...document.querySelectorAll('[data-review-form]')].find(item=>reviewFormEdits.get(item)===draft.edit);
+ if(form){
+  setCardSubmitting(form,false);
+  if(reviewReceiptSavedWords(result)){
+   form.elements.feedback.value='';
+   reviewFormEdits.delete(form);
+  }
+  form.syncSendLabels?.();
  }
+ presentReviewSaveOutcome(key,draft,result);
  reviewDraftsChanged();
 }
 const reviewSaveReports=window.frameElement?.linkedReviewSaveReports ??
@@ -4591,7 +4622,6 @@ async function saveReviewAction(data,{
    reason,failure_attempt:failedAttempt});
   if(draft && reviewDrafts.get(key)===draft && draft.edit===edit){
    draft.failureAttempt=failedAttempt;
-   delete draft.saveFault;
    reviewDraftsChanged();
   }
   reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords});
@@ -4604,6 +4634,9 @@ async function saveReviewAction(data,{
   const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds};
+  if(edit?.draft.feedback && edit.draft.feedback===data.get('feedback')){
+   options.onRequestId=id=>{edit.requestId=id;reviewDraftsChanged();};
+  }
   const pending=new Promise(resolve=>{
    if(form.dataset.reviewType==='response') options.onPending=reply=>{
     if(!reply.words_saved || !reply.detail_closed) return false;
@@ -4612,7 +4645,11 @@ async function saveReviewAction(data,{
     return false;
    };
   });
-  response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
+  try{
+   response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
+  }finally{
+   if(edit?.requestId){delete edit.requestId;reviewDraftsChanged();}
+  }
   void flushReviewSaveReports();
   conflict=response.status===409;
   result=await response.json().catch(()=>null);
@@ -4821,7 +4858,9 @@ function bindCard(row,zone,settings){
    form.elements.feedback.value='';
    reviewFormEdits.delete(form);
   }
-  report(wordsSaved ? '' : draft.saveFault || draft.message);
+  setCardSubmitting(form,false);
+  form.syncSendLabels?.();
+  report(wordsSaved ? '' : draft.message);
  };
  presentReviewSaveOutcome=settled;
  const revealDraft=()=>{
@@ -4830,6 +4869,9 @@ function bindCard(row,zone,settings){
  };
  if(boxFrame) boxFrame.reviewDraft={
   reveal:revealDraft,
+  returned:(id,record)=>{
+   if(id===key){showReturnedReview(form,record);report(record.message);}
+  },
   settled,
   hide:anchor=>{
    rememberReviewDraft(form);
@@ -4937,6 +4979,7 @@ function bindCard(row,zone,settings){
   });
  };
  bindReviewForm(form,{zone:()=>zone,settings:()=>settings,send});
+ if(reviewDrafts.get(key)?.message) report(reviewDrafts.get(key).message);
  return row;
 }
 mountCard(document);
@@ -5061,10 +5104,12 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + record_tab
 let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
-const retainedDrafts=new Set(),draftKey='review-drafts:'+location.pathname;
+const sentWords=[],retainedDrafts=new Set(),draftKey='review-drafts:'+location.pathname;
 try{
  for(const [key,edit,entry,text] of JSON.parse(sessionStorage.getItem(draftKey) || '[]')){
+  if(edit.requestId){sentWords.push([key,edit,entry,text]);continue;}
   reviewDrafts.set(key,{edit,title:entry.title,cardId:entry.id,message:''});
+  if(text) reviewDrafts.get(key).previousBody={text,version:content.dataset.version};
   if(!index.has(key) && text){
    index.set(key,entry);
    bodies.set(key,{text,version:content.dataset.version});
@@ -5080,6 +5125,12 @@ let deferredLink=null,revealCreated=null,newItemRefresh;
 let failedDelivery=null;
 presentReviewSaveOutcome=(key,draft,result)=>{
  const retained=failedDelivery,row=view.openItem;
+ if(row?.dataset.key===key && !pendingSaves.has(key)){
+  const form=recordDetails(row)?.querySelector('[data-review-form]');
+  drawSaveControls(form);
+  if(form && draft.message && !reviewReceiptSavedWords(result))
+   showActionFailure(form.querySelector('[data-send-status]'),draft.message);
+ }
  if(reviewReceiptSavedWords(result) && result.detail_closed && row?.dataset.key===key){
   view.closeCard(key);
   void pageRefresh.refresh(true);
@@ -5145,7 +5196,6 @@ function isListed(entry,filters){
  const {owner,show,type,sourceOwner}=filters;
  const key=entry.key,departure=saved.get(key);
  const pending=pendingSaves.get(key);
- if(reviewDraftWords(key) && !pending) return true;
  if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key) ||
     entry.actionStatus==='done' || entry.actionStatus==='withdrawn') return false;
  return (!departure || entry.type==='for-you' || departure.readAnswer && entry.state!=='Done' ||
@@ -5287,6 +5337,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   ...(keys.size ? ['Linked reviews'] : []),
  ],
  firstFilter:root=>root.querySelector('#list-search'),
+ keepVisible:({dataset:{key}})=>!pendingSaves.has(key) && Boolean(reviewDraftWords(key)),
  visible:isListed,
  sortValues:data=>data.sortValues===undefined ? entrySortValues(data) : undefined,
  applied:(items,filters,{rows,matches,count})=>{
@@ -5504,7 +5555,9 @@ function drawSaveControls(form){
 function drawSaveState(key,form=recordDetails(reviewRow(key))?.querySelector('[data-review-form]')){
  if(!form) return;
  drawSaveControls(form);
- showActionFailure(form.querySelector('[data-send-status]'),pendingSaves.get(key)?.notice || view.actionNotice(recordFromDetail(form)));
+ const pending=pendingSaves.get(key);
+ const reason=pending ? pending.notice : reviewDrafts.get(key)?.message;
+ showActionFailure(form.querySelector('[data-send-status]'),reason || view.actionNotice(recordFromDetail(form)));
 }
 function bindForm(row){
  const form=recordDetails(row).querySelector('[data-review-form]');if(!form || form.dataset.bound) return;
@@ -5849,7 +5902,11 @@ function applyReviewIndex(payload){
  content.querySelector('[data-for-you-notices]').replaceChildren(...(payload.actionNotices || []).map(text=>{
   const line=document.createElement('li');line.textContent=text;return line;
  }));
- for(const [key,body] of bodies) if(body.version!==payload.version) bodies.delete(key);
+ for(const [key,body] of bodies){
+  if(body.version===payload.version) continue;
+  if(reviewDraftWords(key)) reviewDrafts.get(key).previousBody=body;
+  bodies.delete(key);
+ }
  const ownerRow=filterRow('owner'),pairs=new Map();
  const focusedOwner=ownerRow.contains(document.activeElement);
  for(const entry of index.values()){
@@ -5917,14 +5974,32 @@ reviewDraftsChanged=()=>queueMicrotask(()=>{
  }
  if(changed){bind();view.apply(false);}
  try{
-  const rows=[];
+  const rows=[...sentWords];
   for(const [key,record] of reviewDrafts){
-   if(!record.edit.draft.feedback || !index.has(key)) continue;
+   if(!reviewDraftHeld(key) || !index.has(key)) continue;
    rows.push([key,record.edit,index.get(key),(bodies.get(key) ?? record.previousBody)?.text]);
   }
   if(rows.length) sessionStorage.setItem(draftKey,JSON.stringify(rows));
   else sessionStorage.removeItem(draftKey);
  }catch{}
+});
+followSentWords(sentWords,([key,edit,entry,text],message,result)=>{
+ if(message!==null){
+  const record=returnReviewWords(reviewDrafts,key,edit,message);
+  if(text) record.previousBody={text,version:content.dataset.version};
+  if(!index.has(key) && text){
+   retainedDrafts.add(key);
+   index.set(key,entry);
+   bodies.set(key,record.previousBody);
+   bind();
+  }
+  const form=recordDetails(reviewRow(key))?.querySelector('[data-review-form]');
+  if(form) showReturnedReview(form,record);
+  view.apply(false);
+ }else if(!reviewDraftHeld(key) && result?.detail_closed){
+  presentReviewSaveOutcome(key,{}, {...result,outcome:'saved'});
+ }
+ reviewDraftsChanged();
 });
 setInterval(updateHandoffAges,5000);
 document.addEventListener('review-item-saved',()=>{

@@ -1382,11 +1382,12 @@ function canRevealLinked(item,selection){
  return item.dataset.key===revealedLinkedItem || options.revealLinked?.(item.dataset,selection);
 }
 function matches(item,selection,counts){
- if(selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
+ const keep=options.keepVisible?.(item) ?? false;
+ if(!keep && selection.keys.size && !selection.keys.has(item.dataset.key)) return false;
  const data=item.dataset;
- if(options.visible) return options.visible(data,selection);
+ if(options.visible) return keep || options.visible(data,selection);
  const chip=options.eligibleChip(data,selection.query,selection);
- if(!chip) return false;
+ if(!chip) return keep;
  let excluded=0;
  const fieldValue=field=>field==='chip' ? chip : data[field];
  for(const [name,field,bit] of options.filterFacets){
@@ -1403,7 +1404,7 @@ function matches(item,selection,counts){
   const value=filterChipValue(name,fieldValue(field));
   if(value!=='all') values[value]=(values[value] ?? 0)+1;
  }
- return !excluded;
+ return keep || !excluded;
 }
 const normalizeWords=value=>options.normalizeWords?.(value) ?? value.trim().toLowerCase();
 function currentSelection(overrides={}){
@@ -1568,7 +1569,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
- const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key) || options.keepVisible?.(item));
  // A page can count rows that it has not read yet; they show when they arrive.
  if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);

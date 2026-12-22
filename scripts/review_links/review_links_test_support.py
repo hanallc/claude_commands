@@ -1753,12 +1753,27 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(status, 202, reply)
         self.assert_pending_response(reply)
 
+    def restart_response(self, hold_id: str) -> None:
+        """Recover a Response from disk and let the hold timer send the message."""
+        server = self.server
+        self.assertTrue(server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=server.store_folder))
+        server.review_attempts = serve.ReviewSaveAttempts(server.review_attempts.folder)
+        server.send_holds = serve.StudioSendHolds(server.root / send_hold.HOLD_FOLDER,
+            send_hold.replay_to(server.bound_address, self.port), attempts=server.review_attempts)
+        server.send_holds.recover()
+        self.assertIsInstance(server.send_holds.result(hold_id, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+        self.assert_response_saved(hold_id)
+
     def finish_response(self, hold_id: str) -> None:
         holds = self.server.send_holds
         with holds._lock:  # pyright: ignore[reportPrivateUsage]
             self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
                 lambda: hold_id not in holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
         self.assertTrue(holds.send_now(hold_id), holds.result(hold_id, wait=0))
+        self.assert_response_saved(hold_id)
+
+    def assert_response_saved(self, hold_id: str) -> None:
         status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
         self.assertEqual(status, 200, reply)
         self.assertIs(reply.get("words_saved"), True)
@@ -3430,6 +3445,11 @@ class ReviewPageFixture(unittest.TestCase):
         sent = review_submissions.submit(self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
         with patch.object(answer_sources, 'file_saved_submission'):
             self.assertTrue(review_submissions.answer(sent.key, 'Use the wide layout.', sent.reply_token))
+        receipt = serve.SavedReviewAttempt(
+            words_saved=True, hold_id='a'*24,
+            response_delivery=serve.ResponseFeedbackDeliveryTarget(sent.key, sent.path, 'Thank you for the answer.'),
+            delivery_outcome=serve.ReviewDeliveryInProgress('a'*24))
+        pending = {'pending': True, **receipt.reply_fields()}
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),heldFetch=window.fetch,failures=[];
@@ -3443,8 +3463,8 @@ class ReviewPageFixture(unittest.TestCase):
   if(String(url).endsWith('/'+'a'.repeat(24))){
    reads++;
    if(lost && reads===1) return Promise.reject(new TypeError('Lost reply.'));
-   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json({pending:true,delivery_pending:true,
-    words_saved:true,detail_closed:true,answer:'feedback sent'},{status:202,headers:{'X-Send-Hold':'pending'}}));
+   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json(PENDING_REPLY,
+    {status:202,headers:{'X-Send-Hold':'pending'}}));
    return new Promise(resolve=>{finish=resolve;});
   }
   const query=new URL(url,location.href).searchParams;
@@ -3469,7 +3489,8 @@ class ReviewPageFixture(unittest.TestCase):
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        markup = browser_markup(self.root).replace('</body>', probe.replace('LOST', json.dumps(lost))+'</body>')
+        probe = probe.replace('PENDING_REPLY', json.dumps(pending)).replace('LOST', json.dumps(lost))
+        markup = browser_markup(self.root).replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     def check_response_refusal_notice(self, *, retry: bool) -> None:
@@ -3583,7 +3604,8 @@ class ReviewPageFixture(unittest.TestCase):
  };
  const inline=key=>content.querySelector('[data-unsaved-review-key="'+CSS.escape(key)+'"]');
  const entry=key=>reviewDrafts.get(key);
- const fault=key=>entry(key)?.saveFault || '';
+ const noAlert=()=>!/(Save failed at|save-holder)/.test(content.innerText);
+ const visibleReason=reason=>content.innerText.includes(reason);
  const currentForm=key=>recordDetails(row(key))?.querySelector('[data-review-form]');
  try{
   top.document.body.style.margin='0';

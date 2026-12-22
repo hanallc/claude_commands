@@ -3649,6 +3649,83 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         _, report = self.review_save_report(form, attempt, 'The reply was lost.')
         self.assert_pending_response(report)
 
+    def test_response_without_undo_repeats_only_the_message_after_restart(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        owner = fixture_member("producer", name="response-owner")
+        for action, words in (("read", "Keep the wide layout."), ("question", "Does it fit a phone?")):
+            with self.subTest(action=action):
+                key, _, snapshot = self.answered_review_submission(case, cache, recipient=owner)
+                # A List conversation uses a separate sender. Keep this question in Review.
+                if action == "question":
+                    _ = write_config_fixture(conf.path("console"), f"page.list.owner={uuid4()}\n")
+                body = case.card_body(snapshot, key, action, words)
+                hold = send_hold.new_hold_id()
+                attempt = secrets.token_hex(16)
+                headers = {send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: attempt}
+                with patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")) as first:
+                    status, answer = self.post(review_page.PAGE_PATH, body, headers=headers)
+                    self.assertEqual(status, 200, answer)
+                _, report = self.review_save_report(body, attempt, "The reply was lost.")
+                self.assert_pending_response(report)
+                self.assertIs(self.server.send_holds.result(hold, wait=0), send_hold.HoldState.PENDING)
+                with (patch.object(cache, "save") as save,
+                      patch.object(change_page, "send_to_staff", return_value="sent") as repeat):
+                    self.restart_response(hold)
+                    save.assert_not_called()
+                    repeat.assert_called_once()
+                    self.assertIn(words, cast(str, repeat.call_args.args[2]))
+                    self.assertEqual(repeat.call_args.kwargs["key"], first.call_args_list[0].kwargs["key"])
+
+    def test_pending_response_matches_the_confirmed_answer(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        owner = fixture_member("producer", name="response-owner")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        for action, expected in (("read", "feedback sent"), ("question", "follow-up sent")):
+            with self.subTest(action=action):
+                key, _, snapshot = self.answered_review_submission(case, cache, recipient=owner)
+                if action == "question":
+                    _ = write_config_fixture(conf.path("console"), f"page.list.owner={uuid4()}\n")
+                body = case.card_body(snapshot, key, action, "Check the phone layout.")
+                hold = send_hold.new_hold_id()
+                headers = {send_hold.REQUEST_HEADER: hold, review_page.SAVE_ATTEMPT_HEADER: uuid4().hex,
+                           send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+                status, mark, saved = self.held_http("POST", review_page.PAGE_PATH, body.encode(), headers=headers)
+                self.assertEqual((status, mark, saved["hold"]), (202, "held", hold))
+                path = f"{send_hold.HOLD_PATH}/{hold}"
+                with patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")):
+                    self.release_pending_response(hold)
+                    status, mark, pending = self.held_http("GET", path, headers={send_hold.REQUEST_HEADER: hold})
+                self.assertEqual((status, mark), (202, "pending"))
+                self.assertIs(pending["pending"], True)
+                self.assertEqual(pending["hold"], hold)
+                self.assert_pending_response(pending)
+                with patch.object(change_page, "send_to_staff", return_value="sent"):
+                    self.restart_response(hold)
+                status, _, confirmed = self.held_http("GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(confirmed["answer"], expected)
+                self.assertEqual(pending.get("answer"), confirmed["answer"], pending)
+
+    def test_restart_clears_the_alert_after_a_confirmed_response(self) -> None:
+        failed = self.failed_delivery_on_one_hold()
+        status = self.server.delivery_status
+        receipt = self.server.review_attempts.outcome(failed.attempts[0], status)
+        assert isinstance(receipt, serve.SavedReviewAttempt)
+        assert isinstance(receipt.response_delivery, serve.ResponseFeedbackDeliveryTarget)
+        assert isinstance(receipt.delivery_id, str)
+        delivery = receipt.response_delivery.claim(status, receipt.delivery_id)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with patch.object(change_page, "send_to_staff", return_value="sent") as send:
+            outcome = change_page.deliver_with_outcome(delivery, status)
+            self.assertIsInstance(outcome, change_page.DeliveryConfirmed)
+            attempt = failed.attempts[0]
+            self.server.review_attempts.record_delivery(attempt, receipt.with_delivery_result(outcome, attempt))
+            self.assertEqual(len(self.save_alerts), 1)
+            self.restart_response(failed.hold_id)
+            send.assert_called_once()
+        self.assertEqual(len(self.save_alerts), 2)
+        self.assertIn("work again", self.save_alerts[-1])
+
     def test_saved_review_retry_preserves_the_accepted_delivery_after_transfer(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-review-owner")
@@ -3768,6 +3845,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             if _kwargs.get('purpose') != 'alert':
                 message_keys.add(_kwargs.get('key'))
             if not reports:
+                self.assertEqual(self.save_alerts, [])
                 reports.append(self.review_save_report(form, attempt, 'The held reply was lost.'))
             raise OSError('The owner is offline.')
 
@@ -3778,19 +3856,26 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertNotIn('Thank you for the answer.', self.save_alerts[0])
         self.assertIn('Delivery failed.', self.save_alerts[0])
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
-        with patch.object(self.server, 'review_attempts', reopened):
+        with (patch.object(self.server, 'review_attempts', reopened),
+              patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING)):
+            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 404)
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
             self.assertEqual(status, 200)
+            self.assertEqual(report['hold'], hold_id)
             self.assert_pending_response(report)
-            self.assertNotIn(key, cache.get().records)
-            native_path = review_items.source_path(snapshot.records[key])
-            closed_response = native_path.read_bytes()
-            with patch.object(change_page, 'send_to_staff', return_value='sent') as send:
-                self.finish_response(hold_id)
-                send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=next(iter(message_keys)))
-            self.assertEqual(native_path.read_bytes(), closed_response)
-            self.assertEqual(len(self.save_alerts), 2)
-            self.assertIn("work again", self.save_alerts[-1])
+        self.assertNotIn(key, cache.get().records)
+        native_path = review_items.source_path(snapshot.records[key])
+        closed_response = native_path.read_bytes()
+        with (patch.object(cache, 'save') as save,
+              patch.object(change_page, 'send_to_staff', return_value='sent') as send):
+            self.restart_response(hold_id)
+            save.assert_not_called()
+            original_key, = message_keys
+            send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
+            self.assertIn('Thank you for the answer.', cast(str, send.call_args.args[2]))
+        self.assertEqual(native_path.read_bytes(), closed_response)
+        self.assertEqual(len(self.save_alerts), 2)
+        self.assertIn("work again", self.save_alerts[-1])
 
     def test_failed_response_repeat_keeps_the_saved_words(self) -> None:
         failed = self.failed_delivery_on_one_hold()
@@ -3799,6 +3884,12 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertTrue(self.review_posts.wait_until_none_run())
             keys = [call.kwargs['key'] for call in send.call_args_list if call.args[0] == failed.owner.id]
             self.assertEqual(keys, [failed.original_key])
+        receipt = self.server.review_attempts.outcome(failed.attempts[0], self.server.delivery_status)
+        assert isinstance(receipt, serve.SavedReviewAttempt)
+        assert isinstance(receipt.response_delivery, serve.ResponseFeedbackDeliveryTarget)
+        record = update_registration.read_review_question(receipt.response_delivery.source)
+        events = review_events.decode(record.item.get("review_log", ""))
+        self.assertEqual([event.words for event in events].count("feedback sent: " + failed.words), 1)
         self.assertEqual(len(self.save_alerts), 1)
 
     def test_restart_confirms_a_delivery_outside_response_feedback(self) -> None:
@@ -3935,14 +4026,14 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
             self.assertEqual(status, 200)
             self.assert_pending_response(report)
-            self.finish_response(hold_id)
+            self.restart_response(hold_id)
             send.assert_called_once()
 
     def test_good_retry_with_a_lost_completion_clears_the_failure_of_both_hold_attempts(self) -> None:
         failed = self.failed_delivery_on_one_hold()
         alerts = tuple(self.save_alerts)
         with self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', return_value='sent'):
-            self.finish_response(failed.hold_id)
+            self.restart_response(failed.hold_id)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             for attempt in failed.attempts:
@@ -4050,7 +4141,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 _, report = self.review_save_report(form, attempt, 'The held reply was lost.')
                 self.assert_pending_response(report)
         with patch.object(change_page, 'send_to_staff', return_value='sent') as send:
-            self.finish_response(hold_id)
+            self.restart_response(hold_id)
             send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
         for attempt in attempts:
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
@@ -4733,26 +4824,39 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertEqual((notice.form_words, notice.state), (words, "sent"))
 
     def test_studio_later_keeps_expired_words_once(self) -> None:
-        case, key, row = self.filed_studio_team_question()
-        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
-        shown = re.search(rb'name="revision" value="([^"]+)"', data)
-        assert shown is not None
-        words = "Please check the smaller screen."
-        body = case.body(key, "later", words) + "&" + urlencode({
-            "revision": shown[1].decode(), "studio_item": row.key,
-            "later": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()})
-        headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
-        with capture_sender("send_to_staff") as send:
-            for _ in range(2):
-                status, reply = self.post(review_page.PAGE_PATH, body, headers=headers)
-                self.assertEqual(status, 200, reply)
-                result = cast(dict[str, object], json.loads(reply))
-                self.assertIs(result["words_saved"], True)
-                self.assertIs(result["applied"], False)
-            send.assert_called_once()
-        saved = list_records.load(row.keeper, row.item.id)
-        notice, = the_list.feedback_requests(saved).values()
-        self.assertEqual(notice.form_words, words)
+        _, key, row = self.filed_studio_team_question()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        for expired, words in ((True, "Please check the smaller screen."), (False, "Check the desktop.")):
+            with self.subTest(expired=expired):
+                path = list_page.STUDIO_CARD_PATH
+                page = self.request(path + "?" + urlencode({"body": key, "item": row.key}))
+                self.assertEqual(page.status, 200)
+                fields = {match[1]: html.unescape(match[2]) for match in re.finditer(
+                    r'<input type="hidden" name="([^"]+)" value="([^"]*)"', page.body.decode())}
+                self.assertEqual(fields["row"], key)
+                until = now + timedelta(hours=-1 if expired else 1)
+                body = urlencode({**fields, "outcome": "later", "feedback": words, "later": until.isoformat()})
+                headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id(),
+                           review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
+                with capture_sender("send_to_staff") as send:
+                    for _ in range(2):
+                        status, reply = self.post(path, body, headers=headers)
+                        self.assertEqual(status, 200, reply)
+                        result = cast(dict[str, object], json.loads(reply))
+                        self.assertIs(result["words_saved"], True)
+                        if expired:
+                            self.assertIs(result["applied"], False)
+                            self.assertIn("future parking date", str(result["reason"]))
+                    send.assert_called_once()
+                saved = list_records.load(row.keeper, row.item.id)
+                notices = the_list.feedback_requests(saved).values()
+                if expired:
+                    notice, = notices
+                    self.assertEqual(notice.form_words, words)
+                    self.assertEqual(saved.parked_until, row.item.parked_until)
+                else:
+                    self.assertEqual(saved.parked_until, until)
+                    self.assertEqual([entry.what for entry in saved.log].count("Later: " + words), 1)
 
     def test_studio_later_retries_pending_delivery_without_a_delivery_line(self) -> None:
         case, key, row = self.filed_studio_team_question()
