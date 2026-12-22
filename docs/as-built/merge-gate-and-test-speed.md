@@ -85,6 +85,8 @@ The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
 The assignment source key must match the checkout for `--tests-only`, `--affected`, and `--types-only`.
+A failed read of the checkout key is not a changed source, so the gate reads the key a second time.
+When both reads fail, the refusal gives the two reasons.
 Hand tests and type checks submit their commit through the prepared copy wrapper.
 If a prepared gate lacks an assignment, it requests placement and confirms the grant before it runs.
 A checkpoint gate requests placement after it creates the merge tree.

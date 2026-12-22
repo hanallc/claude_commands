@@ -661,7 +661,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
                                      run_kind=run_kind).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
-    tree_key = treekey.read_tree_key(str(source))
+    tree_key = read_source_key(source)
     if isinstance(tree_key, treekey.KeyUnread):
         raise FirstStepRefused(f'The source tree key cannot be read: {tree_key.reason}')
     source_key = execution_identity.SourceKeyKnown(tree_key)
@@ -686,19 +686,31 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> str | None:
-    """Check the current checkout against the assignment source key.
+def read_source_key(source: Path) -> str | treekey.KeyUnread:
+    """The key of the checkout, or the two reasons when a second read fails too.
 
-    A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
+    A failed read says nothing about the files: git can pass its time limit while the disk is busy.
     """
-    key = treekey.tree_key(str(source))
-    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
-        return None
+    first = treekey.read_tree_key(str(source))
+    if not isinstance(first, treekey.KeyUnread):
+        return first
+    second = treekey.read_tree_key(str(source))
+    if not isinstance(second, treekey.KeyUnread):
+        return second
+    return treekey.KeyUnread(f'first read: {first.reason}; second read: {second.reason}')
+
+
+def source_refusal(assignment: placement.PlacementAssignment, source: Path) -> str | None:
+    """Why the current checkout cannot use the assignment, or None when its key is the assignment source key."""
+    key = read_source_key(source)
+    if isinstance(key, treekey.KeyUnread):
+        return f'The source tree key cannot be read: {key.reason}'
     placed = assignment.source_key
+    if placed == execution_identity.SourceKeyKnown(key):
+        return None
     placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
                    else f'placement key unavailable ({placed.reason})')
-    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
-    return f'{placed_text}, {read_text}'
+    return f'The requested source does not match the placement source: {placed_text}, checkout key {key}'
 
 
 def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, targets: tuple[str, ...]
@@ -720,8 +732,8 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
         raise FirstStepRefused('the placement owner has a different gate job')
     if targets and assignment.destination.target not in targets:
         raise FirstStepRefused('the placement target is outside the caller target list')
-    if (mismatch := source_mismatch(assignment, source)) is not None:
-        raise FirstStepRefused(f'the requested source does not match the placement source: {mismatch}')
+    if (refusal := source_refusal(assignment, source)) is not None:
+        raise FirstStepRefused(refusal)
     status = client.placement_status(assignment.episode, assignment.attempt).status
     if (not isinstance(status, KnownPlacementStatus) or status.assignment != assignment
             or not isinstance(status.state, placement.CurrentAssignment)):
