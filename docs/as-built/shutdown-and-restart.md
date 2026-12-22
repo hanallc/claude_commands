@@ -328,6 +328,15 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
+Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
+It writes the reset and a random title together.
+It waits for the pane to report that title, then restores the printable characters of the previous title.
+If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
+Ctrl-G clears unfinished shell input.
+If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
+If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
+The error names the missing step.
 A selected caller hands off the batch before any signal.
 Linux uses a user systemd service.
 macOS uses a detached process.
@@ -881,6 +890,7 @@ An empty labeled shell does not count as a live session.
 Adoption by name checks the launch arguments for a bound profile. Only cast checks the live conversation during adoption.
 It records that session as `current_session` and preserves its account and working folder.
 It records the configured producer folder as the document location.
+It saves the proved account home in the staff row before it publishes the pane binding.
 It publishes a retained binding when the live session has a proved pane.
 Two live sessions cause refusal before any staff write or launch.
 An unproved live session also causes refusal.
