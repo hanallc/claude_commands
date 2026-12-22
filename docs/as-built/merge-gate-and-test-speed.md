@@ -716,8 +716,11 @@ A refusal prints `REFUSED: <reason>` to stderr and exits 1.
 - The checkout is on the wrong branch.
 - The pre-merge tip has changes beyond `origin/<merge branch>` other than local production doc commits.
   `check_local_doc_commits` accepts single-parent commits whose subject starts with `production(`.
-  `add_unit.commit_paths` makes these commits for `add_unit` and `promote_showrunner`.
-  The gate prints each commit, keeps it on rollback, and pushes it with the merge.
+  `add_unit.commit_paths` records unit briefs, changes from briefs to plans, and completed demotions.
+  On a separate merge branch, the gate prints each local commit and pushes it with the merge.
+  The gate keeps these commits if it reverses the merge.
+  On `main`, the command builds the commit on `origin/main` and pushes it under the main push lock.
+  The live checkout advances to the published commit after the push.
   Fetches use explicit `+refs/heads/X:refs/remotes/origin/X` refspecs.
 - The checkpoint is outside the history of `origin/<unit branch>`.
 - The previous checkpoint is outside the history of the checkpoint.
