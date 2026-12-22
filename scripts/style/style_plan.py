@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import accumulate
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -3871,16 +3871,41 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
+@lru_cache(maxsize=1)
+def _plan_writer() -> style_reader.TicketWriter:
+    """Check a plan before the command opens a ledger."""
+    connection = sqlite3.connect(":memory:", check_same_thread=False)
+    try:
+        return style_reader.TicketWriter(connection)
+    except BaseException:
+        connection.close()
+        raise
+
+
+def _plan_read(operation: str, inputs: object, ledger: style_ledger.Ledger | None = None) -> object:
+    writer = (_plan_writer() if ledger is None
+              else cast(style_reader.TicketWriter, getattr(ledger, "_ticket_writer")))
+    reply = writer.write("decide-plan", {operation: inputs})
+    if "refused" in reply:
+        raise style_ledger.LedgerError(str(reply["refused"]))
+    return reply["result"]
+
+
 def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
     plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
     resolver = session_staff.RowResolver(staff.snapshot())
     config = style_config.config_for_unit(unit, resolver.record)
     doc = config.route.doc
     row = next((row for row in unit_worktrees(doc, resolver=resolver) if row.unit == unit), None)
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    if rust:
+        _ = _plan_read("staff", [unit, str(doc), row is not None])
     if row is None:
         raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
     expected = unit_plan_path(unit, row.worktree).resolve()
-    if plan != expected:
+    if rust:
+        _ = _plan_read("plan_path", [str(plan), str(expected)])
+    elif plan != expected:
         raise style_ledger.LedgerError(f"--plan must be the unit worktree's own copy: {expected}")
     original = plan.read_text()
     settings = unit_plan_settings(original, repo)
@@ -3897,8 +3922,15 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
             times.call("proposals", style_proposals.complete, ledger)
             text = times.call("publication", _discard_finished_phases, ledger, plan, original)
         opened = ledger.ticket_open(unit)
-        assigned = tuple(ticket for ticket in opened if ticket["state"] == "assigned")
         limit = config.assignment(row.unit).open_tickets
+        if rust:
+            ids, at_capacity = cast(tuple[list[str], bool], _plan_read(
+                "assigned", [[(ticket["id"], ticket["state"]) for ticket in opened], limit], ledger))
+            by_id = {ticket["id"]: ticket for ticket in opened}
+            assigned = tuple(by_id[identity] for identity in ids)
+        else:
+            assigned = tuple(ticket for ticket in opened if ticket["state"] == "assigned")
+            at_capacity = len(assigned) >= limit
         for ticket in assigned:
             try:
                 ledger.check_ticket_pipeline(ticket["id"])
@@ -3924,7 +3956,7 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
         return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
-                                resolver.record, at_capacity=len(assigned) >= limit)
+                                resolver.record, at_capacity=at_capacity)
 
 
 @dataclass(frozen=True)
@@ -4319,7 +4351,11 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
 def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch = _NO_WORKER_DISPATCH) -> NextPhase:
     style_config.require_rust_selection()
     original = plan.expanduser().read_text()
-    if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    if rust:
+        if _plan_read("repair", original.splitlines()):
+            return RepairFirst()
+    elif any("repair" in line.lower() and re.search(r"status:\s*todo", line)
            for line in original.splitlines() if line.startswith("### Phase ")):
         return RepairFirst()
     resolver = session_staff.RowResolver(staff.snapshot())
@@ -4330,11 +4366,15 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
         resumed = ledger.assigned_ticket_ids(unit_id)
     written: list[str] = []
+    issued: list[int] = []
     unclassified = 0
     result = _next_phase(unit, plan, repo, run)
     while isinstance(result, PhaseWritten):
         written.append(result.ticket_id)
-        unclassified = max(unclassified, result.unclassified)
+        if rust:
+            issued.append(result.unclassified)
+        else:
+            unclassified = max(unclassified, result.unclassified)
         with style_ledger.open_ledger(repo) as ledger:
             if isinstance(run, Path):
                 ticket = ledger.ticket_get(result.ticket_id)
@@ -4345,9 +4385,21 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
             assigned = len(ledger.assigned_ticket_ids(unit_id))
-        if assigned >= limit:
+            full = bool(_plan_read("capacity", (assigned, limit), ledger)) if rust else assigned >= limit
+        if full:
             break
         result = _next_phase(unit, plan, repo, run)
+    if rust:
+        remaining = result.unclassified if isinstance(
+            result, PhaseWritten | PhasesReady | WaitingForSync | WaitingForStructure) else 0
+        answer, unclassified = cast(tuple[str, int], _plan_read("result", {
+            "limit": limit, "resumed": len(resumed), "issued": issued,
+            "last": type(result).__name__, "remaining": remaining}))
+        if answer == "single":
+            return PhaseWritten(written[0], unclassified)
+        if answer == "last":
+            return result
+        return PhasesReady(tuple(written), resumed, unclassified)
     if limit == 1 and len(resumed) <= 1:
         return PhaseWritten(written[0], unclassified) if written else result
     if written or resumed and isinstance(result, Resumed):
@@ -4406,6 +4458,10 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                    busy: BusyFiles, definitions: Mapping[str, rules.Rule], cache: style_ledger.GitReadCache,
                    measured_at: str) -> style_ledger.RecordedSplit:
     """Partition approved filed findings without applying any refill transition."""
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    if rust and not _rule_request.in_setup():
+        with _rule_request.session():
+            return classify_split(ledger, unit, doc, base, scope, busy, definitions, cache, measured_at)
     config = style_config.config_for_unit(unit, ledger.staff_resolver().record)
     name = next(row.name for row in ledger.staff_resolver().record.find(kind="unit")
                 if row.name == unit or row.id == unit)
@@ -4427,6 +4483,8 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
         selected = style_proposals.approved_decisions(folder, name)
     population: list[tuple[style_ledger.HeldFinding, Path]] = []
     decisions: dict[Path, bool] = {}
+    filed: list[dict[str, object]] = []
+    findings: dict[str, style_ledger.HeldFinding] = {}
     for finding in ledger.held_findings(style_ledger.HeldFindingsInState("filed")):
         if not isinstance(finding.state, style_ledger.Filed):
             continue
@@ -4437,15 +4495,32 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
             else:
                 issue = Issue(path, frontmatter(path))
                 decisions[path] = isinstance(decision_answer(issue), ApprovedDecision)
+        if rust:
+            filed.append({"id": finding.finding_id, "rule": finding.rule, "resolved": str(path),
+                          "proposal": str(finding.state.proposal),
+                          "unbuilt": isinstance(finding.build_ticket, style_ledger.NoBuildTicket)})
+            findings[finding.finding_id] = finding
+            continue
         definition = catalog_definition(definitions, finding.rule)
         if decisions[path] and definition is not None and definition.family in families:
             population.append((finding, path))
     opened = ledger.open_build_finding_ids()
-    # Match the stored proposal key exactly as refill does. A merged build still holds its findings.
-    unbuilt = {finding.finding_id: issue for issue in selected if catalog_definition(definitions, issue.value("style_rule")) is not None
-               for finding in _unbuilt_findings(ledger, issue.path)}
-    pending = tuple(finding for finding, _path in population
-                    if finding.finding_id not in opened and finding.finding_id in unbuilt)
+    ready = other = 0
+    requested: list[tuple[str, rules.Family, str]] = []
+    unbuilt: dict[str, Issue] = {}
+    if rust:
+        ready, other, requested = cast(tuple[int, int, list[tuple[str, rules.Family, str]]], _plan_read(
+            "population", {"filed": filed, "families": list(families), "opened": sorted(opened),
+                           "rules": {key: item.family for key, item in definitions.items()},
+                           "approved": [str(key) for key, approved in decisions.items() if approved],
+                           "selected": {str(issue.path): issue.value("style_rule") for issue in selected}}, ledger))
+        pending = tuple(findings[identity] for identity, _, _ in requested)
+    else:
+        # Match the stored proposal key exactly as refill does. A merged build still holds its findings.
+        unbuilt = {finding.finding_id: issue for issue in selected if catalog_definition(definitions, issue.value("style_rule")) is not None
+                   for finding in _unbuilt_findings(ledger, issue.path)}
+        pending = tuple(finding for finding, _path in population
+                        if finding.finding_id not in opened and finding.finding_id in unbuilt)
     reading = (ledger.declaration_reading((finding.finding_id for finding in pending), style_proposals.approved_decision)
                if pending else style_ledger.DeclarationReading(tip, ()))
     outcomes = {outcome.finding.finding_id: outcome for outcome in reading.outcomes}
@@ -4460,6 +4535,68 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                 _ = style_proposals.decision_parent(path)
             except (style_ledger.LedgerError, Refusal):
                 skipped.add(path.resolve())
+    if rust:
+        observations: dict[str, dict[str, bool]] = {}
+        candidates: list[dict[str, object]] = []
+        policies: dict[str, tuple[rules.Family, rules.Rule]] = {}
+        for identity, family, key in requested:
+            finding = findings[identity]
+            assert isinstance(finding.state, style_ledger.Filed)
+            outcome = outcomes[identity]
+            if isinstance(outcome, style_ledger.DeclarationMoved):
+                findings[identity] = replace(finding, path=outcome.path, line=outcome.line,
+                                             follow=style_ledger.FollowedDeclaration(finding.path, finding.line, tip))
+            observations[identity] = {}
+            policies[identity] = family, definitions[key]
+            candidates.append({"id": identity, "path": findings[identity].path,
+                               "proposal": str(finding.state.proposal.expanduser().resolve()),
+                               "declaration": type(outcome).__name__, "facts": observations[identity]})
+        while True:
+            requests, available, changed, structure, excluded = cast(
+                tuple[dict[str, list[tuple[str, str]]], int, int, int, int], _plan_read("classify", {
+                    "crates": directories, "scope": None if isinstance(scope, AllCrates) else sorted(scope.members),
+                    "candidates": candidates, "ready": ready, "other": other,
+                    "unsynced": sorted(unsynced), "skipped": sorted(map(str, skipped)),
+                }, ledger))
+            if not requests:
+                return style_ledger.RecordedSplit(available, changed, structure, excluded, measured_at)
+            for fact, batch in requests.items():
+                targets = tuple(findings[identity] for identity, _ in batch)
+                if fact == "relocated":
+                    moved = sites.destinations(targets)
+                    for identity, _ in batch:
+                        observations[identity][fact] = identity in moved
+                    continue
+                if fact == "current":
+                    evidence = ledger.finding_sites(targets, tip)
+                    for identity, _ in batch:
+                        observations[identity][fact] = isinstance(evidence[identity], (
+                            style_ledger.UnchangedSite, style_ledger.FilingEligibleWithoutHistory))
+                    continue
+                for identity, member in batch:
+                    finding = findings[identity]
+                    family, definition = policies[identity]
+                    match fact:
+                        case "exists":
+                            value = bool(cache.blob(tip, finding.path))
+                        case "ranked":
+                            value = style_proposals.ranked_below_unit(family, member, scopes)
+                        case "superseded":
+                            value = isinstance(ledger.judged_again_without(finding, definition),
+                                               style_ledger.SupersedingJudgment)
+                        case "waits":
+                            value = finding.path in ranked_work.waits(family)
+                        case "exempt":
+                            value = exemptions.allows(finding, family)
+                        case "busy":
+                            value = busy.contains(finding.path)
+                        case "uncertain":
+                            value = bool(edits.uncertain(finding))
+                        case "blocked_edit":
+                            value = any(busy.contains(path) for path in edits.of(finding))
+                        case _:
+                            raise style_ledger.LedgerError(f"unknown split observation {fact}")
+                    observations[identity][fact] = value
     counts: Counter[SplitCategory] = Counter()
     for finding, path in population:
         if finding.finding_id in opened:
@@ -4519,14 +4656,19 @@ def measure_split(unit: str, repo: Path, database: Path, measured_at: str,
                   deadline: SplitDeadline) -> style_ledger.RecordedSplit:
     style_ledger.require_split_table(database)
     _ = deadline.remaining_seconds()
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     doc = style_document(repo, unit)
     row = next((row for row in unit_worktrees(doc) if row.unit == unit), None)
+    if rust:
+        _ = _plan_read("staff", [unit, str(doc), row is not None])
     if row is None:
         raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
     plan = unit_plan_path(unit, row.worktree)
     scope = unit_plan_settings(plan.read_text(), repo).pilot_scope
     _ = deadline.remaining_seconds()
     board = berth_board.read_board(repo)
+    if rust:
+        _ = _plan_read("board", board.reason if isinstance(board, berth_board.BoardUnavailable) else None)
     if isinstance(board, berth_board.BoardUnavailable):
         raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
     _ = deadline.remaining_seconds()
