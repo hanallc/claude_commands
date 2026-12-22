@@ -255,13 +255,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = style_reader.TicketWriter(db)
 
     def test_ticket_writer_old_extension(self) -> None:
-        db = cast(sqlite3.Connection, mock.create_autospec(sqlite3.Connection, instance=True))
-        execute = cast(mock.Mock, db.execute)
-        execute.return_value = mock.Mock(fetchone=mock.Mock(return_value=(0, "a" * 64)))
-        with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "cargo-style"),
-              self.assertRaisesRegex(style_reader.ReaderError, "does not support ticket protocol 1")):
-            _ = style_reader.TicketWriter(db, migrate=True)
-        execute.assert_called_once()
+        for protocol in (0, 1):
+            db = cast(sqlite3.Connection, mock.create_autospec(sqlite3.Connection, instance=True))
+            execute = cast(mock.Mock, db.execute)
+            execute.return_value = mock.Mock(fetchone=mock.Mock(return_value=(protocol, "a" * 64)))
+            with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "cargo-style"),
+                  self.assertRaisesRegex(style_reader.ReaderError, "does not support ticket protocol 2")):
+                _ = style_reader.TicketWriter(db, migrate=True)
+            execute.assert_called_once()
 
     def _ticket_program(self, protocol: int) -> Path:
         self._use_reader_protocol()
@@ -278,7 +279,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with self.assertRaises(style_reader.ReaderError) as error:
             with style_reader.TicketWriter.command_reader():
                 self.fail("the old program started")
-        self.assertEqual(str(error.exception), f"{binary.resolve()} does not support ticket protocol 1")
+        self.assertEqual(str(error.exception), f"{binary.resolve()} does not support ticket protocol 2")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_different_builds(self) -> None:
@@ -290,7 +291,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                      ("ticket", 0, "protocol mismatch"), ("protocol", 0, "protocol mismatch"),
                                      ("minimum", [999, 0, 0], "older than")):
             with self.subTest(field=field):
-                requirements: dict[str, object] = {"protocol": 1, "ticket": 1, "minimum": [0, 0, 0], "build": "a" * 64}
+                requirements: dict[str, object] = {"protocol": 1, "ticket": 2, "minimum": [0, 0, 0], "build": "a" * 64}
                 requirements[field] = value
                 request = json.dumps({"operation": "checked_read", "requirements": requirements, "request": {"operation": "invalid"}})
                 result = subprocess.run([program, "ticket", "checkpoint", "--repo", self.repo, "--ledger", self.root / "absent"],
@@ -305,7 +306,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with closing(sqlite3.connect(":memory:")) as db:
             _ = style_reader.TicketWriter(db)
             build, = cast(tuple[str], db.execute("SELECT style_ticket_protocol('version')").fetchone())
-        checked: dict[str, object] = {"protocol": 1, "ticket": 1, "minimum": [0, 0, 0], "build": build}
+        checked: dict[str, object] = {"protocol": 1, "ticket": 2, "minimum": [0, 0, 0], "build": build}
 
         def catalog() -> dict[str, object]:
             return _rule_request.read("rule_catalog", global_root=str(self.rule_dir), names=["missing"])
@@ -317,7 +318,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual(catalog(), expected)
                 self.assertEqual(catalog(), expected)
 
-        binary = self._ticket_program(1)
+        binary = self._ticket_program(2)
         binary.with_name(extension.name).symlink_to(extension)
         with closing(sqlite3.connect(":memory:")) as db, mock.patch.object(subprocess, "run") as start:
             _ = style_reader.TicketWriter(db)

@@ -109,6 +109,7 @@ class SelectionState:
     proposals_folder: Path | None
     production_id: str
     mechanical_rules: frozenset[str]
+    wait_registered: bool = False
 
     def value(self) -> dict[str, object]:
         state: dict[str, object] = {
@@ -125,6 +126,10 @@ class SelectionState:
             "production_id": self.production_id,
             "mechanical_rules": sorted(self.mechanical_rules),
         }
+        if self.wait_registered:
+            state["wait_registered"] = True
+        else:
+            state["second_board"] = _board_value(BoardNotRead())
         if self.pending_sync is not None:
             state["pending_sync"] = self.pending_sync
         if self.proposals_folder is not None:
@@ -212,7 +217,8 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
         synced: str | None = ledger.synced_commit()
     except style_ledger.LedgerError:
         synced = None
-    unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{unit_branch}^{{commit}}"],
+    branch = unit_branch.removeprefix("refs/heads/")
+    unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"],
                           capture_output=True, text=True, check=False)
     pins = {rule.rule_id: rule.blob for rule in rules.load_rules(repo)}
     revision = ledger.selection_revision()
