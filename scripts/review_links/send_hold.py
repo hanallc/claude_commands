@@ -52,6 +52,7 @@ NO_TRACKED_PATHS: frozenset[str] = frozenset()
 class Done:
     response: dict[str, object]
     status: int = 200
+    kept: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,7 @@ class NotDone:
 
 @dataclass(frozen=True)
 class Partly:
-    missing: Literal["feedback", "owner-message", "words", "priority", "filing-receipt", "assignee-message"]
+    missing: Literal["not-applied", "feedback", "owner-message", "words", "priority", "filing-receipt", "assignee-message"]
 
 
 type Receipt = Done | NotDone | Partly
@@ -84,6 +85,7 @@ class PendingFile(TypedDict):
     headers: dict[str, str]
     body: str
     due: float
+    received: NotRequired[float]
     accepted_list: NotRequired[Literal[True]]
     # The console token was valid when the server saved the send. A later server has another token.
     token_checked: NotRequired[Literal[True]]
@@ -444,6 +446,11 @@ class Holds:
                     self._finish_release(key)
                     self._lock.notify_all()
 
+    def received(self, hold_id: str) -> float:
+        with self._lock:
+            saved = self._active[hold_id]
+            return saved.get("received", saved["due"])
+
     def hold(self, path: str, headers: Mapping[str, str], body: bytes, seconds: float, *,
              request_id: str = "", accepted_list: bool = False,
              token_checked: bool = False, immediate: bool = False, identity: bytes = b"") -> HeldFields:
@@ -454,7 +461,7 @@ class Holds:
         saved: PendingFile = {
             "state": "pending", "path": path, "body": base64.b64encode(body).decode("ascii"),
             "headers": {name: value for name, value in headers.items() if name.lower() in REPLAY_HEADERS},
-            "due": time.time() + (0 if immediate else seconds + RELEASE_GRACE_SECONDS)}
+            "received": time.time(), "due": time.time() + (0 if immediate else seconds + RELEASE_GRACE_SECONDS)}
         if token_checked:
             saved["token_checked"] = True
         if accepted_list:
@@ -681,6 +688,10 @@ class Holds:
     def _try_release(self, hold_id: str) -> None:
         """Wait outside List admission so a stop can drain active writers."""
         with self._lock:
+            # A cancelled timer can still wait for the lock while a direct save schedules its retry.
+            caller = threading.current_thread()
+            if isinstance(caller, threading.Timer) and self._timers.get(hold_id) is not caller:
+                return
             _ = self._lock.wait_for(lambda: self._stopping or hold_id not in self._timers or self._ready(hold_id))
             if self._stopping or hold_id not in self._timers:
                 return
@@ -788,7 +799,11 @@ class Holds:
     def _finish_release(self, hold_id: str) -> None:
         if hold_id in self._retrying:
             self._retrying.remove(hold_id)
-            delay = min(60.0, 2 * self._retry_delays[hold_id]) if hold_id in self._retry_delays else 1.0
+            try:
+                settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+                delay = settings.whole("save.retry_seconds")
+            except (conf.Unusable, OSError):
+                delay = 5
             self._retry_delays[hold_id] = delay
             self._start_timer(hold_id, delay)
             return
@@ -808,7 +823,7 @@ class Holds:
                     raise OSError("Recovery needs a receipt check.")
                 try:
                     receipt = self._check(path, headers, body, hold_id)
-                except OSError:
+                except (OSError, conf.Unusable):
                     raise
                 except Exception as error:
                     # The handler can answer a form that the receipt reader cannot interpret.
@@ -816,7 +831,7 @@ class Holds:
                     receipt = NotDone()
                 if isinstance(receipt, Done):
                     response = HeldResponse(receipt.status, "application/json; charset=utf-8",
-                                            json.dumps(receipt.response).encode())
+                                            json.dumps(receipt.response).encode(), kept=receipt.kept)
                     self._record_replay(hold_id, response)
                     return True
                 # NotDone starts the action. Partly completes only its missing steps with the same ID.
@@ -1037,7 +1052,7 @@ def replay_to(address: str, port: int) -> Replay:
             connection.endheaders(body)
             answer = connection.getresponse()
             return HeldResponse(answer.status, answer.getheader("Content-Type") or "text/plain; charset=utf-8",
-                                answer.read(), answer.getheader("Location") or "")
+                                answer.read(), answer.getheader("Location") or "", answer.getheader("X-Save-Kept") == "1")
         except (OSError, http.client.HTTPException, ValueError):
             return HoldReplayUnconfirmed()
         finally:

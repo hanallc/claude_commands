@@ -62,7 +62,7 @@ def record_action(item: review_items.ReviewItem, words: str, *, root: Path | Non
         try:
             _ = investigation.review_action(source.record.owner, source.record.id, 'log', words, path=path, check=check)
         except investigation.InvestigationReviewChanged as error:
-            raise review_items.ReviewRecordChanged(str(error)) from error
+            raise ReviewActionChanged(str(error)) from error
     elif isinstance(source, review_items.ChangeSource):
         production = source.assignment.production
         assert isinstance(production, Path)
@@ -83,6 +83,10 @@ def record_action(item: review_items.ReviewItem, words: str, *, root: Path | Non
 
 class ReviewWaitEnded(Exception):
     """The source can no longer move as Waiting work."""
+
+
+class ReviewActionChanged(the_list.ActionChanged, review_items.ReviewRecordChanged):
+    """The signed Review action no longer fits the item."""
 
 
 @dataclass(frozen=True)
@@ -249,10 +253,10 @@ def read_linked_change_target(address: str, change: review_items.ReviewItem) -> 
     try:
         item = list_records.load(keeper, identity)
     except (FileNotFoundError, list_records.ListError) as error:
-        raise review_items.ReviewRecordChanged('The List item is unavailable.') from error
+        raise OSError('The List item is unavailable.') from error
     target = linked_change_target(keeper, item, change)
     if target is None or item.state is list_records.ItemState.CLOSED:
-        raise review_items.ReviewRecordChanged('The change is no longer on this open List item.')
+        raise ReviewActionChanged('The change is no longer on this open List item.')
     return target
 
 
@@ -312,7 +316,7 @@ def superseded_words(action: str) -> str:
     return f'User chose {action} before the answer; superseded the previous wait.'
 
 
-def _review_destination(item: review_items.ReviewItem) -> list_destination.ListDestination | investigation.NoListDestination:
+def review_destination(item: review_items.ReviewItem) -> list_destination.ListDestination | investigation.NoListDestination:
     destination = item.moved_report
     if isinstance(item.source, review_items.InvestigationSource):
         if isinstance(item.source.record.list_destination, list_destination.ListDestination):
@@ -331,7 +335,7 @@ def log_superseded(item: review_items.ReviewItem, words: str, *,
     if isinstance(scope, Production):
         reference = item.title
         try:
-            destination = _review_destination(item)
+            destination = review_destination(item)
         except (OSError, list_records.ListError):
             pass
         else:
@@ -417,7 +421,7 @@ class StudioQuestionTarget:
 def studio_question_target(item: review_items.ReviewItem) -> StudioQuestionTarget:
     handoff = item.exchange_handoff
     if not isinstance(handoff, review_items.FiledReviewExchange) or not handoff.open_staff_question:
-        raise question_record.AnswerRefused('This question is no longer open on the Studio.')
+        raise ReviewActionChanged('This question is no longer open on the Studio.')
     destination = handoff.destination
     row = list_records.load(destination.keeper, f'L{destination.number}')
     if isinstance(row.owner, list_records.UnassignedOwner):
@@ -468,14 +472,14 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
         if update_registration.list_question_path(record.path):
             def check_owner(owner: list_records.ItemOwner) -> None:
                 if owner != target.owner:
-                    raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+                    raise ReviewActionChanged('This item changed. Check it again before saving.')
             change_browser.save_question_record(route.production, replace(question, record=replace(record, check_owner=check_owner)),
                                                 action, words, change_browser.ExactQuestionSave(verify_revision),
                                                 before_write=lambda: None, recipient=target.owner)
             return
         with the_list.locked_item(target.keeper, f'L{target.number}') as current:
             if current.owner != target.owner:
-                raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+                raise ReviewActionChanged('This item changed. Check it again before saving.')
             change_browser.save_question_record(route.production, question, action, words,
                                                 change_browser.ExactQuestionSave(verify_revision), before_write=lambda: None,
                                                 recipient=target.owner)
@@ -505,7 +509,7 @@ def list_question_action(
 
     def check(current: list_records.ListItem) -> None:
         if destination is not None and current.owner != recipient:
-            raise review_items.ReviewRecordChanged("This item changed. Check it again before saving.")
+            raise ReviewActionChanged("This item changed. Check it again before saving.")
         if destination is not None:
             _ = verify_revision()
 
@@ -621,7 +625,7 @@ def resume_efficiency(item: review_items.ReviewItem) -> None:
         lines = source.path.read_text().splitlines()
         index = int(identity[1:])-1
         if index >= len(lines) or lines[index] != source.line:
-            raise review_items.ReviewRecordChanged('The efficiency ledger entry changed.')
+            raise ReviewActionChanged('The efficiency ledger entry changed.')
         head, separator, result = review_items.split_efficiency_line(lines[index])
         if result.startswith('deferred'):
             lines[index] = head+separator+re.sub(r'^deferred\b', 'proposed', result, count=1)
@@ -1447,7 +1451,7 @@ def message_text(item: review_items.ReviewItem, action: str, words: str) -> str:
 def work_question(item: review_items.ReviewItem, words: str, status: change_page.DeliveryStatus,
                   verify_revision: Callable[[], object] | None, attempt: str
                   ) -> tuple[change_page.MessageDelivery | change_page.NoMessageDelivery, str] | None:
-    destination = _review_destination(item)
+    destination = review_destination(item)
     if not isinstance(destination, list_destination.ListDestination):
         return None
     if verify_revision is not None:
@@ -1482,7 +1486,7 @@ def investigation_action(item: review_items.ReviewItem, action: str, words: str,
                     new_reply_proof=scoped.proof if isinstance(scoped, ScopedWait) else reply_tokens.MINT_REPLY_PROOF,
                     feedback_key=delivery.key if isinstance(delivery, ReviewActionWordsDelivery) else '')
             except investigation.InvestigationReviewChanged as error:
-                raise review_items.ReviewRecordChanged(str(error)) from error
+                raise ReviewActionChanged(str(error)) from error
         elif isinstance(scoped, ScopedWait):
             _ = investigation.review_action(record.owner, record.id, action, words, new_reply_proof=scoped.proof, check=verify_revision)
         elif waiting:

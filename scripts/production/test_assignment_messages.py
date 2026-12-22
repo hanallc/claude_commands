@@ -9,7 +9,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.message import send
-from scripts.production import list_records, staff, test_the_list, the_list
+from scripts.production import list_records, list_settings, staff, test_the_list, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.test_the_list import BOB, MORTY, START
 from scripts.review_links import list_page, new_item
@@ -68,7 +68,12 @@ class AssignmentMessagesTests(unittest.TestCase):
         def update() -> None:
             _ = self.fixture.command("update", "--id", "L2", "--producer", OTHER.id, "--source", MORTY.name)
 
-        commands: tuple[Callable[[], object], ...] = (self.add_item, update, self.scheduled)
+        def start() -> None:
+            list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+            _ = self.fixture.command("add", "--item-type", "Task", "--title", "Check the plan",
+                                     "--owner", OWNER.id, "--source", MORTY.name)
+
+        commands: tuple[Callable[[], object], ...] = (self.add_item, update, self.scheduled, start)
         for number, command in enumerate(commands, 1):
             with self.subTest(command=command.__name__):
                 if number == 2:
@@ -77,6 +82,14 @@ class AssignmentMessagesTests(unittest.TestCase):
                     _ = command()
                 item = list_records.load(MORTY.id, f"L{number}")
                 notices = the_list.feedback_requests(item)
+                if command is start:
+                    self.assertEqual(list(notices), [f"list-start:{MORTY.id}:{item.id}"])
+                    self.assertIs(the_list.feedback_notice_time(item), list_records.NoTimestamp.UNSET)
+                    self.recover()
+                    self.recover()
+                    self.assertEqual(self.attempts, list(notices))
+                    self.assertEqual(self.delivered, [(OWNER.id, f"Start {item.id}: Check the plan", False)])
+                    continue
                 self.assertEqual(len(notices), 2)
                 self.assertIs(the_list.feedback_notice_time(item), list_records.NoTimestamp.UNSET)
                 self.recover()

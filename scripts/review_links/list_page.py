@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows
+from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -2981,7 +2982,7 @@ def shown_reply_read(prefix: ListFormRequestPrefix, observed: str) -> ShownReply
         raise question_record.AnswerRefused('Open the item again to mark its replies read.') from error
 
 
-class LinkedAnswerChanged(list_records.ListError):
+class LinkedAnswerChanged(the_list.ActionChanged):
     """A reply arrived after the List detail opened."""
 
 
@@ -3234,6 +3235,13 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     answer_links = AnswerLinks(entry.keeper, links)
     cards = filed_exchange_cards(item, today, names, replies.list_ids, change_keys=change_keys,
                                  answer_links=answer_links)
+    if question:
+        for change in item.log:
+            feedback = change.what
+            if isinstance(feedback, list_records.PageFeedback) and feedback.action == "not-applied":
+                markup = (f'<section class="list-question"><h3>nate · {time_html(change.time, today)}</h3>'
+                          + item_text_html(feedback.words, paragraphs=True) + '</section>')
+                cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
@@ -3292,7 +3300,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     investigation_keys = frozenset(investigation.investigation_record_key(report) for report in investigations)
     item_links = investigation_box(investigations) + item_links_html(
         entry, log, progress.next_step, pictures, investigation_keys)
-    exchanges = ''.join(card.markup for card in shown_cards if not card.unread)
+    exchanges = unapplied_saves.note_html(entry.keeper, item.id)
+    exchanges += ''.join(card.markup for card in shown_cards if not card.unread)
     if replies:
         exchanges += unread_reply_block(entry, replies, shown_cards, today, answer_links, names)
     if to_nate and isinstance(schedule, list_records.NoSchedule) and item.state is not list_records.ItemState.CLOSED:
@@ -4863,7 +4872,7 @@ def delete_list_picture(root: Path, entry: ListRecord, picture: str) -> None:
         if not isinstance(row.picture, PlainItemLink) and row.picture["id"] == picture:
             images.delete(root, picture)
             return
-    raise question_record.AnswerRefused("The picture is no longer in this item's Links box.")
+    raise the_list.ActionChanged("The picture is no longer in this item's Links box.")
 
 
 def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]) -> None:
@@ -4997,6 +5006,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         question_id = fields["question_id"][0]
         changed_item = the_list.answer_question(keeper, identity, question_id, answer,
                                                 new_item_dialog.optional_feedback(words), request)
+        unapplied_saves.clear(root, keeper, identity)
         saved_request = the_list.answer_request(changed_item, question_id)
         delivery = _notice_delivery(keeper, changed_item, saved_request, status or change_page.DeliveryStatus(root))
     elif action == "turn-into":
@@ -5279,7 +5289,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         recipients = feedback.recipient_ids(delivery.keeper)
         repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
         attempted = True
-        separate_words = feedback.action in ("action-words", "scheduled-assignee")
+        separate_words = feedback.action in ("action-words", "scheduled-assignee", "not-applied")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
                                          confirm=repair or separate_words or feedback.studio_save_notice
@@ -5394,9 +5404,9 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
         saved = next((ask for ask in item.asks if ask.ask_id == ask_id), None)
         if saved and isinstance(saved.details, list_records.ChoiceDetails):
             if saved.withdrawn:
-                raise question_record.AnswerRefused("This question changed. Your answer was not sent.")
+                raise the_list.ActionChanged("This question changed. Your answer was not sent.")
             if isinstance(saved.status, list_records.ChoiceAnswered) and answer != saved.status.answer:
-                raise question_record.AnswerRefused(f"You already answered {saved.status.answer}.")
+                raise the_list.ActionChanged(f"You already answered {saved.status.answer}.")
             if answer not in saved.details.answers:
                 raise question_record.AnswerRefused("Select an answer to this question.")
         elif answer:
@@ -5405,13 +5415,13 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
         if previous and (previous == go_id or words or answer):
             entry = go_ledger.read(ledger, previous)
             if words and entry.get("feedback") != words:
-                raise question_record.AnswerRefused("Retry with the words saved for this ask.")
+                raise the_list.ActionChanged("Retry with the words saved for this ask.")
         else:
             members = staff.snapshot()
             ask = next((ask for ask in the_list.answerable_asks(item, members) if ask.ask_id == ask_id), None)
             target = members.by_id(ask.target) if ask is not None else None
             if ask is None or target is None:
-                raise question_record.AnswerRefused("This ask is no longer open.")
+                raise the_list.ActionChanged("This ask is no longer open.")
             try:
                 copy = None if answer else duty_alert.recipient(staff.Duty.GO_COPIES, members)
             except (OSError, ValueError) as error:
@@ -5432,6 +5442,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
                 if _remove_unheld_go(ledger, keeper, identity, entry["go_id"]) is False:
                     raise GoSavedUnsent(str(error)) from error
                 raise
+    unapplied_saves.clear(ledger, keeper, identity)
     try:
         state = action_state(keeper, item, review_records=review_records, include_detail=True,
                              top_priority=TopPriority.SHOWN)
@@ -5458,10 +5469,13 @@ def save_go_no(root: Path, body: str, *, replay: bool = False) -> GoNo:
     if replay:
         for ask in item.asks:
             if ask.ask_id == ask_id and isinstance(ask.status, list_records.GoClosedNo):
+                unapplied_saves.clear(root, keeper, identity)
                 return GoNo(keeper, item, ask)
     if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
-        raise question_record.AnswerRefused("This request is no longer open.")
-    return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
+        raise the_list.ActionChanged("This request is no longer open.")
+    closed = the_list.close_go_no(keeper, identity, ask_id, source="nate")
+    unapplied_saves.clear(root, keeper, identity)
+    return GoNo(keeper, item, closed)
 
 
 def deliver_go_no(closed: GoNo) -> str:
