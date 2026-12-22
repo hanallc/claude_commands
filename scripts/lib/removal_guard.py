@@ -1398,18 +1398,13 @@ def _remove_rows(rows: Iterable[ListedEntry], guard: RemovalGuard, report: RowRe
             return
 
 
-def remove_list(path: Path, approved_hash: str, *, stop_requested: Callable[[], bool] = lambda: False) -> int:
+def remove_list(path: Path, approved_hash: str, *, select: Callable[[ListedEntry], bool] = lambda row: True,
+                stop_requested: Callable[[], bool] = lambda: False) -> int:
     """Verify the complete list before processing its rows."""
-    return remove_matching_rows(path, approved_hash, lambda row: True, stop_requested=stop_requested)
-
-
-def remove_matching_rows(path: Path, approved_hash: str, select: Callable[[ListedEntry], bool], *,
-                         stop_requested: Callable[[], bool]) -> int:
-    """Verify the complete list before selecting the rows for this removal step."""
-    verified = _verified_rows(path, approved_hash)
-    if verified is None:
+    rows = _verified_rows(path, approved_hash)
+    if rows is None:
         return 1
-    rows = tuple(row for row in verified if select(row))
+    rows = tuple(row for row in rows if select(row))
     if not rows:
         return 0
     try:

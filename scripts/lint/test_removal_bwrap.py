@@ -78,6 +78,7 @@ raise SystemExit(cleanup.run_cli(arguments, run_ssh=fake_ssh))
 
 
 RETIRED_BUILD_PROOF = r"""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -119,6 +120,13 @@ for name in ("unit", "exited", "reused", "gone", "busy", "claimed"):
 (root / "gone/prodnames.lock").touch()
 (root / "unknown").mkdir()
 (root / "unknown/save").write_text("keep")
+(root / "unknown/Cargo.lock").write_text("version = 4")
+(root / "unknown/late.lock").touch()
+(root / "unknown/changed.lock").touch()
+(root / "unknown/work").mkdir()
+private = home / "worktrees/proof/unknown"
+private.mkdir()
+private.chmod(0)
 (source / "file").write_text("main")
 commit = commit_repository(source, "Create the source")
 subprocess.run(["git", "-C", source, "update-ref", "refs/remotes/origin/main", commit], check=True)
@@ -132,15 +140,18 @@ for name in ("gone", "ahead"):
 kind = removal_approval.RemovalKind.RETIRED_UNIT_BUILD
 approval = home / removal_approval.SANDBOX_APPROVALS / (kind.value + ".json")
 saved = approval.read_bytes()
-approval.unlink()
 command = [sys.executable, str(checkout / "scripts/lint/sweep.py")]
 claim = '''
-import json, sys
+import json, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from scripts.lint import sweep
 def claim(event, args):
+    if event == "os.remove" and args[0] == "prodnames.lock":
+        assert "STAFF_OPERATION_FD" not in os.environ
     if event == "os.rename" and Path(args[1]).name == sweep.FULL_SWEEP_REPORT:
+        Path("/build/proof/unknown/late.keep").touch()
+        Path("/build/proof/unknown/changed.lock").write_text("private data")
         staff = Path.home() / "staff.json"
         data = json.loads(staff.read_text())
         data["rows"].append(dict(data["rows"][-1], name="claimed", id="s00000000023"))
@@ -165,6 +176,13 @@ assert "cannot check staff" in text and inventory(root) == before, text
 staff.write_bytes(original)
 text = run("--unused-folders", "--dry-run")
 assert str(root / "gone/1") in text and inventory(root) == before, text
+text = run("--unused-folders")
+assert "proof record is missing" in text and inventory(root) == before, text
+approval.unlink()
+with (root / "ahead/1.lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    text = run("--unused-folders")
+    assert "a lease lock is active" in text and "notice failed" not in text, text
 lists = []
 for mode in ("report", "report", "report", "remove"):
     config = home / "config/build_folders.conf"
@@ -178,11 +196,16 @@ for mode in ("report", "report", "report", "remove"):
     lists.append(str(listing))
     rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines()]
     assert {r.path for r in rows} == {root / p for p in (
-        "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work")}, (text, rows)
+        "gone", "gone/work", "gone/empty", "gone/1", "gone/prodnames", "claimed", "claimed/work", "unknown/late", "unknown/changed")}, (text, rows)
     assert all(sweep.row_kind(row) is kind for row in rows)
 approval.write_bytes(saved)
 text = run(take=True)
 assert "no longer free" in text, text
+assert "Cargo.lock is not a build folder lock" in text, text
+assert (root / "unknown/Cargo.lock").read_text() == "version = 4"
+assert (root / "unknown/changed.lock").read_text() == "private data"
+assert "keep file" in text and (root / "unknown/late.lock").read_bytes() == b"", text
+assert "worktree is present" in text and (root / "unknown/work").is_dir(), text
 assert sorted(p.name for p in root.iterdir()) == ["ahead", "busy", "claimed", "exited", "reused", "unit", "unknown"], text
 assert set(records.iterdir()) == set(paths.values()) - {paths["gone"]}, text
 (home / "worktrees/proof/claimed/work").mkdir(parents=True)
@@ -195,6 +218,7 @@ assert inventory(root) == {p: v for p, v in after.items() if p.parts[0] != "busy
 assert set(records.iterdir()) == set(paths.values()) - {paths["gone"]}, text
 text = run("--unused-folders")
 assert set(records.iterdir()) == set(paths.values()) - {paths["gone"], paths["busy"]}, text
+private.chmod(0o700)
 """
 
 

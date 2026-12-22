@@ -642,6 +642,7 @@ class LeasedCargoGroup(Enum):
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
                          lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
+                         before_stage: build_folders.RemovalTreeAction | None = None,
                          reserved_stage: Path | None = None) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
@@ -666,7 +667,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
             removal_guard.remove(checked, account=account)
         elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
               or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete,
-                                       reserved_stage=reserved_stage)):
+                                       before_stage=before_stage, reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if lease is LeasedCargoGroup.MAC_OUTPUT:
@@ -919,6 +920,7 @@ def record_output_delete(path: str) -> None:
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard, *,
                          check_use: Callable[[Path, removal_guard.RemovalGuard], str],
                          parent: build_folders.AuthorizedRemovalParent | None = None,
+                         before_stage: build_folders.RemovalTreeAction | None = None,
                          record_delete: Callable[[str], None] = record_output_delete,
                          on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                          ) -> removal_guard.Removed | removal_guard.Kept:
@@ -960,7 +962,7 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease, reserved_stage=stage)
+        account = remove_checked_entry(checked, lease, before_stage=before_stage, reserved_stage=stage)
         cause: Literal["budget take", "floor take", "finished worktree"] = (
             "floor take" if row.reason == "below the free-space floor"
             else "finished worktree" if finished else "budget take")

@@ -335,13 +335,17 @@ Off Linux and in a test run, the delete runs in the process.
 
 ## Build folders of retired units
 
-The unused-folder sweep reads completed retirements. It excludes names that staff or an open retirement still uses.
+On natedev, the unused-folder sweep reads completed retirements. The Mac skips this rule. It excludes names that staff or an open retirement still uses.
 A pause or exit does not retire a unit.
 The sweep lists the build folders of retired units under a separate rule at any age.
 Removal needs remove mode, proof from three lists and nate's approval of the rule.
 
 The sweep checks the name again under the removal locks.
-It keeps worktree output if the worktree remains.
+The sweep holds the staff lock only to check and delete a retirement record.
+It keeps output if the worktree remains or the sweep cannot check its parent.
+It accepts only marked build locks or empty old locks.
+It checks the lock contents and keep file again before it removes the lock and lease.
+It checks the copy lease before it asks Git about unsaved work.
 The checks for leases, locks, mounts, keep files, staff homes, borrowers and processes still apply.
 Git must confirm that a numbered copy has no unsaved work.
 The sweep keeps unknown files. It releases unused lock and lease records and removes empty unit folders.
@@ -403,12 +407,16 @@ Only one unused-folder sweep runs at a time. Each run except `--dry-run` holds `
 A push to main starts the sweep and `tips.py landed` by `systemd-run --user`. In a test run, this start needs a `systemd-run` stub in the test folders. With the real `systemd-run`, `output_sweep_request` starts nothing and prints `lint sweep: submission failed: … a test run starts no real detached sweep`.
 The nightly sweep uses both hosts and all managed repositories. When the Mac is off by its switch (`enabled.mac=off`), the sweep prints one line and skips it. That is not a failure, so no alert goes out.
 With `removal.mode=report`, the sweep publishes the list and keeps every folder.
-The sweep sends the `build-folder-sweep-alerts` duty holder one keyed notice per folder that needs a person. It sends notices in report mode too.
+Each sweep, including a report run, sends the `build-folder-sweep-alerts` duty holder one message if any folders need a person.
+The message lists each path and reason in path order.
+The key covers each path, device, inode and reason. The sender skips an unchanged list.
+If the list exceeds the message limit, the sweep saves the full list beside the failure markers.
+The message gives the remaining count and the file path.
 The duty holder also receives nightly sweep failures.
 A run that keeps the whole build root (`kept, not listed: <root>`) records a failure for the root. The second such run in a row sends one notice. A run whose checks list the root clears the count.
 A finished worktree with uncommitted work needs a person.
 An expired numbered copy needs a person when it has uncommitted work, commits outside `origin/main`, or ignored files that no tool makes again.
-The duty holder gets one notice for each such copy; the sweep prints its "kept" line on each run.
+The sweep prints a "kept" line for each such copy on each run.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
 Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
 In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.

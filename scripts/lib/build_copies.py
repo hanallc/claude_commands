@@ -795,6 +795,8 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
                                    scope, held, busy_marks, tree.child_lease_fds)
             if check_checkout is not None:
                 check_checkout(location, delete_started=False)
+            if verify_owner is not None:
+                verify_owner()
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 

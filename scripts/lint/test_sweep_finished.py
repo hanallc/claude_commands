@@ -1270,7 +1270,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             # The send uses --once-per-key, so the same key reaches the duty holder once.
             first, second = send.call_args_list
             self.assertEqual(first, second)
-            self.assertEqual((first.args[0], first.args[2]), (root, "the scan failed"))
+            self.assertEqual(first.args[0], ((root, "the scan failed"),))
             self.assertTrue(marker.exists())
             status, printed = self.run_sweep("report")
             self.assertEqual(status, 0, printed)
@@ -1307,8 +1307,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             self.assertEqual(guard.call_count, 2)
         remove.assert_not_called()
         assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], path)
-        self.assertEqual(send.call_args.args[2], f"{path}: the folder or a mount is protected")
+        self.assertEqual(send.call_args.args[0], ((path, f"{path}: the folder or a mount is protected"),))
         self.assertEqual((path / "source.txt").read_bytes(), before[0])
         self.assertEqual(build_folders.lease_path(path).read_bytes(), before[1])
         self.assertNotIn('"copy release"', self.records())
@@ -1380,6 +1379,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(str(path), records)
 
     def test_expired_copy_with_uncommitted_work_stays(self) -> None:
+        kept: list[tuple[Path, str]] = []
         for number, name in enumerate(("source.txt", "untracked.txt"), 1):
             with self.subTest(name=name):
                 path = self.idle_copy(number)
@@ -1390,7 +1390,8 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
                 self.assertNotIn(f"listed for removal: {path}", printed)
                 self.assertEqual((path / name).read_text(), "unsaved work\n")
-                send.assert_any_call(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+                kept.append((path, finished_worktrees.WorktreeKeepReason.DIRTY.value))
+                send.assert_called_once_with(tuple(kept), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
     def test_expired_copy_with_commits_outside_main_stays(self) -> None:
@@ -1401,7 +1402,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             status, printed = self.run_sweep("remove")
         self.assertEqual(status, 0, printed)
         self.assertIn(f"kept {str(path)!r}: the worktree has commits outside origin/main", printed)
-        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.AWAITING_MAIN.value)
+        send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.AWAITING_MAIN.value),), mock.ANY)
         self.assertEqual(worktrees.git(path, "rev-parse", "HEAD").stdout.strip(), head)
         self.assertNotIn('"copy release"', self.records())
 
@@ -1445,7 +1446,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
         self.assertEqual((path / "source.txt").read_text(), "new work\n")
         self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopySource)
-        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
         self.assertNotIn('"copy release"', self.records())
 
     def test_saved_removal_resumes_after_a_stopped_delete(self) -> None:
@@ -1486,7 +1487,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 self.assertEqual(status, 0, printed)
                 self.assertIn(f"kept {str(path)!r}: the worktree has tracked or untracked changes", printed)
                 self.assertNotIn(f"removed numbered copy {str(path)!r}", printed)
-                send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+                send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
         self.assertEqual((path / "untracked.txt").read_text(), "unsaved work\n")
         self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
         self.assertNotIn('"copy release"', self.records())
@@ -1502,7 +1503,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         lists = list((self.root / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         self.assertEqual(len(lists), 1)
         self.assertNotIn(str(path), lists[0].read_text())
-        send.assert_called_once_with(path, mock.ANY, finished_worktrees.WorktreeKeepReason.DIRTY.value)
+        send.assert_called_once_with(((path, finished_worktrees.WorktreeKeepReason.DIRTY.value),), mock.ANY)
         self.assertTrue((path / "untracked.txt").is_file())
 
     def test_remove_mode_keeps_a_copy_refused_by_the_claim_and_continues(self) -> None:
@@ -1591,8 +1592,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                                       build_folders.NumberedCopyRemovalPending)
                 self.assertEqual(send.call_count, expected)
         assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], path)
-        self.assertEqual(send.call_args.args[2], f"{record.git_directory}: the Git worktree entry changed or is protected")
+        self.assertEqual(send.call_args.args[0], ((path, f"{record.git_directory}: the Git worktree entry changed or is protected"),))
         self.assertEqual(self.records().count('"copy release"'), 1)
 
     def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
@@ -1615,8 +1615,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
                 self.assertEqual(status, 1, printed)
                 self.assertEqual(send.call_count, expected)
         assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], path)
-        self.assertEqual(send.call_args.args[2], f"{path}: the guarded removal kept the copy")
+        self.assertEqual(send.call_args.args[0], ((path, f"{path}: the guarded removal kept the copy"),))
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
 
