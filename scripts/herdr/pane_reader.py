@@ -1304,8 +1304,12 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
     return _launch_argument(pid, _codex_arguments(pid))
 
 
-_CODEX_NONINTERACTIVE = {"exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server",
-                         "app", "completion", "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help"}
+# This set follows codex --help for Codex 0.179.
+_CODEX_NONINTERACTIVE = {
+    "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app", "completion",
+    "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help", "plugin", "remote-control",
+    "doctor", "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive", "exec-server",
+}
 
 
 def _launch_argument(pid: int, arguments: list[str]) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
