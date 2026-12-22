@@ -43,100 +43,36 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-sneezy.md and do 
 
 ### Phase 1 — The calculation of the work read (step 23A)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
-
-**Goal:** one module gives each item of an owner one result: what the owner sees and what the owner may do. No page and no command uses it.
-
-**Spec:**
-Make `scripts/production/work_read.py`. It is pure. It reads no file, takes no lock and reads no clock.
+`work_read` gives each open item of one owner one `WorkRow`: the case, the action of the owner, the place in the queue, the reasons and the present step. It is pure: it reads no file and no clock, takes no lock and sets no mark. No page and no command uses it.
 
 ```python
-class WorkCase(Enum):
-    PLAN, SCHEDULED, HELD, STYLE, WORKING, READY, NOT_READY,
-    DESIGN_NEEDED, DESIGN_STARTED, WAITS_FOR_BUTTON
-
-class WorkAction(Enum):
-    NOTHING, CONTINUE, TAKE, TAKE_STYLE_TICKETS, TAKE_DESIGN, CONTINUE_DESIGN
-
-class NoPlace(Enum):
-    NOT_IN_QUEUE                # a Plan, or an item that is not Queued
-
-@dataclass(frozen=True)
-class WorkRow:
-    item: ListItem
-    state: ItemState            # the counted state for an approved Plan, else item.state
-    case: WorkCase
-    action: WorkAction
-    place: int | NoPlace        # from 1, for each Queued item that is not a Plan
-    reasons: tuple[Reason, ...] # Reason of readiness.py; .text gives the words
-    step: WorkStep | NoStep     # list_records.shown_step(item)
-
 def work_read(owner: staff.StaffId, items: Iterable[ListItem], *, order: tuple[str, ...],
               now: datetime, zone: tzinfo, style_items: frozenset[int] = frozenset(),
               ) -> tuple[WorkRow, ...]
 ```
 
-`items` holds each item of the List, also those of other owners and the Closed ones: the After links and the Plan counts need them. `order` is `queue_order.read(owner)`. `style_items` holds the numbers of the style items; the caller supplies them. The values of the enumerations are free; no record stores them.
+- `WorkRow` has `item`, `state`, `case`, `action`, `place: int | NoPlace`, `reasons` and `step`. `state` is the counted state for a Plan.
+- A Question, an Answered item, and a Delivered or Closed item give no row.
+- The top ready item has TAKE. Each ready Task with an After link also has TAKE, at each place (nate, Dec 5).
+- A held or not ready item keeps its place. A Plan has no place and is never a take.
+- A mark of `HOLDING_MARKS` comes before style work and each other action. "New answer" does not hold an item.
+- The rows are in this order: Working, Queued by place, Scheduled, New.
 
-The first row that matches gives the result. Rows 1 and 2 give no `WorkRow`: the owner does not see these items.
-
-| # | Item of the owner | Case | Action |
-| --- | --- | --- | --- |
-| 1 | `is_question_type(item)`, or the old state Answered | not in the result | none |
-| 2 | Delivered or Closed. For an approved Plan, use the counted state. | not in the result | none |
-| 3 | An approved Plan | PLAN | NOTHING |
-| 4 | Scheduled | SCHEDULED | NOTHING |
-| 5 | Any other state, with a mark of `HOLDING_MARKS` | HELD | NOTHING |
-| 5a | Its number is in `style_items` | STYLE | TAKE_STYLE_TICKETS |
-| 6 | Working | WORKING | CONTINUE |
-| 7 | Queued and ready | READY | TAKE for the top ready item, else NOTHING |
-| 8 | Queued and not ready | NOT_READY | NOTHING |
-| 9 | New, `DesignNeeded` | DESIGN_NEEDED | TAKE_DESIGN |
-| 10 | New, `DesignStarted` | DESIGN_STARTED | CONTINUE_DESIGN. The run id is in `item.design`. |
-| 11 | New, any other design value | WAITS_FOR_BUTTON | NOTHING |
-
-Rules:
-
-1. A Plan is approved as `plan_state.counted` decides: its stored state is not New, or its log has `PlanApproved`. A New Plan with no approval follows rows 5 and 9 to 11. A Plan is never a take.
-2. Group the items by `part_of` one time. Do not read the whole List again for each Plan. `plan_state.counted` gives the stored state for a Plan with no approval, so the module needs no approved test.
-3. Readiness comes from `readiness.readiness`. Give it the states of all items (the counted state for a Plan), the After links of all items (`blocked_by` with the After condition, as `the_list.after_numbers` reads them), `item.not_before`, `now` and `zone`. Do not import `the_list.py`.
-4. A Queued item in row 5 has all reasons of `readiness`. A Working or New item in row 5 has one `HoldingMark` for each holding mark, in the order of `HOLDING_MARKS`. Row 8 has all reasons of `readiness`. Each other row has no reason.
-5. "New answer" does not hold an item.
-6. The place of a Queued item is its place in `order`. Items that are not in `order` come after the others, by number. A held or not ready item keeps its place.
-7. The top ready item is the READY item with the lowest place.
-8. The one exception (nate, Dec 5): a ready Task that has an After link also has the action TAKE, at each place. It does not take the TAKE of the top ready item away.
-9. The rows are in this order: Working, Queued by place, Scheduled, New. Use `WorkRow.state`. Inside a part, the item number gives the order. A Plan whose counted state is Queued has no place and comes after the Queued items.
-10. An item of another owner, and an item with no owner, is not in the result.
-
-Write `scripts/production/test_work_read.py` with in-memory items, as `test_plan_state.py` does. Test:
-
-- each row of the table, with its case, action, place and reason text;
-- each holding mark on a Working, a Queued and a New item, and "New answer" on each;
-- a held style item, and a style item with no hold;
-- a held first item and a ready second item: the second has TAKE;
-- a ready Task with an After link at the last place, together with a top ready item: both have TAKE. A Task with no After link does not.
-- each reason of `readiness`, and two reasons on one item;
-- a New Plan with no approval, an approved Plan in each counted state, and a Plan at the top of the order;
-- an After link to an item of another owner, and to a Closed item;
-- an item that is not in the order file;
-- an item that moves to another owner: it leaves the first result and enters the second.
+The section "Work read" of `docs/as-built/the-list.md` gives the full behavior.
 
 **Files:**
-- `scripts/production/work_read.py` — new module
-- `scripts/production/test_work_read.py` — its tests
-- `docs/as-built/the-list.md` — a section "Work read" after "Readiness"; correct the sentence of "Readiness" that says that no production code calls it
+- `scripts/production/work_read.py` — the calculation and its types
+- `scripts/production/test_work_read.py` — its tests, with items in memory
+- `docs/as-built/the-list.md` — the section "Work read"
+- `docs/as-built/staff-accessors.md` — the row of `work_read.py`
 
-**Workers:** 1 writer + 1 tester — split by file. The Spec gives each signature.
-- `impl` — `scripts/production/work_read.py`, `docs/as-built/the-list.md`
-- `test` — opens as `impl`: `scripts/production/test_work_read.py`, from the Spec alone
+**Binds later work:** `items` must hold the whole List, also the items of other owners and the Closed ones. The Plan counts and the After links need them. `order` is `queue_order.read(owner)`.
 
-**State:** none
+**Gotchas:** an After link to a Plan must use the counted state, because the stored state of a Plan can be old. Each new module that imports `staff` needs a row in `docs/as-built/staff-accessors.md`, also for a type only.
 
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `production/test_work_read.py`, `production/test_readiness.py` and `production/test_plan_state.py` pass, and the affected gate of the Delegation Context passes. A search finds no import of `work_read` outside its test.
+**Ruled out:** a public approval test in `plan_state.py`: `plan_state.counted` already gives the stored state for a Plan with no approval.
 
 ### Phase 2 — The plan of changes of the cutover (step 29, calculation)  · status: todo
 

@@ -431,7 +431,7 @@ class FirstStepTests(unittest.TestCase):
                             attached.handoff(source)
                             self.assertEqual(os.environ["BUILDLOG_PLACEMENT_SIDECAR"], sidecar)
                         different_source = fixture.root / "different-checkout"
-                        with (mock.patch.object(treekey, "tree_key", return_value="different-key"),
+                        with (mock.patch.object(treekey, "read_tree_key", return_value="different-key"),
                               self.assertRaisesRegex(first_step.FirstStepRefused, "source")):
                             with first_step.admitted_run(GATE_COMMAND, different_source):
                                 self.fail("the wrapper assignment accepted a different source")
@@ -914,22 +914,30 @@ class FirstStepTests(unittest.TestCase):
             cancel.assert_called_once()
             self.assertIsInstance(admitted.grant, first_step.HandedOff)
 
-    def test_a_source_mismatch_gives_both_keys_and_the_read_result(self) -> None:
+    def test_one_failed_key_read_is_no_changed_source_and_a_refusal_gives_the_reason(self) -> None:
         def assignment(source_key: execution_identity.SourceIdentity) -> placement.PlacementAssignment:
             return placement.PlacementAssignment("episode", "attempt",
                 placement.PlacementDestination("local", "natedev", "fixture-host", claim_state.WHOLE_MAC),
                 source_key, placement.SubmittingOwner("fixture-host", 1, "2"), NoOwningSession(), 0)
 
         placed = assignment(execution_identity.SourceKeyKnown("placed"))
-        for read, expected in (("placed", None),
-                               ("changed", "placement key placed, checkout key changed"),
-                               (None, "placement key placed, checkout key read failed")):
-            with self.subTest(read=read), mock.patch.object(treekey, "tree_key", return_value=read):
-                self.assertEqual(first_step.source_mismatch(placed, Path("/fixture")), expected)
-        with mock.patch.object(treekey, "tree_key", return_value="placed"):
-            self.assertEqual(first_step.source_mismatch(
+        slow = treekey.KeyUnread("git status did not end in 10 s")
+        corrupt = treekey.KeyUnread("git status exited 128: fatal: index file corrupt")
+        changed = "The requested source does not match the placement source: placement key placed, checkout key changed"
+        for reads, expected in ((["placed"], None),
+                                (["changed"], changed),
+                                ([slow, "placed"], None),
+                                ([slow, "changed"], changed),
+                                ([slow, corrupt], "The source tree key cannot be read: first read: git status did not end in 10 s; "
+                                                  + "second read: git status exited 128: fatal: index file corrupt")):
+            with self.subTest(reads=reads), mock.patch.object(treekey, "read_tree_key", side_effect=reads) as read:
+                self.assertEqual(first_step.source_refusal(placed, Path("/fixture")), expected)
+                self.assertEqual(read.call_count, len(reads))
+        with mock.patch.object(treekey, "read_tree_key", return_value="placed"):
+            self.assertEqual(first_step.source_refusal(
                 assignment(execution_identity.SourceKeyUnavailable("git failed")), Path("/fixture")),
-                "placement key unavailable (git failed), checkout key placed")
+                "The requested source does not match the placement source: "
+                + "placement key unavailable (git failed), checkout key placed")
 
     def test_a_gate_with_an_unread_source_key_refuses_with_the_reason_before_placement(self) -> None:
         with PlacementFixture() as fixture:
@@ -942,7 +950,8 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(client, "acquire_placement") as acquire,
                   forbid_admission_calls(),
                   self.assertRaisesRegex(first_step.FirstStepRefused,
-                      "^The source tree key cannot be read: git status exited 128: fatal: index file corrupt$")):
+                      "^The source tree key cannot be read: first read: git status exited 128: fatal: index file corrupt; "
+                      + "second read: git status exited 128: fatal: index file corrupt$")):
                 with first_step.admitted_run(GATE_COMMAND, source, targets=gate_names(("natedev",))):
                     self.fail("a gate with no source key was placed")
             acquire.assert_not_called()

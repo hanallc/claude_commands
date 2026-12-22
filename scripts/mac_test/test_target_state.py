@@ -96,6 +96,9 @@ class IsolatedTargetState(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "build_targets.conf"
         self.mac_state = self.root / "legacy-mac"

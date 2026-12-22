@@ -991,7 +991,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   form().querySelector('[value="remove"]').click();
   if(testCase==='scoped' || closed){
    const scope=closed ? 'this' : 'all';
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    dialog.querySelector('[value="'+scope+'"]').click();
    dialog.querySelector('[data-done]').click();
    await studioUntil(()=>post,'Remove sends the chosen scope.');
@@ -3454,8 +3454,8 @@ function until(condition,message,handled){
    const receipt=await fetch(firstDeliveryStatus);
    const first=await receipt.json();
    if(!receipt.ok || first.priority_request!==topRequests.at(-1) || first.priority_outcome!=='saved' ||
-      first.words_receipt!==true || first.words_delivery!=='unconfirmed')
-    throw new Error('The initial delivery did not leave saved words to retry.');
+      first.words_receipt!==true || first.words_delivery!=='failed' || !first.send_failure)
+    throw new Error('The initial delivery did not leave saved words to retry. Status: '+first.words_delivery);
   }
   function pressRetry(){
    const next=finishedRetries+1;

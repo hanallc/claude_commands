@@ -67,7 +67,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         keeper, unit, item, _, _ = self.go_fixture()
         choice = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id,
             what="Which view?", why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
-            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page."))
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page.")).ask
         token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id,
                                        go_ledger.token_prefix(choice.ask_id))
         body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
