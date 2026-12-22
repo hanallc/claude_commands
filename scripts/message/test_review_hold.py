@@ -857,6 +857,14 @@ class MessageKeyTests(unittest.TestCase):
             "worker-completion:done": finished,
             "producer-batch:done": {**finished, "once_accepted": True},
             "detached-run:done": {**finished, "once_confirmed": True},
+            "worker-completion:finished": {**finished, "pending": {}},
+            "producer-batch:finished": {**finished, "once_accepted": True, "pending": {}},
+            "detached-run:finished": {**finished, "once_confirmed": True, "pending": {}},
+            "worker-completion:waiting": {**finished, "pending": {"reader": old}},
+            "producer-batch:resolved": {**finished, "once_accepted": True, "pending": {
+                "reader": {"started": old, "postmaster": {"stage": "resolved", "outcome": "delivered",
+                                                          "entry_id": "sent", "owner_pid": 42, "owner_start": old}},
+            }},
             "other:done": finished,
             "worker-completion:empty": {"last": {}},
             "worker-completion:missing": {"once_accepted": True},
@@ -875,7 +883,8 @@ class MessageKeyTests(unittest.TestCase):
         saved = self.read()
         for key, value in rows.items():
             with self.subTest(key=key):
-                if key in ("worker-completion:done", "producer-batch:done", "detached-run:done"):
+                if key in ("worker-completion:done", "producer-batch:done", "detached-run:done",
+                           "worker-completion:finished", "producer-batch:finished", "detached-run:finished"):
                     self.assertNotIn(key, saved)
                 else:
                     self.assertEqual(saved[key], value)

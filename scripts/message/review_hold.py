@@ -25,7 +25,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from itertools import chain
+from itertools import batched, chain
 from pathlib import Path
 from threading import get_ident
 from time import monotonic, sleep, time
@@ -208,6 +208,8 @@ KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
 KEY_RETENTION = timedelta(days=7)
 EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:")
+EVENT_LINES = tuple(b'"' + prefix.encode("ascii") for prefix in EVENT_PREFIXES)
+FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
 PRUNE_KEY = "postmaster:message-key-prune"
 PRUNE_PREFIX = json.dumps(PRUNE_KEY).encode("ascii") + b':{"last":{"postmaster":"'
 
@@ -290,16 +292,18 @@ def _expired_event(value: object, cutoff: datetime) -> bool:
     if not isinstance(value, dict):
         return False
     record = cast(dict[str, object], value)
-    if record.keys() - {"last", "once_accepted", "once_confirmed"}:
+    if not FINISHED_FIELDS.issuperset(record) or ("pending" in record and record["pending"] != {}):
         return False
-    if any(record[field] is not True for field in record if field != "last"):
+    if record.get("once_accepted", True) is not True or record.get("once_confirmed", True) is not True:
         return False
     last = record.get("last")
     if not isinstance(last, dict) or not last:
         return False
     try:
-        return all(isinstance(stamp, str) and datetime.fromisoformat(stamp) < cutoff
-                   for stamp in cast(dict[str, object], last).values())
+        for stamp in cast(dict[str, object], last).values():
+            if not isinstance(stamp, str) or datetime.fromisoformat(stamp) >= cutoff:
+                return False
+        return True
     except (ValueError, TypeError, OverflowError):
         return False
 
@@ -316,6 +320,63 @@ def _recent_prune(data: bytes, now: datetime) -> bool:
     return stamp.tzinfo is not None and stamp > now - timedelta(days=1)
 
 
+def _prune_lines(data: bytes, now: datetime) -> bytes:
+    """Decode small groups of event records. Keep every other line intact."""
+    if not data.endswith(KEY_FOOTER):
+        return data
+    rows = data[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n")
+    events: list[int] = []
+    marker = json.dumps(PRUNE_KEY).encode("ascii") + b":"
+    for index, row in enumerate(rows):
+        if row.startswith(EVENT_LINES):
+            events.append(index)
+        elif row.startswith(marker):
+            if not row.startswith(PRUNE_PREFIX) or not row.endswith(b'"}}'):
+                return data
+            stamp = datetime.fromisoformat(row[len(PRUNE_PREFIX):-3].decode("ascii"))
+            if stamp.tzinfo is None:
+                return data
+            rows[index] = b""
+    if not events:
+        return data
+    cutoff = now - KEY_RETENTION
+    for group in batched(events, 256):
+        block = b"{" + b",".join(rows[index] for index in group) + b"}"
+        records = cast(dict[str, object], json.loads(block))
+        for index, value in zip(group, records.values(), strict=True):
+            if _expired_event(value, cutoff):
+                rows[index] = b""
+    rows.insert(0, _key_line(PRUNE_KEY, {"last": {"postmaster": now.isoformat()}}))
+    return KEY_HEADER + b",\n".join(filter(None, rows)) + KEY_FOOTER
+
+
+def _prepare_legacy_keys(data: bytes, now: datetime) -> bytes:
+    decoded = cast(object, json.loads(data))
+    if not isinstance(decoded, dict):
+        return data
+    records = cast(dict[str, object], decoded)
+    events = [key for key in records if key.startswith(EVENT_PREFIXES)]
+    if events:
+        if PRUNE_KEY in records:
+            match records[PRUNE_KEY]:
+                case {"last": {"postmaster": str(stamp)}} if records[PRUNE_KEY] == {"last": {"postmaster": stamp}}:
+                    previous = datetime.fromisoformat(stamp)
+                    if previous.tzinfo is None or previous > now - timedelta(days=1):
+                        return data
+                case _:
+                    return data
+        cutoff = now - KEY_RETENTION
+        for key in events:
+            if _expired_event(records[key], cutoff):
+                del records[key]
+        _ = records.pop(PRUNE_KEY, None)
+        records = {PRUNE_KEY: {"last": {"postmaster": now.isoformat()}}, **records}
+    elif len(data) < LARGE_KEY_FILE:
+        return data
+    rows = (_key_line(key, value) for key, value in records.items())
+    return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+
+
 def prepare_message_keys(directory: Path) -> None:
     """Prepare the replacement outside the lock. Replace only the snapshot we read."""
     path = directory / "keys.json"
@@ -330,31 +391,14 @@ def prepare_message_keys(directory: Path) -> None:
             data = stream.read()
         if _recent_prune(data, now):
             return
-        if (source.st_size < LARGE_KEY_FILE or data.startswith(KEY_HEADER)) and not any(
-                prefix.encode("ascii") in data for prefix in EVENT_PREFIXES):
+        if data.startswith(KEY_HEADER):
+            text = _prune_lines(data, now)
+        elif source.st_size < LARGE_KEY_FILE and not any(prefix.encode("ascii") in data for prefix in EVENT_PREFIXES):
             return
-        decoded = cast(object, json.loads(data))
-        if not isinstance(decoded, dict):
+        else:
+            text = _prepare_legacy_keys(data, now)
+        if text is data:
             return
-        records = cast(dict[str, object], decoded)
-        events = [key for key in records if key.startswith(EVENT_PREFIXES)]
-        if events:
-            if PRUNE_KEY in records:
-                match records[PRUNE_KEY]:
-                    case {"last": {"postmaster": str(stamp)}} if records[PRUNE_KEY] == {"last": {"postmaster": stamp}}:
-                        previous = datetime.fromisoformat(stamp)
-                        if previous.tzinfo is None or previous > now - timedelta(days=1):
-                            return
-                    case _:
-                        return
-            cutoff = now - KEY_RETENTION
-            for key in events:
-                if _expired_event(records[key], cutoff):
-                    del records[key]
-            _ = records.pop(PRUNE_KEY, None)
-            records = {PRUNE_KEY: {"last": {"postmaster": now.isoformat()}}, **records}
-        rows = (_key_line(key, value) for key, value in records.items())
-        text = KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
         with prepared_replacement(path, text, mode=source.st_mode & 0o777) as staging:
             with lock_message_state(directory, timeout=0):
                 current = path.stat()
