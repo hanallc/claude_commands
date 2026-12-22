@@ -27,6 +27,7 @@ from scripts.style import approved_renames, style_next_adapter, style_reader
 from scripts.style import style_footprint
 from scripts.style import style_plan
 from scripts.style import style_proposals
+from scripts.agents import remote
 from scripts.production import proposal_issue
 
 from scripts.lib import berth_board
@@ -282,7 +283,7 @@ class StylePlanFixture(unittest.TestCase):
             if not any(row.name == name for row in members):
                 _ = fixture_member("unit", name=name, parent=owner.id,
                     runtime_id=fixture_runtime_id("planner-owner:" + name),
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + name)))
+                    worktree=staff.RemovedWorktree(remote.local_machine(), self.root / ("unused-" + name)))
         self.rule_dir.mkdir(parents=True)
         fake_fmt.install(self.root / "bin", self.root / "fmt")
         _ = self.git("worktree", "add", "-q", "-b", "style/main", str(self.style))
@@ -317,7 +318,7 @@ class StylePlanFixture(unittest.TestCase):
             members = staff.initial_snapshot().find(kind="unit", parent=owner.id)
             if not any(row.name == assignment.unit for row in members):
                 _ = fixture_member("unit", name=assignment.unit, parent=owner.id,
-                    worktree=staff.RemovedWorktree("natedev", self.root / ("unused-" + assignment.unit)))
+                    worktree=staff.RemovedWorktree(remote.local_machine(), self.root / ("unused-" + assignment.unit)))
         write_style_units(self.doc, assignments)
 
     def unit_plan_config(self, worktree: Path, plan_name: str) -> None:
@@ -554,7 +555,7 @@ class StylePlanFixture(unittest.TestCase):
         judge_owner = fixture_member("unit", name=f"judge-{family}", parent=owner.id)
         if isinstance(judge_owner.worktree, staff.WorktreeUnfilled):
             judge_owner = staff.set_worktree(judge_owner.id,
-                staff.RemovedWorktree("natedev", self.root / ("judge-" + family)),
+                staff.RemovedWorktree(remote.local_machine(), self.root / ("judge-" + family)),
                 expected=judge_owner.worktree)
         judge = ledger.next_ticket_id()
         ledger.ticket_add(judge, str(judge_owner.id), "read", family, "crates/alpha", [path], [rule])
