@@ -2034,7 +2034,7 @@ function bindDraft(dialog, fresh = false) {
  let captureSession, pageContext, savedItem;
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
- let draftDatabase, submittedStorageKey, imageKey;
+ let submittedStorageKey, imageKey;
  // A Send without a clear answer goes again by itself until the server confirms it or the user cancels it.
  const resend = {active: false, waits: 0, timer: 0, canceled: false};
  let pageCapture = {status: 'unavailable'};
@@ -2229,15 +2229,6 @@ function bindDraft(dialog, fresh = false) {
   const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
   if (!files.length) return;
   event.preventDefault();
-  const total = [...images.map(image => image.file), ...files].reduce((sum, file) => sum + file.size, 0);
-  if (files.some(file => !limits.types.includes(file.type))) {
-   showActionFailure(error, 'Paste PNG, JPEG, GIF or WebP images.'); return;
-  }
-  if (images.length + files.length > limits.images || total > limits.totalImageBytes ||
-      files.some(file => !file.size || file.size > limits.imageBytes)) {
-   setError(`Paste up to ${limits.images} images, at most ${limits.imageBytes} bytes each and ${limits.totalImageBytes} bytes total.`);
-   return;
-  }
   addImagePreviews(files);
   saveImages();
   editDraft();
@@ -2400,6 +2391,8 @@ function bindDraft(dialog, fresh = false) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
+  // A preview has no words. Its refusal selects the page data fallback.
+  if (payload.page_capture || payload.discard_capture) return responseData(await fetch(route, options), 'The screenshot is unavailable.');
   const response = await heldFetch(route, {...options, holdRequestId, allowUndo: hold && allowUndo !== false,
    itemName: payload.words?.split(/\r?\n/, 1)[0] || document.title, buttonName: send.textContent.trim(),
    filedReceipt: hold ? listFilingReceipt : undefined, requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver);
@@ -2835,23 +2828,20 @@ function bindDraft(dialog, fresh = false) {
   } catch (_) {}
  }
 
- function draftTransaction(mode, action) {
-  draftDatabase ||= new Promise((resolve, reject) => {
-   const request = indexedDB.open('console.new-item', 1);
-   request.onupgradeneeded = () => request.result.createObjectStore('submitted');
-   request.onsuccess = () => resolve(request.result);
-   request.onerror = () => reject(request.error);
-  });
-  return draftDatabase.then(database => new Promise((resolve, reject) => {
-   const transaction = database.transaction('submitted', mode);
-   const request = action(transaction.objectStore('submitted'));
-   transaction.oncomplete = () => resolve(request.result);
-   transaction.onabort = () => reject(transaction.error);
-  }));
- }
+ const draftTransaction = saveOutbox.draftTransaction;
 
  async function storeSubmittedDraft(draft) {
   const id = draft.payload.request_id;
+  submittedDraft = draft;
+  try {
+   await persistSubmittedDraft(draft, id);
+  } catch (_) {
+   // The live draft and the outbox still work without browser storage.
+  }
+  clearEdit();
+ }
+
+ async function persistSubmittedDraft(draft, id) {
   const key = submittedStorageKey || (sessionStorage.getItem(submittedKey) ? submittedPrefix + id : submittedKey);
   const earlier = sessionStorage.getItem(key);
   let pointer;
@@ -2867,12 +2857,11 @@ function bindDraft(dialog, fresh = false) {
    void draftTransaction('readwrite', store => store.delete(earlier)).catch(() => {});
   }
   submittedStorageKey = key;
-  submittedDraft = draft;
-  clearEdit();
  }
 
  async function restoreSubmittedDraft(signal, unansweredOnly = false) {
   if (submittedDraft) return submittedDraft;
+  try { void sessionStorage.length; } catch (_) { return; }
   const keys = draftId ? [submittedPrefix + draftId, submittedKey] :
    [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
   for (const key of keys) {
@@ -2890,6 +2879,17 @@ function bindDraft(dialog, fresh = false) {
     delete saved.payload.evidence;
     delete saved.payload.images;
    }
+   if (saved.pictures?.length) {
+    void Promise.all(saved.pictures.map(row =>
+     draftTransaction('readonly', store => store.get(row.id)).then(record => record?.file).catch(() => undefined)))
+     .then(files => {
+      if (submittedDraft?.payload.request_id === id && files.every(Boolean)) replaceImages(files);
+     });
+   }
+   if (saved.nativeListEdit?.imageKey) {
+    const files = await draftTransaction('readonly', store => store.get(saved.nativeListEdit.imageKey)).catch(() => []);
+    saved.nativeListEdit.files = files || [];
+   }
    submittedDraft = {...saved, mode: saved.mode || 'retry'};
    submittedStorageKey = key;
    break;
@@ -2899,9 +2899,14 @@ function bindDraft(dialog, fresh = false) {
 
  function clearSubmittedDraft() {
   if (!submittedDraft) return;
+  const nativeKey = submittedDraft.nativeListEdit?.imageKey;
+  if (nativeKey) void draftTransaction('readwrite', store => store.delete(nativeKey)).catch(() => {});
   const key = submittedStorageKey;
-  const stored = sessionStorage.getItem(key);
-  sessionStorage.removeItem(key);
+  let stored;
+  try {
+   stored = sessionStorage.getItem(key);
+   sessionStorage.removeItem(key);
+  } catch (_) {}
   submittedDraft = undefined;
   submittedStorageKey = undefined;
   if (stored && browserDraftId.test(stored)) {
@@ -2954,7 +2959,7 @@ function bindDraft(dialog, fresh = false) {
   imageKey ||= 'images.' + randomNonce();
   const key = imageKey, files = images.map(image => image.file);
   void draftTransaction('readwrite', store => files.length ? store.put(files, key) : store.delete(key))
-   .catch(() => setError('Could not save pasted images for reload.'));
+   .catch(() => {});
   if (!files.length) imageKey = undefined;
  }
 
@@ -3022,7 +3027,8 @@ function bindDraft(dialog, fresh = false) {
    if (separateFromNativeDraft) {
     awaitingNativeRecovery = false;
     if (!nativeListEdit && draft.nativeListEdit) {
-     nativeListEdit = {...draft.nativeListEdit, files: decodePastedFiles(draft.nativeListEdit.files)};
+     nativeListEdit = draft.nativeListEdit.imageKey ? draft.nativeListEdit :
+      {...draft.nativeListEdit, files: decodePastedFiles(draft.nativeListEdit.files)};
     }
    }
   }
@@ -3039,7 +3045,7 @@ function bindDraft(dialog, fresh = false) {
    place: original.defer_capture?.place || (url ? url.pathname + url.search + url.hash : ''),
    viewport: original.defer_capture || original.page_state?.viewport || viewport()
   };
-  if (images.length !== (original.images?.length || 0)) {
+  if (!draft.pictures?.length && images.length !== (original.images?.length || 0)) {
    replaceImages(decodePastedFiles(original.images || []));
   }
   if (!keepDraft || draft.mode === 'screenshot-expired') setError('');
@@ -3404,10 +3410,6 @@ function bindDraft(dialog, fresh = false) {
                    ...(assignees && {assignee_id: selectedAssignee}),
                    ...(isReportKind(type) && {mockup_first: form.elements.mockup.value !== 'none'})};
   if (kind === 'scheduled') return payload;
-  if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
-   await pageCapture.ready;
-   startCapture();
-  }
   const previewState = capturePreview();
   const include = includesPageCapture() && hasCaptureSpace(previewState.status === 'ready' ? previewState : undefined);
   let key = '';
@@ -3419,9 +3421,8 @@ function bindDraft(dialog, fresh = false) {
   const data = evidence.kind !== 'none' ? evidence
    : pageContext && (bug || deferredCaptureKey || fallbackData) ? pageContext.data : {kind: 'none'};
   const state = bug && pageContext?.state;
-  const files = await Promise.all(images.map(image => pastedData(image.file)));
   if (deferredCaptureKey && captureSession?.requestKey === deferredCaptureKey) captureSession.sent = true;
-  const item = {...payload, evidence: data, images: files,
+  const item = {...payload, evidence: data, images: [],
                 ...(deferredCaptureKey && {capture_key: deferredCaptureKey, defer_capture: pageCapture.request}),
                 ...(key && {capture_key: key}), ...(state && {page_state: state})};
   return item;
@@ -3456,9 +3457,12 @@ function bindDraft(dialog, fresh = false) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
     const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
+    if (item.kind !== 'scheduled' && images.length)
+     draft.pictures = saveOutbox.describe(images.map(image => image.file), limits.imageBytes);
     if (separateFromNativeDraft && nativeListEdit) {
-     const files = await Promise.all(nativeListEdit.files.map(file => pastedData(file)));
-     draft.nativeListEdit = {...nativeListEdit, files};
+     const key = 'images.' + randomNonce();
+     void draftTransaction('readwrite', store => store.put(nativeListEdit.files, key)).catch(() => {});
+     draft.nativeListEdit = {...nativeListEdit, files: [], imageKey: key};
     }
     await storeSubmittedDraft(draft);
    }
@@ -3473,6 +3477,7 @@ function bindDraft(dialog, fresh = false) {
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
+    saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, images.map(image => image.file));
     return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
                 holdRequestId: submittedDraft?.holdRequestId, allowUndo: !submittedDraft?.undoEnded});
    };
@@ -3644,7 +3649,9 @@ function bindDraft(dialog, fresh = false) {
   return {trigger, page: trigger?.closest('[data-page-owner]').dataset.pageOwner ?? ''};
  }
  async function resumeSubmittedDrafts() {
-  if (!Object.keys(sessionStorage).some(key => key === submittedKey || key.startsWith(submittedPrefix))) return;
+  try {
+   if (!Object.keys(sessionStorage).some(key => key === submittedKey || key.startsWith(submittedPrefix))) return;
+  } catch (_) { return; }
   for (;;) {
    const draft = drafts.find(draft => !draft.sending && !draft.source && !draft.id) || newDraft();
    if (!await draft.resumeSubmittedDraft()) return;

@@ -2370,7 +2370,7 @@ async function submit(event) {
     });
   }
 }
-const sending = () => list.querySelector('[data-paste-sending]') || [...pictureStates.values()].some(state => state.active);
+const sending = () => [...pictureStates.values()].some(state => state.active);
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const own = ++refreshRequest;
   const linked = linkedRequest();

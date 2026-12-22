@@ -6,8 +6,9 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast, final, override
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from scripts.review_links import page_frame, save_outbox
+from scripts.review_links import page_frame, picture_saves, save_outbox
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 
 SEND = r"""
@@ -55,6 +56,10 @@ class SaveOutboxTests(unittest.TestCase):
         self.lose_confirm = False
         self.undo = False
         self.block_first = False
+        self.manifest = ""
+        self.uploads: dict[str, list[tuple[str, str, bytes, str]]] = {}
+        self.hanging = threading.Event()
+        self.without_storage = False
 
     @property
     def browser(self) -> MarionetteFirefox:
@@ -83,6 +88,7 @@ class SaveOutboxTests(unittest.TestCase):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 if self.path == "/answer?item=7":
                     request = self.headers["X-Undo-Request"]
+                    case.manifest = self.headers.get("X-Save-Pictures", "")
                     case.posts.append((request, self.headers["Content-Type"], body, self.headers["X-Action"]))
                     if len(case.posts) == 1:
                         case.first.set()
@@ -101,6 +107,23 @@ class SaveOutboxTests(unittest.TestCase):
                         self.reply('{"code":"console_down"}', 503)
                     else:
                         self.reply(json.dumps({"hold": request, "seconds": 30 if case.undo else 0}), 202, "held")
+                elif self.path.startswith("/console/save-picture?"):
+                    query = parse_qs(urlsplit(self.path).query)
+                    identity, name = query["id"][0], query["name"][0]
+                    _ = picture_saves.declared(case.manifest, identity, name)
+                    attempts = case.uploads.setdefault(name, [])
+                    attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
+                    if name == "screen & view.png" and not case.without_storage:
+                        if len(attempts) == 1:
+                            case.hanging.set()
+                            _ = case.release.wait(30)
+                            return
+                        if len(attempts) == 2:
+                            self.reply('{"result":"retry"}', 503)
+                            return
+                        if len(attempts) == 3:
+                            return
+                    self.reply(json.dumps({"result": "stored" if body else "unreadable"}))
                 elif self.path.endswith("/confirm"):
                     case.confirmations.append((self.path, int(self.headers["X-Save-Pressed-Ms"]),
                                                int(self.headers["X-Save-Delay-Ms"])))
@@ -126,8 +149,8 @@ class SaveOutboxTests(unittest.TestCase):
         self.origin = f"http://127.0.0.1:{server.server_port}"
         self.pages["/console"] = "<script>" + save_outbox.SCRIPT + "</script>"
 
-    def open_sender(self, setup: str = "", *, framed: bool = False) -> None:
-        self.pages["/send"] = "<textarea></textarea><script>" + setup + page_frame.HELD_SEND_SCRIPT + SEND + "</script>"
+    def open_sender(self, setup: str = "", *, framed: bool = False, send: str = SEND) -> None:
+        self.pages["/send"] = "<textarea></textarea><script>" + setup + page_frame.HELD_SEND_SCRIPT + send + "</script>"
         self.pages["/frame"] = self.pages["/console"] + '<iframe src="/send"></iframe>'
         path = "/frame" if framed else "/send"
         _ = self.enterContext(self.browser.page(self.origin + path, 1000, 760))
@@ -218,11 +241,45 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
                          "These words must survive.")
         self.assertEqual(self.confirmations, [])
 
+    def open_picture_sender(self, setup: str = "") -> None:
+        self.open_sender(setup + """
+const pictures=[new File(['image'],'screen & view.png',{type:'image/png'}),
+ new File(['bad'],'unreadable.png',{type:'image/png'}),new File(['too large'],'large.png',{type:'image/png'})];
+const read=File.prototype.arrayBuffer;
+File.prototype.arrayBuffer=function(){
+ if(this.name==='unreadable.png') throw new DOMException('Cannot read');
+ return read.call(this);
+};
+""", send="""
+const id=heldFetch.newId();
+saveOutbox.stage(id,saveOutbox.describe(pictures,5),pictures);
+""" + SEND.replace("method:'POST'", "holdRequestId:id,method:'POST'"))
+
+    def check_pictures(self, attempts: int, *, word_posts: int = 1) -> None:
+        self.until("!saveOutbox.active.size")
+        self.check_result()
+        self.assertEqual(len(self.posts), word_posts)
+        rows = cast(list[dict[str, str]], json.loads(unquote(self.manifest)))
+        self.assertEqual([row["name"] for row in rows], ["screen & view.png", "unreadable.png", "large.png"])
+        self.assertEqual(len({row["id"] for row in rows}), 3)
+        for row, data, large, count in zip(rows, (b"image", b"", b""), ("", "", "1"), (attempts, 1, 1), strict=True):
+            self.assertEqual(self.uploads[row["name"]], [(self.posts[0][0], row["id"], data, large)] * count)
+
+    def test_pictures_resume_after_the_words_and_survive_a_lost_reply(self) -> None:
+        self.open_picture_sender()
+        self.assertTrue(self.hanging.wait(10))
+        self.assertTrue(self.confirmed.is_set())
+        self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
+        self.until("JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===1")
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.check_pictures(4)
+
     def test_unavailable_storage_keeps_the_field_until_confirmation(self) -> None:
         self.block_first = True
-        self.open_sender("Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};")
+        self.without_storage = True
+        self.open_picture_sender("indexedDB.open=()=>{throw new Error();};Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};")
         self.assertEqual(self.browser.script("return document.querySelector('textarea').value;", []),
                          "These words must survive.")
         self.release.set()
-        self.check_result()
+        self.check_pictures(1, word_posts=2)
         self.until("!document.querySelector('textarea').value")
