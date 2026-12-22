@@ -2062,7 +2062,7 @@ def _arm_director_scan_timer() -> bool:
             return False
     interval = batch_retry_seconds()
     if _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
-                   f"--on-active={interval:.6f}s", f"--on-unit-active={interval}s",
+                   "--on-active=30.000000s", f"--on-unit-active={interval}s",
                    f"--on-unit-inactive={interval}s", "--timer-property=AccuracySec=1ms",
                    *environment, *command], report_failure=False):
         return True
