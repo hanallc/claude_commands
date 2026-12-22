@@ -360,12 +360,12 @@ The server reads Git once at startup and again after each restart.
   - Its modification time is at or after process start, even before the server records its first stamp.
   - Its size or modification time differs from the recorded stamp.
 
-The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review, Placement disk POC, and Jack panel.
+The navigation shows Accounts, Alerts, AWS, AWS Machines, Builds, Disks, Jack panel, Mockups, Placement disk POC, Review, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
 Each page centers its main column in the console frame, with a maximum width of 1124px.
-A page whose `main` has the `page-wide` class uses the full pane width instead; the Builds page is the only one.
+Builds and Workflows use the `page-wide` class on `main` to use the full pane width.
 The title starts 32px from the top and left edges of that column.
 Each navigation page places `page_frame.title()` directly above its content.
 The title, status line and content use the same centered column on all console pages.
@@ -4215,6 +4215,19 @@ If **Your words** is blank, **Answer** sends the selected choice.
 The Undo toast shows **Saving.** while the Question card waits for the save.
 If the server refuses the save, the card shows **Not saved: <reason>**.
 The card keeps the notice, the words, and the selected choice when it reloads in the same Studio view.
+
+### Workflow page
+
+Select Workflows after Studio in the console menu to open `/console/workflow.html`.
+The shared heading shows the page owner and the New item button.
+The workflow examples make no changes to the List.
+Each request reads `config/workflow.conf` for the tabs, item types, steps, words and mark icons.
+The examples in `scripts/review_links/workflow_page.py` use fixed names for these words.
+
+Select a workflow and an example in the Show row.
+Use Play, the arrow buttons or the arrow keys to follow the item.
+The address ends in `#<workflow>/<scenario>/<step>`. The first step is zero.
+For example, `/console/workflow.html#code/normal/1` shows the second event.
 
 ### Mockups page
 
