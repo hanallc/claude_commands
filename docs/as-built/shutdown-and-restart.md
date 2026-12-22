@@ -720,6 +720,19 @@ Unit recovery writes its completion receipt and discards the parked facts before
 It returns the worker restore exit code.
 A completed recovery rerun restores the workers again.
 
+### Pane closure after a stop
+
+Producer retirement, transfer, and family changes wait for the shell to take the foreground before Herdr checks the close target.
+`agents remove-stray` waits for the shell after it checks the saved tab ID.
+Promotion waits for the director's shell in the same way.
+The wait uses `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf`.
+An earlier operation deadline limits the wait.
+If the pane disappears, Herdr proceeds to the usual close checks.
+If the wait expires, Herdr names the pane and its foreground programs and leaves the pane open.
+Producer retirement keeps the staff row on failure.
+If the wait expires, `agents remove-stray` keeps the cleanup record and retries the pane step on the next run.
+Promotion reports the error on one anomaly line and continues.
+
 ## Producer launch and admission
 
 `resume <producer name>` uses `stop_resume.resume`.
@@ -740,7 +753,8 @@ It then checks `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `autoCompactWindow` in `set
 
 When the configured family matches the current session, a named resume uses that session.
 When the family changes, `stop_resume._resume_once` uses the first-start path.
-It stops the old conversation and closes its pane before it starts a fresh conversation in a new tab.
+It stops the old conversation and waits for the shell before it closes the pane.
+It then starts a fresh conversation in a new tab.
 If the old process exits before the `ended` write, a retry can use the saved binding to identify its family.
 The retry checks that the old process has stopped before it writes `ended`.
 First admission binds the new conversation to the existing producer row.
@@ -862,7 +876,8 @@ Rename and retire refuse while the producer has a pending admission.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
-The command stops the conversation and closes its tab before it reads the open List items.
+The command stops the conversation and waits for the shell before it closes the tab.
+It then reads the open List items.
 It moves those items with log source `agents retire` and tells each item's showrunner.
 The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
@@ -966,7 +981,7 @@ If an admission is pending, transfer asks the user to run `agents resume NAME` f
 2. Prove the caller through `stop_resume.producer_adoption_launch`: native id, family, account home, folder, and pane.
 3. Refuse a Claude caller outside the selected producer account. Print the `agents move` command.
 4. Read the settings through `models_registry.producer_launch_settings`. The family of the producer profile must match the caller.
-5. Stop the old conversation through `restart.stop_row`, print its `catch_up.py` command, and close its panes.
+5. Stop the old conversation through `restart.stop_row`. Print its `catch_up.py` command. Wait for each shell before closing its pane.
 6. Write the row through `staff.transfer_producer`, then publish the pane record as the producer binding.
 7. Give the tab the producer name through `retitle_row`; the saved layout supplies the position of the old tab.
 
