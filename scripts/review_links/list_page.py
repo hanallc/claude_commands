@@ -7670,7 +7670,8 @@ function listFilterChips(data){
   const parked=isParked(data) && data.askedAfterPark!=='true';
   if(data.agentQuestion==='true'){
    if(chip==='needs-me' && data.openAsk==='true') chips.push('question');
-   else if(chip==='answered' && (data.openAsk==='true' || !parked)) chips[0]='question';
+   else if(chip==='answered' && (data.openAsk==='true' || !parked)
+   || chip==='parked' && data.replyChip==='needs-me' && data.openAsk==='true') chips[0]='question';
   }
   if(data.openFollowup==='true' && !parked && chip!=='answering') chips.push('answering');
  }
