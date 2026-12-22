@@ -349,17 +349,18 @@ def _reservation_folder(root: Path, reservation: str, directory: Path) -> Path |
             status = os.fstat(source.fileno())
             identity = f"{status.st_dev}:{status.st_ino}"
             start = kept.end if kept.journal == identity and kept.end <= status.st_size else 0
+            # cargo-berth compaction puts a new journal file in place without the claims of expired reservations.
+            # The folder from an earlier file ends there. A folder from the board has no journal and stays.
+            earlier = "" if kept.journal not in ("", identity) else kept.folder
             with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as journal:
                 folder = _journal_folder(journal, reservation, start)
-                answer = _KeptFolder(str(Path(folder).resolve()) if folder else kept.folder, identity,
+                answer = _KeptFolder(str(Path(folder).resolve()) if folder else earlier, identity,
                                      journal.rfind(b"\n") + 1)
     except (OSError, ValueError):
         pass  # An unreadable or empty journal changes no kept answer.
-    if not answer.folder:
-        return None
-    if answer != kept:
+    if answer != kept and (answer.folder or kept.folder):
         _keep_folder(directory, reservation, answer)
-    return Path(answer.folder)
+    return Path(answer.folder) if answer.folder else None
 
 
 def _board_folder(root: Path, reservation: str, directory: Path) -> Path | None:
