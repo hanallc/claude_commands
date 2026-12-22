@@ -289,7 +289,6 @@ SOURCE_LACKS_DATA = "the clone has Git data that its source lacks"
 SHOWN_MISSING_REFS = 3
 NO_CLEANUP_SETTING = removal_guard.Kept("list only: no setting names it")
 GATE_IF_NAMED = removal_guard.Kept("would remove if named")
-GATE_USE_NONE = "none found"
 GATE_RECOVERY = "gate recovery record"
 GATE_OTHER_OWNER = "other user's files; live use not provable"
 GATE_GIT_KEEP_REASON = "holds a Git repository; manual review"
@@ -1787,7 +1786,7 @@ class CleanupProcessReview:
         name = next((name for number, name in self.program_names if number == pid), None)
         if name is None:
             name = process_name(pid)
-        return f"the program {removal_guard.single_line(name)} (pid {pid}) {PROGRAM_USE_ACTIONS.get(action, action)}"
+        return f"the program {table_text(name)} (pid {pid}) {PROGRAM_USE_ACTIONS.get(action, action)}"
 
 
 class ProcessCheckRequest(TypedDict):
@@ -2189,7 +2188,7 @@ def read_process_use(paths: Sequence[Path], *, check_links: bool,
             if ignored_fds else tmp_sweep.lsof_paths(prefix, require_complete=True, same_user_only=True))
     if not isinstance(uses, tmp_sweep.ProcessUsesKnown):
         return CleanupProcessReview(path_failure=failure, pwd_failure=pwd_failure)
-    return CleanupProcessReview(tuple(uses.paths), pwd_failure=pwd_failure)
+    return CleanupProcessReview(tuple(uses.paths), pwd_failure=pwd_failure, program_names=tuple(uses.commands.items()))
 
 
 def answer_process_check(channel: WorkerChannel, request: dict[str, object]) -> None:
@@ -2787,7 +2786,7 @@ def assess_gate(candidate: Candidate, guard: CleanupGuard, uses: CleanupProcessR
         if kind in ("gate-recovery", "merge-gate-recovery") and reason != GATE_RECOVERY:
             reason = f"{GATE_RECOVERY}. {reason}"
         outcome = removal_guard.Kept(reason)
-    details = GateDetails(kind, newest, lease_statuses, ", ".join(use_notes) or GATE_USE_NONE)
+    details = GateDetails(kind, newest, lease_statuses, ", ".join(use_notes) or "none found")
     return Row(path, size, outcome, sidecars=names, place=candidate.place, gate=details)
 
 
@@ -3760,8 +3759,6 @@ def show_list_total(reviews: Sequence[HostList], mode: CleanupMode) -> ListSizeU
 def row_result(row: Row, now_ns: int) -> str:
     outcome = row.outcome
     use = "no program use found"
-    if isinstance(row.gate, GateDetails) and row.gate.use != GATE_USE_NONE:
-        use = f"program use: {row.gate.use}"
     if isinstance(outcome, WouldMove):
         result = f"{GATE_MOVE_LABEL}: new place {str(outcome.target)!r}; {use}"
     elif isinstance(outcome, WouldRemove):
@@ -3770,8 +3767,10 @@ def row_result(row: Row, now_ns: int) -> str:
         result = f"stays: the cleanup settings do not name it; {use}"
     else:
         reason = outcome.reason.removeprefix("kept: ")
-        if outcome.reason.startswith("kept: ") and ", list only" in reason:
-            reason = reason.replace(", list only", "; this tool never removes it", 1)
+        if outcome.reason.startswith("kept: "):
+            configured, marker, error = reason.rpartition(", list only")
+            if marker and (not error or error.startswith("; ")):
+                reason = f"{configured}; this tool never removes it{error}"
         if reason.startswith(GIT_KEEP_REASON):
             reason = "holds Git work; the owner saves it first" + reason[len(GIT_KEEP_REASON):]
         reason = reason.replace("cannot read the process PWD list", "cannot read the working directories of programs")

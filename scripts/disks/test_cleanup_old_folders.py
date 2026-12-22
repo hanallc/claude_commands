@@ -127,15 +127,13 @@ class CleanupTests(unittest.TestCase):
         self.assertRegex(value, r"^[0-9a-f]{64}$")
         return value
 
-    def test_row_text_names_recorded_program_use(self) -> None:
-        cleanup = cleanup_old_folders
-        details = cleanup.GateDetails("mg", 0, (cleanup.LeaseStatus(cleanup.LeaseState.ABSENT),), "cargo (pid 12)")
-        row = cleanup.Row(Path("/dev/shm/mg-a"), 1, cleanup.GATE_IF_NAMED, gate=details)
-        self.assertEqual(cleanup.row_result(row, 0),
-                         "stays: the cleanup settings do not name it; program use: cargo (pid 12); last changed today")
-        quiet = cleanup.Row(Path("/dev/shm/mg-b"), 1, cleanup.GATE_IF_NAMED,
-                            gate=replace(details, use=cleanup.GATE_USE_NONE))
-        self.assertIn("; no program use found;", cleanup.row_result(quiet, 0))
+    def gate_record(self, path: Path) -> cleanup_old_folders.GateRecord:
+        status, output, errors = self.command("--host-list", "--json")
+        self.assertEqual((status, errors), (0, ""))
+        record = cast(cleanup_old_folders.HostRecord, json.loads(output))
+        row = next(row for row in record["rows"] if row["path"] == str(path))
+        assert "gate" in row
+        return row["gate"]
 
     def test_program_use_reason_names_the_action(self) -> None:
         path = self.candidate()
@@ -154,6 +152,10 @@ class CleanupTests(unittest.TestCase):
                 status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 self.assertIn(f"stays: the program cargo (pid 42) {description}\n", output)
+
+        uses = cleanup_old_folders.CleanupProcessReview(program_names=((42, "cargo\t\x1b[31m"),))
+        self.assertEqual(uses.use_reason(42, tmp_sweep.WORKS_IN),
+                         r"the program cargo\t\x1b[31m (pid 42) works in this folder")
 
     def test_standard_list_chooses_the_unit_at_the_gib_cutoff(self) -> None:
         cleanup = cleanup_old_folders
@@ -1253,6 +1255,7 @@ assert not loaded, sorted(loaded)
                        if result.startswith("stays: the cleanup settings do not name it")}
             self.assertEqual(unnamed, {repr(str(dead)), repr(str(self.gate / "mg-unleased"))})
             self.assertIn(f"lease ended (PID 42 start {GATE_LEASE_START!r})", rows[repr(str(dead))])
+            self.assertEqual(self.gate_record(live)["lease"], [["alive", "PID 43"]])
             self.assertIn("lease PID 43 is still running", rows[repr(str(live))])
             self.assertIn("stays:", rows[repr(str(live))])
             self.assertIn("gate recovery record", rows[repr(str(recovery))])
@@ -2600,6 +2603,8 @@ assert not loaded, sorted(loaded)
         (thread / "fd/5").symlink_to(gate / "payload")
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
+            self.assertEqual(self.gate_record(gate)["use"],
+                             "the program fixture-process (pid 42) holds a file open in this folder")
         self.assertEqual((status, errors), (0, ""))
         row = next(line for line in output.splitlines() if line.startswith(f"natedev\t{str(gate)!r}\t"))
         self.assertRegex(row, rf"\t{LIST_SIZE}\tstays: "
@@ -2623,6 +2628,9 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(time, "time_ns", return_value=1_700_259_202_000_000_000):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
+        self.assertEqual(self.gate_record(large)["newest_ns"], 1_700_000_001_000_000_000)
+        self.assertRegex(output, rf"{str(targeted)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it"
+                         + r"; no program use found; last changed today")
         self.assertEqual(output.splitlines()[:2], ["No folders would be removed.", "6 folders stay"])
         self.assertRegex(output, rf"{str(large)!r}\t2\.[0-9]{{2}} MiB\tstays: .*last changed 3 days ago")
         self.assertNotRegex(output, r"\b(?:kind|newest|lease|use)=")
@@ -2674,6 +2682,17 @@ assert not loaded, sorted(loaded)
                 return tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, "holds a file")])
             return tmp_sweep.ProcessUsesKnown([])
 
+        active = tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, tmp_sweep.HOLDS_FILE)], commands={42: "cargo"})
+        use = "the program cargo (pid 42) holds a file open in this folder"
+        with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=(active, tmp_sweep.ProcessUsesKnown([]), active)):
+            status, output, errors = self.command("--host-list")
+            self.assertEqual((status, errors), (0, ""))
+            self.assertIn(f"stays: {use}", output)
+            status, output, errors = self.command("--host-list", "--go", approval)
+            self.assertEqual((status, errors), (1, ""))
+            self.assertIn(use, output)
+            self.assertTrue((path / "payload").is_file())
+
         for changed, reason in (
             (False, "the program <command unavailable> (pid 42) holds a file"),
             (True, "identity or contents changed since the list was checked"),
@@ -2703,7 +2722,10 @@ assert not loaded, sorted(loaded)
                 self.assertIn(f"{str(path)!r}", output)
                 self.assertIn(f"\tstays: {reason}; this tool never removes it\n", output)
                 self.assertNotIn("would remove", output)
-                self.assertEqual(self.command("--host-list", "--go", self.json_digest())[0], 0)
+                approval = self.json_digest()
+                if machine is cleanup_old_folders.Machine.NATEDEV:
+                    approval = cleanup_old_folders.digest((approval, cleanup_old_folders.MAC_UNREACHABLE))
+                self.assertEqual(self.command("--go", approval)[0], 0)
                 self.assertTrue((path / "payload").is_file())
                 with mock.patch.object(cleanup_old_folders, "platform_mounts", return_value=lambda: (Path("/"), path)):
                     status, output, errors = self.command("--host-list")
@@ -2730,6 +2752,13 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertIn(f"{str(cache)!r}\tunknown\tstays: shared tool cache; this tool never removes it; {failure}\n", output)
+
+        reason = "cache, list only during maintenance"
+        _ = self.configuration.write_text(self.configuration.read_text().replace("shared tool cache", reason))
+        with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", side_effect=failure):
+            status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"{str(cache)!r}\tunknown\tstays: {reason}; this tool never removes it; {failure}\n", output)
 
     def test_only_known_repositories_have_protected_model_folders(self) -> None:
         fixture = self.build / "p-fixture"

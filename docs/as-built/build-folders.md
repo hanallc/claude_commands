@@ -753,6 +753,7 @@ The next line counts the folders that stay, if any.
 The table has four columns called `Machine`, `Place`, `Size` and `Result`.
 Each folder that stays shows `stays:` and the reason.
 A program use shows the program name, PID and action.
+If the tool cannot read the program name, it shows `<command unavailable>`.
 The sudo list shows the new place for each gate folder that can move.
 If any folder can move, the last line gives the full sudo command with `--go`.
 Review the list. Run that command and type `yes` at the terminal to confirm the move.
@@ -902,7 +903,8 @@ If another process of this user cannot be read, the temporary sweep repeats the 
 If the second scan is also incomplete, the sweep keeps every entry. The reason names the process and the failed read.
 The standard natedev list includes the Mac folders unless the caller specifies `--host-list` or the Mac does not answer.
 If any folder qualifies for removal, the last line gives the full command with `--go` and the digest.
-The list also supplies the digest in JSON.
+`--host-list --json` gives the digest of the local list.
+The digest of the default natedev list also covers the Mac response or the absence of a response.
 The table quotes folder paths, sidecar names, and Git paths. A list-only row also shows any scan error.
 Only Nate runs the command with `--go <digest>` by hand. Use sudo on natedev for the gate moves.
 No timer, service, hook, or session runs it.
