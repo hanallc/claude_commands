@@ -10,16 +10,19 @@ from unittest import mock
 import unittest
 
 from scripts.build_hold import hold_enforcer
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.build_hold.shared_state_defaults import ssh_hold_target, target_directory
 from scripts.build_targets import targets
-from scripts.mac_test.test_target_state import IsolatedTargetState, build_hold
+from scripts.mac_test.test_target_state import NOW, IsolatedTargetState, build_hold
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
-from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA
+
+FUTURE_RELEASE_ETA = ("--release-eta", "13:00", "--zone", "UTC")
 
 class TargetHoldTests(IsolatedTargetState):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = write_config_fixture(self.root / "mac_test.conf", "block_max_hours=2\nci_repo=")
         _ = (self.root / "linux.conf").rename(self.root / "mac-linux.conf")
         config = self.config.read_text().replace("targets=mac,linux,", "targets=mac,mac-linux,")
         config = config.replace(".linux=", ".mac-linux=").replace("=linux.conf", "=mac-linux.conf")
@@ -78,10 +81,25 @@ class TargetHoldTests(IsolatedTargetState):
         for action in ("clear", "drain"):
             with self.subTest(action=action):
                 for name in ("mac", "mac-linux", "linux-two", "natedev"):
-                    result = self.invoke_hold([action, name, "--holder", "alice", "--for", name,
-                                               *FUTURE_RELEASE_ETA, "--proc-root", str(self.root / "proc")])
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertIn(name, result.stdout)
+                    args = [action, name, "--holder", "alice", "--for", name,
+                            "--proc-root", str(self.root / "proc"), "--zone", "UTC", "--release-eta"]
+                    before = self.snapshot()
+                    refused = self.invoke_hold([*args, "14:01"])
+                    self.assertEqual(refused.returncode, 2, refused.stderr)
+                    self.assertEqual(refused.stdout, f"build_hold: a {name} hold lasts at most 2 hours. "
+                                     + "To hold longer, run the same command again before the hold ends.\n")
+                    self.assertEqual(self.snapshot(), before)
+                    for end in ("13:00", "14:00"):
+                        result = self.invoke_hold([*args, end])
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(name, result.stdout)
+                    with ssh_hold_target("" if name == "natedev" else name):
+                        directory = build_hold.holder_directory()
+                        self.assertEqual(build_hold.release_cycle(directory, key, ended_by=NOW.replace(hour=13)),
+                                         build_hold.HOLD_CONTINUES)
+                        self.assertEqual(build_hold.read_holder(directory / key).release,
+                                         build_hold.KnownReleaseEta(NOW.replace(hour=14)))
+                        self.assertEqual(list(directory.iterdir()), [directory / key])
                 for name in ("mac-linux", "mac", "linux-two", "natedev"):
                     with ssh_hold_target("" if name == "natedev" else name):
                         path = build_hold.holder_directory() / key

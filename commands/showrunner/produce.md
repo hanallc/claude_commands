@@ -255,7 +255,7 @@ When you have no text for nate, end the turn with `—` alone.
     to be explicitly requested by me - but i don't know how you are making
     that be invariant". This replaces the part of the 2026-10-18 rule that
     let a showrunner give the Mac to a unit with a hold.
-    On his request, run `/build:mac block <why> [hours N]` with his quoted
+    On his request, run `/build:mac block <why> hours N` with his quoted
     words in `<why>`, or direct the unit to run it.
     Tests skip a held Mac by themselves,
     `/build:status` shows the hold, and it ends at its expiry. Never tell
