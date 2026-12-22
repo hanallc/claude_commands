@@ -188,8 +188,8 @@ The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
-The worker allows up to `release_request_attempts` attempts, including the first attempt.
-It reserves one equal share of the remaining release interval for the lock waits.
+The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
+If the release finds the shared lock busy again, the worker pauses before the next lock check.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.

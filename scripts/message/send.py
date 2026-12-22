@@ -14485,24 +14485,27 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
                              *, scan: bool = False) -> Result:
     if not isinstance(result, BatchMessageStateBusy):
         return result
-    attempts = conf.read("send").value("release_request_attempts", conf.positive_whole, default=3)
-    deadline = shared_deadline(time.monotonic() + review_hold.batch_retry_seconds(), attempts)
-    for _ in range(1, attempts):
-        if time.monotonic() >= deadline:
-            break
-        # The first attempt can replace its timer. Read the current reservations on each retry.
+    deadline = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            with review_hold.lock_message_state(STATE, timeout=max(0.0, deadline - time.monotonic())):
+            with review_hold.lock_message_state(STATE, timeout=remaining):
                 pass
         except review_hold.MessageStateBusy:
             break
-        operation_deadline.check()
-        if scan:
-            result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
-        else:
-            result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        if time.monotonic() >= deadline:
+            break
+        # A previous attempt can replace the timer. Read the reservations again.
+        with operation_deadline.within(deadline):
+            if scan:
+                result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
+            else:
+                result = release_producer_batch(key, worker=True, previous_session=previous_session)
         if not isinstance(result, BatchMessageStateBusy):
             break
+        # The lock can be free at each check and busy again during each release.
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(file_lock.LOCK_RETRY_SECONDS, remaining))
     return result
 
 
