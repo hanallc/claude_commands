@@ -417,3 +417,214 @@ class OldNumbersEndTests(unittest.TestCase):
                 rows = table.getvalue().splitlines()[2:]
                 self.assertEqual([row.split("|")[4].strip() for row in rows], ["Reduce waits", "Save tokens", "Share labels"])
                 self.assertIn(table.getvalue(), note.read_text())
+
+    def test_changes(self) -> None:
+        import tempfile
+        from contextvars import Context
+        from scripts.lib import copy_record, scratch
+        from scripts.lib.git_test_support import fixture_git_environment
+        from scripts.lint.memory_test_support import config_environment
+        from scripts.production import change_review, delivery_store, item_changes, merge_records, next_item, old_changes, test_change_review
+        from scripts.production.change_review_test_support import fixture_image, pictured_review_lines
+        from scripts.production.staff_test_support import foreign_hostname
+        from scripts.review_links import image_store
+
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = staff.child_environment(fixture_git_environment(home))
+        for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "UNIT_RUN_DIR"):
+            _ = environment.pop(name, None)
+        environment.update(config_environment(home / "config"))
+        environment.update(HOME=str(home), NOTIFY_STATE_DIR=str(home / "notify"))
+        environment.update({copy_record.ROOT_ENV: str(home / "scratch"), copy_record.COPIES_ENV: str(home / "copies"),
+                            scratch.HOLDS_ENV: str(home / "holds.json")})
+        _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
+        self.enterContext(foreign_hostname())
+        self.enterContext(accepting_console_text())
+        fixture = test_change_review.ProducerFixture()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        keeper = test_change_review.KEEPER_ID
+        _ = conf.path("console").write_text(f"page.list.owner={keeper}\nowner.default={fixture.unit.id}\n")
+        folder = list_records.folder(keeper)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
+        work = the_list.add(keeper, "Check the panel", owner=fixture.unit.id, source="test", changes={})
+        path = fixture.listing
+        _ = path.write_text(change_review.BODY)
+        original = path.read_bytes()
+        members = staff.snapshot()
+        image = fixture_image()
+        line = change_review.Visible("The panel opens", "Click", "A panel", image=image,
+                                     work_item=change_review.WorkListItem(work.id))
+        change = change_review.PublicationChange(line, change_review.UnresolvedSource(), fixture.unit.id, "a" * 40, "")
+        second = replace(change, item=replace(line, change="The panel closes"))
+        separate = replace(change, item=change_review.Visible("Save the result", "Save", "Saved", image=image),
+                           checkpoint="b" * 40)
+
+        def publish(*entries: change_review.PublicationChange) -> list[str]:
+            return change_review.append_rows(path, entries, change_review.today(), entries[0].checkpoint,
+                                             fixture.doc, record=members, repo=fixture.repo, bind_items=True)
+
+        before = the_list.records(keeper)
+        preview = change_review.append_rows(path, [change, second, separate], change_review.today(), change.checkpoint,
+            fixture.doc, record=members, repo=fixture.repo, bind_items=True,
+            rehearsal=change_review.ListRehearsal.of(home))
+        self.assertEqual(the_list.records(keeper), before)
+        first, later = publish(change, second)
+        self.assertEqual(preview[:2], [first, later])
+        new, = publish(separate)
+        self.assertEqual(publish(change, second), [])
+        saved, task = sorted(the_list.records(keeper), key=lambda item: item.number)
+        self.assertEqual((saved.title, saved.owner, saved.state, saved.item_type),
+                         (work.title, work.owner, work.state, work.item_type))
+        key = f"change/{work.owner}/{work.id}/aaaaaaaa"
+        self.assertEqual([change_review.row_id(row) for row in (first, later, new)],
+                         [key, key + "-2", f"change/{task.owner}/{task.id}/bbbbbbbb"])
+        self.assertEqual(task.item_type, list_records.ItemType.TASK)
+        self.assertEqual([report.words for report in list_records.item_reports(saved)], [line.change, second.item.change])
+        self.assertEqual(set(saved.record_details), {key, key + "-2"})
+        self.assertEqual([file.stem for file in sorted(folder.glob("L*.md"))], [work.id, task.id])
+        root = fixture.root / "links"
+        card, = review_items.records_by_key(root, key + "-2", members)
+        self.assertEqual(card.title, second.item.change)
+        self.assertEqual(review_items.read_reply_target(root, key, members).title, line.change)
+        self.assertIn(second.item.change, next_item.show_change(key + "-2", "top"))
+        self.assertEqual({entry.key for entry in change_review.change_queue(path, change_review.WholeReviewList.ALL_ROWS).entries},
+                         {key, key + "-2", task.reviews[0]})
+
+        _ = fixture.git("checkout", "-b", "old-branch")
+        message = pictured_review_lines(f"checkpoint(old-branch): panel\n\nChange-Review-Item: {work.id}\n"
+                                        + "Change-Review: Ready change | Read | Ready")
+        _ = fixture.git("commit", "--allow-empty", "-m", message)
+        source = fixture.git("rev-parse", "HEAD")
+        _ = fixture.git("checkout", "-b", "integration", "main")
+        _ = fixture.git("merge", "--no-ff", "old-branch", "-m", "Merge old-branch into integration")
+        merge = fixture.git("rev-parse", "HEAD")
+        _ = merge_records.record_delivery(fixture.repo, merge_records.DeliveryKind.MERGE, source, merge + "^1",
+                                          merge, "integration")
+        save = the_list.save_item
+
+        def stop_write(store: record_store.NumberedRecords, item: list_records.ListItem) -> None:
+            if item.id == stopped_item:
+                raise list_records.ListError("The item write stopped.")
+            save(store, item)
+
+        stopped_item = work.id
+        with patch.object(the_list, "save_item", new=stop_write), self.assertRaisesRegex(
+                change_review.ReviewListWriteFailed, "The item write stopped"):
+            _ = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
+        entry, = change_review.add_changes(fixture.repo, fixture.doc, "integration", merge)
+        self.assertIn((work.id, merge[:8]), change_review.unfilled_entries())
+        self.assertEqual(change_review.add_changes(fixture.repo, fixture.doc, "integration", merge), [])
+        fill = replace(change, item=replace(line, change="Ready change"), checkpoint=merge, entry_fill=True)
+        filled, = publish(fill)
+        self.assertEqual(change_review.row_id(filled), change_review.row_id(entry))
+        self.assertEqual(list_records.load(keeper, work.id).later_reports[-1].words, fill.item.change)
+        self.assertNotIn((work.id, merge[:8]), change_review.unfilled_entries())
+        result, = change_review.take_back_changes([merge], fixture.doc)
+        self.assertIn(change_review.row_id(entry), result)
+        self.assertEqual(list_records.load(keeper, work.id), saved)
+
+        request = uuid4().hex
+        command = ("add", "--production", "top", "--list", str(path), "--repo", str(fixture.repo),
+                   "--item", work.id, "--change", "The panel shows a date", "--check", "Open the panel",
+                   "--see", "The date", "--image", image, "--request-id", request)
+        code, output, error = test_change_review.run(*command)
+        self.assertEqual((code, output.strip()), (0, work.id), error)
+        code, _, error = test_change_review.run(*command)
+        self.assertEqual(code, 1)
+        self.assertIn("the add request is already saved", error)
+        added = list_records.load(keeper, work.id)
+        self.assertEqual([report.evidence_key for report in added.later_reports],
+                         [key + "-2", f"change/{work.owner}/{work.id}/{request[:8]}"])
+        code, shown, error = test_change_review.run("show", "--row", work.id)
+        self.assertEqual(code, 0, error)
+        self.assertIn("The panel shows a date", shown)
+        self.assertEqual(old_changes.run(fixture.doc, old_changes.ListNames({}, "top"), write=True, examples=1),
+                         ["The List items already hold the finished work. There are no changes to add."])
+
+        @item_changes.session
+        def concurrent_add() -> None:
+            same = replace(separate, item=replace(separate.item, change="Print the result"), checkpoint="c" * 40)
+            _ = change_review.entry_keys()
+            _ = Context().run(publish, same)
+            self.assertEqual(publish(same), [])
+
+        concurrent_add()
+        self.assertEqual([row["Change"] for row in change_review.pending(path) if "cccccccc" in row["Merged"]],
+                         ["Print the result"])
+
+        record = replace(change, checkpoint="d" * 40, item=replace(line, change=delivery_store.ENTRY_CHANGE,
+                         check=delivery_store.ENTRY_CHECK, see=delivery_store.ENTRY_SEE, from_record=True))
+        other = replace(record, checkpoint="d" * 8 + "e" * 32,
+                        item=replace(record.item, work_item=change_review.WorkListItem(task.id)))
+        original_entry, = publish(record)
+        other_entry, = publish(other)
+
+        @item_changes.session
+        def concurrent_removal() -> None:
+            _ = change_review.unfilled_entries()
+            removed = Context().run(change_review.remove_changes, record.checkpoint, fixture.doc)
+            self.assertEqual(removed, [change_review.row_id(original_entry)])
+            self.assertEqual(publish(replace(fill, checkpoint=record.checkpoint)), [])
+
+        concurrent_removal()
+        self.assertNotIn(change_review.row_id(original_entry), list_records.load(keeper, work.id).record_details)
+        self.assertIn(change_review.row_id(other_entry), list_records.load(keeper, task.id).record_details)
+
+        def scan(sha: str, *entries: change_review.PublicationChange) -> list[str]:
+            return change_review.append_rows(path, entries, change_review.today(), sha, fixture.doc,
+                record=members, repo=fixture.repo, bind_items=True, merge_changes=entries)
+
+        left = replace(change, item=replace(line, change="Save the panel"), checkpoint="1" * 40)
+        right = replace(left, item=replace(left.item, work_item=change_review.WorkListItem(task.id)), checkpoint="2" * 40)
+        stopped_item = task.id
+        with patch.object(the_list, "save_item", new=stop_write), self.assertRaises(list_records.ListError):
+            _ = scan("3" * 40, left, right)
+        resumed, = scan("3" * 40, left, right)
+        self.assertEqual(change_review.row_id(resumed), f"change/{task.owner}/{task.id}/33333333")
+        self.assertEqual([row["Item"] for row in change_review.pending(path) if row["Change"] == left.item.change],
+                         [work.id, task.id])
+
+        checks = replace(change, item=replace(line, change="Show the total"))
+        keyboard = replace(checks, item=replace(checks.item, check="Press Enter"))
+        _ = scan("4" * 40, checks, keyboard)
+        self.assertEqual([row["How to check"] for row in change_review.pending(path) if row["Change"] == checks.item.change],
+                         [checks.item.how(), keyboard.item.how()])
+        self.assertEqual(scan("4" * 40, checks, keyboard), [])
+
+        mouse = replace(checks, item=replace(checks.item, change="Show the count"))
+        keys = replace(keyboard, item=replace(keyboard.item, change=mouse.item.change, image=fixture_image()))
+        picture = root / image_store.CHANGE_FOLDER / image
+        missing = picture.with_name("held-picture")
+        _ = picture.rename(missing)
+        try:
+            _ = change_review.append_rows(path, [mouse, keys], change_review.today(), "5" * 40, fixture.doc,
+                record=members, repo=fixture.repo, bind_items=True, merge_changes=[mouse, keys],
+                on_image_problem=lambda entry, message: self.assertEqual(entry, mouse, message))
+        finally:
+            _ = missing.rename(picture)
+        restored, = scan("5" * 40, mouse, keys)
+        self.assertIn(mouse.item.how(), restored)
+        self.assertEqual([row["How to check"] for row in change_review.pending(path) if row["Change"] == mouse.item.change],
+                         [keys.item.how(), mouse.item.how()])
+
+        named = replace(change, item=replace(line, change="Display a date"))
+        copy = replace(named, checkpoint="6" * 40)
+        unnamed = replace(separate, item=replace(separate.item, change=named.item.change, check=line.check, see=line.see))
+        written = scan("7" * 40, unnamed, named, copy)
+        self.assertEqual(len(written), 2)
+        self.assertEqual(scan("7" * 40, unnamed, named, copy), [])
+        self.assertEqual(path.read_bytes(), original)
+        list_settings.write_routes(folder, {Family.CHANGES: Route.SOURCE})
+        source_row, = publish(change)
+        self.assertEqual(change_review.row_id(source_row), "C1")
+        list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
+        follower = the_list.add(keeper, "Check the saved panel", owner=fixture.unit.id, source="test", changes={
+            "item_type": list_records.ItemType.TASK,
+            "blocked_by": (list_records.ItemDependency(work.number, the_list.AFTER_CONDITION),)})
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            _ = the_list.close(keeper, work.id, "The panel works.", source="test")
+        self.assertEqual(list_records.load(keeper, follower.id).state, list_records.ItemState.WORKING)
+        old_row, = change_review.review_snapshot(path).reviewed
+        self.assertEqual(change_review.current_verdict(old_row).kind, change_review.ChangeVerdictKind.WORKS)

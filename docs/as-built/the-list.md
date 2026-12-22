@@ -1,5 +1,10 @@
 # The List
 
+With the `source` route, a new change has a C number and a row in the Markdown change list.
+With the `moved` route, a new change uses the item's L number.
+The List saves the change text in the first report or in `later_reports`.
+The same key identifies its facts in `record_details`.
+
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).

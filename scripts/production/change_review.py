@@ -79,7 +79,7 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.production import list_exchange, list_records
+from scripts.production import item_changes, list_exchange, list_records
 from scripts.production.item_refs import (
     LIST_ITEM as _LIST_ITEM,
     LIST_NUMBER as _LIST_NUMBER,
@@ -976,6 +976,8 @@ def _owner(path: Path) -> str:
 
 def display_id(row: dict[str, str], showrunner: str) -> str:
     """Show the current responsible showrunner beside the local row number."""
+    if item_changes.native(row["#"]):
+        return row["#"]
     return f"{showrunner}/{row['#'].rpartition('/')[2]}"
 
 
@@ -996,6 +998,8 @@ def _routing_from_snapshots(snapshots: Mapping[Path, ReviewListSnapshot]) -> cha
 
 def row_display_id(path: Path, row: str) -> str:
     """Resolve the displayed identity without changing the stored list identity."""
+    if item_changes.native(row):
+        return row
     local = row.rpartition("/")[2]
     found = next((item for item in review_rows(path) if item["#"] == local), None)
     if found is None:
@@ -1997,12 +2001,14 @@ def _clear_publication_intent(intent: Path, path: Path, rows: Sequence[str]) -> 
 
 @dataclass(frozen=True)
 class ListRehearsal:
-    """List 2649: copies of the change lists. A rehearsal writes its rows to them and to nothing else."""
+    """Use copies of the tables on the source route. Keep List changes in memory."""
     folder: Path
 
     @classmethod
     def of(cls, folder: Path) -> ListRehearsal:
-        """Copy each change list into folder."""
+        """Read the original tables when the List holds the changes."""
+        if item_changes.moved():
+            return cls(lists_directory())
         for source in sorted(lists_directory().glob(PREFIX + "*.md")):
             _ = shutil.copyfile(source, folder / source.name)
         return cls(folder)
@@ -2014,7 +2020,7 @@ class ListRehearsal:
         return self.folder / path.name
 
     def paths(self) -> list[Path]:
-        return sorted(self.folder.glob(PREFIX + "*.md"))
+        return sorted({*self.folder.glob(PREFIX + "*.md"), *item_changes.paths(self.folder)})
 
 
 def _rehearsed_item(item: Visible) -> str:
@@ -2022,6 +2028,7 @@ def _rehearsed_item(item: Visible) -> str:
     return _cell(item.work_item.identity) if isinstance(item.work_item, WorkListItem) else ""
 
 
+@item_changes.session
 def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day: date, merged: str, production: Path,
                 rank: str = "", owners: Sequence[Path] = (),
                 producers: Sequence[staff.StaffId | UnknownProducer] = (), *,
@@ -2081,6 +2088,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         filled.clear()
         settled_indices.clear()
         if request_id:
+            if item_changes.moved() and (saved_key := item_changes.index().requests.get(request_id)):
+                raise ChangeReviewError(f"{saved_key}: the add request is already saved")
             for candidate in (path, *(other for other in path.parent.glob(f"{PREFIX}*.md") if other != path)):
                 try:
                     contents = "".join(lines) if candidate == path else read(candidate)
@@ -2091,7 +2100,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                         if request_id in row.get(ADD_REQUEST, "").split(", "):
                             raise ChangeReviewError(f"{_owner(candidate)}/{row['#']}: the add request is already saved")
         existing = _changes("".join(lines)) if any(isinstance(change, PublicationChange) for change in changes) else []
-        covered = _merge_covered(existing, merge_changes, repo, merged)
+        entries = item_changes.rows(path)
+        legacy = existing.copy() if item_changes.moved() else existing
+        existing.extend(entries)
+        if entries and not merge_changes:
+            lines_to_match = [change for change in changes if isinstance(change, PublicationChange)]
+            covered = _merge_covered(entries, lines_to_match, repo, merged)
+        else:
+            covered = _merge_covered(existing, merge_changes, repo, merged)
         selected: list[int] = []
         # Two commits of one merge can carry the same line for one item; the first one takes the row.
         # A line with no item cell takes its checkpoint's item later, so its checkpoint stands for the item.
@@ -2101,7 +2117,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             if isinstance(change, PublicationChange) and change.entry_fill:
                 # add-entries: the line fills the entry of its item that has no check steps, else it does nothing.
                 try:
-                    fill = _enrich_entry(path, lines, change.item, merged)
+                    fill = _enrich_entry(path, lines, change.item, merged, rehearsal is not None)
                 except ChangeReviewError as error:
                     # A line image that is gone stops only this fill; the entry waits and the other rows go on.
                     on_image_problem(change, str(error))
@@ -2111,9 +2127,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 settled_indices.append(index)
                 continue
             if isinstance(change, PublicationChange):
-                work_item = change.item.work_item
-                line = (change.item.change, change.item.how(), change.item.image,
-                        work_item.identity if isinstance(work_item, WorkListItem) else change.checkpoint)
+                line = _line_identity(change)
                 if line in lines_taken:
                     settled_indices.append(index)
                     continue
@@ -2127,14 +2141,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                     if change in covered or _entry_row(existing, change.item, merged):
                         settled_indices.append(index)
                         continue
-                elif (change in covered or (not merge_changes and _covered(existing, change, repo))
+                elif (change in covered or (not merge_changes and _covered(legacy, change, repo))
                         or _brought_by_another_row(existing, change, repo, merged)):
                     settled_indices.append(index)
                     continue
                 # An entry with no check steps takes the unit's line, also when nate approved its picture (List 2607).
                 ready = not isinstance(change.item.readiness, AfterStep) or on_hold is None
                 if (ready and not change.item.from_record
-                        and (fill := _enrich_entry(path, lines, change.item, merged)) is not None):
+                        and (fill := _enrich_entry(path, lines, change.item, merged, rehearsal is not None)) is not None):
                     if fill:
                         filled.append(fill)
                     settled_indices.append(index)
@@ -2153,12 +2167,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             selected.append(index)
         if not selected:
             return []
-        number = next_number("".join(lines))
+        number = 0 if item_changes.moved() else next_number("".join(lines))
         row_images: dict[int, str] = {}
         for index in selected:
             try:
                 row_images[index] = ("" if items[index].from_record
-                                     else _row_image(items[index].image, f"C{number + len(row_images)}"))
+                                     else _row_image(items[index].image, "change" if item_changes.moved()
+                                                     else f"C{number + len(row_images)}",
+                                                     preview=rehearsal is not None and item_changes.moved()))
             except ChangeReviewError as error:
                 change = changes[index]
                 if not isinstance(change, PublicationChange):
@@ -2168,6 +2184,15 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         settled_indices.extend(selected)
         if not selected:
             return []
+        plain = [change for change in changes if isinstance(change, Visible)]
+        added = f"{day.isoformat()} {added_at:%H:%M}" if added_at is not None else day.isoformat()
+        if item_changes.moved():
+            if merged and plain and (held := _held(pending(path), plain, merged)):
+                raise ChangeReviewError(f"{held} already holds that change from merge {merged}; no row added")
+            saved = item_changes.publish_rows(path, production, record, items, row_images, identities, producer_cells,
+                merged, added, request_id, rank, None if requester is RoutedChangeRequester.OWNER else requester,
+                rehearsal is not None, _print_warning)
+            return [_join_cells(_cell(value) for value in row.values()) for row in saved]
         if rank:
             _add_column(path, lines, SECTION, URGENCY)
         _add_column(path, lines, SECTION, PRODUCTION)
@@ -2177,15 +2202,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                                            and change.item.from_record for index in selected):
             _add_column(path, lines, SECTION, IMAGE)
         columns, first, end = _table(path, lines, SECTION)
-        plain = [change for change in changes if isinstance(change, Visible)]
-        if merged and (held := _held(columns, lines[first:end], plain, merged)):
+        current = (dict(zip(columns, map(_plain, _table_cells(line, columns)))) for line in lines[first:end])
+        if merged and (held := _held(current, plain, merged)):
             raise ChangeReviewError(f"{held} already holds that change from merge {merged}; no row added")
         if bind_items:
             _add_column(path, lines, SECTION, ITEM)
             if request_id:
                 _add_column(path, lines, SECTION, ADD_REQUEST)
             columns, _, end = _table(path, lines, SECTION)
-        added = f"{day.isoformat()} {added_at:%H:%M}" if added_at is not None else day.isoformat()
         when = f"{added} · {_cell(merged)}" if merged else added
         rows = [_row(path, columns, {**dict.fromkeys(columns, ""),
                                      "#": f"C{number + offset}", "Change": _cell(items[index].change), "Merged": when,
@@ -2260,6 +2284,14 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             pending_rows[:] = binding.rows
             links_saved = binding.links_saved
 
+    if item_changes.moved():
+        with (nullcontext() if rehearsal else _image_reference_lock(),
+              nullcontext() if rehearsal else record_store.list_destination_lock()):
+            if rehearsal is None:
+                item_changes.drop_index()
+            published = write(read(path).splitlines(keepends=True))
+        report_settled()
+        return [*filled, *published]
     if rehearsal is not None:
         copy = rehearsal.copy(path)
         lines = read(copy).splitlines(keepends=True)
@@ -2280,9 +2312,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                     publication = _publication_intent(path, production, merged, items, request_id,
                                                       automatic_image=automatic_image, requested_item=requested_item)
                     intent, request_id = publication.path, publication.request_id
-                    pending = _pending_publication(intent, path, items)
-                    if pending.rows:
-                        binding = bind(read(path), pending.rows, pending.items, pending.journal, intent)
+                    unfinished = _pending_publication(intent, path, items)
+                    if unfinished.rows:
+                        binding = bind(read(path), unfinished.rows, unfinished.items, unfinished.journal, intent)
                         resumed = binding.rows
                         subject = f"{_owner(path)} {what(resumed)}"
                         if readiness is None:
@@ -2350,21 +2382,7 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                         explicit = _work_item(saved, f"{key} Item")
                     else:
                         explicit = binding.work_item
-                    if isinstance(explicit, WorkListItem) and explicit.identity not in items:
-                        warnings.append(f"change review: {key}: item cell {explicit.identity} names no List item.")
-                        explicit = NoWorkListItem.UNNAMED
-                    work_item = explicit
-                    if isinstance(work_item, NoWorkListItem):
-                        for fallback in binding.fallback_items:
-                            if isinstance(fallback, ConflictingCheckpoints):
-                                warnings.append(f"change review: {key}: checkpoints {fallback.first[:SHORT]} and "
-                                                + f"{fallback.second[:SHORT]} both carry the commit. No phase item.")
-                                continue
-                            if fallback.identity in items:
-                                work_item = fallback
-                                break
-                            if fallback != binding.work_item:
-                                warnings.append(f"change review: {key}: work item {fallback.identity} names no List item.")
+                    work_item = item_changes.selection(binding, explicit, items.keys(), key, warnings)
                     holders = destinations.direct_links.get(key, set())
                     if isinstance(work_item, WorkListItem) and holders - {work_item.identity}:
                         raise ChangeReviewError(f"{work_item.identity}: another List item already holds {key}")
@@ -2382,23 +2400,12 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
                         raise ChangeReviewError(f"Cannot verify the existing List link for {key}")
                     else:
                         row = {column: _plain(value) for column, value in cells.items()}
-                        routed = router.owner(row, path)
-                        if isinstance(routed, change_routing.StaffRoutedChange):
-                            owner = routed.unit_id
-                        elif isinstance(routed, change_routing.ShowrunnerOwnChange) and isinstance(routed.showrunner_id, str):
-                            owner = routed.showrunner_id
-                        else:
-                            owner = unit_lookup.doc_owner(production, record).id
+                        owner = item_changes.owner_for(router, row, path, production, record)
                         with items_api.rollback_published_changes():
                             cells[ITEM] = items_api.add_change_item(
                                 _change_item_title(row), owner=owner, review_key=key, source="change review",
                                 requester=owner if requester is RoutedChangeRequester.OWNER else requester)
-                        if binding.reason_items:
-                            reason = binding.reason_items
-                            detail = (f"has invalid range {reason.text}" if isinstance(reason, InvalidFastTrackRange)
-                                      else "names " + ", ".join(reason))
-                            warnings.append(f"change review: {key}: the fast-track reason {detail}. "
-                                            + f"Use change_review.py move-item --row {key} --from {cells[ITEM]} --item L<number>.")
+                        item_changes.warn_reason(binding, key, cells[ITEM], warnings)
                     if cells[ITEM] != saved:
                         linked[number] = _row(path, columns, cells)
                         lines[index] = linked[number] + "\n"
@@ -2434,11 +2441,12 @@ def _require_row_image(identity: str, row: str) -> None:
                                 + "(or --output <text file>), then pass the id with --image")
 
 
-def _row_image(identity: str, row: str) -> str:
+def _row_image(identity: str, row: str, *, preview: bool = False) -> str:
     """Resolve a stored image before a row write."""
     if identity and image_path(identity):
         return identity
-    if identity and (copied := image_store.copy_page_image(identity)):
+    copy_image = item_changes.preview_image if preview else image_store.copy_page_image
+    if identity and (copied := copy_image(identity)):
         return copied
     _require_row_image("", f"{row} (image {identity} is unavailable)" if identity else row)
     return ""
@@ -2481,6 +2489,12 @@ def _brought_by_another_row(rows: list[dict[str, str]], change: PublicationChang
     return not hashes.isdisjoint(brought)
 
 
+def _line_identity(change: PublicationChange) -> tuple[str, str, str, str]:
+    item = change.item
+    target = item.work_item.identity if isinstance(item.work_item, WorkListItem) else change.checkpoint
+    return item.change, item.how(), item.image, target
+
+
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
                    repo: Path, merged: str) -> list[PublicationChange]:
     """Use text matches first, then pair merge rows with changes from the same known producer.
@@ -2491,15 +2505,30 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     used: set[int] = set()
     # An entry that was taken back covers nothing, so the rerun of its merge adds the entry again.
     rows = [row for row in rows if not (_withdrawn(row) and record_entry(row.get(CHECK, "")))]
-    for change in changes:
+    matched: set[tuple[str, str, str, str]] = set()
+    ordered_changes = (sorted(changes, key=lambda change: not isinstance(change.item.work_item, WorkListItem))
+                       if any(item_changes.native(row["#"]) for row in rows) else changes)
+    for change in ordered_changes:
         if change.item.from_record:
             # The entry may already carry the unit's own words; it stays the one row of its item.
             # List 2649: no text match and no producer pairing covers an entry; only its own item row does.
             if _entry_row(rows, change.item, merged):
                 covered.append(change)
             continue
+        line = _line_identity(change)
+        if line in matched:
+            covered.append(change)
+            continue
         for index, row in enumerate(rows):
+            native = item_changes.native(row["#"])
+            if native:
+                target = change.item.work_item
+                if (index in used or row[CHECK] != change.item.how()
+                        or isinstance(target, WorkListItem) and row[ITEM] != target.identity):
+                    continue
             if _covered([row], change, repo):
+                if native:
+                    matched.add(line)
                 covered.append(change)
                 used.add(index)
                 break
@@ -2518,7 +2547,7 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
         found = _HASH.search(row.get("Merged", ""))
         # A record entry pairs with the unit's line by item, through _enrich_entry, not by position.
         entry = record_entry(row.get(CHECK, ""))
-        if (index not in used and not entry and found is not None
+        if (index not in used and not entry and not item_changes.native(row["#"]) and found is not None
                 and (found[0].startswith(merged) or merged.startswith(found[0]))):
             candidates = remaining.get(row.get(PRODUCER, ""))
             if candidates is not None and (change := next(candidates, None)) is not None:
@@ -2562,7 +2591,7 @@ def record_entry(check: str, *, hidden: bool = True) -> bool:
     return _plain(check).startswith(words)
 
 
-def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> str | None:
+def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str, preview: bool) -> str | None:
     """List 2607: the unit's own line goes on the entry that the merge added before the push, never a second row.
 
     The entry is the row of this merge with the record's check words, on the line's item; with no item cell,
@@ -2576,6 +2605,15 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
     # A line with no item cell goes on the entry of the item that it takes later: its trailer, then its checkpoint.
     named = (item.work_item.identity if isinstance(item.work_item, WorkListItem)
              else next((fallback.identity for fallback in item.fallback_items if isinstance(fallback, WorkListItem)), ""))
+    if item_changes.moved():
+        matches = [row for row in item_changes.rows(path) if _of_merge(row["Merged"], merged)
+                   and record_entry(row[CHECK], hidden=False) and (not named or row[ITEM] == named)]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        image = _entry_image(item.image, row[IMAGE], row["#"], preview=preview) if item.image else row[IMAGE]
+        saved = item_changes.enrich(path, row, item, image, preview)
+        return _join_cells(_cell(value) for value in saved.values())
     for section in (SECTION, REVIEWED):
         if not any(line.strip() == section for line in lines):
             continue
@@ -2606,30 +2644,29 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
     return None
 
 
-def _entry_image(line_image: str, entry_image: str, row: str) -> str:
+def _entry_image(line_image: str, entry_image: str, row: str, *, preview: bool = False) -> str:
     """The picture of a filled entry: the line's image, else the picture that a merge tool put on the entry.
 
     A commit trailer cannot change, so a replaced picture on the entry stands for a line image that is gone.
     Each later scan then finds the merge done and does not read the gone image again (List 2467).
     """
     try:
-        return _row_image(line_image, row)
+        return _row_image(line_image, row, preview=preview)
     except ChangeReviewError:
         if entry_image:
-            return _row_image(entry_image, row)
+            return _row_image(entry_image, row, preview=preview)
         # An entry is text only, so a picture that nate approved and the store let go leaves the cell empty.
         if image_store.approved_at(line_image) is not None:
             return ""
         raise
 
 
-def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: str) -> str:
+def _held(rows: Iterable[dict[str, str]], changes: list[Visible], merged: str) -> str:
     """The To review row that already holds one of `changes` from the merge `merged`, or empty. A short
     hash and a longer one of the same merge match: on 2026-10-22 rows written with 8-character hashes
     repeated rows written with 7 (C94-C99 of C74-C79)."""
     wanted = {item.change for item in changes}
-    for line in rows:
-        row = dict(zip(columns, (_plain(cell) for cell in _table_cells(line, columns))))
+    for row in rows:
         found = _HASH.search(row.get("Merged", ""))
         if (found is not None and row.get("Change") in wanted
                 and (found[0].startswith(merged) or merged.startswith(found[0]))):
@@ -2640,7 +2677,7 @@ def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: s
 def pending(path: Path) -> list[dict[str, str]]:
     """Each row still to review, as its cells by column name. Reads only."""
     lines = read(path).splitlines(keepends=True)
-    return _review_table(path, lines, SECTION)
+    return [*_review_table(path, lines, SECTION), *item_changes.rows(path)]
 
 
 def scope_list(doc: Path, *, record: staff.StaffSnapshot | None = None,
@@ -2721,6 +2758,7 @@ def routed_review_entries(path: Path, doc: Path, below: bool = False,
     return _routed_review_entries(path, doc, below, record if record is not None else staff.snapshot(), sources=sources)
 
 
+@item_changes.session
 def _routed_review_entries(path: Path, doc: Path, below: bool, record: staff.StaffSnapshot, *,
                            sources: list[Path] | None = None) -> list[tuple[ProductionReviewList, change_routing.ChangeOwner, dict[str, str]]]:
     """Route all rows with one consistent staff snapshot."""
@@ -2728,7 +2766,7 @@ def _routed_review_entries(path: Path, doc: Path, below: bool, record: staff.Sta
         sources.append(doc)
     listed = {item.path.absolute(): item for item in scope_lists(path, doc, below, record=record, sources=sources)}
     folder = lists_directory() if sources is None else lists_directory(sources=sources)
-    for source in issues.source_paths(folder, PREFIX + "*.md", sources=sources):
+    for source in (*issues.source_paths(folder, PREFIX + "*.md", sources=sources), *item_changes.paths(folder)):
         _ = listed.setdefault(source.absolute(), ProductionReviewList(source, _owner(source)))
     documents = {row.name: row.doc.path for row in record.find(kind="showrunner")
                  if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))}
@@ -2816,7 +2854,7 @@ def scope_entries(path: Path, doc: Path, below: bool = False, *,
         entry = scoped.entry
         prefix = (f"{_owner(scoped.review_list.path)}/"
                   if scoped.review_list.path.absolute() != path.absolute() else "")
-        key = prefix + entry.key
+        key = entry.key if item_changes.native(entry.key) else prefix + entry.key
         after = prerequisite_key(entry.after, scoped.review_list.path, path)
         entries.append(replace(entry, key=key,
                                item=entry.item | {"#": display_id(entry.item, scoped.owner.tab)}, after=after))
@@ -2837,6 +2875,7 @@ class ChangeQueue:
     entries: list[urgency.Entry[dict[str, str]]]
 
 
+@item_changes.session
 def change_queue(path: Path, scope: Path | WholeReviewList, below: bool = False, *,
                  prepared: PreparedChangeLists | None = None) -> ChangeQueue:
     """The same change rows and pin for /next and change_review show."""
@@ -3494,11 +3533,12 @@ def _covered_items(commits: Sequence[Commit], checkpoint_items: Mapping[str, Che
     return covered
 
 
+@item_changes.session
 def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
     """Each (item, merge hash) that has an entry on a change list, in To review or Reviewed, and is not withdrawn."""
     if paths is None:
         folder = lists_directory()
-        paths = sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []
+        paths = sorted({*folder.glob(PREFIX + "*.md"), *item_changes.paths(folder)})
     keys: set[tuple[str, str]] = set()
     for path in paths:
         for row in review_rows(path):
@@ -3510,11 +3550,12 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
     return keys
 
 
+@item_changes.session
 def unfilled_entries(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
     """Each (item, merge hash) whose To review entry still has the words of a record, with no check steps."""
     if paths is None:
         folder = lists_directory()
-        paths = sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []
+        paths = sorted({*folder.glob(PREFIX + "*.md"), *item_changes.paths(folder)})
     keys: set[tuple[str, str]] = set()
     for path in paths:
         for row in review_snapshot(path).pending:
@@ -3560,6 +3601,7 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
 
 
 @admitted
+@item_changes.session
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
                 record: staff.StaffSnapshot | None = None) -> list[str]:
     """List 2607: before main moves, add the change of each merge in origin/main..tip to its item.
@@ -3596,6 +3638,7 @@ BACKFILL_CLOSER = "List 2649 backfill"
 
 
 @admitted
+@item_changes.session
 def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
                              write: bool = True, folder: Path | None = None) -> list[str]:
     """Move matching open entries to Reviewed as the backfill tool.
@@ -3611,7 +3654,7 @@ def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, pr
     closed: list[str] = []
     for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
         for row in review_snapshot(path).pending:
-            if not _backfill_candidate(row, keys):
+            if item_changes.native(row["#"]) or not _backfill_candidate(row, keys):
                 continue
             if not write or _edit(path, production, day, _backfill_close(path, row["#"], keys, verdict, day),
                                   lambda _: f"backfill close {row['#']}"):
@@ -3644,13 +3687,16 @@ def _backfill_close(path: Path, row: str, keys: Collection[tuple[str, str]], ver
 
 
 @admitted
+@item_changes.session
 def remove_changes(merge: str, production: Path) -> list[str]:
     """List 2607: a merge that never reaches main takes back the entries it added before its push."""
     folder = lists_directory()
     short = merge[:SHORT]
-    removed: list[str] = []
+    removed = item_changes.take_back(merge) if item_changes.moved() else []
     for path in sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []:
         for row in review_snapshot(path).pending:
+            if item_changes.native(row["#"]):
+                continue
             found = _HASH.search(row.get("Merged", ""))
             if (found is None or not (found[0].startswith(short) or short.startswith(found[0]))
                     or not record_entry(row.get(CHECK, ""))):
@@ -3662,6 +3708,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
 
 
 @admitted
+@item_changes.session
 def take_back_changes(merges: Iterable[str], production: Path) -> list[str]:
     """List 2607 (Opus read point 3): merges that are undone before main has them take back their entries.
 
@@ -3980,6 +4027,8 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
     repos = _item_repositories(repo, snapshots, record)
     for path, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
+            if item_changes.native(row["#"]):
+                continue
             choice = links.propose(path, row, repos)
             title = _change_item_title(row)
             verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
@@ -4011,6 +4060,8 @@ def trial_items(paths: Sequence[Path], repo: Path, folder: Path, slices: int) ->
     for path, snapshot in snapshots.items():
         tab = counts.setdefault(_owner(path), Counter())
         for row in (*snapshot.pending, *snapshot.reviewed):
+            if item_changes.native(row["#"]):
+                continue
             choice = links.propose(path, row, repos)
             if choice.identity:
                 plan = "link, item closed" if choice.identity in closed_items else "link, item open"
@@ -4223,6 +4274,8 @@ def _backfill_tables(paths: Collection[Path]) -> _BackfillTables:
             raise ChangeReviewError(f"{path}: expected a regular review table")
         snapshot = snapshots[path] = review_snapshot(path)
         for fields in (*snapshot.pending, *snapshot.reviewed):
+            if item_changes.native(fields["#"]):
+                continue
             key = f"{_owner(path)}/{fields['#']}"
             if key in rows:
                 duplicates.add(key)
@@ -4841,6 +4894,11 @@ def lands(verdict: str) -> bool:
     return _LANDS.match(verdict) is not None
 
 
+def _require_table_row(row: str) -> None:
+    if item_changes.native(row):
+        raise ChangeReviewError(f"{row} is a List change. The table command cannot change it.")
+
+
 def _to_review(path: Path, lines: list[str], row: str) -> tuple[list[str], int]:
     """The To review table's column names and the index of `row` in it; a row not there is refused."""
     columns, first, end = _table(path, lines, SECTION)
@@ -4863,11 +4921,14 @@ class RowWrite[Result]:
     after: Callable[[], None]
 
 
+@item_changes.session
 def _remove_unused_image(path: Path, identity: str) -> None:
     """Remove an image only after all known review lists release it."""
     with _image_reference_lock():
+        item_changes.drop_index()
         try:
             paths = {path, *path.parent.glob(PREFIX + "*.md"), *lists_directory().glob(PREFIX + "*.md")}
+            paths.update(item_changes.paths(lists_directory()))
             for member in staff.initial_snapshot().find(kind="showrunner"):
                 if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc)) and member.doc.path.is_file():
                     named = _line_value(member.doc.path)
@@ -4916,6 +4977,7 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
 def edit_row(path: Path, row: str, item: Visible | KeepRowText, day: date, production: Path,
              *, image: str = "") -> str:
     """Edit a row and remove its previous image when no review row uses it."""
+    _require_table_row(row)
     change = _edit_write(path, row, item, image)
     written = _edit(path, production, day, change.write, lambda _: f"edit {row}")
     change.after()
@@ -4925,6 +4987,7 @@ def edit_row(path: Path, row: str, item: Visible | KeepRowText, day: date, produ
 def mark_row(path: Path, row: str, now: datetime, production: Path) -> str:
     """Mark `row` important to the user, keeping its prerequisite; return the row written."""
 
+    _require_table_row(row)
     def write(lines: list[str]) -> str:
         _add_column(path, lines, SECTION, URGENCY)
         columns, index = _to_review(path, lines, row)
@@ -5106,6 +5169,7 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
 
 def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) -> None:
     """Move a linked fault to To review before the next check or question."""
+    _require_table_row(row["#"])
     day = today()
     local_row = row['#']
     _ = _edit(path, production, day,
@@ -5214,6 +5278,7 @@ def record_verdict(
     file_linked_report: bool = False,
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once. Remove unused images from unlinked rows."""
+    _require_table_row(row)
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
                    report_warning=report_warning, publish=publish)
@@ -5235,6 +5300,7 @@ def withdraw_row(path: Path, row: str, words: str, stamp: datetime, production: 
     A withdrawn row stays on its List item as withdrawn. off_item also takes the link off the item:
     a take-back and the repair of an entry on the wrong item use it.
     """
+    _require_table_row(row)
     reason = _words("reason", words)
     event = review_events.ReviewLog(stamp, _caller_name(), WITHDRAWAL_PREFIX + reason)
 
@@ -5324,6 +5390,7 @@ def _closed_withdrawal(path: Path, lines: list[str], row: str) -> tuple[int, dic
 
 def reopen_row(path: Path, row: str, words: str, stamp: datetime, production: Path) -> None:
     """Restore a withdrawn row and record who reopened it."""
+    _require_table_row(row)
     reason = _words("reason", words)
 
     def write(lines: list[str]) -> None:
@@ -5356,6 +5423,7 @@ def reopen_row(path: Path, row: str, words: str, stamp: datetime, production: Pa
 
 def correct_withdraw_who(path: Path, row: str, at: str, who: str, production: Path) -> None:
     """Correct one withdrawal event in either review table."""
+    _require_table_row(row)
     stamp = _words("at", at)
     name = _words("who", who)
 
@@ -5699,9 +5767,11 @@ def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners
     pending = _review_table(path, lines, SECTION, skipped_row=skipped_row)
     history = (_review_table(path, lines, REVIEWED, skipped_row=skipped_row)
                if any(line.strip() == REVIEWED for line in lines) else [])
+    pending.extend(row for row in item_changes.rows(path) if not selected_rows or row["#"] in selected_rows)
     return ReviewListSnapshot(text, pending, history, owner_rows)
 
 
+@item_changes.session
 def _review_snapshots(paths: Iterable[Path], *, sources: list[Path] | None = None,
                       include_reviewed: bool = True) -> dict[Path, ReviewListSnapshot]:
     """Report unreadable lists once. A source collector requires complete reads."""
@@ -5759,6 +5829,7 @@ def record_review_log(path: Path, row: str, words: str, production: Path, who: s
                       legacy: review_events.ReviewLog | None = None,
                       before: review_events.ReviewLog | None = None) -> None:
     """Keep the user's Review action in the authoritative table row."""
+    _require_table_row(row)
     now = datetime.now().astimezone(user_zone())
     event = review_events.ReviewLog(now if event_time == "write-time" else event_time, who, words, feedback_request_id)
     _edit(path, production, now.date(), lambda lines: _append_review_log(
@@ -5768,6 +5839,7 @@ def record_review_log(path: Path, row: str, words: str, production: Path, who: s
 
 def save_item_link(path: Path, row: str, identity: str, production: Path) -> None:
     """Save the item that holds the pending row's review key."""
+    _require_table_row(row)
     def write(lines: list[str]) -> None:
         _add_column(path, lines, SECTION, ITEM)
         columns, index = _to_review(path, lines, row)
@@ -5922,6 +5994,7 @@ def _moved_review_reads(path: Path, row: str, times: tuple[datetime, ...]
 
 
 def _move_item(target: ReviewRowTarget, separate: WorkListItem, work: WorkListItem) -> None:
+    _require_table_row(target.row)
     if separate == work:
         raise ChangeReviewError("--from and --item must name different items")
     path, row = target.path, target.row
@@ -6023,6 +6096,7 @@ def _review_move_has_answer(cells: Mapping[str, str]) -> bool:
 
 def _clear_item_link(path: Path, row: str, expected: str) -> str:
     """Clear the Item cell if it still contains the expected List number."""
+    _require_table_row(row)
     key = f"{_owner(path)}/{row}"
     with _list_lock(path):
         if path.is_symlink() or not path.is_file():
@@ -6053,6 +6127,7 @@ def _clear_item_link(path: Path, row: str, expected: str) -> str:
 
 def set_row_kind(path: Path, row: str, kind: str, production: Path) -> str:
     """Classify by whether the change alters something the user runs or sees."""
+    _require_table_row(row)
     if kind not in REVIEW_KINDS:
         raise ChangeReviewError("--kind must be 'See in action' or 'Read only'")
 
@@ -6076,11 +6151,11 @@ def end_row_scratch(path: Path, row: str) -> list[str]:
     from scripts.lib import scratch
 
     try:
-        _ = scratch.end(f"row:{_owner(path)}-{row}")
+        _ = scratch.end(item_changes.task(_owner(path), row))
         lines: list[str] = []
     except (conf.Unusable, scratch.ScratchError, OSError) as error:
         lines = [f"{SCRATCH_NOT_REMOVED} {error}"]
-    return lines + end_try_folder(path, row)
+    return lines if item_changes.native(row) else lines + end_try_folder(path, row)
 
 
 def end_try_folder(path: Path, row: str) -> list[str]:
@@ -6416,6 +6491,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                  cleanup: PendingVerdictCleanup | NoVerdictCleanup = NO_VERDICT_CLEANUP,
                  superseded: str = '', file_linked_report: bool = False) -> VerdictSaved | VerdictRefused:
     """Check the exchange and save the verdict under the same delivery lock."""
+    _require_table_row(row)
     verdict = _words("verdict", verdict)
     local_row = _row_id("row", row.rpartition("/")[2])
     shown = row_display_id(path, local_row)
@@ -6560,7 +6636,7 @@ def hold_for_row(path: Path, row: str, folders: list[str]) -> list[str]:
     lines: list[str] = []
     for folder in folders:
         try:
-            task = scratch.hold(Path(folder).expanduser(), f"row:{_owner(path)}-{row}", f"change review {row}")
+            task = scratch.hold(Path(folder).expanduser(), item_changes.task(_owner(path), row), f"change review {row}")
         except (scratch.ScratchError, OSError) as error:
             lines.append(f"not held: {error}")
             continue
@@ -6721,6 +6797,9 @@ class _ScannedMerges:
         if self._links is None:
             records: Mapping[str, _BackfillListItem]
             try:
+                if item_changes.moved():
+                    self._links = {identity: row.item.reviews for identity, row in item_changes.index().items.items()}
+                    return self._links
                 records = _list_items_api().change_backfill_records().items
             except (ChangeReviewError, OSError, ValueError):
                 # An unreadable List item leaves each merge unproven; the scan reads it and reports the item.
@@ -6737,7 +6816,7 @@ class _ScannedMerges:
         if not rows:
             return None
         links = self._links_by_item()
-        return all(not (item := _plain(row.get(ITEM, ""))) or f"{_owner(path)}/{row['#']}" in links.get(item, ())
+        return all(not (item := _plain(row.get(ITEM, ""))) or item_changes.qualified(_owner(path), row["#"]) in links.get(item, ())
                    for row in rows)
 
     def _complete(self, short: str, paths: tuple[Path, ...]) -> bool:
@@ -6752,6 +6831,7 @@ class _ScannedMerges:
                 rows = _changes(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeError):
                 rows = []
+            rows.extend(item_changes.rows(path))
             for row in rows:
                 if (found := _HASH.search(row.get("Merged", ""))) is not None:
                     index.setdefault(found[0][:SHORT], []).append(row)
@@ -6922,6 +7002,7 @@ def list_ready(repo: Path, production: Path, merge_branch: str, *,
 
 
 @admitted
+@item_changes.session
 def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                     review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
                     selection: ReadinessScan | CompletedStep | AddBeforePush = _READINESS_SCAN,
@@ -6980,7 +7061,8 @@ class _MergeFacts:
 @contextmanager
 def _ready_target(path: Path, record: staff.StaffSnapshot, *, derived: bool) -> Generator[Path]:
     """Find the same owner's moved list under the directory lock."""
-    if not derived or not path.name.startswith(PREFIX) or path.parent.resolve() != lists_directory().resolve():
+    if (item_changes.moved() or not derived or not path.name.startswith(PREFIX)
+            or path.parent.resolve() != lists_directory().resolve()):
         yield path
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -7176,18 +7258,19 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                 try:
                     derived = review_list is None or bool(own_list and Path(own_list).expanduser().absolute() == path.absolute())
                     with _ready_target(path, record, derived=derived) as target:
-                        written = append_rows(target, selected, stamp.date(), short, owner_doc, record=record, repo=repo,
+                        written = append_rows(target, selected, stamp.date(), merge if item_changes.moved() else short,
+                                              owner_doc, record=record, repo=repo,
                                               on_hold=note if isinstance(selection, ReadinessScan) else None,
                                               merge_changes=merge_changes[path], added_at=stamp,
                                               on_image_problem=image_problem, readiness=commit_report, bind_items=True,
                                               rehearsal=rehearsal, settled=settled)
                 except ReviewListDurabilityUnconfirmed as error:
                     raise ReviewListDurabilityUnconfirmed(path, [*rows, *error.written_rows], error) from error
-                except (ChangeReviewError, OSError, UnicodeError) as error:
+                except (ChangeReviewError, OSError, UnicodeError, list_records.ListError) as error:
                     raise ReviewListWriteFailed(path, rows, error) from error
                 rows.extend(WrittenReviewRow(target, row) for row in written)
                 written_paths.append(target)
-                if rehearsal is None:
+                if rehearsal is None and not item_changes.moved():
                     close_confirmed_hidden(target, written, merge, production, stamp.date())
             return settled
 
@@ -7211,7 +7294,8 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             saved_items = {saved.item for saved in delivery_store.records_for_merge(merge)}
             pairs, sources = required_pairs(repo, merge, write_commits, saved_items)
             try:
-                listed = frozenset(_list_items_api().change_backfill_records().items)
+                listed = (frozenset(item_changes.index().items) if item_changes.moved()
+                          else frozenset(_list_items_api().change_backfill_records().items))
             except (ChangeReviewError, OSError, ValueError) as error:
                 # An unreadable List leaves the pairs unproven: a merge run that needs this merge holds, and a
                 # plain scan reports the List item elsewhere.
@@ -7393,6 +7477,20 @@ def _register_automatic_image(image: str, output: str) -> tuple[str, str]:
 class ReviewRowTarget:
     path: Path
     row: str
+
+
+@item_changes.session
+def show_target(value: str, production: str, review_list: Path | None = None) -> ReviewRowTarget:
+    if re.fullmatch(r"L[1-9][0-9]*", value) and item_changes.moved():
+        value = item_changes.last_key(value)
+        if not value:
+            raise RowNotListed("The change is not on a review list.")
+    if item_changes.native(value):
+        path = item_changes.path_for(lists_directory(), value)
+        if path is None or (review_list is not None and path != review_list.expanduser()):
+            raise RowNotListed("The change is not on a review list.")
+        return ReviewRowTarget(path, value)
+    return resolve_row(value, production=production, review_list=review_list)
 
 
 def _row_option(options: CommandLine) -> ReviewRowTarget:
@@ -7801,7 +7899,7 @@ def _run(options: CommandLine) -> int:
                                requested_item=requested_item, requester=caller.id if caller else list_exchange.Nate.USER)
             console_text.clear_refusal(key)
             row = row_id(rows[0])
-            print(row)
+            print(row.split("/")[2] if item_changes.native(row) else row)
             for line in hold_for_row(path, row, options.hold or []):
                 print(line)
         case "batch":
@@ -7848,7 +7946,7 @@ def _run(options: CommandLine) -> int:
             print(saved)
         case "show":
             if options.row:
-                target = _row_option(options)
+                target = show_target(options.row, options.production, Path(options.list) if options.list else None)
                 selected = next((row for row in review_rows(target.path) if row["#"] == target.row), None)
                 if selected is None:
                     raise RowNotListed("The change is not on a review list.")
@@ -7956,6 +8054,7 @@ def _run(options: CommandLine) -> int:
 
 
 @admitted
+@item_changes.session
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "add-changes", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",

@@ -3148,6 +3148,25 @@ def _change_item(number: int, title: str, owner: staff.StaffId, review_key: str,
                      requested_by=requested_by, reviews=(review_key,))
 
 
+def change_task(title: str, owner: staff.StaffId, requester: staff.StaffId | list_exchange.Nate,
+                key: Callable[[int], str], attach: Callable[[ListItem], ListItem], preview: int) -> ScannedListRow:
+    """Save the new Task and its first report together. A preview only assigns the number."""
+    members = staff.authority_snapshot()
+    route = report_route(owner, members)
+    requested_by = RequestedBy.NATE if requester is list_exchange.Nate.USER else filing_requester(requester, members)
+    store = item_store(route.keeper)
+    with nullcontext() if preview else _list_allocation(store):
+        number = max(preview, store.next_number())
+        item = _change_item(number, title, owner, key(number), "change review", ItemType.TASK, route,
+                            requested_by=requested_by)
+        item = attach(item)
+        _require_active_producers((item.producer,), members)
+        if not preview:
+            store.reserve_number(number)
+            _save(store, item)
+        return ScannedListRow(route.keeper, item)
+
+
 def add_change_item(title: str, *, owner: staff.StaffId, review_key: str, source: str,
                     requester: staff.StaffId | list_exchange.Nate = list_exchange.Nate.USER,
                     kind: ItemType = ItemType.TASK) -> str:
