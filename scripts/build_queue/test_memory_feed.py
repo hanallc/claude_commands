@@ -1286,6 +1286,15 @@ document.getElementById("result").textContent =
                 hover = "\n".join(tips["waiters"][0])
                 self.assertIn(f"AWS: no lane set\nDetails\n{missing.key} in build_targets.conf", hover)
 
+    def test_kept_mac_run_shows_the_queue_reason_during_a_block(self) -> None:
+        for reason in ("", "busy"):
+            with self.subTest(kept_reason=reason):
+                page = self.macroute_page(mac_state="hold", mac_only=True, recorded_scope=True, placement_reason=reason)
+                rows = cast(list[dict[str, object]], json.loads(memory_feed.page_json(page))["waiters"])
+                kept = next(row for row in rows if row["pid"] == 8100)
+                self.assertNotIn("fixture owner", json.dumps(kept))
+                self.assertNotIn("build hold", json.dumps(kept))
+
     def test_mac_only_wait_row_names_the_run_that_holds_cleanup(self) -> None:
         reason = "held by submitting-session hana run (cleanup)"
         candidate = placement.CandidateEligibility(

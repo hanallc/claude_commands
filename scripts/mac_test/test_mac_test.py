@@ -1806,8 +1806,56 @@ for arguments in (
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse((self.state_directory / "block.json").exists())
 
+    def test_block_rechecks_queue_state_at_publication(self) -> None:
+        from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.build_queue import admission_records, admission_state, admission_wire, placement
+        from scripts.buildlog import store
+
+        self.write_config(ci_repo="")
+        path = self.root / "buildlog/admission/state.json"
+        path.parent.mkdir(parents=True)
+        owner = self.start_child()
+        start = process_identity.process_start(owner.pid)
+        assert isinstance(start, process_identity.Started)
+        assignment = placement.PlacementAssignment("episode", "attempt", placement.PlacementDestination(
+            "mac", "mac", "fixture-mac", claim_state.WholeMacScope()), execution_identity.SourceKeyKnown("source"),
+            placement.SubmittingOwner(store.host_name(), owner.pid, start.start), NoOwningSession(), time.time())
+        write = mac_test.write_block
+
+        for stage in ("first read", "second read", "launch"):
+            with self.subTest(stage=stage):
+                state = admission_state.ServiceState({}, {}, {}, admission_records.ReadyToStart())
+                state.assignments["step"] = admission_records.SavedPlacementAssignment(assignment)
+                _ = path.write_text("[]" if stage == "first read" else admission_wire.encode_record(state))
+
+                def publish(destination: Path, block: mac_test.PendingMacBlock | mac_test.ActiveMacBlock) -> None:
+                    if stage == "launch":
+                        state.assignments["step"] = admission_records.SavedPlacementAssignment(
+                            assignment, permission=placement.PermissionConsumed(time.time()))
+                        _ = path.write_text(admission_wire.encode_record(state))
+                    else:
+                        _ = path.write_text("null")
+                    write(destination, block)
+
+                with mock.patch.object(mac_test, "write_block", publish):
+                    result = self.command("block", "--holder", "alice", "--for", "rendering")
+                if stage == "launch":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("waits for 1 run that already started", result.stdout)
+                    self.assertEqual(len(self.hold_events()), 1)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stderr.splitlines(), [f"state unreadable: cannot read the queue state at {path}"])
+                    self.assertIsInstance(mac_test.read_block(self.state_directory / "block.json"), mac_test.NoMacBlock)
+                    self.assertEqual(self.hold_events(0), [])
+
     def test_pending_block_records_begin_before_it_becomes_active(self) -> None:
-        result = self.command("claim", "--pid", str(os.getpid()), "--what", "local tests", "--worktree", str(self.root))
+        from scripts.build_queue import target_availability
+        from scripts.build_targets import target_config, targets
+        from scripts.buildlog import holds
+
+        owner = self.start_child()
+        result = self.command("claim", "--pid", str(owner.pid), "--what", "local tests", "--worktree", str(self.root))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         blocked = self.command("block", "--holder", "alice", "--for", "rendering")
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
@@ -1815,13 +1863,34 @@ for arguments in (
         self.assertEqual(block["state"], "pending")
         self.assertEqual([(row["event"], row["hold_key"]) for row in self.hold_events()], [("began", block["since"])])
         self.save_old_block_words(block)
-        _ = self.release_claim(os.getpid())
+        self.assert_command(self.release_claim(owner.pid), 0, "")
+        self.assertIn("waits for 1 run that already started", self.command("status").stdout)
+        waiting = "waits for 1 run that already started"
+        self.assertIn(waiting, self.command("status", "--target", "mac").stdout)
+        with mock.patch.dict(os.environ, self.environment):
+            self.assertIn(waiting, " ".join(holds.now_lines(holds.read_current_holds())))
+            snapshot = targets.ssh_target_snapshot(target_config.configured_ssh_target("mac"))
+            rows = target_availability.availability_rows((snapshot,), {}, LOCAL_ZONE)
+            self.assertIn(waiting, rows[0]["reason"])
+        other = self.start_child()
+        self.assert_command(self.command("claim", "--pid", str(other.pid), "--what", "other tests"),
+                            10, "blocked by alice: rendering\n")
+        self.claim(owner, "next step")
+        self.assert_command(self.release_claim(owner.pid), 0, "")
+        self.assertEqual(self.logged_arguments("send-delivered"), [])
+        self.stop_child(owner)
+        watcher = self.start_command("watch")
+        _ = self.wait_for_free_message({"kind": "sent"})
         status = self.command("status")
         self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
         self.assertIn(f'nate: "{fixture_hold_words().quote}" (2026-10-01 11:30 EDT)', status.stdout)
         self.assertEqual(self.block_state()["state"], "active")
         self.assertEqual(self.block_state()["words"], block["words"])
         self.assertEqual(len(self.hold_events()), 1)
+        _ = self.command("unblock", "--holder", "alice")
+        stdout, stderr = watcher.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(watcher.returncode, 0, stdout + stderr)
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
 
     def test_pending_block_with_only_own_claim_activates_without_free_message(self) -> None:
         self.write_config(ci_repo="")
@@ -1867,6 +1936,18 @@ for arguments in (
                 self.assertEqual(self.block_state()["waiting_on"], {"kind": "local_run", "what": "other tests"})
                 self.assert_command(self.release_claim(other.pid), 0, "")
         self.assertEqual(self.logged_arguments("send-delivered"), [])
+
+        (self.state_directory / "block.json").unlink()
+        self.assert_command(self.command("claim", "--pid", str(other.pid), "--what", "other tests",
+                                         "--worktree", str(other_repository)), 0, "claimed\n")
+        blocked = self.command("block", "--holder", "alice", "--for", "rendering", environment=environment)
+        self.assertEqual(blocked.returncode, 0, blocked.stderr)
+        self.assert_command(self.release_claim(other.pid), 0, "")
+        self.stop_child(other)
+        for _ in range(2):
+            self.assertEqual(self.command("status").returncode, 0)
+        self.assertEqual(self.block_state()["state"], "active")
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
 
     def test_block_placed_during_own_claim_is_active_without_free_message(self) -> None:
         owner = self.start_child()

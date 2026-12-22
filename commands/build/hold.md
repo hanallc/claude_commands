@@ -44,8 +44,10 @@ Other CI requests stay queued until release.
 
 On natedev, the command keeps CI workers, builds that the enforcer could stop, and outermost gates that hold work.
 A gate holds work when it has a cargo child, an admission reservation, a live Mac or AWS claim, or a remote waiter.
-On an SSH target, the command keeps the run of each started step on that target. `BUILDLOG_RUN` names the run, as on natedev.
-Every `verify.sh` call and step of a kept run finishes. A step with no recorded run keeps its outermost gate.
+On an SSH target, the command keeps runs that started a step there.
+On the Mac and its Linux guest, a saved launch permission identifies a started run even between steps.
+A direct claim keeps its owner's run.
+Every `verify.sh` call and step of a kept run finishes. A step with no recorded run keeps its outermost gate or its runner.
 The command publishes the hold and repeats discovery before it starts the enforcer.
 The second discovery adds only processes whose boot-relative start ticks do not exceed the publication bound.
 A concurrent release ends the command without restoring the hold.

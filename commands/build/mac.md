@@ -14,9 +14,12 @@ The command does not verify his words.
 1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_test.py block --holder '<your session name>' --for '<why>' [--hours N]`.
    A unit director also passes `--showrunner '<showrunner name>'`.
    Resolve the name with `~/.claude/scripts/lib/py ~/.claude/scripts/production/showrunners.py name <showrunner name>`.
-   The block admits the holder's claims and refuses other sessions' new Mac work.
+   A run that already started on the Mac or its Linux guest finishes all its steps.
+   New work waits, except for the holder's own work.
+   Use `/build:hold clear mac` to stop Mac steps that the queue started.
+   Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
    It disables CI's Mac switch while pending or active.
-   Existing local work and CI Mac jobs finish first.
+   The block waits for existing CI Mac jobs.
    The free message arrives when that work ends.
    New CI runs skip macOS and remain green.
    Repeat the listed CI commits after release.

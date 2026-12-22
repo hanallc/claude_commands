@@ -6858,7 +6858,7 @@ class AdmissionServer:
         return placement.HostEvidenceKey(destination, request.constraints.session,
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
-            request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
+            request.owner if destination.provider in ("local", "mac", "ssh") else placement.NoLocalHoldOwner(),
             request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only,
             mac_berth_installer=destination.target == "mac" and self._is_mac_berth_installer(request))
 
@@ -7008,7 +7008,8 @@ class AdmissionServer:
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, now, "", backoff)
         try:
-            block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
+            block = mac_test.blocking_claim_block(
+                mac_test.state_paths(), key.session, self.owner_lineage(key.local_hold_owner))
         except claim_state.StateReadError as error:
             return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion(
                 f"The guest block file is unreadable. {error}"))
@@ -7556,7 +7557,7 @@ class AdmissionServer:
         paths = claim_state.state_paths(name)
         settings = target.settings if isinstance(target, target_config.SshTarget) else eligibility.DEFAULT_MAC_SETTINGS
         capacity = mac_test.free_now(paths, settings, Path(key.repository), session=key.session,
-                                    configuration=reading.settings.configuration,
+                                    lineage=self.owner_lineage(key.local_hold_owner), configuration=reading.settings.configuration,
                                     mac_scope=key.destination.scope, recover_mac_backoff=True,
                                     switch_check=key.mac_switch_check)
         if capacity == "blocked":
@@ -7585,6 +7586,14 @@ class AdmissionServer:
                 return execution_identity.ExecutionNotStarted()
         return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", reading.observed_at)
 
+    def owner_lineage(self, owner: placement.SubmittingOwner | placement.NoLocalHoldOwner) -> process_lineage.CallerLineage:
+        """Only the submitting process can use a kept run."""
+        from scripts.build_targets import build_targets
+
+        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host:
+            return build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
+        return process_lineage.UnavailableCallerLineage("the caller identity is unavailable")
+
     def _target_hold(
         self, destination: placement.PlacementDestination, session: placement.SubmittingSession,
         owner: placement.SubmittingOwner | placement.NoLocalHoldOwner,
@@ -7601,9 +7610,7 @@ class AdmissionServer:
             unknown = placement.ResourceHolderUnknown()
             if not local and not holds.in_force:
                 return placement.AllowedHost(), unknown
-            lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
-                       if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host
-                       else build_targets.UnavailableCallerLineage("the caller identity is unavailable"))
+            lineage = self.owner_lineage(owner)
             blocking = build_targets.hold_waited_on(holds, session, directory, lineage)
             if isinstance(blocking, build_targets.NoBlockingHold):
                 return placement.AllowedHost(), unknown
@@ -7623,7 +7630,16 @@ class AdmissionServer:
         if destination.provider not in ("mac", "ssh"):
             return placement.AllowedHost(), placement.ResourceHolderUnknown()
         try:
-            return self._target_hold(destination, session, owner)
+            hold, holder = self._target_hold(destination, session, owner)
+            if (isinstance(hold, placement.AllowedHost)
+                    and (destination.provider == "mac" or is_mac_linux_guest(destination))):
+                from scripts.mac_test import mac_test
+
+                paths = mac_test.state_paths() if is_mac_linux_guest(destination) or destination.target == "mac" else mac_test.state_paths(destination.target)
+                block = mac_test.blocking_claim_block(paths, session, self.owner_lineage(owner))
+                if not isinstance(block, mac_test.NoMacBlock):
+                    return placement.TemporaryExclusion("blocked"), holder
+            return hold, holder
         except (OSError, ValueError) as error:
             return (placement.EvidenceNeeded(f"{destination.target} hold state is unreadable: {error}"),
                     placement.ResourceHolderUnknown())
@@ -7706,7 +7722,8 @@ class AdmissionServer:
                 try:
                     answer = build_targets.ssh_target_eligibility(target, Path(request.constraints.repository),
                         request.constraints.package, kind, target_config.ANY_ELIGIBLE_TARGET, new_step=True,
-                        session=key.session, configuration=configuration, mac_scope=destination.scope,
+                        session=key.session, lineage=self.owner_lineage(key.local_hold_owner),
+                        configuration=configuration, mac_scope=destination.scope,
                         recover_mac_backoff=recover, request_disk_recovery=self._request_mac_disk_recovery)
                 finally:
                     if recover:
@@ -7715,7 +7732,7 @@ class AdmissionServer:
             else:
                 answer = build_targets.mac_target_eligibility(target, Path(request.constraints.repository),
                     request.constraints.package, kind, target_config.ANY_ELIGIBLE_TARGET, session=key.session,
-                    configuration=configuration, mac_scope=destination.scope,
+                    lineage=self.owner_lineage(key.local_hold_owner), configuration=configuration, mac_scope=destination.scope,
                     request_disk_recovery=self._request_mac_disk_recovery)
             if isinstance(answer, build_targets.MacDiskRecoveryPending):
                 disk_recovery = answer
@@ -7739,7 +7756,7 @@ class AdmissionServer:
                 and isinstance(target, target_config.SshTarget)
                 and target.platform == "macos"):
             mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
-                                           session=key.session, configuration=configuration,
+                                           session=key.session, lineage=self.owner_lineage(key.local_hold_owner), configuration=configuration,
                                            mac_scope=destination.scope, switch_check=key.mac_switch_check)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
@@ -7828,7 +7845,8 @@ class AdmissionServer:
         backoff = mac_linux_backoff(started_at, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, started_at, "", backoff)
-        block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
+        block = mac_test.blocking_claim_block(
+            mac_test.state_paths(), key.session, self.owner_lineage(key.local_hold_owner))
         if not isinstance(block, mac_test.NoMacBlock):
             return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))
         declined = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
@@ -9097,6 +9115,10 @@ done
             destination = saved.assignment.destination
             hold, holder = self._remote_target_hold(destination, request.constraints.session, request.owner)
             if not isinstance(hold, placement.AllowedHost):
+                if (isinstance(saved.terminal_report, placement.NoTerminalReport)
+                        and (destination.provider == "mac" or is_mac_linux_guest(destination))):
+                    # Release the lane for a kept run. A closed attempt cannot consume permission.
+                    self._close_placement(saved, hold.reason, placement.RetryAt(0))
                 wait = (wire.PlacementResourceWait(destination.target, hold.reason, holder)
                         if isinstance(hold, placement.TemporaryExclusion) else wire.PlacementEvidenceWait())
                 return wire.PlacementWait(request.episode, request.since, position,
@@ -10046,7 +10068,13 @@ done
                     # Never wait for the lock here: a release holds it while it sends notices,
                     # and a wait would stop the service for every machine.
                     _ = hold_scope.enter_context(build_hold.release_lock(wait=False))
-                except build_hold.HoldStateChanging:
+                    if destination.provider == "mac" or is_mac_linux_guest(destination):
+                        from scripts.mac_test import claim_state
+
+                        # Keep the block check and the saved permission under the same lock as publication.
+                        target = "" if is_mac_linux_guest(destination) or destination.target == "mac" else destination.target
+                        _ = hold_scope.enter_context(claim_state.locked(claim_state.state_paths(target).lock, wait=False))
+                except (build_hold.HoldStateChanging, BlockingIOError):
                     reason = placement.TARGET_HOLD_CHANGING
                     return replace(self._placement_status(assignment, reason, check_lifetime=False),
                                    permission=placement.NoLaunchPermission(reason))

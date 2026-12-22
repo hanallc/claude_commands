@@ -93,7 +93,7 @@ from scripts.mac_test.claim_state import (
     pending_hold_events as pending_hold_events,
     coordination_depth as coordination_depth,
 )
-from scripts.lib import conf
+from scripts.lib import conf, process_lineage
 from scripts.lib import process_start as process_identity
 from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ConfigError
@@ -553,6 +553,23 @@ def decode_legacy_block(values: dict[str, object], path: Path) -> MacBlockState:
     raise StateReadError(f"{path} has an invalid block record")
 
 
+def decode_kept_runs(value: object, path: Path) -> tuple[process_lineage.ProcessIdentity, ...]:
+    invalid = StateReadError(f"{path} has an invalid block keep list")
+    if not isinstance(value, list):
+        raise invalid
+    runs: list[process_lineage.ProcessIdentity] = []
+    for entry in cast(list[object], value):
+        if not isinstance(entry, dict):
+            raise invalid
+        fields = cast(dict[str, object], entry)
+        pid, start = fields.get("pid"), fields.get("start_time")
+        if (set(fields) != {"pid", "start_time"} or type(pid) is not int or pid <= 0
+                or not isinstance(start, str) or not start.isdecimal()):
+            raise invalid
+        runs.append(process_lineage.ProcessIdentity(pid, start))
+    return tuple(dict.fromkeys(runs))
+
+
 def read_block(path: Path) -> MacBlockState:
     values = read_json_object(path)
     if values is None:
@@ -565,7 +582,7 @@ def read_block(path: Path) -> MacBlockState:
         "expires", "state", "ci",
     }
     expected_keys = common_keys | ({"waiting_on"} if state == "pending" else {"free_message"})
-    if values.get("version") != 2 or values.keys() - {"words"} != expected_keys:
+    if values.get("version") != 2 or values.keys() - {"words", "keep"} != expected_keys:
         raise StateReadError(f"{path} has an invalid block record")
     holder = required_string(values, "holder", path)
     reason = required_string(values, "for", path)
@@ -575,15 +592,16 @@ def read_block(path: Path) -> MacBlockState:
     showrunner = decoded_showrunner(values.get("showrunner"), path)
     ci = decoded_ci(values.get("ci"), path)
     words = decode_block_words(values, path)
+    keep = decode_kept_runs(values.get("keep", []), path)
     if state == "pending":
         return PendingMacBlock(
             holder, reason, since, expires, delivery, showrunner, ci,
-            decode_waiting(values.get("waiting_on"), path), words=words,
+            decode_waiting(values.get("waiting_on"), path), words=words, keep=keep,
         )
     if state == "active":
         return ActiveMacBlock(
             holder, reason, since, expires, delivery, showrunner, ci,
-            decode_free_message(values.get("free_message"), path), words=words,
+            decode_free_message(values.get("free_message"), path), words=words, keep=keep,
         )
     raise StateReadError(f"{path} has an invalid block record")
 
@@ -608,10 +626,11 @@ def machine_switched_off(target: str) -> bool:
         return False
 
 
-def blocking_claim_block(paths: StatePaths, session: SubmittingSession) -> MacBlockState:
+def blocking_claim_block(paths: StatePaths, session: SubmittingSession,
+                         lineage: process_lineage.CallerLineage) -> MacBlockState:
     """Return the block that prevents this session from starting new work."""
     block = read_claim_block(paths)
-    if isinstance(block, NoMacBlock) or block_belongs_to(block, session):
+    if isinstance(block, NoMacBlock) or block_belongs_to(block, session) or claim_state.kept_caller(block.keep, lineage):
         return NO_MAC_BLOCK
     return block
 
@@ -622,7 +641,7 @@ def lift_expired_claim_block(
     if utc_now() < block.expires:
         return block
     with locked(paths.control_lock):
-        current = blocking_claim_block(paths, session)
+        current = blocking_claim_block(paths, session, claim_state.local_lineage(os.getpid()))
         if isinstance(current, NoMacBlock) or utc_now() < current.expires:
             return current
         if isinstance(read_block_lift_failure(paths, current), ExpiredBlockLiftFailed):
@@ -655,6 +674,8 @@ def block_record(block: PendingMacBlock | ActiveMacBlock) -> dict[str, object]:
         "state": "pending" if isinstance(block, PendingMacBlock) else "active",
         "ci": block.ci,
     }
+    if block.keep:
+        record["keep"] = [{"pid": run.pid, "start_time": run.start_time} for run in block.keep]
     if isinstance(block.words, hold_words.HoldWords):
         record["words"] = hold_words.words_record(block.words)
     if isinstance(block, PendingMacBlock):
@@ -2053,12 +2074,19 @@ def activate_block(
         block.showrunner,
         block.ci,
         free_message,
-        words=block.words,
+        words=block.words, keep=block.keep,
     )
 
 
 def mark_free_message_sent(block: ActiveMacBlock) -> ActiveMacBlock:
     return replace(block, free_message=FREE_MESSAGE_SENT)
+
+
+def kept_run_wait(block: PendingMacBlock) -> str:
+    count = sum(process_lineage.process_start_time(run.pid) == run.start_time for run in block.keep)
+    if not count:
+        return ""
+    return f"waits for {count} {'run' if count == 1 else 'runs'} that already started"
 
 
 def full_settle(
@@ -2120,10 +2148,11 @@ def full_settle(
         with locked(paths.lock):
             claims = live_claims(paths)
         waiting_claims = tuple(claim for claim in claims if not claim_belongs_to_block(claim.record, block))
-        # The holder's running work does not need a Mac-free message.
-        message_needed = activation_message_needed and not claims
-        if waiting_claims:
-            block = pending_with_wait(block, WaitingOnLocalRun(waiting_claims[0].record["what"]))
+        # A holder claim alone needs no message. A kept run still needs one when it ends.
+        message_needed = activation_message_needed and (bool(block.keep) or not claims)
+        if waiting_claims or kept_run_wait(block):
+            what = waiting_claims[0].record["what"] if waiting_claims else "The runs that already started"
+            block = pending_with_wait(block, WaitingOnLocalRun(what))
             with locked(paths.lock):
                 write_block(paths.block, block)
         elif config.ci_repo:
@@ -2307,7 +2336,7 @@ def claim_once(args: CliArguments, paths: StatePaths, scope: ClaimScope,
         and (paths.platform != "macos" or not isinstance(scope, RepositoryScope) or claim_uses_mac_lane(claim, mac_kind)))
     identity = claim_state.ClaimIdentity(args.claim_id, args.episode, args.attempt)
     try:
-        block = blocking_claim_block(paths, session)
+        block = blocking_claim_block(paths, session, claim_state.local_lineage(args.pid))
     except (OSError, StateReadError):
         return unreadable_claim(paths.block)
     for claim in overlapping:
@@ -2563,7 +2592,7 @@ def adopt_wait_claim(args: CliArguments, paths: StatePaths, scope: ClaimScope,
                     and claim_lane_status(paths, other, scope, mac_kind=mac_kind) is not LaneClaimStatus.NO_LIVE_CLAIM):
                 return ClaimBusy(other.record)
         try:
-            block = blocking_claim_block(paths, session)
+            block = blocking_claim_block(paths, session, claim_state.local_lineage(args.pid))
         except (OSError, StateReadError):
             return refuse_wait_claim(WaitClaimCheck.BLOCK_STATE)
         if not isinstance(block, NoMacBlock):
@@ -3085,6 +3114,7 @@ def command_release(args: CliArguments, paths: StatePaths, *, provider_lock_held
 def free_now(
     paths: StatePaths, settings: Path | eligibility.DefaultMacSettings, repo_root: Path, copy: bool = False,
     *, session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
+    lineage: process_lineage.CallerLineage | claim_state.CallingSession = claim_state.CALLING_SESSION,
     configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
     mac_kind: MacClaimKind = MacClaimKind.MIRROR,
     mac_repository: claim_state.MacMirrorIdentity | WholeMacScope | claim_state.ResolveMacRepository
@@ -3136,7 +3166,8 @@ def free_now(
     if guest and not isinstance(scope, RepositoryScope):
         return "state"
     try:
-        block = blocking_claim_block(paths, session)
+        caller = claim_state.local_lineage(os.getpid()) if isinstance(lineage, claim_state.CallingSession) else lineage
+        block = blocking_claim_block(paths, session, caller)
         if not isinstance(block, NoMacBlock):
             return "blocked"
         claims = read_claims(paths)
@@ -3201,6 +3232,8 @@ def block_state_line(
             f"{'Mac' if target == 'mac' else target} blocked for {holder_name(block.holder)}: nothing is running there, "
             + "it is free now."
         )
+    if runs := kept_run_wait(block):
+        return f"Block pending for {holder_name(block.holder)}. The block {runs}."
     waiting = block.waiting_on
     if isinstance(waiting, WaitingOnLocalRun):
         return (
@@ -3228,6 +3261,18 @@ def block_state_line(
         + "Nothing new starts there, and you get a message once CI's Mac job is "
         + "known to be idle."
     )
+
+
+def started_runs(paths: StatePaths, block: PendingMacBlock, claims: tuple[HeldClaim, ...], *,
+                 before: float = math.inf) -> tuple[process_lineage.ProcessIdentity, ...]:
+    if paths.target != "mac":
+        return ()
+    from scripts.build_hold import build_hold
+
+    processes = build_hold.read_audit_processes(build_hold.PROC_ROOT, build_hold.DRAIN_BUILD_AUDIT)
+    exempt = block.delivery.name if isinstance(block.delivery, RecordedSession) else ""
+    return build_hold.hold_enforcer().kept_remote_runs(
+        paths.target, processes, claims=claims, include_guest=True, exempt_session=exempt, before=before)
 
 
 def command_block(
@@ -3265,26 +3310,30 @@ def command_block(
                     "still_on",
                     WAITING_ON_UNKNOWN_CI,
                 )
-                waiting_claims = tuple(claim for claim in claims if not claim_belongs_to_block(claim.record, pending))
-                block: PendingMacBlock | ActiveMacBlock = pending
-                if waiting_claims:
-                    block = pending_with_wait(pending, WaitingOnLocalRun(waiting_claims[0].record["what"]))
-                elif not config.ci_repo:
-                    block = activate_block(pending, now, False)
-                new_block = True
+                block: PendingMacBlock | ActiveMacBlock = replace(pending, keep=started_runs(paths, pending, claims))
+                write_block(paths.block, block)
+                publication = time.time()
+                tick = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 1_000_000_000
+                try:
+                    added = started_runs(paths, block, claims, before=publication)
+                except (OSError, ValueError):
+                    paths.block.unlink()
+                    raise
+                keep = tuple(dict.fromkeys((*block.keep, *(run for run in added if int(run.start_time) <= tick))))
+                if keep != block.keep:
+                    block = replace(block, keep=keep)
+                    write_block(paths.block, block)
+                record_hold_event("began", block, now, paths.target)
             else:
                 block = replace(
                     existing, reason=args.reason, expires=expires, delivery=requested_delivery(args.holder),
                     showrunner=requested_showrunner(args.showrunner), words=hold_words.WordsNotRecorded(),
                 )
-                new_block = False
-            write_block(paths.block, block)
-            if new_block:
-                record_hold_event("began", block, now, paths.target)
+                write_block(paths.block, block)
         outcome = full_settle(
             paths,
             config,
-            activation_message_needed=not new_block,
+            activation_message_needed=not isinstance(existing, NoMacBlock),
         )
         if isinstance(outcome.block, NoMacBlock):
             return 0
@@ -3433,11 +3482,15 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
             print("no block")
             print_switch_without_block(config)
         elif isinstance(block, PendingMacBlock):
+            runs = kept_run_wait(block)
+            waiting = pending_wait_text(block.waiting_on) if outcome.claims or not runs else runs
             print(
                 f"block pending for {holder_name(block.holder)} "
-                + f"({pending_wait_text(block.waiting_on)}), "
+                + f"({waiting}), "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
+            if runs and outcome.claims:
+                print(f"The block {runs}.")
             if line := hold_words.saved_words(block.words):
                 print(line)
             print_switch_with_block(block, switch_problem)
@@ -3476,6 +3529,8 @@ def command_target_status(paths: StatePaths) -> int:
         return 12
     if not isinstance(block, NoMacBlock):
         print(f"blocked by {holder_name(block.holder)} since {block_time(block.since)}: {block.reason}")
+        if isinstance(block, PendingMacBlock) and (waiting := kept_run_wait(block)):
+            print(f"The block {waiting}.")
         if line := hold_words.saved_words(block.words):
             print(line)
     for claim in claims:

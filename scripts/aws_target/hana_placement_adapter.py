@@ -481,7 +481,14 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
     for trial in reconcile_trials:
         request_box_cleanup(destination.target, trial)
     if isinstance(policy, placement.AllowedHost):
-        if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session), mac_test.NoMacBlock):
+        from scripts.lib import process_lineage
+        from scripts.lib.process_stat import PROC_ROOT
+
+        owner = key.local_hold_owner
+        lineage = (process_lineage.read_caller_lineage(PROC_ROOT, owner.pid, owner.start_time)
+                   if isinstance(owner, placement.SubmittingOwner) and owner.host == store.host_name()
+                   else process_lineage.UnavailableCallerLineage("the caller identity is unavailable"))
+        if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session, lineage), mac_test.NoMacBlock):
             policy = placement.TemporaryExclusion('blocked')
         elif isinstance(transport, HanaGpuNextestTransport) and any(
                 held.record.get('cleanup_pending') and not held.record.get('gpu_region') for held in claims):
@@ -658,7 +665,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                 raise ValueError(policy.reason)
             if pin != NO_PIN or daily_limit != COUNTED_IN_DAILY_LIMIT:
                 raise ValueError('Cargo requires the normal price and daily limit')
-            if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
+            if not isinstance(mac_test.blocking_claim_block(paths, assignment.session, claim_state.local_lineage(pid)), mac_test.NoMacBlock):
                 raise ValueError('The Cargo target is held')
             return ()
         settings = conf.read(transport.settings)
@@ -669,7 +676,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             raise ValueError(setup.reason)
         if reason := _gpu_lane_refusal(gpu_tests=gpu_tests):
             raise ValueError(reason)
-        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session), mac_test.NoMacBlock):
+        if not isinstance(mac_test.blocking_claim_block(paths, assignment.session, claim_state.local_lineage(pid)), mac_test.NoMacBlock):
             raise ValueError(f'The {label} target is held')
         return setup
 

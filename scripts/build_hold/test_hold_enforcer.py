@@ -660,7 +660,29 @@ class HoldEnforcerTests(unittest.TestCase):
         state = self.two_machine_run()
         with (ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state),
                 redirect_stdout(io.StringIO())):
-            keep = hold_enforcer.drain_identities(self.proc, self.start_target_hold())
+            holder = self.start_target_hold()
+            keep = hold_enforcer.drain_identities(self.proc, holder)
+            ended = state.current_assignments.pop("episode-10")
+            state.assignments[ended] = replace(state.assignments[ended], state=placement.ClosedAssignment("completed"))
+            _ = self.process(21, "bash", argv=("bash", "verify.sh", "test"))
+            self.remote_step(state, 21, 22, "mac", started=False)
+            self.assert_kept(hold_enforcer.drain_identities(self.proc, holder), 4)
+            self.remote_step(state, 21, 23, "mac-linux", started=False)
+            _ = self.process(23, "python3", parent=21, argv=("python3", "gate.py"))
+            _ = self.process(24, "python3", argv=("python3", "direct.py"))
+
+            def held_claim(pid: int, prefix: str = claim_state.MAC_LINUX_CLAIM_ID_PREFIX) -> claim_state.HeldClaim:
+                record: claim_state.ProcessBoundClaim = {
+                    "claim_id": f"{prefix}{pid}", "episode": f"claim-{pid}", "attempt": "independent",
+                    "submitting_session": "", "pid": pid, "proc_start": "11000", "what": "guest",
+                    "worktree": str(self.root), "since": datetime.now(timezone.utc).isoformat()}
+                return claim_state.HeldClaim(claim_state.WholeMacScope(), self.root / str(pid), record)
+
+            self.assert_kept(hold_enforcer.kept_remote_runs("mac", self.table(), include_guest=True,
+                claims=(held_claim(23), held_claim(24))), 4, 24)
+            # A direct claim counts, also when its run has a guest step that did not start.
+            self.assert_kept(hold_enforcer.kept_remote_runs("mac", self.table(), include_guest=True,
+                claims=(held_claim(23, prefix=""),)), 4, 21)
         self.assert_kept(keep, 4)
         # A later verify.sh call of the same run passes the hold; keeping only verify.sh 5 would block it.
         _ = self.process(50, "bash", parent=4, argv=("bash", "verify.sh", "check"), environment={"BUILDLOG_RUN": "4:11000"})

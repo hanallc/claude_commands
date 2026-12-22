@@ -177,6 +177,12 @@ A scaler assignment uses a cloud slot until the queue confirms settlement.
 - `StateUnreadable` carries the `OSError`, `UnicodeError` or `mac_test.StateReadError` text. A failed-probe record also makes a target `Unreachable`, before any AWS state lookup.
 - `target_eligibility(repo_root, package, routing: Routing) -> tuple[EligibleTarget | ExcludedTarget, ...]` gives one result per configured target in config order. `Routing = AnyEligibleTarget | LocalRequired(reason)`, with `ANY_ELIGIBLE_TARGET` as the shared value. A `linux` target is always eligible. A `macos` target is excluded with the `LocalRequired` reason under a natedev pin, with `repo` when the repository is unknown, its settings have no `linux_only.<repo>` key, or its workspace cannot be read. It is excluded with `linux_only` under the one rule in `eligibility.linux_only_policy`: a named package is checked alone, and no package checks every workspace member. A `check`, `lint` or `doc` step ignores `linux_only` (`eligibility.linux_only_applies`). Each `ssh` target is judged by its own settings file.
 
+A Mac block lets each run that already started on the Mac or its Linux guest finish all its steps.
+The pending block shows how many of these runs remain. New work waits except for the holder’s own work.
+The watcher sends the free message once when the last run and any CI Mac job finish.
+Use `/build:hold clear mac` to stop Mac steps that the queue started.
+Use `/build:hold clear mac-linux` to stop guest gates that the queue started.
+
 ### The target command: `scripts/build_targets/build_targets.py`
 
 Every command checks holds through `target_state`. The sole holder may run its own builds and launches. Another holder in force still makes it wait. Exit 0 permits work, 10 means held, 12 means unreadable hold state and 2 means a usage or config error.
