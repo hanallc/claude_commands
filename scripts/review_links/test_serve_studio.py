@@ -19,6 +19,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import gzip
 import os
 import queue
@@ -224,7 +225,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     previous = len(renders)
                     try:
                         with patch.object(cache, "refresh", expire):
-                            pending = self.request(path + query, headers={"Accept-Encoding": "gzip"})
+                            pending = self.request(path + query, headers={"X-Studio-Refresh": "new", "Accept-Encoding": "gzip"})
                         self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
                         self.assertEqual(budgets.pop(), limit / 2)
                         self.assertEqual((pending.status, pending.body), (202, b""))
@@ -240,6 +241,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     ready = self.request(path + query, headers={"X-Studio-Refresh": pending.headers["x-studio-refresh"]})
                     self.assertEqual((ready.status, ready.body), (200, page_frame.complete_detail(b"new page")))
                     self.assertEqual(len(renders), previous + 1)
+                    with patch.object(cache, "refresh", wraps=refresh) as read:
+                        plain = self.request(path + query)
+                    self.assertEqual((plain.status, plain.body), (200, page_frame.complete_detail(b"later write")))
+                    self.assertEqual(read.call_args.args[2], math.inf)
 
     def test_studio_refresh_uses_each_tabs_render_as_the_delta_base(self) -> None:
         keeper, first = self.list_keeper_item("Original first title")

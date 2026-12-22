@@ -2281,8 +2281,10 @@ A save that leaves them unchanged requires no new render.
 
 The live server sets the refresh deadline at half of `page_request_timeout_seconds`. Delivery checks use the same deadline.
 The other half allows time for a check already in progress.
+The browser sends `X-Studio-Refresh: new` with its first request. Only a request with this header has the deadline.
 When the wait ends, the server can return an empty `202` with `Cache-Control: no-store` and the delivery headers.
-The shared render continues. The browser returns `X-Studio-Refresh` on each retry.
+A client without the header, such as curl, waits for the complete page and gets no `202`.
+The shared render continues. The browser returns the `X-Studio-Refresh` of the reply on each retry.
 This header identifies the server cache and the original start time on its monotonic clock.
 A malformed time, a nonfinite time, a future time or a different server starts a new read.
 Any later render can serve the read, even after the cache replaces the query slot.

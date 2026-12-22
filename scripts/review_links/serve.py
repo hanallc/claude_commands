@@ -4035,16 +4035,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def studio_kept_page(self, query: str, fields: dict[str, list[str]], request_started: float
                          ) -> studio_cache.StudioPage | studio_cache.OldStudioPage | studio_cache.PendingRefresh:
-        """Limit the wait for a refresh, including a delivery check."""
+        """Limit the wait only for a browser that sends X-Studio-Refresh, because only it can continue a 202."""
         cache = cast(ReviewLinksServer, self.server).studio_cache
         if ("X-Studio-Rows" in self.headers
                 and (shown := cache.kept_version(self.headers.get("If-Match", ""))) is not None):
             return shown
         load = self.is_page_load() and "delivery" not in fields
-        if not load and "X-Studio-Rows" not in self.headers and fields.keys() <= {"delivery"}:
+        if (not load and "X-Studio-Refresh" in self.headers and "X-Studio-Rows" not in self.headers
+                and fields.keys() <= {"delivery"}):
             limit = conf.read("review_links").whole("page_request_timeout_seconds")
             return cache.refresh(query, request_started, request_started + limit / 2,
-                                 self.headers.get("X-Studio-Refresh", ""))
+                                 self.headers["X-Studio-Refresh"])
         if not (fields.keys() <= {"item", "reveal"} and len(fields.get("item", ())) == 1):
             return cache.load(query) if load else cache.read(query)
         # The browser opens a visible item. Hidden rows and deferred imports need their own render.

@@ -12047,7 +12047,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeDialogCard &&
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
- let headers=etag ? {'If-None-Match':etag} : undefined;
+ let headers={'X-Studio-Refresh':'new',...(etag ? {'If-None-Match':etag} : {})};
  if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
  async function applyDelivery(response){

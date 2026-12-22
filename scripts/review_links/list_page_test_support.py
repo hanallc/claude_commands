@@ -389,7 +389,8 @@ class ListPageFixture(unittest.TestCase):
    check(row(3)===original && document.activeElement===words() && words().value==='Keep this Studio draft.',
     'A pending read keeps the rows and the focused draft.');
    check(new Headers(options.headers).get('If-None-Match')===initialTag,'A pending read keeps the same base.');
-   if(continued===3) check(new Headers(options.headers).get('X-Studio-Refresh')==='next','Continue the same read.');
+   check(new Headers(options.headers).get('X-Studio-Refresh')===(status===202 && continued<3 ? 'new' : 'next'),
+    'The first request starts a read, and the next request continues it.');
    return new Response(null,{status,headers:{'X-Studio-Refresh':'next'}});
   }
   const response=await fetchPage(path,options);
