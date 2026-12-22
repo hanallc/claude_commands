@@ -3371,6 +3371,16 @@ class TipFacts(StrEnum):
     ON_DEMAND = "on demand"
 
 
+def _requirements(writer: style_reader.TicketWriter) -> tuple[Path, dict[str, object]]:
+    binary = style_reader.reader_binary(use="extension")
+    build, = cast(tuple[str], writer.connection.execute("SELECT style_ticket_protocol('version')").fetchone())
+    minimum = style_config.reader_minimum_version()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum):
+        raise ValueError(f"invalid crate version {minimum!r}")
+    return binary, {"protocol": style_config.reader_protocol(), "ticket": style_reader.TICKET_PROTOCOL,
+                    "minimum": list(map(int, minimum.split("."))), "build": build}
+
+
 def _decision(writer: style_reader.TicketWriter, action: str, *inputs: object) -> object:
     row = cast(tuple[str], writer.connection.execute(
         "SELECT style_ticket_write(?,?)", ("decide-" + action, json.dumps(inputs))).fetchone())
@@ -4970,15 +4980,23 @@ class Ledger:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
-            request = json.dumps({"operation": operation, **inputs})
+            request: dict[str, object] = {"operation": operation, **inputs}
             if (operation == "recheck_merged" or (operation == "rename_proofs" and "applied_only" in inputs)
                     or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
             else:
-                result = subprocess.run([style_reader.reader_binary(use="ticket"), "ticket", action, "--repo", self.repo,
-                                         "--ledger", self.database], input=request,
+                if self._ticket_writer is not None and operation in ("build_proof", "yield_path"):
+                    binary, requirements = _requirements(self._ticket_writer)
+                    request = {"operation": "checked_read", "requirements": requirements, "request": request}
+                else:
+                    binary = style_reader.reader_binary(use="ticket")
+                result = subprocess.run([binary, "ticket", action, "--repo", self.repo,
+                                         "--ledger", self.database], input=json.dumps(request),
                                         text=True, capture_output=True, check=False)
                 if result.returncode:
+                    # Remove this check when the minimum reader version supports checked reads.
+                    if "checked_read" in result.stderr:
+                        raise LedgerError(f"{binary} does not support checked ticket reads. Update cargo-style.")
                     raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
                 reply = json_object(cast(object, json.loads(result.stdout)))
             if reply.get("status") == "changed":
@@ -8792,7 +8810,8 @@ class Ledger:
             raise LedgerError(f"unknown held finding {missing}")
         current = _decision(writer, "finding-decline", ids)
         commit = self.synced_commit()
-        result = self._ticket_coverage(decline={"commit": commit, "current": current})
+        with _rule_request.session(_requirements(writer)):
+            result = self._ticket_coverage(decline={"commit": commit, "current": current})
         groups = cast(list[tuple[str, str, list[str], str]], result["decisions"])
         cells = [(rule, path) for rule, path, _, _ in groups]
         outcomes: dict[str, DeclineOutcome] = {identity: InputChangedSinceJudged()
@@ -9439,8 +9458,8 @@ class Ledger:
             return plan
 
         # Read the catalog again under the lock through the same process.
-        share = self._ticket_snapshot_available() and not self._rule_checkouts
-        with _rule_request.session() if share else nullcontext():
+        writer = self._ticket_writer if self._ticket_snapshot_available() and not self._rule_checkouts else None
+        with _rule_request.session(_requirements(writer)) if writer is not None else nullcontext():
             plan = retry_on_change(attempt)
         if self._has_berth_table("pending_ticket_drops"):
             pending = cast(list[tuple[str]], self._connection.execute(
@@ -12972,7 +12991,7 @@ class Ledger:
 
     def _rule(self, rule_id: str) -> Rule:
         catalog = self._catalog
-        if isinstance(catalog, rule_catalog._Catalog):
+        if isinstance(catalog, rule_catalog.Catalog):
             if rule_id not in catalog.classified:
                 raise LedgerError(f"unknown rule {rule_id}")
             selected = catalog.classified[rule_id]
@@ -12990,7 +13009,7 @@ class Ledger:
         definition = self._rule(base_rule(rule_id))
         if rule_id.endswith("#uncovered"):
             catalog = self._catalog
-            if isinstance(catalog, rule_catalog._Catalog):
+            if isinstance(catalog, rule_catalog.Catalog):
                 if rule_id not in catalog.uncovered:
                     raise LedgerError(f"unknown rule {rule_id}")
                 return replace(catalog.uncovered[rule_id], rule_id=rule_id, tier="C")
@@ -13058,7 +13077,7 @@ class Ledger:
         self._loaded_catalog = UnloadedRuleCatalog()
         reply = _rule_request.read("rule_catalog", global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
                                    repository=None if rule.startswith("global:") else str(checkout.resolve()), names=[rule])
-        self._catalog = rule_catalog._selected_rules(reply)
+        self._catalog = rule_catalog.selected_rules(reply)
         try:
             return self._component_rule(rule)
         finally:

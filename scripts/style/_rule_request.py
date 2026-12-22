@@ -17,13 +17,21 @@ _setup: ContextVar[subprocess.Popen[str] | None] = ContextVar("repository_setup"
 
 
 @contextmanager
-def _stream(*, shared: Path | None = None) -> Generator[subprocess.Popen[str]]:
+def _stream(*, shared: Path | None = None, requirements: dict[str, object] | None = None) -> Generator[subprocess.Popen[str]]:
     reader = style_reader.TicketWriter.command_reader() if shared is None else nullcontext(shared)
     with reader as binary, subprocess.Popen([str(binary), "ticket-work"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as process:
         assert process.stdin is not None
-        print('{"operation":"repository_setup"}', file=process.stdin, flush=True)
         try:
+            if requirements is None:
+                print('{"operation":"repository_setup"}', file=process.stdin, flush=True)
+            else:
+                message = json.dumps({"operation": "checked_setup", "requirements": requirements})
+                print(message, file=process.stdin, flush=True)
+                assert process.stdout is not None
+                if process.stdout.readline() != "ready\n":
+                    raise style_reader.ReaderError(
+                        f"{binary} refused checked setup. Check the reader version, protocol and extension build.")
             yield process
         finally:
             process.stdin.close()
@@ -32,10 +40,16 @@ def _stream(*, shared: Path | None = None) -> Generator[subprocess.Popen[str]]:
 
 
 @contextmanager
-def session() -> Generator[None]:
+def session(checked: tuple[Path, dict[str, object]] | None = None) -> Generator[None]:
     """Share one ticket reader across the operations of one command."""
     if _setup.get() is not None:
+        if checked is not None:
+            _check_reader(*checked)
         yield
+        return
+    if checked is not None:
+        with _ticket_session(*checked):
+            yield
         return
     with _stream() as process:
         token = _setup.set(process)
@@ -54,6 +68,40 @@ _history_reader: subprocess.Popen[str] | None = None
 
 
 _history_binary: tuple[Path, int, int, int] | None = None
+_history_requirements = ""
+
+
+def _check_reader(binary: Path, requirements: dict[str, object]) -> None:
+    try:
+        reply = read("check_reader", requirements=requirements)
+    except OSError as error:
+        raise style_reader.ReaderError(str(error)) from error
+    if reply.get("ready") is not True:
+        raise style_reader.ReaderError(
+            f"{binary} refused checked setup. Check the reader version, protocol and extension build.")
+
+
+@contextmanager
+def _ticket_session(binary: Path, requirements: dict[str, object] | None = None) -> Generator[subprocess.Popen[str]]:
+    """Keep the process across calls. Check each new set of requirements before use."""
+    global _history_reader, _history_binary, _history_requirements
+    with _history_lock:
+        state = binary.stat()
+        identity = (binary, state.st_dev, state.st_ino, state.st_mtime_ns)
+        key = json.dumps(requirements, sort_keys=True) if requirements is not None else ""
+        if _history_reader is None or _history_reader.poll() is not None or _history_binary != identity:
+            _history_lifetime.close()
+            _history_reader = _history_lifetime.enter_context(_stream(shared=binary, requirements=requirements))
+            _history_binary = identity
+            _history_requirements = key
+        token = _setup.set(_history_reader)
+        try:
+            if requirements is not None and key != _history_requirements:
+                _check_reader(binary, requirements)
+                _history_requirements = key
+            yield _history_reader
+        finally:
+            _setup.reset(token)
 
 
 def in_setup() -> bool:
@@ -66,16 +114,8 @@ def read(operation: str, **inputs: object) -> dict[str, object]:
     if process is None and (operation == "ticket_snapshot"
                             or (operation == "rule_catalog" and "names" in inputs)
                             or (operation == "rule_evaluation" and inputs.get("evaluation") == "pins")):
-        global _history_reader, _history_binary
-        with _history_lock:
-            binary = style_reader.reader_binary(use="ticket")
-            state = binary.stat()
-            identity = (binary, state.st_dev, state.st_ino, state.st_mtime_ns)
-            if _history_reader is None or _history_reader.poll() is not None or _history_binary != identity:
-                _history_lifetime.close()
-                _history_reader = _history_lifetime.enter_context(_stream(shared=binary))
-                _history_binary = identity
-            output = _exchange(_history_reader, request)
+        with _ticket_session(style_reader.reader_binary(use="ticket")) as reader:
+            output = _exchange(reader, request)
     elif process is None:
         result = subprocess.run([str(style_reader.reader_binary(use="ticket")), "ticket-work"], input=request,
                                 text=True, capture_output=True, check=False)
