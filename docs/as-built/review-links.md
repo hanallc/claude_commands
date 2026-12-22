@@ -2211,8 +2211,9 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
 This limit includes the start query, which stays in the cache.
-When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
-The cache can exceed the limit while renders run.
+When the cache is full, a new query removes the eligible query with the oldest read.
+The query limit protects active renders and each refresh query for one request timeout after its last refresh.
+The cache can exceed the query limit while these protections apply.
 When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
 A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
@@ -2242,17 +2243,27 @@ A read gets the kept page while these inputs stay the same.
 - Studio checks the Review copies and inline question targets that the render used.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
-A refresh accepts a current page or a render that started at or after the read began.
-If a render started before the read, Studio checks its result. A stale result requires one more render.
-A later write does not delay that result. The cache wakes the worker for the next version.
+A refresh accepts a page that includes the latest completed save.
+If the render started at or after the read began, Studio checks saves without checking each source file.
+A later source write can trigger another render in the worker.
+For an earlier render, Studio checks that the page is current.
 
-The live server waits at most half of `page_request_timeout_seconds` for a refresh or a delivery check.
-If the render still runs, the server sends an empty `202` with `Cache-Control: no-store` and the delivery headers.
-The cache continues the shared render. The browser immediately asks again with a new request timeout.
-The browser returns the `X-Studio-Refresh` header to keep the same read across requests.
-A later save sets a new lower limit on the render start time.
-It keeps the page, draft, focus, scroll position and version until it can apply the result.
-A hidden page, a save or a newer refresh stops the retries. A real request failure still shows the error.
+The live server sets the refresh deadline at half of `page_request_timeout_seconds`. Delivery checks use the same deadline.
+Studio starts no source check after the deadline. The other half allows time for a check already in progress.
+When the wait ends, the server can return an empty `202` with `Cache-Control: no-store` and the delivery headers.
+The shared render continues. The browser returns `X-Studio-Refresh` on each retry.
+This header identifies the server cache and the original start time on its monotonic clock.
+A malformed time, a nonfinite time, a future time or a different server starts a new read.
+Any later render can serve the read, even after the cache replaces the query slot.
+The slot keeps the last render failure for reads that began before or at that render start.
+A new read can try again. A successful render clears the failure.
+
+The browser waits for a pressed button before it applies the delivery headers.
+A timer gives the browser control before each retry. Each request has its own timeout.
+The browser checks visibility and request ownership again after the timer.
+A hidden page, a save or a newer refresh stops retries.
+The browser keeps the rows, draft, focus, scroll position and version until it can apply a new version.
+A real request failure uses the usual error status.
 
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once and wakes the worker, which renders the new version.
@@ -2270,7 +2281,7 @@ A background worker keeps the start query (no filters) and each query read in th
 - Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
 - Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
 - The Studio worker reuses the last local staff read while the staff file stamp matches.
-- When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
+- When the server closes, the cache blocks new renders and waits up to 5 seconds for active renders.
 - After a write, it renders the query again before the next read.
 - The shared inotify reader wakes the Studio worker for a source event.
 - The Studio worker checks stamps as soon as its watch registration changes.
@@ -2282,7 +2293,7 @@ A background worker keeps the start query (no filters) and each query read in th
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
 A clock or warm deadline can wake the worker while its file watches are quiet.
-A failed render keeps no page, and the next read tries again.
+A failed render leaves the last successful page intact.
 A failed start render tries again at the clock age.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).

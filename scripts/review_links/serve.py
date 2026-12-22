@@ -3980,14 +3980,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     page = server.studio_document(query)
                 else:
                     page = self.studio_kept_page(query, fields, request_started)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, studio_cache.StudioClosed) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
         seen = self.studio_delivered_seen()
         if isinstance(page, studio_cache.PendingRefresh):
             self.send_response(202)
-            self.send_header("X-Studio-Refresh", page.token)
+            self.send_header("X-Studio-Refresh", page.header)
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             for name, value in self.studio_refresh_headers(delivery, seen).items():

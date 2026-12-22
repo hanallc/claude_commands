@@ -379,6 +379,44 @@ class ListPageTests(ListPageFixture):
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_pending_refresh_yields_and_protects_a_pressed_button(self) -> None:
+        _ = self.add("A visible row", number=1)
+        marker = "const pageRefresh=createPageRefresh("
+        probe = "window.readStudio=refresh;window.readSeen=()=>deliveredSeen;"
+        script = list_page.SCRIPT.replace(marker, probe + marker)
+        with patch.object(list_page, "SCRIPT", script), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const original=window.fetch;
+ const button=row(1).querySelector('.list-toggle');
+ const pointer=type=>button.dispatchEvent(new PointerEvent(type,{isPrimary:true,pointerId:9,bubbles:true}));
+ let calls=0,active=true;
+ window.fetch=async()=>{
+  calls++;
+  if(calls>1) active=false;
+  return new Response(null,{status:202});
+ };
+ setTimeout(()=>{active=false;},0);
+ await window.readStudio(false,()=>active);
+ check(calls===1,'The timer stops the next request.');
+ const seen=window.readSeen();
+ pointer('pointerdown');
+ calls=0;
+ window.fetch=async()=>{
+  calls++;
+  if(calls>1) return new Response(null,{status:202});
+  return new Response(null,{status:202,headers:{'X-Delivered-Seen':'["held"]'}});
+ };
+ const read=window.readStudio(false,()=>calls<2);
+ await paint();
+ check(window.readSeen()===seen,'A pressed button holds the delivery update.');
+ pointer('pointerup');
+ await read;
+ check(window.readSeen()?.has('held'),'The release applies the delivery update.');
+ window.fetch=original;
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_answered_studio_question_stays_off_the_page(self) -> None:
         item = self.studio_team_question()
         followup = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,

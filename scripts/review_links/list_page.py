@@ -8283,6 +8283,9 @@ function finishStudioPointerHold(event){
 for(const event of ['pointerup','pointercancel']) document.addEventListener(event,finishStudioPointerHold,true);
 document.documentElement.addEventListener('pointerleave',finishStudioPointerHold);
 window.addEventListener('blur',()=>clearStudioPointerHold(studioPointerHold));
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden) clearStudioPointerHold(studioPointerHold);
+});
 async function waitForStudioPointerHold(){
  while(studioPointerHold) await studioPointerHold.promise;
 }
@@ -12268,6 +12271,19 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let headers=etag ? {'If-None-Match':etag} : undefined;
  if(shown?.rows && !pendingStudioRows.size) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
+ async function applyDelivery(response){
+  const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
+  const finished=delivery && response.headers?.get('X-Item-Delivery-Pending')==='false';
+  if(seenHeader){
+   await waitForStudioPointerHold();
+   if(!current() || pageRefresh.pageHidden()) return;
+   applyDeliveredSeen(seenHeader);
+  }
+  if(finished){
+   if(!seenHeader) await waitForStudioPointerHold();
+   if(current() && !pageRefresh.pageHidden()) tableView.finishDeliveryWindow(delivery);
+  }
+ }
  let response,signal;
  do{
   signal=listRequestSignal();
@@ -12276,9 +12292,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!current() || pageRefresh.pageHidden()) return;
   const continuation=response.headers?.get('X-Studio-Refresh');
   if(continuation) headers={...headers,'X-Studio-Refresh':continuation};
-  applyDeliveredSeen(response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''"));
-  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
-   tableView.finishDeliveryWindow(delivery);
+  await applyDelivery(response);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  if(!current() || pageRefresh.pageHidden()) return;
  }while(true);
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
@@ -12287,7 +12303,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const timing=response.headers?.get("''' + studio_page.RENDER_HEADER + r'''");
  const [seconds,renderMedian,renderCount]=timing?.split(',') ?? [];
  const requestFacts=timing ? {renderSeconds:Number(seconds),renderMedian,renderCount} : {};
- const seenHeader=response.headers?.get("''' + DELIVERED_SEEN_HEADER + r'''");
  const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
  const delta=partial ? await response.json() : null;
  const markup=unchanged ? '' : delta ? delta.shell : await readCompleteDetail(response,'The Studio page is not available.');
@@ -12300,11 +12315,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
- if(seenHeader){
-  await waitForStudioPointerHold();
-  if(!current()) return;
-  applyDeliveredSeen(seenHeader);
- }
+ await applyDelivery(response);
+ if(!current() || pageRefresh.pageHidden()) return;
  const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || studioPointerHold || listEditorOpen());
  if(newer || !saveAllowsApply()) return newer;
  const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
@@ -12393,8 +12405,6 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  resumeQuestionFocus();
  shownVersion=studioVersion(freshEtag,facts,rows);
  finishListRefresh();
- if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
-  tableView.finishDeliveryWindow(delivery);
  scheduleParkExpiry(facts,requestStarted);
  return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
