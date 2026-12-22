@@ -334,7 +334,11 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             def prompt(_pane: str, _terminal: str, text: str) -> None:
                 prompts.append(text)
 
-            with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+            configuration = root / "conf"
+            _ = write_config_fixture(configuration / "direct.conf",
+                                     "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=1\n")
+            with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+                  patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
                   patch.object(client, "command_terminal", return_value=pane.terminal),
                   patch.object(client, "pane_row", side_effect=pane_row),
                   patch.object(client, "foreground_launch", side_effect=observe),
@@ -346,7 +350,7 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                 for _attempt in ("the pane has no native ID", "a repeat finds the native ID"):
                     result = restart.start_profile_destination(launch, pane.pane, client, started_at=datetime.now(timezone.utc))
                     self.assertEqual(result.identity, identity)
-            self.assertEqual(prompts, [conf.read("direct").text("worker_first_turn_text")])
+            self.assertEqual(prompts, ["Fixture first turn."])
 
 
 READ_PANE_RESULT = pane_reader.HerdrReader.result
