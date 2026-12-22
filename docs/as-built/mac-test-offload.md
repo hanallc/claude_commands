@@ -136,7 +136,9 @@ Tree repair steps remain local.
 
 Lint during a hold keeps local `cargo fmt` and `taplo fmt`. It then runs `mend-check` (`mend --fail-on-warn`) and clippy judgment (`--workspace --all-targets --all-features -- -D warnings`) on the Mac. A lint can use this sequence when its first `mend --fix` waits for memory and a Mac becomes free. A clean judgment ends the call without local repairs. A busy Mac keeps the lint on natedev. Local formatting uses the protected `local_noncompiling` record state, including when a hold starts during formatting.
 
-A `mend-check` finding starts the Mac fix pass in the same Mac run. The `mend-fix` verb runs `mend --fix --fail-on-warn` on the Mac copy. clippy then judges the fixed copy with `--all-targets --all-features`. On a pass, `return_fix` lists the mirror files that differ from the worktree in content, under the run's claim. It skips the mirror mark, `/.git`, `/target` and git-ignored paths. It writes the changed files and removes the deleted files only when the worktree tree key still equals the sent key. The return is all or nothing, with a roll-forward record in the worktree git folder (`mac-fix.json`, held under `mac-fix.lock`). `fix_return.py` writes each fixed file to a temporary sibling under a `staging` record. It then writes a `commit` record that lists the renames and removals, and fsyncs it. It runs the renames and removals and then deletes the record. At its start, `verify.sh` finishes a left record before any step reads the tree. A `staging` record is rolled back, so the tree is unchanged. A `commit` record is rolled forward. So a stop or SIGKILL at any point leaves the old tree or the fixed tree after the next run. natedev then runs `cargo fmt` and records the verdict key on the fixed tree. The result file adds `fix=applied|none|withheld|refused|failed|not_run`. A fixed path that the worktree's reservations do not hold is not written, so its findings stay in the worktree. `withheld` names each such path with its holder and its fix diff, and the lint fails. The local fix pass on a private copy (`return-copy`) applies the same rule. A failed fix pass, a refused or failed return, or any decline other than busy or blocked returns the lint to the natedev queue for `mend --fix`, as before. Other writing steps always run on natedev, and their leave hooks remain disabled while the commands run. A Linux-only lint error can appear later at the gate. A local step stopped for a new hold is routed again after the stop, rather than counted as a completed failure.
+A `mend-check` finding starts the Mac fix pass in the same Mac run. The `mend-fix` verb runs `mend --fix --fail-on-warn` on the Mac copy. Clippy then checks the fixed copy with `--all-targets --all-features`. On success, `return_fix` compares the mirror and worktree files under the run's claim. It skips the mirror mark, `/.git`, `/target` and files that Git ignores. `fix_return.py` reads the reservation board and excludes withheld paths. It reads the content digest of each remaining destination or notes its absence. It then checks the worktree key against the key sent to the Mac, even if no destination remains. Under `mac-fix.lock`, it refuses a new write if the worktree Git folder already contains `mac-fix.json`. It saves the digests in that file and writes temporary siblings under a `staging` record. It checks the remaining destinations again after staging. If any destination changed, it removes the siblings and the staging record without changing the worktree files. It then saves and syncs a `commit` record before it renames or removes files. It deletes the record after completion. If the write stops after a change, the report gives the count, total, paths and cause. It marks removals with `(removed)`. Only the local report says the next `verify.sh` run completes the write.
+
+At startup and before local repair after a failed Mac return, `verify.sh` checks for a pending record. It removes temporary siblings for a `staging` record. For a `commit` record, it completes pending renames and removals only when the original digest or absence still matches. It keeps newer files and lists them in the report. It also keeps files without a recorded digest without reading their contents. It removes the temporary siblings of these files only after all renames and removals finish. The counts include earlier completed operations and exclude files it kept. If recovery fails, `verify.sh` exits with status 2 before local repair. After a successful return, natedev runs `cargo fmt` and records the verdict key on the fixed tree. The result file adds `fix=applied|none|withheld|refused|failed|not_run`. A fixed path that the worktree's reservations do not hold is not written, so its findings stay in the worktree. `withheld` names each such path with its holder and its fix diff, and the lint fails. The local fix pass on a private copy (`return-copy`) applies the same rule. After recovery, natedev can retry `mend --fix` for a failed pass, a refused or failed return, or a decline other than busy or blocked. Other writing steps always run on natedev, and their leave hooks remain disabled while the commands run. A Linux-only lint error can appear later at the gate. A local step stopped for a new hold is routed again after the stop, rather than counted as a completed failure.
 
 ## Mac Linux guest folders
 
@@ -261,6 +263,7 @@ Lost claim retirement also checks the saved owner's start time and the mirror fe
 A claim writer can finish a saved retirement under `state.lock` after the saved owner exits.
 The native Mac fence keeps the mirror protected after retirement.
 The watcher clears it after it confirms the exact run ended on the saved Mac.
+While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once for each change of the reason.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
@@ -611,8 +614,10 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   If the trim gave no detail, the new status has the detail `output above budget after trim`.
 - **Nextest output.** The Mac saves both output streams in a private file under `~/.local/state/mac-test/logs`.
   After success, the runner sends the full output and deletes the file.
-  After failure, it reports the saved path and sends a tail of `nextest_failure_tail_bytes` bytes (65,536 by default).
-  It also sends the last nextest Summary line, up to `nextest_failure_summary_bytes` bytes (1,024 by default).
+  After failure, it reports the saved path and sends the failure details.
+  If no test supplies details, it sends the last `nextest_failure_tail_bytes` bytes (65,536 by default).
+  If the tail lacks the last summary, the Mac sends the summary and complete final rows separately.
+  The summary and these rows share the `nextest_failure_summary_bytes` limit (1,024 bytes by default).
   `tmp_sweep.py`, run by hand on the Mac, lists closed, owned logs for vetted manual removal after `nextest_failure_log_days` days (seven by default).
   It measures age from the failure time or, for an interrupted run, the last write time.
   On the Mac, read a saved log with `~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/nextest_log.py read PATH`.
@@ -933,6 +938,13 @@ It also carries the repository scope.
 Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
+The holder keeps the fixed build folder until the coordinator sends the clear order on its open input.
+A lost network does not close that input.
+So the coordinator sends one byte at each SSH keepalive interval, and its command names `unreachable_wait_seconds`.
+A holder that gets no byte for that time ends, as it does for a closed input.
+Its record and its dispatch fence stay, so the next step first proves that the remote work ended.
+The holder confirms with `build_folder_confirmed caller_wait` when it reads these bytes.
+A caller or a holder of an older version works without them.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
 `scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
 The holder imports `offload.py` only to recover a busy checkout.

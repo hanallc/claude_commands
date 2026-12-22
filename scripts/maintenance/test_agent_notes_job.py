@@ -42,7 +42,7 @@ class JobTests(unittest.TestCase):
         _ = write_config_fixture(self.config, job_config_fixture())
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(self.root),
-            "XDG_STATE_HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True))
+            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True))
 
     def test_rate_limit_starts_one_refusal_pass_while_the_job_lock_is_free(self) -> None:
         def notify(error: str) -> None:
@@ -436,6 +436,19 @@ class JobTests(unittest.TestCase):
             return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
         with patch.object(job, "run_part", side_effect=result), patch.object(time, "time", return_value=1000):
             _ = job.run_job()
+        from scripts.whoami import usage_store
+
+        reset = datetime.fromtimestamp(1002, timezone.utc)
+        usage_store.write({"spare@example.invalid": usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+            left=80, at=datetime.fromtimestamp(999, timezone.utc).isoformat(), resets=reset.isoformat()))})
+        for tick, expected in ((1001, set[Part]()), (1002, {Part.NOTES, Part.QUOTA}), (1003, set[Part]())):
+            with self.subTest(tick=tick), patch.object(job, "run_part", side_effect=result), patch.object(
+                    time, "time", return_value=tick):
+                self.assertEqual({r.part for r in job.run_job() if r.outcome is job.Outcome.SUCCESS}, expected)
+        _ = usage_store.store_file().write_text("{", encoding="utf-8")
+        with patch.object(job, "run_part", side_effect=result) as run, patch.object(time, "time", return_value=1004):
+            _ = job.run_job()
+            run.assert_not_called()
         intervals = "".join(f"parts.{part.value}.interval_seconds=1\n" for part in Part if part is not Part.VAULT_SAVE)
         _ = write_config_fixture(self.config, intervals + "parts.vault_save.interval_seconds=61\n")
         with patch.object(job, "run_part", side_effect=result) as run, patch.object(time, "time", return_value=1061):
