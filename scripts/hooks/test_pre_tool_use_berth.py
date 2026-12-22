@@ -23,6 +23,7 @@ from scripts.direct import phase_reservation
 from scripts.direct.test_phase_reservation import isolate_fixture_git
 from scripts.hooks import berth_edit_check
 from scripts.lib import unit_runs
+from scripts.lib.git_test_support import commit_repository
 from scripts.production import staff
 
 
@@ -41,6 +42,9 @@ class ClaudeBerthTests(unittest.TestCase):
     protected_tip = ""
     board_status = ""
     native_status = 0
+    fail_all_calls = False
+    fail_after_release = False
+    release_failure: tuple[str, str] | OSError | subprocess.TimeoutExpired | None = None
 
     @override
     def setUp(self) -> None:
@@ -71,6 +75,8 @@ class ClaudeBerthTests(unittest.TestCase):
                 return original(command, **options)
             environment = cast(dict[str, str], options.get("env") or os.environ)
             self.calls.append((command[1:], environment.get(work_name.SESSION_ENVIRONMENT, ""), options.get("input")))
+            if self.fail_all_calls and isinstance(self.release_failure, Exception):
+                raise self.release_failure
             if command[1] == "hook":
                 return subprocess.CompletedProcess(command, self.native_status, "", "")
             acquired = {"reservation_id": "r1", "coordination_run_id": "c1", "phase_start_head": self.head,
@@ -78,10 +84,18 @@ class ClaudeBerthTests(unittest.TestCase):
             if command[1] == "claim":
                 status, data = "claimed", acquired
             elif command[1] == "board":
+                if self.board_status == "unavailable":
+                    return subprocess.CompletedProcess(command, 1, "", "cannot confirm on board")
                 status = self.board_status or ("outstanding" if self.protected_tip else "active")
                 data = {"reservation_id": "r1", "lifecycle": {
                     "status": status, "protected_tip": self.protected_tip}}
             elif command[1] == "release":
+                if self.fail_after_release:
+                    self.board_status = "unavailable"
+                if isinstance(self.release_failure, Exception):
+                    raise self.release_failure
+                if self.release_failure is not None:
+                    return subprocess.CompletedProcess(command, 1, *self.release_failure)
                 self.protected_tip = phase_reservation.commit_id(cast(Path, options["cwd"]), "HEAD")
                 status, data = "outstanding", {"reservation_id": "r1", "protected_tip": self.protected_tip}
             else:
@@ -374,6 +388,65 @@ class ClaudeBerthTests(unittest.TestCase):
         self.assertFalse(phase.directory.exists())
         self.assertEqual(json.loads(history.read_text()), [other])
 
+    def test_adhoc_release_retries_at_the_current_head(self) -> None:
+        base = self.head
+        self.head = commit_repository(self.repo, "Checkpoint", allow_empty=True)
+        self.assertEqual(self.decide(self.payload(), claude=True), 0)
+        phase, = phase_reservation.open_phases(self.session_dir)
+        self.map_reservation(work_name.read_work_name(phase.directory))
+        args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo), "--commit"]
+
+        def refused(commit: str, reason: str) -> None:
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(phase_reservation.main([*args, commit]), 2)
+            self.assertIn(reason, errors.getvalue())
+            self.assertEqual(phase_reservation.read_state(phase.directory)["kind"], phase_reservation.PENDING)
+
+        with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+            for failure, reason in (
+                (('{"message":"target moved"}', ""), "target moved"),
+                (("", "board unavailable"), "board unavailable"),
+                (OSError("cannot start cargo-berth"), "cannot start cargo-berth"),
+                (subprocess.TimeoutExpired("cargo-berth", 1), "timed out"),
+            ):
+                with self.subTest(reason=reason):
+                    self.release_failure = failure
+                    refused(self.head, reason)
+            self.fail_all_calls = True
+            for failure, reason in (
+                (OSError("cargo-berth missing"), "cargo-berth missing"),
+                (subprocess.TimeoutExpired("cargo-berth", 1), "timed out"),
+            ):
+                with self.subTest(all_calls=reason):
+                    self.release_failure = failure
+                    refused(self.head, reason)
+            self.fail_all_calls = False
+            self.fail_after_release = True
+            with self.subTest(reason="release and board"):
+                self.release_failure = ("", "release refused")
+                refused(self.head, "release refused")
+            self.release_failure = None
+            self.board_status = ""
+            with self.subTest(reason="board after release"):
+                refused(self.head, "cannot confirm on board")
+            self.fail_after_release = False
+            self.board_status = ""
+            self.protected_tip = ""
+            pending = (phase.directory / phase_reservation.STATE_FILE).read_bytes()
+            _ = subprocess.run(["git", "-C", str(self.repo), "switch", "--detach", base], check=True, capture_output=True)
+            sibling = commit_repository(self.repo, "Other work", allow_empty=True)
+            with self.subTest(reason="unrelated commit"):
+                refused(sibling, "does not contain")
+                self.assertEqual((phase.directory / phase_reservation.STATE_FILE).read_bytes(), pending)
+            _ = subprocess.run(["git", "-C", str(self.repo), "switch", "main"], check=True, capture_output=True)
+            current = commit_repository(self.repo, "More work", allow_empty=True)
+            with self.subTest(reason="old commit"):
+                refused(self.head, f"HEAD {current}")
+            with self.subTest(reason="retry"):
+                self.assertEqual(phase_reservation.main([*args, current]), 0)
+                self.assertEqual(self.protected_tip, current)
+                self.assertFalse(phase.directory.exists())
+
     def test_a_reservation_that_berth_released_ends_the_adhoc_record(self) -> None:
         args = ["release-adhoc-edit", "--session-dir", str(self.session_dir), "--repo", str(self.repo),
                 "--commit", self.head]
@@ -388,6 +461,25 @@ class ClaudeBerthTests(unittest.TestCase):
                     self.assertEqual(phase_reservation.main(args), 0)
                 self.assertEqual(phase_reservation.open_phases(self.session_dir), [])
                 self.assertFalse(phase.directory.exists())
+        base = self.head
+        for kind in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            with self.subTest(kind=kind):
+                self.board_status = ""
+                self.head = commit_repository(self.repo, kind, allow_empty=True)
+                self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                phase, = phase_reservation.open_phases(self.session_dir)
+                if kind == phase_reservation.PENDING:
+                    phase_reservation.committed(phase.directory, self.head)
+                self.map_reservation()
+                self.board_status = "released_after_checkpoint"
+                self.protected_tip = self.head
+                _ = subprocess.run(["git", "-C", str(self.repo), "switch", "--detach", base],
+                                   check=True, capture_output=True)
+                args[-1] = self.head if kind == phase_reservation.ACTIVE else base
+                with mock.patch.object(staff, "caller_identity", return_value="fixture-session"):
+                    self.assertEqual(phase_reservation.main(args), 0)
+                self.assertFalse(phase.directory.exists())
+                self.protected_tip = ""
         self.assertNotIn("release", [argv[0] for argv, _, _ in self.calls])
 
     def test_a_checkpoint_in_another_checkout_keeps_the_invoking_checkouts_adhoc_record(self) -> None:

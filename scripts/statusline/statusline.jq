@@ -1,6 +1,10 @@
 # Render the assignment, path, account, model, usage, actions and the adhoc review count.
-# The shell or assignment.py supplies the session fields.
-# Direct callers can supply the input payload through stdin.
+# statusline.sh supplies the shared rows of all sessions. A direct caller supplies the fields as arguments.
+
+# A session uses the shared rows for this many seconds before one new read starts (List 5965).
+def shared_rows_seconds: 5;
+# The rows still show while that read runs. Older rows never show: the line waits for new rows or says Unavailable.
+def shared_rows_limit: 3 * shared_rows_seconds;
 
 def trim: gsub("^\\s+|\\s+$"; "");
 
@@ -103,15 +107,25 @@ def usage($config; $label; $window; $fmt):
   | $label + " " + ("\($left)% left" | level_color($config; "left"; $left))
     + (if ($reset | type) == "number" then " until " + ($reset | user_time($fmt)) else "" end);
 
-($ARGS.named.payload // .)
-| (if $ARGS.named | has("render") then $ARGS.named.render else $ARGS.named end) as $render
-| if ($ARGS.named | has("render")) and
-     ($render | type != "object" or
-      any(.assignment, .role, .branch, .adhoc, .for_you, .rebuild;
-          type != "string" or index("\u0000") != null) or
-      (.for_you | test("\\A(unavailable|[0-9]+)\\z") | not))
-  then error("Invalid session fields") else . end
-| ($ARGS.named.colors // "" | color_config) as $colors
+# Select the fields of this session from the shared rows, with the state that statusline.sh acts on.
+def shared_fields:
+  .session_id as $id
+  | ($ARGS.named.shared | try fromjson catch null) as $shared
+  | (if ($shared | type) == "object" and $shared.key == $ARGS.named.key and ($shared.at | type) == "number"
+     then now - $shared.at else -1 end) as $age
+  | if $age >= 0 and $age <= shared_rows_limit then
+      ($shared.sessions[$id | strings] // ["unassigned", "unassigned", ""]) as [$assignment, $role, $adhoc]
+      | {state: (if $age <= shared_rows_seconds then "use" else "start \($shared.at)" end),
+         fields: {$assignment, $role, $adhoc, for_you: $shared.for_you, rebuild: $shared.rebuild,
+                  codex_account: ($shared.codex_accounts[$ENV.STATUSLINE_CODEX_HOME // ""] // "")}}
+    elif $ARGS.named.last == "" then {state: "wait"}
+    else {state: "none", fields: {for_you: "unavailable"}} end;
+
+(if type == "object" then . else error("Expected one status payload") end)
+| ($ARGS.named | has("shared")) as $from_shell
+| (if $from_shell then shared_fields else {state: "use", fields: $ARGS.named} end) as {$state, fields: $render}
+| if $state == "wait" then "wait\n" + tojson else
+($ARGS.named.colors // "" | color_config) as $colors
 | (if ($render.codex_account // "" | type) == "string" and ($render.codex_account // "") != "" then
      $render.codex_account
    elif ($ARGS.named.legacy_home // "") == "1" then
@@ -168,3 +182,10 @@ def usage($config; $label; $window; $fmt):
    | map(select(. != ""))
    | if length == 0 then "" else "For you: " + join(", ") end) as $action_row
 | [$first_line, $second_line, $action_row, $review_row] | map(select(. != "")) | join("\n")
+| if $from_shell then
+    # The shell reads the branch of a unit's folder and adds it to the end of the first row.
+    "\($state)\n"
+    + (if ($render.role | . == "unit-director" or . == "test_unit") and ($d | contains("\n") | not) then $d else "" end)
+    + "\n" + .
+  else . end
+end

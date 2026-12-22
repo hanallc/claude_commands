@@ -24,11 +24,10 @@ DETAIL_CLASSES = {"What happened": ' class="happened"', "Notice": ' class="quote
 
 class State(enum.Enum):
     ACTIVE = "red"
-    DEGRADED = "yellow"
     WORKING = "green"
 
 
-LEGEND = ((State.ACTIVE, "Active"), (State.DEGRADED, "Degraded"), (State.WORKING, "Working"))
+LEGEND = ((State.ACTIVE, "Active"), (State.WORKING, "Working"))
 # Heads in column order: the sort key name, the label, and whether the column sorts.
 HEADS = (("dot", "", False), ("num", "#", True), ("name", "Alert", True), ("start", "Starts when", True),
          ("value", "Threshold", True), ("to", "Goes to", True), ("rep", "Repeats", True), ("clear", "Clears when", True),
@@ -70,28 +69,24 @@ def page_url() -> str:
 
 
 def state_of(alert: registry.Alert, found: dict[int, active.ActiveAlert]) -> State:
-    if alert.number in found:
-        return State.ACTIVE
-    return State.DEGRADED if isinstance(alert.sender, registry.Missing) else State.WORKING
+    return State.ACTIVE if alert.number in found else State.WORKING
 
 
 def worst(rows: list[Row]) -> State:
-    return next((state for state in (State.ACTIVE, State.DEGRADED) if any(row.state is state for row in rows)),
-                State.WORKING)
+    return State.ACTIVE if any(row.state is State.ACTIVE for row in rows) else State.WORKING
 
 
 def nav_alert(now: float | None = None) -> dict[str, str]:
-    """The navigation mark: red while an alert is active, yellow while an alert is degraded, else none."""
+    """Count active alerts in the registry for the navigation mark."""
     found = active.active(now)
-    states = [state_of(alert, found) for alert in registry.alerts()]
-    for state, level, word in ((State.ACTIVE, "urgent", "active"), (State.DEGRADED, "warning", "degraded")):
-        if count := states.count(state):
-            return {"level": level, "name": f"{count} alert{'' if count == 1 else 's'} {word}"}
+    count = sum(alert.number in found for alert in registry.alerts())
+    if count:
+        return {"level": "urgent", "name": f"{count} alert{'' if count == 1 else 's'} active"}
     return {"level": "none", "name": ""}
 
 
 def switchable(alert: registry.Alert) -> bool:
-    return isinstance(alert.sender, registry.Built) and alert.switch is registry.Switch.ON
+    return alert.switch is registry.Switch.ON
 
 
 def own_settings() -> dict[int, bool | None]:
@@ -226,15 +221,11 @@ def _since(moment: float) -> str:
 
 def detail(row: Row) -> str:
     alert = row.alert
-    if row.opened is not None:
-        found = row.opened
-        items = (("What happened", found.happened), ("Since", _since(found.since)), ("Action", found.action),
-                 ("Notice", found.notice), ("Sent to", found.sent_to), ("Clears when", found.clears))
-    elif isinstance(alert.sender, registry.Missing):
-        items = (("What is wrong", alert.sender.wrong), ("Effect", alert.sender.effect),
-                 ("Repair", alert.sender.repair), ("Switch", f"{registry.Switch.LOCKED.value} until a sender exists."))
-    else:
+    found = row.opened
+    if found is None:
         return ""
+    items = (("What happened", found.happened), ("Since", _since(found.since)), ("Action", found.action),
+             ("Notice", found.notice), ("Sent to", found.sent_to), ("Clears when", found.clears))
     cells: list[str] = []
     for name, value in items:
         text = html.escape(value or "—")
@@ -269,7 +260,7 @@ def _value(row: Row) -> str:
 
 def row_html(row: Row, configs: registry.Configs, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
     alert = row.alert
-    opens = row.state is not State.WORKING
+    opens = row.state is State.ACTIVE
     name = html.escape(alert.name)
     opener = ((f'<button type="button" class="opener" aria-expanded="false" data-open="{alert.number}">'
                f'{CHEVRON}{name}</button>') if opens else f'<span class="opener"><i class="pad"></i>{name}</span>')
@@ -292,11 +283,9 @@ def slug(title: str) -> str:
 
 
 def meta(rows: list[Row]) -> str:
-    parts = [f"{len(rows)} alerts"]
-    for state, word in ((State.ACTIVE, "active"), (State.DEGRADED, "degraded")):
-        if count := sum(1 for row in rows if row.state is state):
-            parts.append(f'<span class="{state.value}">{count} {word}</span>')
-    return " · ".join(parts)
+    total = f"{len(rows)} alerts"
+    count = sum(row.state is State.ACTIVE for row in rows)
+    return f'{total} · <span class="{State.ACTIVE.value}">{count} active</span>' if count else total
 
 
 def head() -> str:
@@ -377,7 +366,7 @@ OCTAGON = _icon(('<path d="M12 16h.01"/><path d="M12 8v4"/><path d="M15.312 2a2 
 STYLE = '''<style>[hidden]{display:none!important}
 main.page-wide{max-width:none}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
-.dot.green{background:#4fb477}.dot.yellow{background:var(--warning)}.dot.red{background:var(--error)}
+.dot.green{background:#4fb477}.dot.red{background:var(--error)}
 .alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;box-sizing:border-box;max-width:/* Page list width */}
 .alerts-roll li{border-bottom:1px solid var(--line)}.alerts-roll li:last-child{border-bottom:0}
 .alerts-roll .overall,.alerts-roll .line{display:flex;align-items:center;gap:10px;padding:8px 14px;font-size:13.5px}
@@ -400,7 +389,7 @@ main.page-wide{max-width:none}
 .alerts-group[open] summary{border-radius:8px 8px 0 0;border-bottom:0}
 .alerts-group summary .title{font-size:15px;font-weight:600;color:var(--ink)}
 .alerts-group summary .meta{margin-left:auto;color:var(--ink-3);font-size:12.5px}
-.alerts-group summary .meta .red{color:var(--error)}.alerts-group summary .meta .yellow{color:var(--warning)}
+.alerts-group summary .meta .red{color:var(--error)}
 svg.chev{width:16px;height:16px;color:var(--ink-3);flex:none}
 .alerts-group[open] summary svg.chev{transform:rotate(90deg)}
 .alerts-wrap{overflow-x:auto}

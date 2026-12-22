@@ -12,6 +12,7 @@ import time
 import subprocess
 import select
 import sqlite3
+import sys
 from types import SimpleNamespace
 from pathlib import Path
 from typing import cast, final
@@ -208,6 +209,32 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         delivery.assert_called_once()
         self.assertEqual(delivery.call_args.args[0][2:6], ["--to", "session:owner", "--from", "gate"])
         self.assertNotIn("HERDR_BIN", cast(dict[str, str], delivery.call_args.kwargs["env"]))
+
+    def test_affected_gate_can_send_a_time_limit_notice(self) -> None:
+        from scripts.lib.python_startup.sitecustomize import startup_environment
+
+        inbox = self.root / "owner"
+        sender = self.root / "sender.py"
+        self.write(sender, """import os, sys
+from pathlib import Path
+(Path(os.environ["XDG_STATE_HOME"]) / sys.argv[2]).write_text(sys.stdin.read())
+""")
+        inbox.mkdir()
+        environment = startup_environment({"HOME": str(self.root), "XDG_STATE_HOME": str(inbox),
+                                           "DEVTOOLS_TEST_MESSAGE_ROOT": str(inbox)}, inherit=False)
+        result = subprocess.run([sys.executable, "-c", """import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.message import session_send
+from scripts.production import gate
+os.environ["DEVTOOLS_TEST_RUN_FOLDER"] = os.environ["HOME"]
+session_send.SEND_SCRIPT = Path(sys.argv[1])
+with patch.object(gate.switch, "allowed", return_value=True), patch.object(gate, "gate_output_path", return_value="output"):
+    gate.tell_time_limit("owner", Path.cwd(), gate.GateRun((), 11, 0, time_limit_report="limit exceeded"))
+""", str(sender)], env=environment, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Gate time limit notice:", result.stdout)
+        self.assertIn("limit exceeded", (inbox / "owner").read_text())
 
     def test_gate_notices_preserve_test_isolation_and_configured_binaries(self) -> None:
         for marker in (build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV,

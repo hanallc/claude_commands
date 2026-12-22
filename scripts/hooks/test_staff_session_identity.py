@@ -429,7 +429,7 @@ enter to confirm · esc to exit"""
 
         from scripts.lib.atomic_file import write_text_atomic
 
-        start = review_hold._start_release
+        start = cast(Callable[[list[str]], None], getattr(review_hold, "_start_release"))
         release = mock.Mock()
 
         def record_release(command: list[str]) -> None:
