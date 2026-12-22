@@ -5436,8 +5436,8 @@ class Ledger:
         request = json.dumps({"operation": operation, **inputs})
         try:
             with _rule_request.session(_requirements(writer)):
-                private = self._connection.in_transaction or (not self._maintain_findings and bool(
-                    self._connection.execute("SELECT 1 FROM pragma_database_list WHERE name='main' AND file=''").fetchone()))
+                private = self._connection.in_transaction or (not self._maintain_findings and self._connection.execute(
+                    "SELECT 1 FROM pragma_database_list WHERE name='main' AND file=''").fetchone() is not None)
                 if private and operation != "build_proof":
                     # A separate connection cannot see changes inside a selection savepoint.
                     with tempfile.TemporaryDirectory(prefix="ticket-proof-") as directory:
