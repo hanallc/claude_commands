@@ -1273,8 +1273,8 @@ Pane labels do not identify a consultation.
   A legacy queue without `pulls` represents one default `~/.claude` pull.
   `ZONE_SSH`, `ZONE_BROADCAST`, and `ZONE_STATE` select private test dependencies.
   A repeated request commits an uncommitted zone even when its stored value already matches.
-- **Status line assignment.** `statusline.sh` sends the native session ID and staff data to `scripts/statusline/assignment.py`.
-  `StaffSnapshot.by_current_session` selects the row.
+- **Status line assignment.** `scripts/statusline/assignment.py` puts the assignment of every staff session in the shared rows of the status line.
+  `statusline.jq` selects the entry of the native session ID. See `docs/as-built/statusline.md`.
   The row supplies the current name, kind, and parent name.
   A showrunner displays `<name> showrunner`; a worker displays `worker`.
   A producer displays `<name> producer`.
@@ -1288,6 +1288,7 @@ Pane labels do not identify a consultation.
   A `ref: refs/heads/<name>` value supplies the branch name.
   A detached `HEAD` displays `detached <first 7 characters>`.
   A missing repository, an unreadable file, or a folder resolution failure omits the branch field.
+  `statusline.sh` reads the branch itself at each draw, so a branch change shows at once.
   Other roles keep their first line unchanged.
   Missing or damaged staff data displays `unassigned`.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
@@ -1297,23 +1298,19 @@ Pane labels do not identify a consultation.
   Set `features.tui_extensions_statusline` and select `local-statusline` and `statusline` in `tui.status_line_provider`.
   The provider uses the displayed thread ID, folder, model, effort, context use, and quota from Codex.
   It gets the account label from the local Codex home and account notes.
-  The provider holds only the standard library and `render_cache.py`, about 14.7 MB (List 2924).
+  The provider holds only the standard library (List 2924).
   It starts `statusline.sh` with `os.posix_spawnp` and reads it with `select`, because the `subprocess` module costs about 0.5 MB.
-  `render_cache.py` reads the saved session rows with the rules of `statusline.sh`, the path of the Claude footer.
-  The provider checks the saved rows itself with a `stat` of each watched file and the deadline.
-  When they hold, `statusline.sh` gets them in `STATUSLINE_FIELDS` and runs only `jq`.
-  Else `statusline.sh` runs as for the Claude footer: it reuses the saved rows, or `assignment.py` reads and saves them.
-  `statusline.sh` writes the row key to `STATUSLINE_KEY_FD`; the provider reuses saved rows only with that key.
+  `statusline.sh` reads the shared rows, as for the Claude footer.
+  The provider reuses its last footer for 5 seconds when the inputs and the minute are the same.
   `codex.render_timeout` in `config/statusline.conf` sets the render time limit to 30 seconds.
-  A read with no saved rows can take over five seconds under load.
+  A read that waits for new shared rows can take over five seconds under load.
   One background thread runs the renders, so a slow render never holds a reply (L5670).
   A read waits `codex.reply_wait_ms` for a new footer, then gives the last good footer of its thread and folder.
   The first read of a thread and folder waits `codex.first_wait_ms`, then shows "Status line unavailable".
   A failed render keeps the last good footer. The next render starts after `codex.retry_delay` seconds.
   A footer older than one minute ends its first row with a gray age, such as "| 3 min old" (L5670).
   The next read after a render shows its footer.
-  `STATUSLINE_CODEX_HOME` names the Codex home. The saved rows key on it and carry the account label as `codex_account`.
-  The account label watches `auth.json` in that home, the accounts configuration and the account notes.
+  `STATUSLINE_CODEX_HOME` names the Codex home. The shared rows carry the account label of each Codex home in `codex_accounts`.
   On natedev, `mcp_servers.local-statusline` looks for the provider in `~/.claude` first and uses the rollout worktree if necessary.
   The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
   The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.

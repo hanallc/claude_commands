@@ -401,8 +401,8 @@ Each block has the machine title, then one entry per change with Who, When and R
 Unknown staff IDs appear as `Unknown session: <id>`.
 An empty view shows `No rebuilds needed.`
 Rebuilds has no showrunner menu, card navigation, Skip for now, or answer form.
-The status line also shows open needs as `rebuild natedev` or `rebuild mac`, even before system evaluation completes.
-It combines these needs with cached system comparisons without duplicate machines.
+The status line on natedev starts the comparison refresh for Studio and the Rebuilds page.
+The status line counts open actions without rebuilds.
 `rebuild.eval_timeout` in `config/statusline.conf` sets the evaluation limit to 120 seconds.
 `rebuild.eval_retry_seconds` sets a 600-second wait after failed or partial evaluations; a new commit bypasses this wait.
 

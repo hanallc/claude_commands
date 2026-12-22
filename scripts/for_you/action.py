@@ -239,23 +239,18 @@ class ActionStore:
 
     folder: Path = field(default_factory=actions_folder)
 
-    def list(self, *, watch: Callable[[Path], None] | None = None,
-             skipped: Callable[[Path, Exception], None] | None = None,
+    def list(self, *, skipped: Callable[[Path, Exception], None] | None = None,
              allow_invalid_created_at: bool = False) -> tuple[UserAction, ...]:
         """Read every retained action or report the damaged source."""
-        if watch is not None:
-            watch(self.folder)
         try:
             paths = sorted(path for path in self.folder.iterdir() if path.suffix == ".json")
         except FileNotFoundError:
-            if watch is not None and (self.folder.exists() or self.folder.is_symlink()):
+            if self.folder.is_symlink():
                 raise
             return ()
         records: list[UserAction] = []
         for path in paths:
             try:
-                if watch is not None:
-                    watch(path)
                 record = UserAction.decode(path.read_text(encoding="utf-8"),
                                            allow_invalid_created_at=allow_invalid_created_at)
                 if path.stem != action_id(record.key):

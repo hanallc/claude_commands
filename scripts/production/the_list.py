@@ -11128,8 +11128,9 @@ class _ListProducerSessionAvailability:
         self.running: threading.Event | _NoListProducerCheck = _NoListProducerCheck.ABSENT
 
 
-# A page waits this long for an availability check. Then it shows the last known answer.
-_LIST_PRODUCER_CHECK_WAIT_SECONDS = 0.5
+def _list_producer_check_wait_seconds() -> float:
+    return conf.read_or_repository("review_links", missing_keys_from_repository=True).number(
+        "list_producer_check_wait_seconds")
 
 
 class ListProducerAvailabilityCache:
@@ -11154,7 +11155,7 @@ class ListProducerAvailabilityCache:
                 finished = entry.running = threading.Event()
                 threading.Thread(target=self._refresh, args=(entry, member, finished),
                                  name="List producer availability", daemon=True).start()
-        _ = finished.wait(_LIST_PRODUCER_CHECK_WAIT_SECONDS)
+        _ = finished.wait(_list_producer_check_wait_seconds())
         observed = entry.observation
         # Ask checks live availability before it saves, so an unknown producer can show as available here.
         return observed.available if isinstance(observed, _ListProducerAvailabilityObservation) else True

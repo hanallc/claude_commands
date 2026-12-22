@@ -792,9 +792,10 @@ Review saves the delivery recipient with each pending follow-up.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
-The status line names waiting rebuilds and counts other open actions under `For you:`.
-`assignment.py` reads both rows before it replaces itself with jq.
-The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
+The status line counts open actions under `For you:` and excludes rebuilds.
+A zero count hides the row.
+`assignment.py` writes the count to the shared rows for all sessions (see `docs/as-built/statusline.md`).
+The Mac requests `/console/for-you.json?view=count` for the counts without command text.
 The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
 `tailscale ip -4` returns the peer address.
 
@@ -2218,6 +2219,14 @@ A read gets the kept page while these inputs stay the same.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
+A page load does not wait for a render that only brings news from the files.
+- It gets the kept page at once and wakes the worker, which renders the new version.
+- The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
+- After a save, an answer or an Undo from a browser, a load waits for a page whose render started after that save ended.
+  An item that the user answered does not come back in an old page.
+- The first load after a server start has no kept page, so it waits for the render.
+- A link to one item gets the old page only if that page shows the item.
+A tab reads its deferred rows from the version that it shows while the cache keeps that version.
 Reads of a retained query share one render.
 The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
@@ -2705,8 +2714,13 @@ On a question item the status card shows after the question card.
 The words box and the item buttons are one box (List 1088).
 **Tell <producer>** is the filled button and **Ask question** is second; the other buttons are quiet.
 The parking note stands next to **Unpark** and **Park**.
-In the Studio, write `Run this command:` in its own Next step paragraph.
-Leave a blank line and put one command in the final paragraph.
+In Studio, put one command in backticks after `Run this command:` on the same line in Next step.
+You can also use `run this command:` in a sentence.
+Studio keeps the label above the command and shows the remaining text below it.
+Studio omits a period that ends the sentence directly after the closing backtick.
+
+Alternatively, put `Run this command:` in its own paragraph.
+Leave a blank line and put the command in the final paragraph.
 Use one code fence to include blank lines in the command.
 The command appears once with its Copy button, in the same place as the next step.
 The button copies the command text with LF line endings.
@@ -4396,11 +4410,10 @@ The page uses WebGL and loads three.js from cdnjs.
 ### Rebuilds page
 
 `/console/rebuilds.html` lists machines that require a rebuild and shows commit details.
-The status line names each waiting rebuild in the `For you:` row.
-The same row shows the count of other open actions or `Unavailable` when the count fails.
-Each render checks whether the rebuild cache needs a refresh.
-When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
-Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
+The status line on natedev starts the comparison refresh for Studio and the Rebuilds page.
+The `For you:` row shows the count of other open actions or `Unavailable` when the count fails.
+When the comparison expires, the shared read starts one refresh.
+The shared rows keep the previous count while the refresh runs if the read was complete.
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.

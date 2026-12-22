@@ -474,6 +474,32 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.hold_states(), [])
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
+    def test_studio_load_gets_an_old_page_at_once_but_never_without_a_save(self) -> None:
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        keeper, item = self.list_keeper_item("First title")
+        first = self.request(studio_page.PAGE_PATH, headers=navigation)
+        _ = the_list.update(keeper.id, item.id, {"title": "Second title"}, source="morty")
+        item_link = studio_page.PAGE_PATH + "?" + urlencode({"item": f"{keeper.id}/{item.id}"})
+        with patch.object(self.server.studio_cache, "build", side_effect=OSError("A load must not render.")):
+            for path in (studio_page.PAGE_PATH, item_link):
+                old = self.request(path, headers=navigation)
+                self.assertEqual((old.status, old.headers["etag"]), (200, first.headers["etag"]))
+                self.assertIn(b"data-page-facts data-studio-old data-studio-etag=", old.body)
+        refreshed = self.request(studio_page.PAGE_PATH, headers={"If-None-Match": first.headers["etag"]})
+        self.assertIn(b"Second title", refreshed.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", refreshed.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", self.request(studio_page.PAGE_PATH, headers=navigation).body)
+
+        def save(_handler: serve.ReviewLinksHandler, _route: object) -> None:
+            _ = the_list.update(keeper.id, item.id, {"title": "Title from the page"}, source="nate")
+            _handler.redirect(studio_page.PAGE_PATH)
+
+        with patch.object(serve.ReviewLinksHandler, "_post_route", save):
+            self.assertEqual(self.post(studio_page.PAGE_PATH, "")[0], 303)
+        saved = self.request(studio_page.PAGE_PATH, headers=navigation)
+        self.assertIn(b"Title from the page", saved.body)
+        self.assertNotIn(b"data-page-facts data-studio-old", saved.body)
+
     def test_studio_followup_on_a_unit_item_goes_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()
         showrunner = fixture_member("showrunner", name="layout")
@@ -2414,6 +2440,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
        'The action shows the cause and the machine.');
  check(rebuild.querySelector('h2').textContent==='Rebuild natedev' &&
        rebuild.textContent.includes('Run on natedev in /etc/nixos.'),'The rebuild shows the working directory.');
+ check(rebuild.textContent.includes('The new backup settings are ready to apply.'),'The rebuild shows its reason.');
  const clipboard={writeText:text=>{window.copied=text;return Promise.resolve();}};
  Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
  access.querySelector('[data-copy-code]').click();
@@ -2788,23 +2815,20 @@ const until=async(test,message)=>{
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,
                                "mac", "/fixture", "sdlc", "Login", "Release", "", "open", "manual")
         rebuild = replace(row, key="rebuild/mac", kind="rebuild", title="Rebuild mac", command="rebuild")
-        reasons = {"mac": "Update the editor +2"}
-        snapshot = for_you.ForYouSnapshot((row, rebuild), (), ("mac",), rebuild_reasons=reasons)
+        snapshot = for_you.ForYouSnapshot((row, rebuild), ())
         with patch.object(for_you, "read", return_value=snapshot) as read:
             status, headers, body = self.head("/console/for-you.json?view=count")
         self.assertEqual(status, 200)
         self.assertEqual(headers["cache-control"], "no-store")
-        self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
-                                           "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
+        self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1})
         read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
-                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     include_running_revision=False,
                                      read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
             status, _, body = self.head("/console/for-you.json?view=count")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"available": False, "partial": True, "other_count": 1,
-                                           "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
+        self.assertEqual(json.loads(body), {"available": False, "partial": True, "other_count": 1})
 
     def test_for_you_routes_read_refusal_status_without_opening_deliveries(self) -> None:
         self.check_for_you_refusal_answer_reads(legacy=False)
@@ -2861,7 +2885,7 @@ const until=async(test,message)=>{
                 assert payload["available"] is True
                 self.assertEqual((payload["count"], payload.get("partial")), (1, True))
                 self.assertEqual(json.loads(count.body),
-                                 {"available": True, "count": 1, "other_count": 1, "rebuild_machines": []})
+                                 {"available": True, "count": 1, "other_count": 1})
                 self.assertIn("rebuild observed needs:", log.getvalue())
 
     def test_for_you_routes_keep_the_other_machines_count_when_a_lock_close_fails(self) -> None:
@@ -2906,8 +2930,8 @@ const until=async(test,message)=>{
                 assert payload["available"] is True
                 self.assertEqual((payload["count"], payload.get("partial")), (1, True))
                 count_payload = cast(dict[str, object], json.loads(count.body))
-                self.assertEqual((count_payload["available"], count_payload["count"], count_payload["rebuild_machines"]),
-                                 (True, 1, [other]))
+                self.assertEqual((count_payload["available"], count_payload["count"], count_payload["other_count"]),
+                                 (True, 1, 0))
                 self.assertEqual(log.getvalue().count(f"{cache}: {machine}: [Errno 5] Fixture lock close failed."), 2)
                 self.assertNotIn(f"{cache}: {other}:", log.getvalue())
 
@@ -2930,9 +2954,7 @@ const until=async(test,message)=>{
             status, _, body = self.head("/console/for-you.json?view=count")
         self.assertNotIn("rebuild comparison", log.getvalue())
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0,
-                                           "rebuild_machines": ["mac"],
-                                           "rebuild_reasons": {"mac": rebuild_row.CHANGES_NOT_READ}})
+        self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0})
         self.assertEqual(cache.read_text(encoding="utf-8"), saved)
         self.assertEqual(reply.status, 200)
         payload = cast(dict[str, object], json.loads(reply.body))
@@ -2986,7 +3008,7 @@ const until=async(test,message)=>{
         self.assertIn("staff", cast(list[str], payload["unavailable"]))
         self.assertIn("Fixture staff failure.", [failure.reason for failure in snapshot.unavailable])
 
-    def test_mac_status_line_renders_the_cached_reason_from_the_count_route(self) -> None:
+    def test_mac_status_line_hides_a_rebuild_only_count(self) -> None:
         configuration = conf.path("statusline")
         cache = self.root.parent / "rebuild-cache"
         _ = write_config_fixture(configuration, f"rebuild.cache={cache}\n")
@@ -2997,27 +3019,18 @@ const until=async(test,message)=>{
         details = comparison_cache_details(systems, {"natedev": systems.natedev, "mac": running},
                                            rebuild_row.RunningSystemProbes(True, True))
         _ = cache.write_text(f"rebuild mac\n9999999999\n{configuration}\n{details}\n", encoding="utf-8")
-        at = "2026-11-21T12:00:00Z"
-        subject = "Update the editor " + "x" * 65
-        commits = (rebuild_row.Change(configured, at, subject, ""),
-                   rebuild_row.Change("b" * 40, at, "Update the shell", ""),
-                   rebuild_row.Change("c" * 40, at, "Update the terminal", ""))
-        comparison = rebuild_row.ComparedChanges(running, "d" * 40, configured, commits)
-        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(comparison)}), encoding="utf-8")
-        expected = "Update the editor " + "x" * 38 + "… +2"
         with (patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch.object(rebuild_row, "DEFAULT_CONFIG", configuration),
               patch.object(subprocess, "run", side_effect=AssertionError("The count route ran a command."))):
             status, _, body = self.head("/console/for-you.json?view=count")
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0,
-                                               "rebuild_machines": ["mac"], "rebuild_reasons": {"mac": expected}})
-            fields = assignment.read_actions(remote=True).value
+            self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0})
+            fields = assignment.read_actions(remote=True)
         jq = Path(rebuild_row.__file__).with_name("statusline.jq")
         result = subprocess.run(["jq", "-r", "--arg", "pwd", str(self.root), "--arg", "for_you", fields.other_count,
-                                 "--arg", "rebuild", fields.waiting_rebuilds, "-f", str(jq)],
+                                 "-f", str(jq)],
                                 input="{}", text=True, capture_output=True, check=True)
-        self.assertIn(f"For you: rebuild mac: {expected}", result.stdout.splitlines())
+        self.assertNotIn("For you:", result.stdout)
 
         actions = ActionStore().folder
         actions.mkdir()
@@ -3025,16 +3038,15 @@ const until=async(test,message)=>{
         with patch.object(subprocess, "run", side_effect=AssertionError("The count route ran a command.")):
             status, _, body = self.head("/console/for-you.json?view=count")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"available": False, "rebuild_machines": ["mac"],
-                                           "rebuild_reasons": {"mac": expected}})
+        self.assertEqual(json.loads(body), {"available": False})
 
-    def test_for_you_count_view_keeps_rebuilds_when_the_read_exceeds_the_recursion_limit(self) -> None:
+    def test_for_you_count_view_is_unavailable_when_the_read_exceeds_the_recursion_limit(self) -> None:
         rebuild = rebuild_row.RebuildAnswer(("natedev", "mac"), False)
         with (patch.object(for_you, "read", side_effect=RecursionError("Fixture read failed.")),
               patch.object(rebuild_row, "read", return_value=rebuild)):
             status, _, body = self.head("/console/for-you.json?view=count")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"available": False, "rebuild_machines": ["natedev", "mac"]})
+        self.assertEqual(json.loads(body), {"available": False})
 
     def test_console_news_records_the_open_page_and_names_pages_with_new_items(self) -> None:
         configuration = conf.path("console")
@@ -3176,7 +3188,7 @@ const until=async(test,message)=>{
         page = self.server.studio_cache.read("")
         count = record_table.MAX_WINDOW_ROWS + 1
         screen = studio_cache.StudioScreen(0, 0, (), ((0, 1),) * count, b"")
-        with patch.object(self.server.studio_cache, "read", return_value=replace(page, screen=screen)):
+        with patch.object(self.server.studio_cache, "kept_version", return_value=replace(page, screen=screen)):
             for positions in ("", ",".join(map(str, range(count)))):
                 with self.subTest(positions=positions):
                     reply = self.request(studio_page.PAGE_PATH, headers={"X-Studio-Rows": positions, "If-Match": page.etag})

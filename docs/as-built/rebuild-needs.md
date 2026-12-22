@@ -74,7 +74,7 @@ Without an errors list, the reader reports problems to stderr.
 On a Linux status line cache miss, `scripts/statusline/rebuild_row.py` combines cached system comparisons with the open needs from `read_needs()`.
 A fresh render uses the saved fields and skips the scan.
 Its `read()` answer keeps the compared machines in `compared` and the needs in `needs`.
-The console Rebuilds page renders that answer, so the page and the row name the same machines.
+Studio and the Rebuilds page read the comparison cache that the status line on natedev refreshes.
 The refresh also writes each machine's change list to `<rebuild.cache>-changes.json`.
 It reads the active system and `rebuild.generations` on each machine.
 It connects to the Mac over `rebuild.ssh`.
@@ -91,18 +91,10 @@ A new session id costs one scan; a known id costs none.
 The refresh writes each of the two files only when its text changes (List 1104).
 An unchanged file keeps its stamp, so the console does not render Studio or rebuild Review for it.
 A failed probe keeps the last list and its system identities.
-The status line names each waiting rebuild once in the `For you:` row.
-The status line shows the first cached commit subject for a rebuild found by the system check.
-It cuts the subject to fit and adds `+N` when more commits wait.
-For a filed need, it shows the latest open reason.
-Linux reads the cached details during the render.
-The Mac reads the same short reasons from `rebuild_reasons` in the console count response.
-The console reads the cached details for that request.
-These reads run no Git commands.
-The rebuild reasons remain available when a damaged action record prevents a count.
-The status line shows `reason not read` if the response has a machine with no reason.
+The status line counts open actions without rebuilds.
+The Mac reads `other_count` from the console and refreshes its local comparison cache for command readers.
 Open needs appear even when evaluation has no result or the cache does not exist.
-Completed needs leave the row unless the cached system comparison still requires a rebuild.
+Completed needs leave the card unless the cached system comparison still requires a rebuild.
 The For you card lists the open reasons and uses the oldest open request for its age.
 Review and Rebuilds keep the history for an old request with a blank reason.
 They also show the cached comparison for that request when the system check found a rebuild.

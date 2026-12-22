@@ -391,7 +391,8 @@ class GateFixtureSeed:
     checkpoint: str
 
 
-# Resolve rm before a fixture replaces PATH.
+# Resolve both tools before a fixture replaces PATH.
+CP = shutil.which("cp") or "cp"
 RM = shutil.which("rm") or "rm"
 
 
@@ -411,7 +412,11 @@ def seal_runtime(snapshot: Path) -> None:
 
 def restore_seed(snapshot: Path, root: Path) -> None:
     """Copy the private case files and keep the links to the sealed runtime."""
-    copy_fixture_snapshot(snapshot, root)
+    _ = subprocess.run([CP, "-a", "--", f"{snapshot}/.", str(root)], check=True)
+    # save_fixture_seed leaves out publication state, but an older seed can hold it.
+    publication = root / "config" / build_folders.FIXTURE_PUBLICATION_DIR
+    if publication.exists():
+        remove_tree(publication)
 
 
 def remove_tree(path: Path) -> None:
@@ -640,13 +645,13 @@ class MergeGateFixture(unittest.TestCase):
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "gate",
             "NOTIFIER_SESSIONS_DIR": str(home / "sessions"),
         })
-        # The seed is copied with copytree; create the FIFO only in restored cases.
+        # Each case needs its own FIFO after the snapshot is complete.
         if self.origin.exists():
             os.mkfifo(self.environment["BUILDLOG_JOBSERVER_FIFO"])
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"+" * 31)
-            # List 2607: the fixture changes go on List items L1 and L2; the List lives under this case's root.
+            # Set the private staff paths for this case. The seed already has the List.
             with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
                 fixture_list_items(self.environment, 1, 2, 3, 4)
 
@@ -806,6 +811,8 @@ class MergeGateFixture(unittest.TestCase):
         for name in ("basedpyright", "uv", "ssh", "suite-python", "style_sync.py", "systemd-run", "send.py"):
             self.write(self.bin / name, PY_TOOL_STUB if name.endswith(".py") else TOOL_STUB)
             (self.bin / name).chmod(0o755)
+        with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+            fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
