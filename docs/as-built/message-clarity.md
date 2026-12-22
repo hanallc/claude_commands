@@ -217,8 +217,8 @@ Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 Send includes all changes in each full write of `keys.json`.
-With `APPEND_KEY_CHANGES` off, Send always writes the full file.
-With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
+Send writes the full file when the base is smaller than `LARGE_KEY_FILE`.
+Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.
 Send appends one line under the shared lock.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.

@@ -824,7 +824,6 @@ class MessageKeyTests(unittest.TestCase):
         self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.base: Path = self.root / "keys.json"
         self.changes: Path = self.root / "keys.changes"
-        _ = self.enterContext(mock.patch.object(review_hold, "APPEND_KEY_CHANGES", True))
         self.limit(512)
         self.initial: dict[str, object] = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
         review_hold.write_message_keys(self.root, self.initial)
@@ -981,7 +980,8 @@ class MessageKeyTests(unittest.TestCase):
         records["new"] = {"last": {}}
         review_hold.write_message_keys(self.root, records)
         self.assertTrue(self.changes.exists())
-        with mock.patch.object(review_hold, "APPEND_KEY_CHANGES", False), redirect_stderr(io.StringIO()) as errors:
+        self.limit(1)
+        with redirect_stderr(io.StringIO()) as errors:
             fresh = self.read()
             self.assertEqual(fresh["new"], records["new"])
             fresh["second"] = {"last": {}}

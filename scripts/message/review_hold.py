@@ -206,7 +206,6 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
-APPEND_KEY_CHANGES = False
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -287,16 +286,15 @@ class MessageKeyRecords(MutableMapping[str, object]):
 
     def save(self, directory: Path) -> None:
         updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
-        if not updates and APPEND_KEY_CHANGES:
+        if not updates:
             return
         base = directory / "keys.json"
         path = directory / "keys.changes"
         # A stop after the rename can leave both files. They must agree on the last edit.
-        pending = APPEND_KEY_CHANGES or path.exists()
-        size = _append_changes(path, updates) if pending and updates else 0
-        if not APPEND_KEY_CHANGES or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+        size = _append_changes(path, updates)
+        if size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
             text = base.read_bytes()
-            changes = _read_changes(path) if pending else updates
+            changes = _read_changes(path)
             if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
                 data = _joined_keys(text, changes)
                 write_bytes_atomic(base, data)
@@ -304,8 +302,7 @@ class MessageKeyRecords(MutableMapping[str, object]):
                 records = cast(dict[str, object], json.loads(text))
                 _apply_changes(records, changes)
                 write_text_atomic(base, json.dumps(records, separators=(",", ":")) + "\n")
-            if pending:
-                _remove_changes(path)
+            _remove_changes(path)
         self.before.update(deepcopy(updates))
 
 

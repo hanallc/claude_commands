@@ -3725,7 +3725,8 @@ class SendTests(SendFixture):
         self.session("id-1", "recipient")
         base = send.STATE / "keys.json"
         changes = send.STATE / "keys.changes"
-        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        # Join each edit so both readers see the same full file.
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 1))
         for old_sends in (True, False):
             with self.subTest(old_sends=old_sends):
                 key = f"install-{old_sends}"
