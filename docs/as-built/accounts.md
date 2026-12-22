@@ -430,9 +430,20 @@ Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
 Each attempt has its own move ID and cause.
-If Claude misses the registration deadline, the mover saves the restart message with the session and move IDs.
+The mover allows `start_seconds` (20 seconds) for Claude to register after the start command returns.
+At that limit, the mover checks the foreground of the pane again.
+Only proof of an empty shell causes the mover to report `never started` and record the start limit.
+If a program runs or the pane gives no proof, the Moves card continues to show `starting`.
+The member thread checks registration at half-second intervals.
+It reads the pane every `resume_check_interval_seconds` (5 seconds).
+An empty shell ends the wait immediately.
+When Claude registers, the mover continues the move and sends the resume message itself.
+The wait ends `resume_check_seconds` (180 seconds) after the start command returns or at the earlier operation deadline.
+If registration remains unconfirmed, the mover tells the showrunner what the pane showed and gives the command to read it.
+The mover does not request watchdog recovery for this timeout.
+For an empty shell or a registration timeout, the mover saves the resume message with the session and move IDs.
 When the session appears on the target, recovery changes the failed journal outcome to confirmed.
-The local completion pass claims the message under the progress lock and sends it once through the relay.
+The periodic completion pass skips active batches. It claims the message under the progress lock and sends it once through the relay.
 Page and status reads never send the message.
 A session proved live on the target writes no request or outcome to the journal.
 The batch progress record in `~/.local/state/accounts/move-progress/` starts with the selected members in queue order.

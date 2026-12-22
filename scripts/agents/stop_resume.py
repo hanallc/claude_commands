@@ -3141,6 +3141,62 @@ def _move_launch_client(session: str, attempt: MoveStopAttempt, began: float) ->
     return MoveLaunchClient(session, attempt, began)
 
 
+class MoveRegistrationTimeout(Exception):
+    """Keep the pane open when a move cannot confirm registration."""
+
+
+class RegistrationUnconfirmed(ResumeFailed):
+    """The move still needs registration proof."""
+
+
+def _move_foreground(client: herdr.Herdr, pane: str, deadline: float
+                     ) -> pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner:
+    place = herdr.HerdrPlace(client.session, pane)
+    try:
+        with herdr.process_action():
+            result = client.result("pane", "process-info", "--pane", pane, deadline=deadline)
+            return pane_reader.pane_foreground(place, pane_reader.json_object(result.get("process_info"), "move pane"))
+    except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
+        return pane_reader.UnknownPaneOwner(place, str(error))
+
+
+def _save_late_resume(move: MoveResume, identity: str, message: str) -> None:
+    attempt = move.attempt
+    if message and attempt is not None and isinstance(attempt.request, PreparedMoveRequest):
+        attempt.late_resume = moves.LateResume(identity, attempt.request.journal["move_id"], message)
+
+
+def _wait_for_move_registration(client: herdr.Herdr, pane: str, identity: str, account: str, message: str,
+                                move: MoveResume, settings: conf.ConfigRead, returned: float, deadline: float
+                                ) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+    interval = settings.number("resume_check_interval_seconds")
+    next_check = -math.inf
+    running = False
+    while monotonic() < deadline:
+        if monotonic() >= next_check:
+            foreground = _move_foreground(client, pane, deadline)
+            if isinstance(foreground, pane_reader.ObservedEmpty):
+                return sessions.SessionNotLive()
+            running = isinstance(foreground, (pane_reader.ProvedClaudeForeground, pane_reader.ClaudePaneWithoutArgv))
+            next_check = monotonic() + interval
+        if monotonic() >= deadline:
+            break
+        live = _resume_liveness(identity, deadline=min(next_check, deadline))
+        if isinstance(live, sessions.LiveSessionProcess):
+            return live
+        remaining = min(next_check, deadline) - monotonic()
+        if remaining > 0:
+            time.sleep(min(0.5, remaining))
+
+    attempt = move.attempt
+    name = (attempt.target.member.name or identity) if attempt is not None else identity
+    _save_late_resume(move, identity, message)
+    status = f"Claude runs on {account}" if running else f"Cannot confirm whether Claude runs on {account}"
+    command = shlex.join(["herdr", "--session", client.session, "pane", "read", pane, "--source", "visible"])
+    raise MoveRegistrationTimeout(
+        f"{name}: {status}. The session did not register within {max(0.0, deadline - returned):g} s. Run {command}")
+
+
 def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, message: str, *,
                    configuration: models_registry.LaunchModelConfiguration | None = None) -> sessions.LiveSessionProcess:
     """Run the account command in the session's own pane, with one resume message."""
@@ -3151,6 +3207,7 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     with moves.time_step(moves.MoveStep.SHUTDOWN_CONFIG_READ):
         settings = conf.read("shutdown")
         start_seconds = settings.number("start_seconds")
+        limit = settings.number("resume_check_seconds") if isinstance(move, MoveResume) else start_seconds
         _ = settings.number("stay_seconds")
         move_prompt = bool(message) and isinstance(_move_resume.get(), MoveResume)
         prompt_limit = "opening_prompt_seconds" if move_prompt else "start_seconds"
@@ -3171,24 +3228,28 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
     timing = move.attempt if isinstance(move, MoveResume) else None
     client = _move_launch_client(session, timing, began) if timing is not None else herdr.Herdr(session)
     client.run_in_pane(tab.pane_id, herdr.AgentLaunchCommand(command))
-    deadline = worker_lifecycle.effective_deadline(monotonic() + start_seconds)
+    returned = monotonic()
+    registration_deadline = worker_lifecycle.effective_deadline(returned + limit)
+    deadline = min(returned + start_seconds, registration_deadline)
+    live = sessions.SessionNotLive()
     while monotonic() < deadline:
         live = _resume_liveness(entry["session_id"], deadline=deadline)
-        if not isinstance(live, sessions.SessionNotLive):
+        if isinstance(live, sessions.LiveSessionProcess):
             break
+        if isinstance(live, sessions.SessionLivenessUnknown) and not isinstance(move, MoveResume):
+            raise herdr_types.HerdrFailure(live.reason)
         remaining = deadline - monotonic()
         if remaining > 0:
             time.sleep(min(0.5, remaining))
-    else:
+    if isinstance(move, MoveResume) and not isinstance(live, sessions.LiveSessionProcess):
+        live = _wait_for_move_registration(client, tab.pane_id, entry["session_id"], account, message,
+                                           move, settings, returned, registration_deadline)
+    if not isinstance(live, sessions.LiveSessionProcess):
         limit_stops.record(limit_stops.ConfigLimit("shutdown", "start_seconds"), start_seconds,
                            f"resume of session {entry['session_id']}: never started")
-        if message and isinstance(move, MoveResume) and move.attempt is not None:
-            request = move.attempt.request
-            if isinstance(request, PreparedMoveRequest):
-                move.attempt.late_resume = moves.LateResume(entry["session_id"], request.journal["move_id"], message)
+        if isinstance(move, MoveResume):
+            _save_late_resume(move, entry["session_id"], message)
         raise herdr_types.HerdrFailure("never started")
-    if isinstance(live, sessions.SessionLivenessUnknown):
-        raise herdr_types.HerdrFailure(live.reason)
     if attempt is not None:
         attempt.launched = live
         attempt.launch_pane = tab.pane_id
@@ -4838,6 +4899,8 @@ def _resume_move(identity: str, target: str, requester: str, why: str, began: fl
                 else:
                     result = (resume(identity, why=why, to=target, requester=requester, client=client) if requester else
                               resume(identity, why=why, to=target, client=client))
+            except MoveRegistrationTimeout as error:
+                return RegistrationUnconfirmed(identity, str(error))
             except Exception as error:
                 result = ResumeFailed(identity, str(error))
             if isinstance(result, ClaudeUp):
@@ -6860,7 +6923,8 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             batch.record_member_step(session, moves.MoveStep.COUNT, began)
         _write_move_progress(batch, session, outcome,
                              confirmed_stopped=(isinstance(outcome, ResumePending) and isinstance(stopped, Stopped)
-                                                and attempt.launched is None and turn is None),
+                                                and attempt.launched is None and turn is None
+                                                and not isinstance(resumed, RegistrationUnconfirmed)),
                              resume_command=attempt.resume_command, late_resume=attempt.late_resume)
         locked.lock.close()
         if isinstance(outcome, (ClaudeUp, MoveTargetNotReached)) and locked.identity in batch.queued:
@@ -6873,6 +6937,18 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             account = outcome.account if isinstance(outcome, MoveTargetNotReached) else target
             watched = outcome.session_id if isinstance(outcome, ClaudeUp) else identity
             _ = watches.submit(_watch_resume, watched, attempt.launch_pane, account, attempt.launched, requester, why)
+        elif isinstance(resumed, RegistrationUnconfirmed):
+            from scripts.production import showrunners
+
+            row = attempt.target.member.staff_row(admitted_record)
+            parent = admitted_record.parent_of(row) if row is not None and base_kind(row.kind) == "unit" else None
+            recipient = parent.name if parent is not None else requester
+            if recipient:
+                try:
+                    print(showrunners.tell(recipient, f"resume-registration-{identity}-{uuid4().hex}",
+                                           resumed.reason, sender="shutdown"))
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"{identity}: could not tell showrunner: {error}", file=sys.stderr)
         elif not observed_turn and session in units and isinstance(outcome, ResumePending) and not prompt_refused:
             batch.recovering.add(session)
 
