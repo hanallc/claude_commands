@@ -167,6 +167,98 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(fresh.version, snapshot.version)
                 notify.assert_called()
 
+    def test_studio_worker_checks_kept_pages_after_review_checks_the_save(self) -> None:
+        class StudioWorker(studio_cache.StudioPageCache):
+            @override
+            def _warm_once(self, *, check_clock: bool = True) -> None:
+                super()._warm_once(check_clock=check_clock)
+                passed.set()
+
+        for row in ("unchanged", "changed", "refresh", "failure", "start", "stopped", "replay", "uninitialized"):
+            with self.subTest(row=row), ExitStack() as stack:
+                case = self.review_fixture()
+                key = case.question()
+                root = case.root if row != "uninitialized" else case.root / "unused"
+                reviews = serve.ConsoleReviewSnapshotCache(root, start_worker=False, interval=30)
+                _ = stack.callback(reviews.close)
+                _ = stack.enter_context(patch.object(self.server, "review_cache", reviews))
+                _ = stack.enter_context(patch.object(self.server, "root", root))
+                record = case.root / "studio.txt"
+                _ = record.write_bytes(b"before")
+                renders: list[bytes] = []
+
+                def render(_query: str) -> bytes:
+                    renders.append(record.read_bytes())
+                    return renders[-1]
+
+                compare = Mock(wraps=self.server.studio_inputs)
+                studio = StudioWorker(render, self.server.studio_inputs, interval=10, warm_inputs=compare,
+                                      defer_comparison=reviews.defer_studio_comparison)
+                _ = stack.callback(studio.close)
+                reviews.readers.studio = studio.readers.studio
+                studio.readers = reviews.readers
+                reviews.on_review_publication = studio.wake_worker
+                reader = studio.readers.studio
+                if row != "start":
+                    self.assertEqual(studio.read("").body, b"before")
+                    renders.clear()
+                if row == "replay":
+                    reader.last_read -= 600
+                    reader.last_build = -math.inf
+                    reviews.readers.review.last_read -= 600
+                with studio.record_save() if row == "replay" else studio.saving():
+                    if row != "uninitialized":
+                        form = case.card_body(reviews.retained(), key, "later") + "&later=2030-12-02T18%3A30"
+                        _ = reviews.save(form, case.status)
+                    if row != "unchanged":
+                        _ = record.write_bytes(b"saved")
+
+                held, release, passed = threading.Event(), threading.Event(), threading.Event()
+                moved = review_page.ReviewSourceWatch.moved
+
+                def check(watch: review_page.ReviewSourceWatch) -> dict[Path, record_store.FileStamp]:
+                    held.set()
+                    self.assertTrue(release.wait(1))
+                    if row == "failure":
+                        raise OSError("Review check failed.")
+                    return moved(watch)
+
+                _ = stack.enter_context(patch.object(review_page.ReviewSourceWatch, "moved", check))
+                _ = stack.callback(release.set)
+                if row != "stopped":
+                    reviews.start()
+                    reviews.wake_for_check()
+                if row not in ("stopped", "replay", "uninitialized"):
+                    self.assertTrue(held.wait(1))
+                if row == "replay":
+                    self.assertFalse(reviews.readers.review.active())
+                    self.assertFalse(reader.active())
+                    self.assertEqual(reader.idle_delay(), 0)
+                studio.start()
+                self.assertTrue(passed.wait(1))
+                if row in ("start", "stopped", "replay", "uninitialized"):
+                    self.assertEqual(renders, [b"saved"])
+                    continue
+                self.assertIs(reviews.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
+                self.assertEqual(renders, [])
+                compare.assert_not_called()
+                if row == "refresh":
+                    now = time.monotonic()
+                    page = studio.refresh("", now, now + 1)
+                    assert isinstance(page, studio_cache.StudioPage)
+                    self.assertEqual(page.body, b"saved")
+                    continue
+                passed.clear()
+                release.set()
+                self.assertTrue(passed.wait(1))
+                if row == "failure":
+                    self.assertIs(reviews.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
+                else:
+                    self.assertIs(reviews.linked_records(), reviews.retained().records)
+                compare.assert_called_once_with()
+                self.assertEqual(renders, [] if row == "unchanged" else [b"saved"])
+                self.assertEqual(studio.read("").body, record.read_bytes())
+
     def test_sequence_undo_during_render_keeps_the_unheld_version(self) -> None:
         cache = self.server.studio_cache
         folder = self.root / "list"

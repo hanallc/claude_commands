@@ -1435,7 +1435,7 @@ Attachment and image requests use the retained snapshot without recording a read
 This includes image requests from page captures.
 Studio loads, refreshes, reads and cards count for both workers because Studio shows Review records.
 This includes a Studio Question card on the Review route.
-A browser save counts for both workers.
+A browser save marks a reader for both workers when it ends, even if it fails.
 News requests count for Review only.
 Startup, menu counts, scheduled log reads, automatic replays and server work count for neither worker.
 
@@ -2369,7 +2369,12 @@ It keeps filter queries for `studio_cache_warm_minutes` after the last read of e
 - With no reader, Studio defers source checks until the idle deadline or the next read.
 - The Studio worker checks stamps as soon as its watch registration changes.
 - Each full or partial Review publication signals the Studio worker.
-  After a save, Studio reads linked records from disk until a source check that started after the save succeeds.
+  After a save, `ConsoleReviewSnapshotCache.linked_records()` tells Studio to read from disk until a Review check that started after the save succeeds.
+  While Review checks the save for an active reader, the Studio worker skips comparisons and clock renders for kept pages.
+  This prevents a temporary switch to disk reads from causing an extra worker render.
+  Review signals Studio when the check succeeds or fails.
+  Studio resumes comparisons if the Review reader expires or the Review worker stops.
+  The first render, browser loads and browser refreshes do not wait for this check.
   The worker checks the linked copies and inline targets even when the Review version stays the same.
 - With a reader and no watch, Studio checks its sources every second.
 - With a reader, Studio updates time text at `studio_cache_clock_seconds` of page age.

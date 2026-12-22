@@ -2068,14 +2068,24 @@ class ReviewSnapshotCache:
             return (self._check_failed or self._checked_saves < self.readers.saves
                     or reader.checked < reader.resumed or snapshot is not self._snapshot)
 
+    def defer_studio_comparison(self) -> bool:
+        """Skip the temporary disk inputs while Review checks a save for an active reader."""
+        with self._condition:
+            return (self._checked_saves < self.readers.saves and not self._check_failed
+                    and (self._initialization_requested or isinstance(self._snapshot, ReviewSnapshot))
+                    and self._thread.is_alive() and not self._stop.is_set() and self.readers.review.active())
+
     def _finish_check(self, saves: int, resumed: int, *, failed: bool = False, published: bool = False) -> None:
-        """Release Review readers on failure. Studio needs a successful check."""
-        deferred = self._checked_saves < saves or self._check_failed
+        """Wake Studio when a save check ends or Review recovers."""
+        if failed:
+            wake_studio = not self._check_failed and self._checked_saves < self.readers.saves
+        else:
+            wake_studio = published or self._checked_saves < saves or self._check_failed
         self._checked_saves = saves
         self._check_failed = failed
         self.readers.review.checked = resumed
         self._condition.notify_all()
-        if published or (deferred and not failed):
+        if wake_studio:
             self.on_review_publication()
 
     def retained(self) -> ReviewSnapshot:

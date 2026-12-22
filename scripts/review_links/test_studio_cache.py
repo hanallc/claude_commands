@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import os
 import re
@@ -851,6 +851,47 @@ class StudioPageCacheTests(unittest.TestCase):
                 page = case.cache.refresh("", now, now + 10, header)
                 assert isinstance(page, studio_cache.StudioPage)
                 self.assertIn(header.encode(), page.body)
+
+    def test_idle_studio_builds_only_after_a_browser_save_ends(self) -> None:
+        for fails in (False, True):
+            with self.subTest(fails=fails), periods(60):
+                case = self.fixture()
+                cache = case.cache
+                self.assertEqual(cache.read("").body, b":first:1")
+                reader = cache.readers.studio
+                reader.last_read -= 600
+                reader.ready.clear()
+                case.renderer.started.clear()
+                waiting = threading.Event()
+                wait_for_signal = reader.ready.wait
+
+                def worker_wait(delay: float) -> bool:
+                    waiting.set()
+                    return wait_for_signal(min(delay, 1))
+
+                with patch.object(reader.ready, "wait", worker_wait):
+                    cache.start()
+                    try:
+                        self.assertTrue(waiting.wait(1))
+                        waiting.clear()
+                        with self.assertRaises(OSError) if fails else nullcontext():
+                            with cache.saving():
+                                write(case.record, "saved")
+                                cache.before_save_reply()
+                                cache.wake_worker()  # Review publishes a snapshot.
+                                self.assertTrue(waiting.wait(1))
+                                self.assertFalse(case.renderer.started.is_set())
+                                self.assertFalse(reader.active())
+                                waiting.clear()
+                                if fails:
+                                    raise OSError("Delivery failed after the write.")
+                        self.assertTrue(waiting.wait(1))
+                        self.assertTrue(reader.active())
+                        self.assertEqual(case.renderer.renders, 2)
+                        self.assertEqual(cache.read("").body, b":saved:2")
+                        self.assertEqual(case.renderer.renders, 2)
+                    finally:
+                        cache.close()
 
     def test_refresh_includes_a_save_during_the_first_request(self) -> None:
         case = self.fixture()

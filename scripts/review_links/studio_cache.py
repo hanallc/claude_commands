@@ -909,6 +909,7 @@ class StudioPageCache:
     # The live console renders the start query when it starts; a fixture server renders only the queries it reads.
     warm_start: bool = True
     warm_inputs: Callable[[], StudioInputs] | None = field(default=None, kw_only=True)
+    defer_comparison: Callable[[], bool] = field(default=lambda: False, kw_only=True)
     watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
     input_paths: tuple[Path, ...] = field(default=(), kw_only=True)
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
@@ -975,10 +976,12 @@ class StudioPageCache:
 
     @contextmanager
     def saving(self) -> Generator[None]:
-        """Mark a save from the browser. A page load does not get a page that is older than the end of the save."""
-        self.readers.read_studio()
-        with self.record_save():
-            yield
+        """Mark both readers when the browser save ends, even if it fails."""
+        try:
+            with self.record_save():
+                yield
+        finally:
+            self.readers.read_studio()
 
     @contextmanager
     def record_save(self) -> Generator[None]:
@@ -1384,6 +1387,8 @@ class StudioPageCache:
                         if not active:
                             break
                         sources = StudioPassSources(read_inputs)
+                elif self.defer_comparison():
+                    continue
                 elif not (page.matches(read_inputs(), record_store.file_stamp) if len(pages) == 1
                           else page.matches(sources.inputs, sources.stamp)):
                     _ = self._page(query, slot, "change" if active else reader.idle_cause())
