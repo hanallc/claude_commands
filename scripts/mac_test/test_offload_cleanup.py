@@ -21,7 +21,7 @@ import io
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest import mock
-from scripts.mac_test import eligibility, floor_claims, offload, mac_test, nextest_log
+from scripts.mac_test import eligibility, floor_claims, offload, mac_test, nextest_log, offload_folder_record
 from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.mac_test.offload_test_commands import (
     ACTIVITY_SELECTOR_STUB, install_nextest_log_writer, write_shell,
@@ -952,10 +952,10 @@ class MacActivityShellTests(unittest.TestCase):
             observation = offload.leftover_check_script(HANA, mode=offload.LeftoverCheckMode.OBSERVE, mirror_root=root)
             self.assertTrue(observation.startswith(marker))
         self.assertEqual(selector.call_args_list, [mock.call(HANA, "mac", 1, mirror_root=None),
-            mock.call(offload.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])
+            mock.call(offload_folder_record.ALL_MIRRORS), mock.call(HANA, "mac", 1, mirror_root=root)])
 
     def run_selector(
-        self, shell: list[str], scope: offload.MirrorScope, responses: dict[str, tuple[int, str]],
+        self, shell: list[str], scope: offload_folder_record.MirrorScope, responses: dict[str, tuple[int, str]],
     ) -> subprocess.CompletedProcess[str]:
         for name, (status, answer) in responses.items():
             _ = (self.root / f"{name}-response.sh").write_text(

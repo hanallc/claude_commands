@@ -44,7 +44,7 @@ from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture, write_private_build_roots
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import eligibility, offload, offload_folder_record
 from scripts.mac_test import mac_test, claim_state
 from scripts.mac_test import floor_claims
 from scripts.build_targets import target_config
@@ -1204,7 +1204,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             mock.patch.object(offload, "copy_tracked_scripts", return_value=True),
             mock.patch.object(offload, "copy_tree_with_key", return_value=offload.CopiedTree(offload.KnownTreeKey("tree"))),
             mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(free_gib, "host")),
-            mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()),
+            mock.patch.object(offload, "check_current_leftovers", return_value=offload_folder_record.LeftoversEnded()),
             mock.patch.object(offload, "remote_test_command", return_value="true"),
             mock.patch.object(offload, "release_claim", side_effect=release),
             mock.patch.object(controller, "stream_mac_run", side_effect=stream),

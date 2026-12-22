@@ -596,7 +596,7 @@ class GuestFactCacheTests(unittest.TestCase):
     def test_other_gate_state_stays_in_the_run_folder(self) -> None:
         with self.cache():
             _ = self.run_cache.write_bytes(b'first facts')
-            _ = self.run_cache.with_name('full-required').write_text('run state')
+            _ = self.run_cache.with_name('other-state').write_text('run state')
         self.assertEqual(set(self.kept.parent.iterdir()), {self.kept, self.kept.with_suffix('.lock')})
 
     def test_copy_out_failure_preserves_the_kept_file(self) -> None:
