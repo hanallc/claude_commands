@@ -30,7 +30,8 @@ same checkpoint commit and leaves `reservation_released`. A style ticket's check
 releases the reservation from that worktree and clears the record. Released phases take no part in edit
 attribution or lost-record repair while their plan review finishes. A recorder-open phase with no
 state file and no berth mapping of its own was never enrolled, as FinalGate's `final` phase, and is
-no lost record. The hook opens ad hoc work for edits in a folder with no open work.
+no lost record. A mapping to a reservation of another folder is no lost record either, and `repair` refuses it.
+The hook opens ad hoc work for edits in a folder with no open work.
 The release of that work removes its folder. The hook reads the recorder's
 state in process. `progress_history.py finish-phase` clears an inactive state when the
 phase completes. `start-phase` restores a finished phase's enrolled state from the kept board answer and removes the release marker.
@@ -61,6 +62,7 @@ except FileNotFoundError:
 
 import argparse
 import json
+import mmap
 import os
 import shlex
 import subprocess
@@ -147,6 +149,8 @@ LEFT_UNMAPPED = "left_unmapped"
 LEDGER_DIRECTORY = "cargo-berth"
 SESSION_MAP_FILE = "session-identities.json"
 JOURNAL_FILE = "journal.ndjson"
+# The journal events that set the folder of a reservation, with the field that names the folder.
+FOLDER_EVENTS = {"claim": "worktree_root", "relocate_worktree": "current_root", "rebind_worktree": "current_worktree_root"}
 # A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
 CHECK_TIMEOUT_SECONDS = 90
 
@@ -281,6 +285,32 @@ def _mapped_reservation(identities: dict[str, object], session_id: str) -> tuple
     mapped = _object(identities.get(session_id))
     reservation, run = _string(mapped.get("reservation_id")), _string(mapped.get("coordination_run_id"))
     return (reservation, run) if reservation and run else None
+
+
+def _reservation_folder(root: Path, reservation: str) -> Path | None:
+    """Read the folder that holds a reservation from the berth journal. Return None if no event names it.
+
+    The edit hook calls this. The full board of a large repository takes too long there.
+    """
+    result = _git_common_directory(root)
+    if result.returncode != 0 or not reservation:
+        return None
+    name = json.dumps(reservation).encode("utf-8")
+    folder = ""
+    try:
+        with ((Path(result.stdout.strip()) / LEDGER_DIRECTORY / JOURNAL_FILE).open("rb") as source,
+              mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as journal):
+            found = journal.find(name)
+            while found >= 0:
+                end = journal.find(b"\n", found)
+                end = end if end >= 0 else len(journal)
+                event = _object(cast(object, json.loads(journal[journal.rfind(b"\n", 0, found) + 1:end])))
+                if _string(event.get("reservation_id")) == reservation:
+                    folder = _string(event.get(FOLDER_EVENTS.get(_string(event.get("op")), ""))) or folder
+                found = journal.find(name, end)
+    except (OSError, ValueError):
+        return None
+    return Path(folder).resolve() if folder else None
 
 
 def _own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
@@ -1198,7 +1228,8 @@ def enrolled_phases(phases: list[OpenPhase], root: Path, session_id: str) -> lis
     """The open phases that hold a state file or a berth mapping of their own.
 
     A phase with neither was never enrolled. A phase with a mapping but no state file
-    is a lost record, which `repair` restores."""
+    is a lost record, which `repair` restores. A mapping to a reservation of another folder
+    is no lost record of this folder (List 6018)."""
     from scripts.berth import work_name
 
     enrolled: list[OpenPhase] = []
@@ -1210,7 +1241,12 @@ def enrolled_phases(phases: list[OpenPhase], root: Path, session_id: str) -> lis
         # Detect a lost legacy record before migration. Only a stored name can authorize an edit.
         if not key:
             key = work_name.legacy_work_name(session_id, phase_name(phase.directory))
-        if session_reservation(root, key) is not None:
+        mapped = session_reservation(root, key)
+        if mapped is None:
+            continue
+        # attribute leaves out a phase of another folder, so read the journal only for this folder.
+        folder = _reservation_folder(root, mapped[0]) if phase.worktree.root.resolve() == root.resolve() else None
+        if folder in (None, root.resolve()):
             enrolled.append(phase)
     return enrolled
 
@@ -2745,6 +2781,11 @@ def _repair_record(session_dir: Path, phase: str, directory: Path, root: Path) -
                               "--phase", phase, "--repo", str(root)]))
             return 0
         return _repair_refused(session_dir, phase, root, "no live mapped reservation")
+    folder = _reservation_folder(root, mapped[0])
+    if folder != root.resolve():
+        holder = f"belongs to {folder}, not to {root}" if folder is not None else "has no folder in the berth journal"
+        print(f"phase reservation: mapped reservation {mapped[0]} {holder}; record unchanged", file=sys.stderr)
+        return 2
     try:
         baseline = (directory / BASELINE_FILE).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):

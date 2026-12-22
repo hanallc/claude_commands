@@ -2892,6 +2892,12 @@ class PhaseRepairTests(unittest.TestCase):
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
             session: {"reservation_id": reservation, "coordination_run_id": "c1"}
             for session, reservation in sessions.items()}}))
+        self.write_folder_events(*({"op": "claim", "reservation_id": reservation, "worktree_root": str(self.repo)}
+                                   for reservation in sessions.values()))
+
+    def write_folder_events(self, *events: dict[str, str]) -> None:
+        _ = (self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE).write_text(
+            "".join(json.dumps(event) + "\n" for event in events))
 
     def repair(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.run_verb("repair", *arguments)
@@ -3365,6 +3371,28 @@ class PhaseRepairTests(unittest.TestCase):
         self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         self.board({"r1": "released"})
         self.assert_reopen_refusal(self.repair())
+
+    def test_repair_takes_only_a_mapped_reservation_of_its_own_folder(self) -> None:
+        # List 6018: the ad hoc phase moved to a new folder, and repair wrote the reservation of the old one.
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        other = self.root / "other folder"
+        claim = {"op": "claim", "reservation_id": "r1", "worktree_root": str(other)}
+        before = self.record_bytes()
+        for events, reason in (((claim,), f"belongs to {other}, not to {self.repo}"), ((), "has no folder")):
+            with self.subTest(reason=reason):
+                self.write_folder_events(*events)
+                result = self.repair()
+                self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(self.record_bytes(), before)
+                self.assertFalse((self.root / "posts.log").exists())
+        for op, field in (("relocate_worktree", "current_root"), ("rebind_worktree", "current_worktree_root")):
+            with self.subTest(op=op):
+                self.write_folder_events(claim, {"op": op, "reservation_id": "r1", field: str(self.repo)},
+                                         {"op": "widen", "reservation_id": "r1"})
+                self.assertEqual(self.repair().returncode, 0)
+                self.assertEqual(self.state(), ACTIVE)
+                (self.directory / phase_reservation.STATE_FILE).unlink()
 
     def test_an_existing_live_active_record_is_preserved_byte_for_byte(self) -> None:
         path = self.directory / phase_reservation.STATE_FILE

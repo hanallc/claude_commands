@@ -79,6 +79,8 @@ Use `repair` to restore a lost record.
 It reads the berth mapping under the stored work name.
 It can recover a legacy reservation that the director held under the session ID.
 It confirms `active` on the board, then restores `Active` and logs and posts the repair.
+The reservation must belong to the folder in `--repo`. Repair refuses a reservation of another folder and changes nothing.
+The edit hook does not report a lost record for such a mapping. The edit uses the ad hoc work of its own folder.
 Without a live mapping, repair resets an `Active` record whose reservation has board status `outstanding` or `released_after_checkpoint`.
 The new state is `enrolled_awaiting_first_touch`.
 The kept board answer and baselines stay unchanged.
