@@ -104,11 +104,12 @@ def with_productions(settings: CopySettings, staff_file: Path) -> CopySettings:
     """Read the copied staff file and the local merge checkouts before the box starts."""
     from scripts.agents import remote
     from scripts.production import session_staff, staff
+    from scripts.production.development_roles import base_kind
 
     snapshot = staff.decode_authority_snapshot(staff_file.read_text(encoding="utf-8"))
     machine = remote.local_machine()
     documents = {row.doc.path: Store(f"document_{row.id}", row.doc.path) for row in snapshot.all_rows
-                 if row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc) and row.doc.machine == machine}
+                 if base_kind(row.kind) == "showrunner" and isinstance(row.doc, staff.LiveDoc) and row.doc.machine == machine}
     worktrees: dict[Path, dict[Path, str]] = {checkout.path.resolve(): {} for checkout in settings.checkouts}
     stores = list(settings.stores)
     for path, document in documents.items():

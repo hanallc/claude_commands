@@ -67,7 +67,7 @@ class ScriptedRole:
                                 env={**os.environ, "CLAUDE_CODE_SESSION_ID": self.row.current_session},
                                 text=True, timeout=120, check=False)
         if result.returncode:
-            raise RuntimeError(f"{program.name} {arguments[0]} ended with {result.returncode}: {result.stderr.strip()}")
+            raise RuntimeError(f"{program.name} {arguments[0]} ended with {result.returncode}: {(result.stderr + result.stdout).strip()}")
         return result
 
 
