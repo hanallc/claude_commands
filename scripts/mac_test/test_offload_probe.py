@@ -313,12 +313,19 @@ class OffloadCommandTests(MacCommandFixture):
                 attempt_key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
                 report = server.assignments[attempt_key].terminal_report
                 assert isinstance(report, placement.TerminalAttemptReport)
+                # The refusal starts a probe. It gives the time of the test's reading, so it cannot start the second step.
+                observed_at = report.received_at
+                probe = server.host_probe
+                server.host_probe = lambda current: (
+                    placement.FreshHostEvidence(current, observed_at, "", placement.AllowedHost())
+                    if current.destination.provider == "mac" else probe(current))
                 server.publish_host_evidence(placement.FreshHostEvidence(
-                    key, report.received_at, "", placement.AllowedHost()))
+                    key, observed_at, "", placement.AllowedHost()))
                 replies.extend(server.handle_request(second))
                 admission.clock.advance(1)
+                observed_at = admission.clock.now()
                 server.publish_host_evidence(placement.FreshHostEvidence(
-                    key, admission.clock.now(), "", placement.AllowedHost()))
+                    key, observed_at, "", placement.AllowedHost()))
                 replies.extend(server.handle_request(second))
 
         busy = offload.BusyMacDecline(offload.UnreadableMacHolder(), 0)

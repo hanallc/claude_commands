@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 from scripts.lib import cancellation, conf, conf_reads
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.test_times.gate_record import (
     ListedDirectory, ModuleReadRecord, NoConfigReadRecord, NoContentReadRecord,
@@ -1405,7 +1405,7 @@ def folder_paths(folder: ListedDirectory | RecursiveDirectory | WholeRepository,
 MODULE_INPUT_VERSION: Final = 4
 MODULE_RUNNER_FILES: Final = (
     "scripts/aws_target/gate_box.py",
-    *STARTUP_FILES,
+    *TEST_STARTUP_FILES,
     "scripts/production/gate.py",
     "scripts/test_times/module_run.py",
 )

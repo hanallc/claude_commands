@@ -720,6 +720,19 @@ Unit recovery writes its completion receipt and discards the parked facts before
 It returns the worker restore exit code.
 A completed recovery rerun restores the workers again.
 
+### Pane closure after a stop
+
+Producer retirement, transfer, and family changes wait for the shell to take the foreground before Herdr checks the close target.
+`agents remove-stray` waits for the shell after it checks the saved tab ID.
+Promotion waits for the director's shell in the same way.
+The wait uses `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf`.
+An earlier operation deadline limits the wait.
+If the pane disappears, Herdr proceeds to the usual close checks.
+If the wait expires, Herdr names the pane and its foreground programs and leaves the pane open.
+Producer retirement keeps the staff row on failure.
+If the wait expires, `agents remove-stray` keeps the cleanup record and retries the pane step on the next run.
+Promotion reports the error on one anomaly line and continues.
+
 ## Producer launch and admission
 
 `resume <producer name>` uses `stop_resume.resume`.
@@ -740,7 +753,8 @@ It then checks `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `autoCompactWindow` in `set
 
 When the configured family matches the current session, a named resume uses that session.
 When the family changes, `stop_resume._resume_once` uses the first-start path.
-It stops the old conversation and closes its pane before it starts a fresh conversation in a new tab.
+It stops the old conversation and waits for the shell before it closes the pane.
+It then starts a fresh conversation in a new tab.
 If the old process exits before the `ended` write, a retry can use the saved binding to identify its family.
 The retry checks that the old process has stopped before it writes `ended`.
 First admission binds the new conversation to the existing producer row.
@@ -862,7 +876,8 @@ Rename and retire refuse while the producer has a pending admission.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
 If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
-The command stops the conversation and closes its tab before it reads the open List items.
+The command stops the conversation and waits for the shell before it closes the tab.
+It then reads the open List items.
 It moves those items with log source `agents retire` and tells each item's showrunner.
 The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
@@ -966,7 +981,7 @@ If an admission is pending, transfer asks the user to run `agents resume NAME` f
 2. Prove the caller through `stop_resume.producer_adoption_launch`: native id, family, account home, folder, and pane.
 3. Refuse a Claude caller outside the selected producer account. Print the `agents move` command.
 4. Read the settings through `models_registry.producer_launch_settings`. The family of the producer profile must match the caller.
-5. Stop the old conversation through `restart.stop_row`, print its `catch_up.py` command, and close its panes.
+5. Stop the old conversation through `restart.stop_row`. Print its `catch_up.py` command. Wait for each shell before closing its pane.
 6. Write the row through `staff.transfer_producer`, then publish the pane record as the producer binding.
 7. Give the tab the producer name through `retitle_row`; the saved layout supplies the position of the old tab.
 
@@ -1197,6 +1212,9 @@ An unknown ACCOUNT prints one error and returns status 2 before any stop.
 Without ACCOUNT, the existing selection and role accounts apply.
 
 `--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+`--only` without `--all` starts a stopped session and restarts no live one.
+For a live session that is not a worker, the report says that the command did not restart it.
+The report then gives the `--all --only` command and does not count that session as back.
 An `--only` run observes only the requested rows as restart candidates.
 It judges workers only for selected worker rows and their parents.
 It retains incomplete evidence and anomaly lines for a selected worker.
@@ -1246,6 +1264,7 @@ If the command needs to detach, the report gives the repair for the log error.
 For an unknown log error, Nate sends the error to the top-level showrunner.
 The report counts confirmed sessions out of the total, including workers.
 Restart counts sessions that resumed and sessions that already run.
+`--only` without `--all` does not count a live session that is not a worker.
 Dry runs show the count and list sessions without making changes.
 Each unresolved session gets one line with its name, the reason, and who does the next step.
 A worker line also names its owner.
@@ -1444,7 +1463,9 @@ The command shares pane replies until it sends the stop signal.
 A full shell scan uses the Herdr socket and reads each missing reply through the command line.
 The command reads the source pane again for each idle check.
 It checks the process, conversation, idle state, and empty composer again before the signal.
-After the signal, it reads fresh pane data.
+At the signal, the command discards the shared replies.
+When the new agent’s composer is ready, the command starts a new snapshot for the other panes.
+It reads the source pane and the pane and agent lists again for each check.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.

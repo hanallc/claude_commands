@@ -122,7 +122,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         promotion = promote_showrunner.checked("demo", "child", self.child_doc)
         world = PaneWorld()
         world.session = promotion.marked.place.session
-        world.add(unit, PANE)
+        world.add(unit, PANE, live=False)
         world.add(broken, "w7:p2", live=False)
         world.add(retained, "w7:p3", live=False)
         lookup = pane_launch.reference_panes
@@ -227,9 +227,13 @@ class PromoteShowrunnerTests(unittest.TestCase):
 
     def test_promotion_continues_after_a_failed_confirmed_close(self) -> None:
         promotion = promote_showrunner.checked("demo", "child", self.child_doc)
-        with (mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=False),
+        with (mock.patch.object(herdr.Herdr, "pane_activity",
+                                side_effect=[herdr.PaneRunning(("python3",)), herdr.PaneAtShell()]) as activity,
+              mock.patch.object(herdr, "time", mock.Mock(monotonic=lambda: 0.0)),
+              mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=False),
               redirect_stderr(io.StringIO()) as errors):
             self.assertTrue(promote_showrunner.stop(promotion))
+            self.assertEqual(activity.call_args_list, [mock.call(PANE), mock.call(PANE)])
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("anomaly:", errors.getvalue())
 
@@ -287,6 +291,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(configuration / "shutdown.conf")
         _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=quota-notices\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(private_publication_peer(self.root))
@@ -371,6 +376,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
             if arguments[:2] == ("agent", "list"):
                 return {"agents": []}
             if arguments[:2] == ("pane", "process-info"):
+                if any(event.startswith("stop member ") for event in self.events):
+                    return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": 998040,
+                                             "foreground_processes": []}}
                 return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": PID,
                     "foreground_processes": [{"pid": PID, "name": "claude", "argv": ["claude"]}]}}
             raise AssertionError(arguments)

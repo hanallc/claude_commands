@@ -26,7 +26,7 @@ from weakref import ref
 
 from scripts.buildlog import index as buildlog_index
 from scripts.lib import conf, conf_reads
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
 from scripts.mac_test.eligibility import MAC_LINUX_TARGET
 from scripts.production import affected_modules as affected
 from scripts.production import source_facts
@@ -64,7 +64,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         for path in (
-            self.module, *STARTUP_FILES, "scripts/test_times/module_run.py",
+            self.module, *TEST_STARTUP_FILES, "scripts/test_times/module_run.py",
             "scripts/production/gate.py", "scripts/aws_target/gate_box.py", "data/read.txt", "data/listed/first.txt",
             "data/listed/nested/deep.txt", "data/unread.txt", "config/demo.conf",
         ):
@@ -176,7 +176,7 @@ class ModuleInputKeyTests(unittest.TestCase):
         self.commit()
         previous = self.key()
         self.assertIsInstance(previous, affected.ModuleInputKey)
-        for path in STARTUP_FILES:
+        for path in TEST_STARTUP_FILES:
             with self.subTest(path=path):
                 self.write(path, "changed\n")
                 self.commit()

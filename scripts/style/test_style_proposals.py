@@ -3500,6 +3500,10 @@ class StyleProposalsTests(unittest.TestCase):
                     self.assertNotEqual(current, previous)
                     previous = current
 
+            guard = self.root / "scripts/lib/python_startup/message_guard_test_support.py"
+            _ = guard.write_text("test guard change\n")
+            self.assertEqual(renumber_issues(remember=True), previous)
+
     def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
         vault = self.root / "rust/hanadocs"
         (vault / "issues").mkdir(parents=True, exist_ok=True)

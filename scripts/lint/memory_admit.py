@@ -2431,9 +2431,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                    next_start: NextStartAt) -> list[WaiterAdmission]:
     """Admit local steps in order and name the first local step that waits."""
     if isinstance(room, MemoryRoom):
-        remaining, readable = room.signed_room, True
+        remaining, readable, swap_demand = room.signed_room, True, room.agent_swap_demand
     else:
-        remaining, readable = 0, False
+        remaining, readable, swap_demand = 0, False, 0
     available_for_floor = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
     if any("gpu_claim" in row for _, row in ordered):
         available_for_floor -= gpu_claim_reserve(inputs)
@@ -2577,7 +2577,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                      and isinstance(run_wait, records.RunLimitFree)
                      and isinstance(order_hold, NoOrderHold))
         decision = AdmissionDecision("admit" if can_start else "hold",
-            extra + kept + safety, kept, safety, used,
+            extra + kept + safety + swap_demand, kept, safety, used,
             NO_PRESSURE_HOLD if within else inputs.pressure,
             used + kept,
             room_passes, order_hold, 0.0 if reused else spacing,
@@ -2586,9 +2586,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
                         else placement.CargoFolderFree())
         # A row that waits for its own repository limit, or behind such a row, holds back no
-        # other repository, also when it is not ready or does not fit in memory. Its place as
-        # memory head starts only when its limit no longer holds it (rule 8).
-        held_by_run_limit = (not can_start and local and not folder_busy and isinstance(gpu_wait, GpuSlotFree) and (
+        # other repository, also when it is not ready, does not fit in memory, or waits for a GPU
+        # test slot. Its place as memory head starts only when its limit no longer holds it (rule 8).
+        held_by_run_limit = (not can_start and local and not folder_busy and (
             records.waiter_owner(order_hold.waiter) in run_limit_waiters
             if isinstance(order_hold, HeldBehindHead) else isinstance(run_wait, records.RunLimitWait)))
         run_limit_line: HeldByRunLimit | NotHeldByRunLimit = HeldByRunLimit() if held_by_run_limit else NotHeldByRunLimit()
