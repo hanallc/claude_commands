@@ -85,7 +85,7 @@ class Reservation:
     merge_extent: MergeExtent = MergeEmpty()
     source_kind: str = "explicit"
     # The time of the last claim, widen, renewal or plain release, in ns since the epoch; None when the board states
-    # none. A cargo-berth can omit the time of a kept or an abandoned release.
+    # none or a wrong one. A cargo-berth can omit the time of a kept or an abandoned release.
     last_activity_ns: int | None = None
 
     def covers(self, path: str | Path) -> bool:
@@ -248,7 +248,10 @@ def _last_activity_ns(value: object) -> int | None:
     stated = cast(dict[str, object], value).get("last_activity_at")
     if not isinstance(stated, str):
         return None
-    return (datetime.fromisoformat(stated) - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1) * 1000
+    try:
+        return (datetime.fromisoformat(stated) - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1) * 1000
+    except (ValueError, TypeError, OverflowError):  # Not a time, or a time with no zone. The rest of the reservation is still correct.
+        return None
 
 
 def _reservation(value: dict[str, object]) -> Reservation:

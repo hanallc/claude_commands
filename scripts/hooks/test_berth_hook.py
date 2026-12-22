@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -30,6 +31,7 @@ from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
     fixture_runtime_id, fixture_unit_location, isolated_staff_file, showrunner_relationship,
 )
+from scripts.lib import berth_bound
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib.test_berth_board import envelope as board_envelope
@@ -41,7 +43,9 @@ RESERVATION = "01a13f9c-0000-7000-8000-000000000001"
 RUN = "01a13f9c-0000-7000-8000-0000000000aa"
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 FAKE_BERTH = r'''#!__PYTHON__
-import json, os, sys
+import json, os, sys, time
+if os.environ.get("FAKE_BERTH_WAITS") == sys.argv[1]:
+    time.sleep(600)
 call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "session": os.environ.get("CARGO_BERTH_SESSION_ID")}
 if sys.argv[1] == "hook":
     call["payload_session"] = json.loads(sys.stdin.read())["session_id"]
@@ -66,6 +70,11 @@ AWAITING: dict[str, object] = {"kind": "enrolled_awaiting_first_touch", "phase":
 EARLIER = "01a15ec6-0000-7000-8000-000000000001"
 ACTIVE_EARLIER: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": EARLIER, "coordination_run_id": RUN, "phase": "15", "phase_start_head": "f" * 40}}
+
+
+def wait_for_the_limit(*_arguments: object) -> None:
+    """Do not answer, so the time limit of the hook ends this step."""
+    time.sleep(600)
 
 
 def envelope(status: str, message: str = "", acquisition: dict[str, str] | None = None) -> dict[str, object]:
@@ -606,10 +615,11 @@ class BerthHookTests(unittest.TestCase):
         text = text.replace('"edit_blocking_status": "blocking"', f'"edit_blocking_status": "{status}"')
         return cast(dict[str, object], json.loads(text))
 
-    def released_now(self, lifecycle: dict[str, object] | None = None, status: str = "blocking") -> dict[str, object]:
+    def released_now(self, lifecycle: dict[str, object] | None = None, status: str = "blocking", *,
+                     changed: Path | None = None) -> dict[str, object]:
         """This worktree released src after the last change of src/lib.rs, which is still not committed."""
-        changed = (self.repo / "src" / "lib.rs").lstat().st_ctime_ns
-        release = datetime.fromtimestamp(0, UTC) + timedelta(microseconds=changed // 1000 + 1)
+        written = (changed or self.repo / "src" / "lib.rs").lstat().st_ctime_ns
+        release = datetime.fromtimestamp(0, UTC) + timedelta(microseconds=written // 1000 + 1)
         return self.own_board(lifecycle or {"stage": "outstanding", "protected_tip": HEAD}, release.isoformat(), status)
 
     def test_a_silent_success_does_not_claim_a_file_that_this_worktree_holds(self) -> None:
@@ -649,6 +659,141 @@ class BerthHookTests(unittest.TestCase):
                 self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
                 self.forget_checked_files()
                 _ = self.state(AWAITING)
+
+    def test_a_released_file_with_the_same_content_is_not_claimed(self) -> None:
+        # List 6006: a touch, a mode that Git does not record and a change beside a deleted file each change the time.
+        lib = self.repo / "src" / "lib.rs"
+        for kind in ("write", "delete"):
+            with self.subTest(kind=kind):
+                _ = lib.write_text("fn b() {}\n") if kind == "write" else lib.unlink()
+                released = self.released_now() if kind == "write" else self.released_now(changed=lib.parent)
+                self.assert_silent_success_claims_nothing(released, write=False)
+                if kind == "write":
+                    lib.touch()
+                    lib.chmod(0o600)
+                else:
+                    (lib.parent / "beside.rs").mkdir()
+                before = len(self.berth_calls())
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:], [["hook", "post-tool-use"]])
+                # The next write is claimed, also when the board states no time.
+                (self.root / "answer.json.board").unlink()
+                _ = (self.root / "answer.json.board").write_text(json.dumps(released).replace("last_activity_at", "other"))
+                _ = lib.write_text("fn c() {}\n")
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
+    def shell_hook_here(self, seconds: float = berth_bound.SHELL_HOOK_SECONDS) -> dict[str, object]:
+        """Run the hook in this process, with this limit of Codex."""
+        decide = cast(Callable[[str], int], runpy.run_path(str(SHELL_HOOK))["decide"])
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(output), \
+                mock.patch.object(berth_bound, "SHELL_HOOK_SECONDS", seconds):
+            self.assertEqual(decide(json.dumps(
+                {"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)})), 0)
+        return cast(dict[str, object], json.loads(output.getvalue() or "{}"))
+
+    def test_the_hook_ends_before_codex_ends_it(self) -> None:
+        # List 6006: each step can wait. The hook says so, records nothing, and the next command checks the file.
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        for step in ("hook", "board", "check"):
+            with self.subTest(step=step):
+                self.environment["FAKE_BERTH_WAITS"] = step
+                answer = self.shell_hook_here(seconds=6)
+                self.assertEqual(answer.keys(), {"systemMessage", "hookSpecificOutput"})
+                self.assertIn("did not finish in 1 seconds", str(answer["systemMessage"]))
+                del self.environment["FAKE_BERTH_WAITS"]
+                self.assertEqual(self.shell_hook().stdout, "")
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
+    def test_a_claim_that_the_time_limit_left_unrecorded_is_recorded_by_the_next_check(self) -> None:
+        # List 6006: the limit can end the hook after cargo-berth took the claim and before the run state is written.
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        with (mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True),
+              mock.patch.object(phase_reservation, "_record_own_acquisition_locked", wait_for_the_limit)):
+            answer = self.shell_hook_here(seconds=8)
+        self.assertIn("did not finish", str(answer["systemMessage"]))
+        self.assertEqual(self.state(), AWAITING)
+        self.assertIn("claim", [cast(list[str], call["argv"])[0] for call in self.berth_calls()])
+        self.hold_phase()
+        before = len(self.berth_calls())
+        with mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True):
+            self.assertEqual(self.shell_hook_here(), {})
+        self.assertNotIn("claim", [cast(list[str], call["argv"])[0] for call in self.berth_calls()[before:]])
+        self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["reservation_id"], RESERVATION)
+
+    def test_ad_hoc_work_names_its_files_before_the_claim_and_drops_them_after_a_refusal(self) -> None:
+        # List 6006: with a claim that the time limit left unrecorded, the release must still know the files.
+        self.recorder_phases("final")
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        with mock.patch.object(phase_reservation, "_record_own_acquisition_locked", wait_for_the_limit):
+            self.assertIn("did not finish", str(self.shell_hook_here(seconds=8)["systemMessage"]))
+        directory, = (self.session_dir / phase_reservation.PHASES_DIR).glob(phase_reservation.EDIT_WORK_PREFIX + "*")
+        files = directory / phase_reservation.FILES_FILE
+        self.assertEqual(files.read_text(), "src/lib.rs\n")
+        self.answer(envelope("blocked_by_overlap", "held elsewhere"))
+        _ = (self.repo / "src" / "other.rs").write_text("fn b() {}\n")
+        self.assertIn("held elsewhere", str(self.shell_hook_here()["stopReason"]))
+        self.assertEqual(files.read_text(), "src/lib.rs\n")
+        files.unlink()
+        self.assertIn("held elsewhere", str(self.shell_hook_here()["stopReason"]))
+        self.assertFalse(files.exists())
+
+    def test_a_released_file_with_no_readable_time_is_checked_again(self) -> None:
+        # List 6006: two times that are not readable are not "unchanged". The read claims nothing, a later write is claimed.
+        lib = self.repo / "src" / "lib.rs"
+        lstat = os.lstat
+
+        def refuse(place: str | Path, **options: int) -> os.stat_result:
+            if str(place).endswith("src/lib.rs"):
+                raise PermissionError("fixture")
+            return lstat(place, **options)
+
+        for recorded in (False, True):
+            with self.subTest(recorded=recorded):
+                _ = lib.write_text("fn b() {}\n")
+                self.environment["CARGO_BERTH_SESSION_ID"] = work_name.legacy_work_name(DIRECTOR, "15")
+                _ = (self.root / "answer.json.board").write_text(json.dumps(self.released_now()))
+                if recorded:
+                    self.assertEqual(self.shell_hook_here(), {})
+                before = len(self.berth_calls())
+                with mock.patch.object(os, "lstat", refuse):
+                    for _attempt in range(2):
+                        self.assertEqual(self.shell_hook_here(), {})
+                self.assertEqual([call["argv"] for call in self.berth_calls()][before:],
+                                 [["hook", "post-tool-use"], ["board", "--json"]] * 2)
+                _ = lib.write_text("fn c() {}\n")
+                self.assertEqual(self.shell_hook_here(), {})
+                self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+                self.forget_checked_files()
+                _ = self.state(AWAITING)
+
+    def test_a_silent_success_records_no_order_with_another_holder(self) -> None:
+        # List 6006: a claim for a blocked file put this work after its holder, also when the command only read.
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.answer({"status": "answered", "message": "", "payload": {"kind": "claim", "data": {"blockers": [EARLIER]}}})
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(HEAD + "\n")
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / "src" / "module" / "new.rs").write_text("fn b() {}\n")
+        # The worker continues with a notice, and the next command checks the file again.
+        for attempt in (1, 2):
+            with (self.subTest(attempt=attempt),
+                  mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True)):
+                answer = self.shell_hook_here()
+                self.assertEqual(answer.keys(), {"systemMessage", "hookSpecificOutput"})
+                self.assertIn(f"src/module/new.rs: Overlapping holders are {EARLIER}. No claim and no order was recorded.",
+                              str(answer["systemMessage"]))
+                claims = [argv for call in self.berth_calls() if (argv := cast(list[str], call["argv"]))[0] == "claim"]
+                self.assertEqual(len(claims), attempt)
+                self.assertNotIn("--after", claims[-1])
+                self.assertEqual(self.state(), AWAITING)
 
     def forget_checked_files(self) -> None:
         """Start as a new Codex session, which has no record."""
