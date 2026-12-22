@@ -327,12 +327,16 @@ The Cargo seed is absent. The first test build of a new Hana worktree takes abou
 `tool_folder(..., detached_removal=True)` hands the delete of a finished tool folder to a removal service (List 2858).
 Only the `copies-source` snapshot of `copies.py` uses it, so the run ends without a wait on a large delete.
 1. Cleanup renames the folder to its `.removing-<pid>-<hex>` stage and keeps the stage record in the lease.
-2. After all locks and names are free, it starts one unit: `systemd-run --user --collect --no-block -- build_folders.py remove-stage <source> <stage> <device> <inode>`.
-3. `remove-stage` removes only the stage with that name, device and inode beside the source. It takes no list and no pattern.
-4. It refuses another inode, a held stage lock and a path outside the build root. It prints `kept <stage>: ...` and exits 1.
-5. If the unit does not start, cleanup prints `build folders: the removal service for <stage> did not start (<detail>); removing it here` and removes the stage itself.
-Off Linux and in a test run, the delete runs in the process.
-`RemoveStageTests` proves the removal and the three refusals in bubblewrap.
+2. Cleanup releases all locks and names before it starts one user service with `systemd-run --user --collect --no-block`.
+3. The service runs `~/.claude/scripts/lib/build_folders.py remove-stage <source> <stage> <device> <inode>`.
+   The live checkout supplies the script and its configuration even after Verify removes its script copy and worktree.
+4. The service removes only the matching stage beside the source. It accepts no list or pattern.
+   On refusal, it prints `kept <stage>: <reason>` and exits 1.
+5. If the live script is missing or the service fails to start, cleanup prints the reason and removes the stage in the same process.
+   If a check prevents removal, cleanup names the failed check.
+
+On other platforms and in test runs, the caller removes the folder in its own process.
+`RemoveStageTests` checks the service command, local removal and refusal reasons in Bubblewrap.
 
 ## Numbered copies and removal
 

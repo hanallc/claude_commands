@@ -6906,7 +6906,11 @@ os._exit(0)
                 return systemd_run(argv)
             return cast(subprocess.CompletedProcess[str], original(argv, **options))  # pyright: ignore[reportArgumentType, reportCallIssue]
 
-        with (mock.patch.object(folders, "active_test_run_folder", return_value=None),
+        home = self.root.parent / "home"
+        home.mkdir()
+        (home / ".claude").symlink_to(Path(__file__).resolve().parents[2])
+        with (mock.patch.dict(os.environ, {"HOME": str(home)}),
+              mock.patch.object(folders, "active_test_run_folder", return_value=None),
               mock.patch.object(subprocess, "run", side_effect=run)):
             with folders.tool_folder("copies-source", detached_removal=True) as path:
                 _ = (path / "output").write_text("x")
