@@ -15113,7 +15113,7 @@ class Ledger:
                                  "judgment": component.judgment_identity})
         if cells.facts.rust:
             _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
-                                 cells.facts.catalog, publications)
+                                 cells.facts.catalog, JUDGMENT_READER_VERSION, publications)
         return answers
 
     def _locked_members(self, writer: style_reader.TicketWriter, tip: RepositoryTip, rule: str | None,
@@ -15160,7 +15160,7 @@ class Ledger:
             facts = cells.facts
             request = facts.rust
             if self._maintain_judgments and request and publications:
-                misses = request("lookup-lint", facts.catalog, facts.object_store, publications)
+                misses = request("lookup-lint", facts.catalog, facts.object_store, JUDGMENT_READER_VERSION, publications)
                 if misses:
                     versions = facts.source_versions()
                     def save() -> None:
