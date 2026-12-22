@@ -217,7 +217,8 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
         synced: str | None = ledger.synced_commit()
     except style_ledger.LedgerError:
         synced = None
-    unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{unit_branch}^{{commit}}"],
+    branch = unit_branch.removeprefix("refs/heads/")
+    unit = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"],
                           capture_output=True, text=True, check=False)
     pins = {rule.rule_id: rule.blob for rule in rules.load_rules(repo)}
     revision = ledger.selection_revision()

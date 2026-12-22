@@ -1202,6 +1202,14 @@ class InstalledBinaryTests(StylePlanFixture):
                 _ = next_phase(refill, record, at_capacity=True)
             self.assertFalse(pending.exists())
 
+    def test_the_main_head_cannot_replace_a_missing_unit_branch(self) -> None:
+        self.sync()
+        ledger = self.ledger()
+        observe = style_next_adapter.live_observation
+        self.assertIsNone(observe(self.repo, ledger, "main", "HEAD").unit_tip)
+        self.assertEqual(observe(self.repo, ledger, "main", "refs/heads/main").unit_tip,
+                         self.git("rev-parse", "refs/heads/main"))
+
     def test_the_second_board_read_sees_the_committed_wait(self) -> None:
         _ = self.rule("read")
         self.sync()
