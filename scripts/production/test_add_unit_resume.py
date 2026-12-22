@@ -43,7 +43,9 @@ class AddUnitResumeTests(AddUnitTestCase):
     def test_resume_keeps_the_outside_plan(self) -> None:
         worktree = self.unit_tree("alpha")
         plan = self.root / "outside.md"
-        _ = plan.write_text("# Outside plan\n")
+        target = self.root / "target.md"
+        _ = target.write_text("# Outside plan\n")
+        plan.symlink_to(target)
         row = self.prepare_restored_worktree("alpha", worktree, plan=str(plan))
         _ = self.successful("alpha", "--resume", row.current_session, "--cwd", str(worktree))
         saved = unit_config.read(worktree)

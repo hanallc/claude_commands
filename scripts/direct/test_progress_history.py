@@ -1816,12 +1816,18 @@ print('two homes isolated; recorder lock retained; caller restored')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(str(plan), refused.stderr)
         _ = plan.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        relative = tuple(os.path.relpath(plan, self.working_dir) if arg == str(plan) else arg for arg in arguments)
+        refused = self.run_failing_command(*relative, at=1_700_000_001)
+        self.assertIn("inside the working directory", refused.stderr)
         _ = self.run_command(*arguments, at=1_700_000_001)
         state = self.read_state(unit_runs.RUN_ROOT / "outside-plan")
         self.assertEqual(state["project_plan_doc"], str(plan.resolve()))
         config = unit_config.read(self.working_dir)
         assert isinstance(config, unit_config.UnitConfig)
         self.assertEqual(config.plan, unit_config.PlanFile(plan.resolve()))
+        plan.unlink()
+        refused = self.run_failing_command(*arguments, at=1_700_000_002)
+        self.assertIn(f"Missing plan file: {plan}", refused.stderr)
 
     def test_start_run_assigns_its_plan_to_the_registered_unit(self) -> None:
         unit = recorded_unit("Example", "unit-a", self.working_dir,

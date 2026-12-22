@@ -1235,14 +1235,22 @@ def _claim_run_pointer(owner: staff.StaffRow, session_dir: Path) -> None:
         _ = staff.set_run(owner.id, staff.OpenRun(session_dir))
 
 
+def _checked_plan_path(working_dir: Path, plan_doc: str) -> Path:
+    plan = plan_history.resolve_plan_path(working_dir, plan_doc)
+    if not plan.is_relative_to(working_dir):
+        if not Path(plan_doc).expanduser().is_absolute():
+            raise SystemExit(f"The relative plan must stay inside the working directory: {plan_doc}")
+        if not plan.is_file():
+            raise SystemExit(f"Missing plan file: {plan}")
+    return plan
+
+
 def _assign_unit_plan(member: staff.StaffRow | unit_runs.RunOwnerUnrecorded | None, working_dir: Path, plan_doc: str) -> None:
     """Name the plan in a unit's `.unit.toml`; other owners have no unit config."""
     if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "unit":
-        plan = plan_history.resolve_plan_path(working_dir, plan_doc)
+        plan = _checked_plan_path(working_dir, plan_doc)
         if plan.is_relative_to(working_dir):
             plan = plan.relative_to(working_dir)
-        elif not plan.is_file():
-            raise SystemExit(f"Missing plan file: {plan}")
         unit_config.set_plan(working_dir, plan)
 
 
@@ -1250,7 +1258,7 @@ def _record_plan(session_dir: Path, state: dict[str, object], plan_doc: str) -> 
     """Point a reused run at the plan its start-run names; the same plan changes nothing."""
     working_dir = plan_history.resolve_plan_path(Path(pass_recorder.string(state.get("working_dir"))), ".")
     recorded = pass_recorder.string(state.get("project_plan_doc")) or pass_recorder.string(state.get("plan_doc"))
-    wanted = plan_history.resolve_plan_path(working_dir, plan_doc)
+    wanted = _checked_plan_path(working_dir, plan_doc)
     if recorded and plan_history.resolve_plan_path(working_dir, recorded) == wanted:
         return state
     _assign_unit_plan(unit_runs.run_owner(state, staff.initial_snapshot()), working_dir, plan_doc)
