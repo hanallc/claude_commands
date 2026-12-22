@@ -780,7 +780,7 @@ class ListPageTests(ListPageFixture):
             with self.subTest(destination=destination):
                 self.browser_action_sequence("const destination=" + json.dumps(destination) + r""";
  const search=document.getElementById('list-search');
- const next=document.querySelector('[data-number="2"] .list-toggle');
+ const next=document.querySelector('[data-number="2"] [data-wait-title]');
  const all=document.querySelector('[data-filter-row="show"] [data-filter-value="all"]');
  if(destination!=='same row') show('needs-me');
  if(destination==='empty view'){
