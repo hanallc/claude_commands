@@ -6107,12 +6107,7 @@ def resolve_recipient(
     from scripts.message import roster
 
     membership = staff.snapshot() if membership is None else membership
-    if isinstance(target, str) and target.startswith(SESSION_PREFIX) and not isinstance(scope, NamedMachine):
-        if records is not None:
-            membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in records))
-        alias = membership.session_alias(target.removeprefix(SESSION_PREFIX))
-        if alias is not None:
-            target = staff_queue_key(alias.id)
+    # _send resolves member aliases before it selects the mailbox. Preserve the selected conversation here.
     to = target.to if isinstance(target, FixedStaffLookup) else target
     fixed_member = target.member(membership) if isinstance(target, FixedStaffLookup) else NoStaffRecipient()
     if isinstance(fixed_member, RecipientLookupFailed):
@@ -13598,16 +13593,16 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             ordinary_delivery or isinstance(plan, SessionIdWithoutLiveRecipient)))
         if kept and (no_notice := reply_without_notice(message, started, membership)) is not None:
             return no_notice
-        targets = ""
+        save = enqueue
         if kept and isinstance(producer_release, review_hold.ReservedMessageBatch):
             authors, complete = director_notice_recipients(producer_release.messages, membership)
             addresses = [staff_queue_key(author) for author in authors]
             if not complete:
                 addresses.append("owner")
-            targets = " ".join(addresses)
-        enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
-                order=order, membership=membership, mailbox=mailbox, generation=generation,
-                notice_targets=targets, kept_after_busy=kept, attempted=attempted, initial_receipt=initial_receipt)
+            save = partial(enqueue, notice_targets=" ".join(addresses))
+        save(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
+             order=order, membership=membership, mailbox=mailbox, generation=generation,
+             kept_after_busy=kept, attempted=attempted, initial_receipt=initial_receipt)
         _save_transport_proof(queued.acceptance, "rejected")
         if kept and initial_receipt is not None:
             _ = notices.callback(review_hold.request_kept_delivery, kept_identity(mailbox))
