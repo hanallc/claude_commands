@@ -1180,10 +1180,56 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.record(rule, source, self.initial_tip)
         self.write(path, "pub fn changed() {}\n")
         self.set_tip(self.commit("Change one judged input"))
+        self.write(current, (self.repo / current).read_text() + "\n// New comment\n")
+        self.write("rustfmt.toml", '[format]\nignore = ["**/other.rs", "generated/", "skip[0-9].rs"]\n')
+        self.write("skip2.rs", "fn skipped() {}\n")
+        self.write("other.rs", "fn other() {}\n")
+        self.write("generated/file.rs", "fn generated() {}\n")
+        self.write("crates/alpha/inner/Cargo.toml", '[package]\nname = "inner"\n')
+        self.write("crates/alpha/Cargo.toml", '[package]\nname = "alpha"\n[dependencies.inner]\npath = "inner"\n')
+        commented = self.commit("Add a comment and inventory inputs")
         seed = self.ledger()
+
+        restored = self.sources[2]
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            for commit, verdict, generation in ((self.initial_tip, "clean", -1), (commented, "removed", 0)):
+                inserted = db.execute(
+                    'INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,'
+                    + 'verdict_detail,ticket,worker,recorded_at,generation) '
+                    + 'SELECT rule,rule_blob,input_scope,input_fingerprint,?,?,?,verdict_detail,ticket,worker,recorded_at,? '
+                    + 'FROM judgments WHERE rule=? AND path=?',
+                    (restored, commit, verdict, generation, rule, current))
+                self.assertEqual(inserted.rowcount, 1)
+
+        case = self
+
+        class History(style_ledger.Ledger):
+            def check(self) -> None:
+                definition = self._rule(rule)
+                tip = self._synced_tip()
+                case.assertEqual([row.verdict for row in self._judgments(rule, restored)], ["removed"])
+                for name, expected in ((path, "stale"), (current, "current"), (restored, "open")):
+                    case.assertEqual(self._judgment_state(definition, name, tip)[0], expected)
+                inventory = self._tip(commented)
+                case.assertEqual(inventory.crate("crates/alpha/inner/src/lib.rs"), "crates/alpha/inner")
+                case.assertEqual(inventory.crate("README.md"), ".")
+                case.assertEqual(inventory.rust_files, (path, case.sources[2]))
+                case.assertEqual(self.rust_files("crates/alpha"), (path, current))
+                row = self._judgments(rule, current)[0]
+                case.assertTrue(self._finding_rule_matches(row.rule_blob, definition, compared_blob=definition.blob))
+                case.assertFalse(self._judged_commit_missing(row.commit))
+                removed = replace(row, verdict="removed", commit=commented)
+                for present, retained in ((True, ()), (False, (removed, row))):
+                    case.assertEqual(self._rows_after_removals((removed, row), commented, lambda commit: present), retained)
+                for judgment in (row, replace(row, reads=style_ledger.ReadFiles((current,)))):
+                    for family in ("names", "modules"):
+                        case.assertEqual(self._judgment_inputs_match(judgment, self._tip(commented),
+                                         style_ledger.CellInputScope.FILE, current, cast(rules.Family, family)), family == "modules")
 
         def exercise(copy: style_ledger.Ledger) -> None:
             copy.tip_done(self.initial_tip)
+            with closing(History(self.repo, copy.database, access=style_ledger.LedgerAccess.READ_ONLY)) as reader:
+                reader.check()
             self._check_coverage_rollback(copy, lambda: tuple(copy.cells(rule)))
             for _ in range(2):
                 cells = tuple(copy.cells(rule))
@@ -1373,13 +1419,28 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         seed, rule, base = self.removed_ticket()
         path, other = self.sources[:2]
         pin = self.blob(rule)
+        partial = self.rule("partial", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                            + "  kind: regex\n  pattern: absent_marker\n  surface: partial\n  uncovered: other names\n")
+        legacy = self.rule("legacy", "mechanism: llm\n")
         replies: list[list[tuple[int, str, str]]] = []
+
+        case = self
+
+        class Catalog(style_ledger.Ledger):
+            def check(self) -> None:
+                case.assertIn(legacy, self.unclassified_rules())
+                case.assertEqual(self._component_rule(partial + "#uncovered").tier, "C")
+                for invalid, reason in ((legacy, "unclassified"), ("absent", "unknown"), (rule + "#uncovered", "unknown")):
+                    with case.assertRaisesRegex(style_ledger.LedgerError, f"{reason} rule {invalid}"):
+                        _ = self._component_rule(invalid)
 
         def exercise(copy: style_ledger.Ledger) -> None:
             def record() -> None:
                 copy.record(rule, path, base, pin, "clean", ticket="1", worker="judge",
                             input_scope=style_ledger.DeclaredInputScope.RULE, reads=(other, other))
 
+            with closing(Catalog(self.repo, copy.database, access=style_ledger.LedgerAccess.READ_ONLY)) as reader:
+                reader.check()
             with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket absent"):
                 _ = copy.pinned_rule_texts("absent")
             with copy.rules_from_checkout(self.repo):
@@ -1716,6 +1777,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 with closing(sqlite3.connect(path)) as db, db:
                     _ = db.execute("CREATE TABLE schema_version(version INTEGER NOT NULL)")
                     _ = db.execute("INSERT INTO schema_version VALUES (999)")
+                for access in (style_ledger.LedgerAccess.READ_ONLY, style_ledger.LedgerAccess.HELD_CORRECTION_PREVIEW):
+                    with self.assertRaisesRegex(style_ledger.LedgerError, "read-only admission requires the current ledger schema"):
+                        _ = style_ledger.Ledger(self.repo, path, access=access)
                 message = "unsupported ledger schema version 999"
                 with self.assertRaises(style_ledger.CheckCouldNotRun) as failure:
                     _ = style_ledger.Ledger(self.repo, path)
@@ -1784,6 +1848,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                 _ = db.executescript(migration)
                         _ = db.execute("INSERT INTO schema_version VALUES (?)", (version,))
                         _ = db.execute("INSERT INTO sync(id,tip,style_branch,synced_at) VALUES (1,'saved','main','then')")
+                if version:
+                    before = path.read_bytes()
+                    with mock.patch.object(style_config, "ticket_source", return_value=source):
+                        with self.assertRaisesRegex(style_ledger.LedgerError, "read-only admission"):
+                            _ = style_ledger.Ledger(self.repo, path, access=style_ledger.LedgerAccess.READ_ONLY)
+                        with style_ledger.Ledger(self.repo, path, access=style_ledger.LedgerAccess.HELD_CORRECTION_PREVIEW) as preview:
+                            self.assertEqual(preview.synced_commit(), "saved")
+                    self.assertEqual(path.read_bytes(), before)
                 for _attempt in range(2):
                     with (mock.patch.object(style_config, "ticket_source", return_value=source),
                           style_ledger.Ledger(self.repo, path), closing(sqlite3.connect(path)) as db):
