@@ -10224,10 +10224,6 @@ def _worker_transcript_records(source: Path, started: datetime, *, thread: str =
                 raise ValueError("the Codex rollout has an undated record")
 
 
-def _codex_footer_is_cut(footer: tuple[str, ...]) -> bool:
-    return any(line.rstrip().endswith("…") for line in footer)
-
-
 class SessionModelReader:
     """Read a live footer, a saved pair, or the launch arguments."""
 
