@@ -22,7 +22,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import uuid
 from typing import cast
 from unittest.mock import patch
 
@@ -49,27 +48,26 @@ class Pair:
         return hashlib.sha256((self.python + self.binary + self.library).encode()).hexdigest()
 
 
+def worker_command(pair: Pair) -> list[str]:
+    return [sys.executable, "-m", "scripts.style.ticket_live_trial", "--live", "--admitted",
+            pair.python, pair.rust, str(pair.folder), pair.binary, pair.library]
+
+
 def admit(pair: Pair) -> int:
     from scripts.build_queue import admission_records, admission_wire
     from scripts.build_queue.admission_client import AdmissionHoldCheck
-    from scripts.build_queue.queue_place import QueuePlaceRefused, RepositoryProgramRow, queue_place
-    from scripts.buildlog import repository
+    from scripts.build_queue.queue_place import QueuePlaceRefused, queue_place
     from scripts.production import gate
 
-    name = repository.repo_name(str(ROOT))
-    if name is None:
-        raise ValueError("Cannot identify the trial repository")
     sizing = admission_records.HistoryPeakSizing(MEMORY, admission_records.FirstProgramPeak(MEMORY), 0.0)
     hold = gate.BuildHoldWait()
     hold.wait_until_free()
     try:
-        with queue_place("ticket-live-trial", ROOT, sizing=sizing, row=RepositoryProgramRow(name),
+        with queue_place("ticket-live-trial", ROOT, sizing=sizing,
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
                          trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
             hold.wait_until_free()
-            command = [sys.executable, "-m", "scripts.style.ticket_live_trial", "--live", "--admitted",
-                       pair.python, pair.rust, str(pair.folder), pair.binary, pair.library]
-            with place.popen(command, cwd=ROOT, env=os.environ) as child:
+            with place.popen(worker_command(pair), cwd=ROOT, env=os.environ) as child:
                 return child.wait()
     except QueuePlaceRefused as error:
         raise RuntimeError(f"Queue refused the trial. No copy started. {error}") from error
@@ -628,27 +626,22 @@ def sandbox_main(action: str) -> None:
             passes(None)
 
 
+def capture_parent() -> Path:
+    device = CAPTURES.stat().st_dev
+    if device != Path("/build").stat().st_dev or device == Path("/").stat().st_dev:
+        raise RuntimeError("The capture parent must use the build disk")
+    return CAPTURES
+
+
 @contextmanager
-def capture(unit: str) -> Generator[Path]:
-    # Install cleanup before creating the folder. The service survives a killed worker.
-    uid = uuid.uuid4().hex
-    folder = CAPTURES / ("trial-" + uid)
-    service = f"ticket-clean-{uid}.service"
-    _ = subprocess.run(["systemd-run", "--user", "--collect", "--unit=" + service, "-p", "Type=oneshot",
-                        "-p", "RemainAfterExit=yes", "-p", "BindsTo=" + unit, "-p", "After=" + unit,
-                        "-p", f"ExecStop=/run/current-system/sw/bin/rm -rf -- {folder}",
-                        "/run/current-system/sw/bin/true"], check=True)
-    try:
-        if sum(path.is_dir() for path in CAPTURES.iterdir()) >= 2:
-            raise RuntimeError("Two captures already exist")
-        folder.mkdir(mode=0o700)
+def capture() -> Generator[Path]:
+    from scripts.lib import build_folders
+
+    parent = capture_parent()
+    if sum(path.is_dir() for path in parent.iterdir()) >= 2:
+        raise RuntimeError("Two captures already exist")
+    with build_folders.tool_folder("ticket-live-trial", parent) as folder:
         yield folder
-    finally:
-        if folder.exists():
-            shutil.rmtree(folder)
-        _ = subprocess.run(["systemctl", "--user", "stop", service], check=True)
-        if folder.exists():
-            raise RuntimeError(f"Cleanup failed for {folder}")
 
 
 @dataclass(frozen=True)
@@ -736,7 +729,7 @@ def execute(pair: Pair, live: bool, result: Path) -> int:
     meter = Meter(scope / "io.stat", devices, start + SECONDS)
     status = "Stopped"
     try:
-        with capture(scope.name) as folder:
+        with capture() as folder:
             meter.stage(folder, pair, live)
             if live:
                 meter.run(folder, "_snapshot")

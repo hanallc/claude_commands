@@ -1,10 +1,8 @@
 """Exercise the trial guards without a ticket reader."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 import gzip
 from pathlib import Path
-import signal
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import time
@@ -50,21 +48,37 @@ class TrialTests(unittest.TestCase):
         with self.assertRaises(FileExistsError), trial.single_run(path):
             self.fail("Finished trial")
 
-    def test_cleanup_after_kill(self) -> None:
-        # AWS has no user manager. Check its stop action and kill the child in a real capture.
-        folder = self.root
-        with patch.object(trial, "CAPTURES", self.root):
-            with patch.object(subprocess, "run") as manager:
-                with self.assertRaises(subprocess.CalledProcessError):
-                    with trial.capture("trial.scope") as folder:
-                        _ = (folder / "copy").write_bytes(b"private")
-                        with subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"]) as child:
-                            child.kill()
-                            self.assertEqual(child.wait(), -signal.SIGKILL)
-                            raise subprocess.CalledProcessError(child.returncode, "child")
-            self.assertFalse(folder.exists())
-            self.assertIn("BindsTo=trial.scope", str(manager.call_args_list))
-            self.assertIn(f"ExecStop=/run/current-system/sw/bin/rm -rf -- {folder}", str(manager.call_args_list))
+    def test_capture_uses_tool_folder(self) -> None:
+        from scripts.lib import build_folders
+
+        leased = self.root / "ticket-live-trial"
+        with (patch.object(trial, "capture_parent", return_value=self.root),
+              patch.object(build_folders, "tool_folder", return_value=nullcontext(leased)) as allocate):
+            with trial.capture() as folder:
+                self.assertEqual(folder, leased)
+            allocate.assert_called_once_with("ticket-live-trial", self.root)
+            leased.mkdir()
+            (self.root / "other").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "Two captures"), trial.capture():
+                self.fail("Third capture")
+            self.assertEqual(allocate.call_count, 1)
+
+    def test_admit_with_closed_repository_lane(self) -> None:
+        from scripts.build_queue.test_queue_place import QueuePlaceFixture
+        from scripts.lint.memory_test_support import write_config_fixture
+
+        pair = trial.Pair("a" * 40, "b" * 40, self.root, "c" * 64, "d" * 64)
+        with QueuePlaceFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.claude_commands=0\n")
+
+            def probe(request: trial.Pair) -> list[str]:
+                self.assertEqual(request, pair)
+                _ = fixture.reservation()
+                return [sys.executable, "-c", "import os; assert os.environ['BUILDLOG_RESERVED_STEP']"]
+
+            with patch.object(trial, "worker_command", side_effect=probe):
+                self.assertEqual(trial.admit(pair), 0)
+            fixture.assert_cleaned(self)
 
     def test_write_protection(self) -> None:
         args = trial.box(self.root, objects=True)
