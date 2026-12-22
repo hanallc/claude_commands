@@ -10898,6 +10898,18 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.herdr import pane_launch
         from scripts.production import worker_admission
 
+        from collections.abc import Sequence
+        from scripts.herdr import foreground_test_support
+
+        # Concurrent pane reads must see a complete command line for each fixture process.
+        def write_process(root: Path, pid: int, argv: Sequence[str], *, parent: int = 1) -> None:
+            process = root / str(pid)
+            process.mkdir(parents=True, exist_ok=True)
+            if not (process / "stat").exists():
+                atomic_file.write_text_atomic(process / "stat", f"{pid} (fixture) S {parent} " + "0 " * 17 + "1\n")
+            atomic_file.write_bytes_atomic(process / "cmdline", b"\0".join(map(os.fsencode, argv)) + b"\0")
+
+        _ = self.enterContext(patch.object(foreground_test_support, "write_argv", side_effect=write_process))
         for index, (model, effort) in enumerate((("", ""), ("opus", "xhigh")), start=1):
             with self.subTest(model=model):
                 row = self.worker("implementer" if index == 1 else "reviewer", live=False)

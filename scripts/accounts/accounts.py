@@ -4980,7 +4980,7 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                 return checked
     if not dry_run:
         destination = FollowWorkersRole() if _label_is(target, "codex") else FixedClaudeWorkersTarget(target)
-        return _run_worker_moves(destination, why, cause=cause, user_command=user_command)
+        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command)
     return _preview_worker_moves(target, why)
 
 
@@ -5110,7 +5110,7 @@ def _codex_target_credit_block(label: str, now: datetime) -> TargetCanWork | Cre
 
 
 @settings_report_scope()
-def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *,
+def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *, target: str,
                       cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
     from scripts.production import staff
 
@@ -5125,6 +5125,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                     _queue_worker_moves(_resolve_worker_move_target(destination))
         record = staff.local_snapshot()
         selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
+        pending_rows = list(selection.selected)
         while True:
             for row in selection.empty:
                 if row.id not in attempted:
@@ -5160,8 +5161,6 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                     reason = " ".join(str(error).splitlines()) or type(error).__name__
                     return destination_label, SessionMoveRefused(row.id, reason)
 
-            target = _resolve_worker_move_target(destination)
-            pending_rows = [row for row in selection.selected if attempted.get(row.id) != target]
             # Session moves and test roles use the caller's lock and reporting context.
             workers = [row for row in pending_rows if row.kind == "worker"]
             if len(workers) > 1:
@@ -5177,8 +5176,8 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                 target = _resolve_worker_move_target(destination)
                 record = staff.local_snapshot()
                 selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
-                if (any(attempted.get(row.id) != target for row in selection.selected)
-                        or any(row.id not in results for row in selection.empty)):
+                pending_rows = [row for row in selection.selected if attempted.get(row.id) != target]
+                if pending_rows or any(row.id not in results for row in selection.empty):
                     continue
                 if isinstance(destination, FollowWorkersRole):
                     pending = _read_pending_worker_moves()

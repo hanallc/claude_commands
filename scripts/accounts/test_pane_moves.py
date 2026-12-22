@@ -25,7 +25,7 @@ class PaneMoveRecoveryTests(unittest.TestCase):
     def test_selection_orders_busy_tasks_before_other_tasks_and_uncertain_workers(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests())
         unknown, idle, busy = rows = tuple(fixture.worker(name, family="codex") for name in ("unknown", "idle", "busy"))
-        record = staff.local_snapshot()
+        record = staff.snapshot()
         states = [worker_panes.UncertainWorker(unknown, "missing evidence"), worker_panes.ClosedWorker(idle),
                   worker_panes.OpenWorker(busy, "w1:p3", "terminal", herdr.AgentStatus.WORKING)]
         task = progress_history.ActiveDispatch("task", ("assign.sh",))
