@@ -3207,6 +3207,9 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: Re
     from scripts.build_targets import build_targets
     from scripts.direct import step_selection
 
+    # A producer pin can request new candidates after the queue selects the Mac.
+    if pin == "cargo-aws" and "macos" in request.identity.facts:
+        return ()
     constraints, route = request.constraints, request.route
     kind = constraints.command_kind
     if isinstance(kind, placement.CommandKindNotSent):
@@ -3219,7 +3222,6 @@ def _configured_candidates(request: wire.PlacementRequest, pin: str, readers: Re
             constraints.command, constraints.session, constraints.source_key, routing,
             step_selection.Pinned(pin) if pin else step_selection.ROUTED,
             writes_tree=named_machines.writes_tree(request), gpu_test_targets=gpu,
-            merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts,
             readers=readers if readers is not None else build_targets.GIT_REPOSITORY_READERS)
     except (OSError, conf.Unusable, target_config.ConfigError, ValueError) as error:
         return str(error)
@@ -7671,8 +7673,7 @@ class AdmissionServer:
             if isinstance(transport, BoxTransport):
                 from scripts.aws_target.hana_placement_adapter import read_gpu_evidence
 
-                return read_gpu_evidence(transport, key, request, configuration=configuration,
-                    merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts)
+                return read_gpu_evidence(transport, key, request, configuration=configuration)
         cycle = _MAC_HOST_PROBE_CYCLE.get()
         shared: _MacHostReading | _ReadProviderPerKey = _ReadProviderPerKey()
         if destination.provider == "mac" and isinstance(cycle, _MacHostProbeCycle):
@@ -8586,7 +8587,7 @@ done
             from scripts.build_targets.build_targets import current_fixed_eligibility
 
             current = cache[request.episode] = current_fixed_eligibility(request.constraints, request.route,
-                self.repository_identities, merge_test=request.identity.run_kind == placement.MERGE_TEST_RUN and "macos" not in request.identity.facts)
+                self.repository_identities)
         return current
 
     @staticmethod
