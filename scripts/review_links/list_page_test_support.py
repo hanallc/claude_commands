@@ -39,7 +39,7 @@ from scripts.review_links import console, list_page, serve, settings_page, staff
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
-from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
+from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
@@ -285,11 +285,7 @@ class ListPageFixture(unittest.TestCase):
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
-        # The tests expect the fixed words. The saved word can have any value.
-        _ = write_config_fixture(config / "workflow.conf", "".join(
-            f"{section}.{member.name.lower()}.shown={workflow.FIXED.word(member)}\n"
-            for section, members in (("states", list_records.ItemState), ("marks", list_records.ItemMark),
-                                     ("types", list_records.ItemType)) for member in members))
+        write_workflow_fixture(config)
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
