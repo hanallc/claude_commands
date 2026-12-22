@@ -2112,9 +2112,9 @@ function setCardSubmitting(form,submitting,controls=form){
  if(submitting) form.dataset.sending='true';else delete form.dataset.sending;
  controls.querySelectorAll('button').forEach(button=>button.disabled=submitting);
 }
-function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoPressed}={}){
+function holdCard(card,changed,{hideDuringUndo=true,undoPressed}={}){
  let held=false,motion,preview;
- function setHeld(value,undoEnded=false){
+ function setHeld(value){
   preview?.removeAttribute('data-send-pending');
   preview=null;
   if(held===value) return false;
@@ -2126,7 +2126,7 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
   }
   card.toggleAttribute('data-send-held',held);
   motion?.toggleAttribute('data-send-held',held);
-  changed?.(held,undoEnded);
+  changed?.(held);
   return true;
  }
  return {
@@ -2141,15 +2141,11 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
     if(!setHeld(false)) return;
     const rollback=undoPressed?.();
     return ()=>{
-     if(releaseAtUndoEnd) changed?.(false,true);
-     else{
-      rollback?.();
-      setHeld(true);
-     }
+     rollback?.();
+     setHeld(true);
     };
    }
-   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
+   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id);
   },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),

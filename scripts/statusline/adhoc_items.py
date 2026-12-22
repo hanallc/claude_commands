@@ -14,10 +14,14 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 
 
+def counts_folder() -> Path:
+    return Path.home() / ".local/state/adhoc_review"
+
+
 def count_file(identity: str) -> Path:
     if not identity or Path(identity).name != identity or identity.startswith("."):
         raise ValueError("invalid review session ID")
-    return Path.home() / ".local/state/adhoc_review" / identity
+    return counts_folder() / identity
 
 
 def _session_count_file(session_id: str) -> Path:

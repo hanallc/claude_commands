@@ -114,17 +114,25 @@ Each message retains the “release by” time that the sender saw.
 Send saves `notice_at` in each new group message.
 The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
-At or after the deadline, the worker records one notice attempt per late message before it sends the notice.
-A refusal or hold ends the notice attempt. The worker continues to retry the original message.
+At each retry, the worker checks each message with a deadline.
 The worker delivers older messages without a deadline and sends no late notice for them.
-Each producer timer retry checks for late messages.
-For an ordinary message still in the open group, the worker checks the complete staff list.
-If neither the staff ID nor the current session matches, the notice says that the recipient has no staff record.
-It names the sender and says that the message stays saved for delivery if the recipient returns.
-If the sender has no staff record, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
-If the worker cannot find the holder, it checks again on the next retry.
+The worker skips saved delivery notices unless the recipient of an open group has no staff record.
+In that case, the worker sends one notice to the current holder of `MESSAGE_OWNER_NOTICES`.
+The worker records a separate receipt for each saved notice after acceptance.
+For a usual late notice, the worker records one attempt before it sends the notice.
+A refusal or hold ends that attempt. The worker continues to retry the original message.
+If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
+
+For an ordinary open message with an ID, the worker checks the complete staff list.
+If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
+The notice starts with the recipient address, the message ID and the instruction to contact the producer.
+The worker includes the first ten words of the message and names the sender.
+The message stays saved for delivery if the recipient returns.
+If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
+If the worker cannot find exactly one holder, it checks again on the next retry.
+The worker records this notice after acceptance. A stop before acceptance permits another attempt.
 The same receipt prevents a second notice when the recipient leaves or returns.
-Reservations, director groups, result groups and incomplete staff lists use the usual late notice.
+Reservations, director groups, result messages and incomplete staff lists use the usual late notice.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
@@ -450,6 +458,7 @@ Each request checks the service command and environment together.
 If either differs, the request replaces the timer once the service stops.
 After a code rollback, run `systemctl --user stop director-group-retry-linux.timer` on natedev.
 For the Mac timer, run `systemctl --user stop director-group-retry-darwin.timer` on natedev.
+After rollback, the old timers return only when a session starts with a saved group.
 The timer stays active when no group waits.
 The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
 A missing folder counts as empty. The scan reports a folder that it cannot read.
@@ -468,8 +477,10 @@ An earlier pending group delays a later group for the same owner.
 The scan uses the retirement journal and staff receipt to recover groups for retired directors.
 A busy lock, a pending receipt or an unreadable file keeps the timer active.
 The first busy attempt prints one line to stderr. The delivery prints the wait time.
-The scan reports a missing retirement receipt on each attempt.
-A timer start failure reports an error and preserves the saved groups.
+The scan reports a missing staff receipt for a retirement journal on each attempt.
+For a saved group without a director or a local retirement journal, the scan logs one line and sends one notice to MESSAGE_OWNER_NOTICES.
+An empty retired mailbox needs no journal.
+If the timer fails to start, the caller reports the error and still starts direct delivery to a live director.
 A normal send checks for a due group before it saves the new message.
 
 Send tries immediate delivery to an active producer for messages with `--urgent` or the prefix `URGENT:`.
@@ -853,7 +864,7 @@ New escalate holds retain their registered template and values.
     With no holder, `show`, `texts` and `texts --ask` exit 2 before any review with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
-- `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.
+- `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{gpu_stopped,ups_battery,ups_shutdown}`.
 - The `aws.snapshot_failed` push ends with a **For you** link to the console.
   It uses the Review Links host and `server_port` setting.
 - `shutdown.restart_failed` uses the title `{session} did not start on {account}`.

@@ -59,7 +59,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.message.send_test_support import (
     INIT, OK, REAL_RELAY, RELAY, RecipientStaffFixture, STAND_IN, SendFixture, answer,
-    approve_relay_call, call, codex_batch_transcript, expected_relay_text, guarded_payload, local_options,
+    approve_relay_call, call, codex_batch_transcript, daemon_environment, expected_relay_text, guarded_payload, local_options,
     registered_main, relay_wire, stream, write_send_config, setUpModule as setUpModule,
 )
 
@@ -385,6 +385,63 @@ class SendTests(SendFixture):
             self.assertEqual(len(self.relayed), 2)
             self.assertIn("Second director.", self.relayed[-1].text)
 
+    def test_scan_retries_a_message_lock_collision_between_due_directors(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First director.").outcome, "kept")
+        self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+        resume = review_hold.record_resumed_producer_batches
+        collision = [review_hold.BatchRecipientKey.director("recipient")]
+
+        def resume_group(key: review_hold.BatchRecipientKey, stamp: float, folder: Path, *, schedule: bool) -> None:
+            if collision and key == collision[0]:
+                collision.clear()
+                raise review_hold.MessageStateBusy("Another director holds the message lock.")
+            resume(key, stamp, folder, schedule=schedule)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group)):
+            self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+        self.assertCountEqual([item.to for item in self.relayed],
+                              [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
+
+    def test_scan_reports_each_unowned_group_once_and_skips_an_empty_retired_mailbox(self) -> None:
+        at = self.director_batch()
+        self.session("owner", "Owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        before_retirement = staff.snapshot()
+        retired = self.staff_rows.pop("gone").id
+        target = send.staff_queue_key(retired)
+        queue = send.queue_path(target)
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.touch()
+        claim = staff.RetirementCheckoutClaim("token", send.machine(), self.root, self.root)
+        record = staff.StaffSnapshot(tuple(self.staff_rows.values()), retirement_cleanup={retired: claim})
+        with (mock.patch.object(staff, "authority_snapshot", return_value=record),
+              mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              mock.patch.object(review_hold, "request_kept_delivery"), redirect_stderr(io.StringIO()) as errors):
+            with self.subTest(case="empty"):
+                self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+                self.assertEqual(errors.getvalue(), "")
+            errors.seek(0)
+            _ = errors.truncate()
+            send.enqueue(send.Message(target, "send.py", "Grouped messages", "Retired report.",
+                                      "producer-batch:gone", once_per_key=True, review_batch=True),
+                         "busy", at, recipient=send.StableRecipient(target), membership=before_retirement,
+                         kept_after_busy=True)
+            key = review_hold.BatchRecipientKey.director("lost-session")
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), "Lost report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            for _ in range(2):
+                self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+            notices = send.read_queue(send.queue_path("staff:owner"))
+            for identity in (retired, "lost-session"):
+                with self.subTest(owner=identity):
+                    self.assertEqual(sum(identity in line for line in errors.getvalue().splitlines()), 1)
+                    self.assertEqual(sum(identity in entry["text"] for entry in notices), 1)
+            self.assertTrue(review_hold.has_producer_batch(key))
+            self.assertTrue(send.retired_director_mailbox(retired))
+
     def test_director_start_restores_the_retry_before_locks_and_receipts(self) -> None:
         at = self.director_batch()
         row = self.staff_rows["recipient"]
@@ -418,7 +475,8 @@ class SendTests(SendFixture):
                 with (mock.patch("sys.stdin", io.StringIO(payload)), redirect_stderr(io.StringIO()) as errors,
                       mock.patch.object(review_hold, "_start_release") as launch):
                     main()
-                    launch.assert_not_called()
+                    launch.assert_called_once()
+                    self.assertEqual(launch.call_args.args[0][-2:], ["_release-director-groups", row.id])
                 self.assertIn("cannot start the group retry timer", errors.getvalue())
                 self.assertEqual(review_hold.reserved_batch(old_key), batch)
             finally:
@@ -1373,7 +1431,9 @@ class SendTests(SendFixture):
         self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
         receipts.append(codex_daemon.BatchReceipt.RECEIVED)
         with mock.patch.object(send, "now", return_value=at + timedelta(minutes=11)):
-            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+            arrival = codex_daemon.UnknownClient(
+                f"A Codex client in {self.daemon_owner().home} has no thread claim", "codex:recipient")
+            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED, arrival=arrival))
         self.assertEqual(len(submitted), 1)
         self.assertFalse(review_hold.has_producer_batch(key))
 
@@ -1526,7 +1586,9 @@ class SendTests(SendFixture):
                 self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                 self.assertEqual(review_hold.reserved_batch(key), batch)
                 readable.set()
-                self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+                arrival = codex_daemon.UnknownClient(
+                    f"A Codex client in {self.daemon_owner().home} has no thread claim", "codex:recipient")
+                self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED, arrival=arrival))
                 self.assertEqual(send.release_producer_batch(key).detail, "no message batch is due")
         copy, = accepted
         notice, = cast(list[dict[str, str]], copy["input"])
@@ -2273,7 +2335,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         )
         ssh.chmod(0o755)
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
+            **daemon_environment(self.root), "HOME": str(self.root), "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "CONF_DIR": str(self.root / "config"),
             "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "",
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
@@ -3663,6 +3725,20 @@ class PaneWorkerMessageTests(unittest.TestCase):
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
         self.assertEqual(notice["key"], "missing-recipient:owner:" + send.kept_attempt_key(entry))
         self.assertIn("Read this.", notice["text"])
+
+    def test_director_and_delay_notices_keep_the_alternate_reader(self) -> None:
+        director, alternate = self.row, self.fixture.parent
+        address = send.staff_queue_key(director.id)
+        for key in ("missing-recipient:director:original", "group-delay:late"):
+            with (self.subTest(key=key), mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(staff, "require_duty_holder", side_effect=[director, alternate]),
+                  mock.patch.object(send, "send_kept", return_value=send.Result("failed", "Offline."))):
+                message = send.Message(address, "send.py", "Delivery", key, key, once_per_key=True)
+                send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+                for _ in range(send.delivery_copy_limit()):
+                    _ = send.deliver_kept(director.id)
+                rows = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
+                self.assertTrue(any(key in row["text"] for row in rows))
 
     def test_implicit_agent_keeps_its_staff_notice_address(self) -> None:
         address = "session:gone"

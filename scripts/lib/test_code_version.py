@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from scripts.lib import code_version
@@ -25,6 +26,25 @@ class CodeVersionTests(unittest.TestCase):
 
             _ = listed.write_text('value = 2\n')
             self.assertNotEqual(code_version.source_version(root, paths), original)
+
+    def test_installed_sources_reuse_the_digest_until_a_file_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "service.py"
+            _ = path.write_text("old")
+            stamp = path.stat().st_mtime_ns
+            sources = code_version.InstalledSources((path.name,))
+            with mock.patch.object(code_version, "source_version", wraps=code_version.source_version) as digest:
+                original = sources.version(root)
+                self.assertEqual(sources.version(root), original)
+                digest.assert_called_once()
+                replacement = root / "replacement"
+                _ = replacement.write_text("new")
+                os.utime(replacement, ns=(stamp, stamp))
+                _ = replacement.replace(path)
+                self.assertNotEqual(sources.version(root), original)
+                path.unlink()
+                self.assertEqual(sources.version(root), "")
 
     def test_loaded_source_paths_lists_only_modules_under_root(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
