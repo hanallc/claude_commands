@@ -1,6 +1,7 @@
 """Test refresh and recovery on the For you page."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import shutil
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta
 from errno import EACCES, EAGAIN
@@ -765,11 +766,13 @@ function finish(){clearTimeout(timer);observer.disconnect();done(removed());}
 observer.observe(cards,{childList:true,subtree:true});
 document.dispatchEvent(new Event('visibilitychange'));
 """
-                with patch.object(ActionStore, "list", side_effect=OSError("Action folder unavailable.")):
+                with (patch.object(ActionStore, "list", side_effect=OSError("Action folder unavailable.")),
+                      redirect_stderr(io.StringIO()) as log):
                     result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                     {"args": [], "script": after_retry}))
                     self.assertIs(result["value"], True)
-                    self.assertIn("Action folder unavailable.", str(browser.script(
+                    self.assertIn("Action folder unavailable.", log.getvalue())
+                    self.assertIn("At least one record could not be read.", str(browser.script(
                         "return document.querySelector('[data-for-you-sources]').textContent;", [])))
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")

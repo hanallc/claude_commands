@@ -44,6 +44,8 @@ The console resolves a staff ID, a session ID or a unique name against staff rec
 The unit’s producer mapping takes priority over the showrunner’s mapping.
 For a service or an unknown requester, **Asked by** shows the saved name or **Not recorded**.
 The **Item** number opens the linked Studio item in a dialog.
+Studio distinguishes a failed Go delivery from a message that the sender keeps for later delivery.
+Only a failed delivery shows “Not sent”.
 Studio Needs me shows open Go requests as Go rows. The sender line includes the mapped producer. The item link opens the request’s item.
 
 ### Filing an action
@@ -218,13 +220,17 @@ Without a card key, a Review link with `type=for-you` opens Review with Type All
 The default state is Open.
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.
-Unavailable sources shows one line per distinct failure in the form `<source>: <reason>`.
+Unavailable sources names each source once and shows “At least one record could not be read.”
+The server logs the full reason on stderr.
 Long lines wrap at the row width. A complete read hides the notice.
 The group shows Retry when a read fails.
 If a store fails, Studio keeps its visible rows from that store and updates the other rows.
 If the staff read fails, Studio keeps its Go rows.
 The next successful read replaces the rows from that source.
-When the List item of a refusal question cannot be read, the group names the item and the damage.
+The group names each unreadable refusal item.
+The Go rows and the console count use the same List projections.
+For a missing projection, both read the full record. A damaged record leaves the other Go rows visible.
+A partial read keeps earlier Go rows. If the request has closed, Go reports that it sent nothing.
 The readable rows stay, and the count is partial.
 
 The shell uses `page_refresh_seconds` for timed reads.

@@ -368,7 +368,7 @@ class TheListTests(unittest.TestCase):
     def test_projection_revision_proves_copies_and_repairs_only_once(self) -> None:
         folder = list_records.folder(MORTY.id)
         list_settings.write_model(folder, list_settings.Model.NEW)
-        for version, change, decodes in ((7, "copy", 0), (6, "copy", 0), (6, "same", 0),
+        for version, change, decodes in ((8, "copy", 0), (7, "copy", 0), (7, "feedback", 1), (6, "copy", 0), (6, "same", 0),
                                           (6, "design", 1), (6, "later_reports", 1), (7, "title", 1)):
             with self.subTest(version=version, change=change):
                 item = the_list.add(MORTY.id, "Old title", owner=RUNNER.id, source="nate",
@@ -379,11 +379,13 @@ class TheListTests(unittest.TestCase):
                     for key in ("runner/C14", "runner/C13"):
                         _ = the_list.file_change_verdict_report(item.id, key, "Check this.", title=item.title)
                     item = list_records.load(MORTY.id, item.id)
+                if change == "feedback":
+                    _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback("a"*32, "Please check."))
                 path = folder / f"{item.id}.md"
                 entry, = folder.parent.glob(f".*-projection/{item.id}.json.z")
-                if version == 6:
+                if version < 8:
                     data = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                    data["version"] = 6
+                    data["version"] = version
                     fields = cast(dict[str, str], data["studio_fields"])
                     _ = fields.pop("design", None)
                     _ = fields.pop("later_reports", None)
@@ -406,7 +408,7 @@ class TheListTests(unittest.TestCase):
                     self.assertFalse(the_list.refresh_list_projections().unindexed)
                     self.assertEqual(decode.call_count, decodes)
                 repaired = cast(dict[str, object], json.loads(zlib.decompress(entry.read_bytes())))
-                self.assertEqual(repaired["version"], 7)
+                self.assertEqual(repaired["version"], 8)
                 self.assertEqual(repaired["stamp"], list(record_store.file_stamp(path)))
                 self.assertEqual(cast(dict[str, str], repaired["fields"])["title"], expected)
                 if change == "later_reports":
@@ -5609,14 +5611,24 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 "--answer", "Keep", "--answer", "Undo")
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
+            path = list_records.folder(MORTY.id) / f"{item.id}.md"
+            original_bytes = path.read_bytes()
+            for old, new, suffix in (("Which view?", "Which   view?", ""), ("Undo", "Cancel", ", Keep / Undo"),
+                                     (RUNNER.id, OWNER.id, ", Keep / Undo"),
+                                     ("The team updates the report.", "We check it.", ", Keep / Undo")):
+                with self.subTest(new=new):
+                    repeat = tuple(new if word == old else word for word in args)
+                    self.assertEqual(self.command(*repeat), (0, f"{item.id} A1, already open{suffix}\n", ""))
+                    self.assertEqual(path.read_bytes(), original_bytes)
         ask, = list_records.load(MORTY.id, item.id).asks
         self.assertEqual(ask.details, list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
         with patch.object(staff, "runtime_id", return_value=RUNNER.current_session):
             self.assertEqual(self.command("withdraw-ask", item.id, "--ask", "A1", "--reason", "The report changed."),
                              (0, f"withdrew {item.id} A1\n", ""))
         self.assertTrue(list_records.load(MORTY.id, item.id).asks[0].withdrawn)
-        path = list_records.folder(MORTY.id) / f"{item.id}.md"
         lines = path.read_text().splitlines(keepends=True)
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command(*args), (0, f"{item.id} A2\n", ""))
         index = next(i for i, line in enumerate(lines) if line.startswith("asks: "))
         original, = cast(list[dict[str, object]], json.loads(cast(str, json.loads(lines[index][6:]))))
         for key, value in (("kind", "approval"), ("answer", "Keep"), ("answers", ["Only"]), ("then", "a\nb"),

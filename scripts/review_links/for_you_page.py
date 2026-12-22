@@ -396,8 +396,8 @@ def _render(snapshot: for_you.ForYouSnapshot | None, started: float, read_at: fl
             cards = ''.join(card(row, names=names, targets=targets, requesters=requesters, zone=zone, today=today,
                                  go_fields=go_fields.get(row.key, "")) for row in ordered)
         if snapshot.unavailable:
-            failures = dict.fromkeys((failure.source, failure.reason) for failure in snapshot.unavailable)
-            lines = (review_items.utf8_display(f"{source}: {reason}") for source, reason in failures)
+            failures = dict.fromkeys(failure.label for failure in snapshot.unavailable)
+            lines = (review_items.utf8_display(f"{source}: {for_you.READ_FAILURE}") for source in failures)
             source_notice = "\n".join(("Unavailable sources", *lines))
     body = (OPEN_NEEDS_ME + f'<div data-for-you-cards data-clear-token="{html.escape(clear_token, quote=True)}"{count_attr}>'
             + f'<p data-for-you-partial{"" if show_partial else " hidden"}>{PARTIAL_READ}</p>'
@@ -534,6 +534,10 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 
 # Studio sends each Go and No answer through this function.
 GO_SCRIPT = r'''
+function goDeliveryNotice(result,message){
+ return result.send_failure && !result.delivery_unconfirmed && result.words_delivery!=='unconfirmed' ?
+  'Not sent: '+message : message;
+}
 async function sendGoAnswer(path,data,hide,restore,notice){
  hide();
  let response,result;
@@ -545,7 +549,7 @@ async function sendGoAnswer(path,data,hide,restore,notice){
   restore(error.message || String(error),response?.status<500);
   return;
  }
- if(result.send_failure) notice('Not sent: '+result.send_failure);
+ if(result.send_failure) notice(goDeliveryNotice(result,result.send_failure));
  return result;
 }
 '''

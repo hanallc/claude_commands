@@ -704,6 +704,8 @@ The Studio reads the rows from `/console/for-you.html` and applies its `[data-fo
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
+While a stop row shows, Needs me hides the empty result and **Show all items**.
+When neither group shows a row, the empty result returns without a reload.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -3261,7 +3263,7 @@ The browser removes each request after confirmed delivery or a final refusal.
 **Retry words** uses the saved recipient, text, and delivery key.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
-The sender retries pending records and unconfirmed Park words at startup.
+At startup, the sender retries each pending record and all typed words that still need confirmation.
 Existing notices use their usual delivery and alert rules.
 The writer refuses a saved ID with a different action or different words.
 After an unconfirmed directory sync, the writer checks the stored record under the same lock.
@@ -3270,14 +3272,16 @@ The List sender uses the shared `change_page` retry and alert helpers.
 The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
 If the recipient is missing or retired, the words stay saved and delivery follows the same alert path.
-A successful send appends the same request ID with the sent state.
+For typed words, the sender records each confirmation and failure in the saved request.
+The row and the open card show “Not sent to <names>.” until the sender confirms delivery.
+A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
 The request becomes alerted only when at least one showrunner receives the alert.
 Failed alerts leave the request pending for repeated POSTs and startup recovery.
-An alerted request shows `not sent to <recipient>; <showrunner> told` until the next item update outside the Studio.
+For notices without typed words, the next item update outside Studio clears the alert line.
 The server startup hook retries pending List requests separately from change and question recovery.
 A repeated POST retries a pending request without adding another pending log entry.
-Sent and alerted requests do not send again.
+A confirmed recipient receives no retry. An alert does not stop retries of typed words.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
 The State cell shows a notice only when delivery fails.
@@ -3355,21 +3359,33 @@ Approved and named answers include the words in the open card, including a dialo
 A closed card keeps its draft and sends no words. A successful send clears the submitted words. A failure keeps them.
 The row shows a save or delivery failure once. An open dialog shows it there.
 When the row disappears, the failure appears above the list with the item number.
-Filters and refreshes move the failure. The next press for that item clears it.
+Each question shows its own failure. The next press clears a save error.
+A delivery failure stays through other answers and page reloads until the sender confirms delivery.
+Studio shows a separate notice when the sender keeps a message for later delivery.
+Without an open choice, Studio sends typed words only to the usual recipients.
 When a choice stays open, Tell, Mark read, Make top priority, Park, Unpause and Not fixed send a reminder with nate's words.
 The usual recipient, the item owner and each open choice target receive the words once per staff member.
-Studio skips people outside the staff list.
-Send keeps the draft until the sender confirms delivery.
-If delivery fails, the row or open card names the missing recipients until delivery succeeds.
+Studio saves the recipients with the words.
+If someone leaves staff, Studio skips that send and shows the last known name when available.
+Send shows a pending message while delivery runs. A second press with the same words does not send them again.
+If the sender keeps the message, Studio shows "The sender has not confirmed delivery."
+After confirmation, the next refresh clears the matching draft and the message. A newer draft stays.
+Closed cards also offer **Retry words** for each undelivered message.
+The row or open card names the missing recipients of each failed send until delivery succeeds.
+A new list of retries removes entries that another browser confirmed.
 Send with the same words, Retry words and server startup use the saved key for only the missing recipients.
 A showrunner who did not miss the message gets the alert.
 If necessary, Studio tries the item producer, the List keeper and the next showrunner above the owner.
 If all missed the message, Studio alerts the first showrunner again.
 The reminder names each open question and gives its withdrawal command.
 Ask question starts a separate question. Close item and Works make the choice inactive.
+With typed words, both actions tell the usual recipient, owner and each choice target that nate closed the item.
+Each person gets one copy with the words and no withdrawal instruction.
+The same failure notice and retry rules apply.
 A repeated press shows the saved answer and retries delivery only for recipients who still need it.
 The server refuses a different answer to an answered choice.
-You can open another choice while the first stays open.
+You can open a different choice while the first stays open.
+A repeat question returns the open ask ID and keeps the original answers.
 Withdraw an open choice only when nate no longer needs to answer it.
 
 #### Asks for nate's Go

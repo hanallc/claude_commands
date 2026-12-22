@@ -152,9 +152,27 @@ class NeedsMeItemsTests(ListPageFixture):
                     the_list.withdraw_ask(MORTY.id, item.id, "A2", "Already settled.", caller=OWNER)
                     self.assertNotIn(list_records.ItemMark.NEEDS_ME, list_records.load(MORTY.id, item.id).marks)
 
-        item = self.add("Check the report", number=8)
+        old = self.add("Check the report", number=8)
         self.mark(8)
         _ = self.choice(8)
+        item = self.add("Check totals and publish", number=9)
+        self.mark(9)
+        choice = self.choice(9)
+        approval = self.request(9)
+        _ = the_list.give_go(MORTY.id, item.id, choice.ask_id, "b"*32, source="nate", answer="Keep")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertIn(list_records.ItemMark.NEEDS_ME, saved.marks)
+        legacy = replace(saved, needs_me_sentence=choice.what)
+        self.assertEqual(the_list.separate_needs_me_sentence(legacy, names.members), "")
+        the_list.withdraw_ask(MORTY.id, item.id, approval.ask_id, "Already published.", caller=MORTY)
+        self.assertNotIn(list_records.ItemMark.NEEDS_ME, list_records.load(MORTY.id, item.id).marks)
+
+        item = old
+        _ = self.add("Select a date", number=10)
+        self.mark(10)
+        self.write_members(OWNER, OTHER)
+        with self.assertRaisesRegex(list_records.ListError, r"ask the item producer to change the sentence\.$"):
+            _ = self.choice(10, "Which date?")
         self.write_members(MORTY, OTHER)
         names = staff_names.StaffNames(staff.snapshot())
         waits = needs_me_items.decisions(MORTY.id, list_records.load(MORTY.id, item.id), names)
@@ -229,6 +247,7 @@ class NeedsMeItemsTests(ListPageFixture):
             self.assertIn("answer", failure.last_error)
         saved = list_records.load(MORTY.id, item.id)
         self.assertIsInstance(saved.log[-1].what, list_records.GoNotDelivered)
+        self.assertIn(f"Not sent to {OWNER.name}.", self.render_card_fixture(root, include_counts=False).decode())
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             retry = press(choice, "Keep")
             self.assertEqual(retry, receipt)
@@ -241,6 +260,7 @@ class NeedsMeItemsTests(ListPageFixture):
             self.assertEqual(sent.call_args.kwargs["key"], delivery_keys[OWNER.id])
             self.assertEqual(sent.call_args.args[2], "nate answered Keep on item 5.\nQuestion: Check `Totals`.")
 
+        self.assertNotIn(f"Not sent to {OWNER.name}.", self.render_card_fixture(root, include_counts=False).decode())
         with self.subTest("The only showrunner received the answer but the target missed it"):
             item = self.add("Check another report", owner=OTHER.id, number=6)
             receipt = press(self.choice(6, requester=MORTY), "Keep")
@@ -310,16 +330,114 @@ class NeedsMeItemsTests(ListPageFixture):
             with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
                 list_page.deliver(delivery)
             self.assertCountEqual([call.args[0] for call in sent.call_args_list], [MORTY.id, OTHER.id, OWNER.id])
+        later = self.add("Late choice", number=15)
+        delivery = list_page.submit(root, urlencode(self.fields(later, "tell", words=words)))
+        _ = self.choice(15)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            list_page.deliver(delivery)
+        self.assertEqual([call.args[0] for call in sent.call_args_list], [MORTY.id])
+        self.assertNotIn("withdraw-ask", cast(str, sent.call_args.args[2]))
+        for number, close in ((16, "remove"), (18, "works")):
+            with self.subTest(close=close):
+                bug = self.add("Close the report", number=number, owner=OTHER.id, item_type=list_records.ItemType.BUG)
+                _ = self.choice(number, requester=MORTY)
+                _ = self.choice(number, "Check the date?", requester=MORTY)
+                messages = self.page_action_messages(list_records.load(MORTY.id, bug.id), close, words=words)
+                expected = [OWNER.id, OTHER.id]
+                if close == "remove":
+                    expected.append(MORTY.id)
+                self.assertCountEqual([person for person, _ in messages], expected)
+                for _, message in messages:
+                    self.assertIn(words, message)
+                    self.assertIn(f"nate closed item {number}", message)
+                    self.assertNotIn("withdraw-ask", message)
+                retry_item = self.add("Check the retry", number=number + 1, owner=OTHER.id,
+                                      item_type=list_records.ItemType.BUG)
+                _ = self.choice(retry_item.number, requester=MORTY)
+                fields = self.fields(list_records.load(MORTY.id, retry_item.id), close, words=words)
+                closing = list_page.submit(root, urlencode(fields))
+                self.write_members(MORTY, OTHER, DWIGHT)
+                with (patch.object(change_page, "alert_delivery_failures"),
+                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+                    self.assertIsInstance(list_page.deliver_with_outcome(closing), change_page.FailedDelivery)
+                self.assertIn(f"Not sent to {OWNER.name}.", list_page.render_closed_rows(root).decode())
+                self.write_members(MORTY, OWNER, OTHER, DWIGHT)
+                retries = list_page.saved_words_retries(root, root, {key: [value] for key, value in fields.items()})
+                self.assertEqual([record["preview"]["words"] for record in retries], [words])
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+                    list_page.recover_pending(root)
+                self.assertEqual([call.args[0] for call in sent.call_args_list if words in call.args[2]], [OWNER.id])
+                self.assertNotIn(f"Not sent to {OWNER.name}.", list_page.render_closed_rows(root).decode())
+        delivery = list_page.submit(root, urlencode(self.fields(later, "tell", words="Check again.")))
         self.write_members(MORTY, OTHER, DWIGHT)
-        messages = self.page_action_messages(list_records.load(MORTY.id, item.id), "not works", words=words)
+        with (patch.object(change_page, "alert_delivery_failures") as alert,
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            outcome = list_page.deliver_with_outcome(delivery)
+            assert isinstance(outcome, change_page.FailedDelivery)
+            self.assertEqual(outcome.last_error, OWNER.name)
+            self.assertEqual([call.args[0] for call in sent.call_args_list], [MORTY.id])
+            self.assertEqual(alert.call_args.kwargs["recipients"], (MORTY.id,))
+        with patch.object(change_page, "alert_delivery_failures") as alert:
+            messages = self.page_action_messages(list_records.load(MORTY.id, item.id), "not works", words=words)
+            self.assertEqual(alert.call_args.kwargs["recipients"], (MORTY.id,))
         self.assertEqual([pair[0] for pair in messages], [MORTY.id])
 
-    def test_choice_words_retry_preserves_the_delivery_key(self) -> None:
+    def test_typed_words_retry_preserves_the_delivery_key(self) -> None:
         for number, withdraw in enumerate((False, True), 1):
             with self.subTest(withdraw=withdraw):
-                self.check_choice_words_retry(number, withdraw)
+                self.check_typed_words_retry(number, withdraw)
 
-    def check_choice_words_retry(self, number: int, withdraw: bool) -> None:
+        root = self.root / "reviews"
+        for number, (action, missed, held) in enumerate((
+                ("tell", (MORTY,), False), ("tell", (MORTY,), True),
+                ("park", (OWNER,), False), ("unpause", (MORTY,), False),
+                ("read", (MORTY, OWNER), False)), 3):
+            with self.subTest(action=action, held=held):
+                marks = frozenset({list_records.ItemMark.PAUSED}) if action == "unpause" else list_records.NO_ITEM_MARKS
+                item = self.add("Check totals", number=number, marks=marks)
+                if action != "tell":
+                    _ = self.choice(number)
+                    item = list_records.load(MORTY.id, item.id)
+                fields = self.fields(item, action, words="Keep totals.", until="delivered" if action == "park" else "")
+                submission = list_page.submit(root, urlencode(fields))
+                recipients = [person.id for person in missed]
+
+                def send(person: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryOutcome:
+                    self.assertEqual(sender, change_page.SENDER)
+                    self.assertIn("Keep totals.", message)
+                    self.assertTrue(key.startswith("review:"))
+                    if person not in recipients:
+                        return change_page.DeliveryConfirmed()
+                    if held:
+                        return change_page.DeliveryUnconfirmed(held=True)
+                    raise OSError("Offline")
+
+                with (patch.object(change_page, "send_to_staff", side_effect=send) as first,
+                      patch.object(change_page, "alert_delivery_failures", return_value=True)):
+                    result = list_page.deliver_with_outcome(submission)
+                self.assertIsInstance(result, change_page.DeliveryUnconfirmed if held else change_page.FailedDelivery)
+                if action == "tell":
+                    self.assertEqual([call.args[0] for call in first.call_args_list], [MORTY.id])
+                    self.assertNotIn("withdraw-ask", cast(str, first.call_args.args[2]))
+                _ = the_list.update(MORTY.id, item.id, {"latest_status": "Checked."}, source=OWNER.name)
+                page = self.render_card_fixture(root, include_counts=False).decode()
+                retries = list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()})
+                preview, = [retry["preview"] for retry in retries]
+                self.assertEqual(preview["words"], "Keep totals.")
+                self.assertCountEqual(preview["recipients"], [person.name for person in missed])
+                if held:
+                    self.assertNotIn("Not sent to ", page.split("<body", 1)[1].split("<script", 1)[0])
+                    self.assertNotIn("failed", preview)
+                else:
+                    self.assertIn("Not sent to " + ", ".join(person.name for person in missed) + ".", page)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry:
+                    list_page.recover_pending(root)
+                    list_page.recover_pending(root)
+                self.assertCountEqual([call.args[0] for call in retry.call_args_list], recipients)
+                self.assertEqual(list_page.saved_words_retries(root, root, {k: [v] for k, v in fields.items()}), [])
+                self.assertNotIn("Not sent to " + missed[0].name + ".", self.render_card_fixture(root, include_counts=False).decode())
+
+    def check_typed_words_retry(self, number: int, withdraw: bool) -> None:
         root = self.root / "reviews"
         item = self.add("Check totals", number=number)
         ask = self.choice(number)
@@ -355,7 +473,13 @@ class NeedsMeItemsTests(ListPageFixture):
             if withdraw:
                 the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "Answered in words.", caller=MORTY)
             offline = False
-            list_page.recover_pending(root)
+            confirmation = NOW + timedelta(days=2)
+            with patch.object(the_list, "now", return_value=confirmation):
+                list_page.recover_pending(root)
+            if not withdraw:
+                note = the_list.delivered_tell(list_records.load(MORTY.id, item.id))
+                assert note is not None
+                self.assertEqual(note.since, confirmation)
             calls = [call for call in transport.call_args_list if call.kwargs.get("purpose") != "alert"]
             self.assertEqual([call.args[0] for call in calls], [MORTY.id, OWNER.id, OWNER.id])
             self.assertEqual(calls[1].kwargs["key"], calls[2].kwargs["key"])
@@ -436,11 +560,12 @@ class NeedsMeItemsTests(ListPageFixture):
     def test_choice_forms_keep_focus_notices_and_drafts(self) -> None:
         _ = self.add("Review totals", number=1)
         _ = self.choice(1)
-        _ = self.choice(1)
+        _ = self.choice(1, "Check the date?")
         _ = self.request(1)
-        _ = self.choice(1)
-        _ = self.choice(1)
-        _ = self.choice(1)
+        for subject in ("price", "count", "tax", "discount"):
+            _ = self.choice(1, f"Check the {subject}?")
+        from scripts.review_links import serve
+        held = serve.held_delivery_result(change_page.DeliveryUnconfirmed(held=True))
         script = list_page.SCRIPT.removesuffix("})();") + r"""
 window.openChoice=key=>showListCard(key,'Review totals',{restore:()=>{}});
 window.refreshChoice=snapshot=>{
@@ -465,6 +590,10 @@ window.refreshChoice=snapshot=>{
  incoming.querySelector('.wait-item').remove();
  row.querySelector('[data-wait-title]').click();await flush();
  const wide=row.querySelector('.wait-item '+undo);
+ const second=row.querySelectorAll('.wait-item '+undo)[1];
+ await press(second,{status:503,reason:'Second offline.'});
+ check(second.closest('.wait-item').innerText.includes('Second offline.') &&
+  !wide.closest('.wait-item').innerText.includes('Second offline.'),'Name the second question only.');
  await press(wide,{status:503,reason:'Offline.'});
  check(document.activeElement===wide,'Restore row Undo.');
  const changed='This question changed. Your answer was not sent.';
@@ -495,6 +624,9 @@ window.refreshChoice=snapshot=>{
  await press(dialog.querySelector('[data-ask="A6"] '+undo),{reason:'Later refusal.'});
  acceptEarlier({saved_answer:'Undo'});await flush();await flush();
  check(dialog.innerText.includes('Later refusal.') && !dialog.innerText.includes('You answered Undo.'),'Keep the later failure.');
+ await press(dialog.querySelector('[data-ask="A7"] '+undo),HELD_RESULT);
+ check(dialog.innerText.includes('The sender has not confirmed delivery.') &&
+  !dialog.innerText.includes('Not sent: The sender has not confirmed delivery.'),'Show a held delivery without a failure prefix.');
  await press(dialog.querySelector('[data-ask="A3"] button'),{send_failure:'Offline.'});
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
  draft().value='Keep these words';draft().dispatchEvent(new Event('input'));
@@ -502,8 +634,15 @@ window.refreshChoice=snapshot=>{
  check(!dialog.innerText.includes('You answered Undo.'),'Do not show success before delivery.');
  finishPost({words_receipt:true,send_failure:'Offline.'});await flush();await flush();
  check(draft().value==='Keep these words' && !dialog.innerText.includes('You answered Undo.'),'Keep the failed draft.');
+ check(dialog.innerText.includes('The sender has not confirmed delivery.'),'Keep the first notice at the next press.');
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
-""", add_item=False, reduced_motion=True)
+ fresh.remove();
+ submit('tell',draft().form);
+ finishPost({words_receipt:true,delivery:'linked'});await flush();
+ finishWordsStatus({words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: Chris'});
+ await flush();
+ check(dialog.innerText.includes('Not sent to Chris.'),'Show the failure without a table row.');
+""".replace("HELD_RESULT", json.dumps(held)), add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the retry label.")
     def test_choice_retry_after_reload(self) -> None:
@@ -525,7 +664,61 @@ window.refreshChoice=snapshot=>{
  row.querySelector('.list-toggle').click();await flush();await flush();
  const retry=recordDetails(row).querySelector('[data-action-words-retries] button');
  check(retry?.textContent==='Retry answer delivery','Retry label: '+retry?.textContent);
+ check(recordDetails(row).innerText.includes('Check the totals. Not sent to '),'Restore the failed answer on reload.');
+ retry.click();finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(!recordDetails(row).innerText.includes('Not sent to '),'Remove the confirmed failure.');
+ const field=recordDetails(row).querySelector('[data-feedback-form]').elements.words;
+ const edit=value=>{field.value=value;field.dispatchEvent(new Event('input'));};
+ const tell=async(text,name)=>{
+  edit(text);submit('tell',field.form);finishPost({words_receipt:true,delivery:'check'});await flush();
+  finishWordsStatus(name ? {words_receipt:true,words_delivery:'failed',send_failure:'Delivery failed: '+name,
+   words_retry_preview:{words:text,recipients:[name]}} : {words_receipt:true,words_delivery:'delivered'});
+  await flush();
+ };
+ await tell('First','Chris');
+ await tell('Second','Sam');
+ await tell('Third','');
+ check(recordDetails(row).innerText.includes('Not sent to Chris, Sam.'),'Keep both failed sends.');
+ edit('First');submit('tell',field.form);finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(!field.value && recordDetails(row).innerText.includes('Not sent to Sam.'),'Clear only the confirmed words.');
+ readback=()=>({words_retries:[]});
+ const source=recordDetails(row).querySelector('[data-saved-words-retries]');
+ source.removeAttribute('data-loaded');
+ row.querySelector('.list-toggle').click();await flush();
+ row.querySelector('.list-toggle').click();await flush();await flush();
+ check(!recordDetails(row).querySelector('[data-words-retry],[data-choice-alert]'),'Remove a retry confirmed elsewhere.');
+ edit('Held words');submit('tell',field.form);finishPost({words_receipt:true,delivery:'check'});await flush();
+ const count=requests.length;
+ field.form.requestSubmit(field.form.querySelector('[value="tell"]'));await flush();
+ check(requests.length===count && field.form.innerText.includes('Saved. Delivery is pending.'),'Report the running send once.');
+ finishWordsStatus({words_receipt:true,words_delivery:'unconfirmed',delivery_unconfirmed:true,
+  send_failure:'The sender has not confirmed delivery.'});await flush();
+ check(field.value==='Held words' && field.form.innerText.includes('The sender has not confirmed delivery.'),'Show the held Tell.');
+ refreshMarkup=listSnapshot();
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();await flush();await flush();
+ const refreshed=recordDetails(document.querySelector('[data-number="1"]'));
+ check(refreshed.querySelector('[data-feedback-form]').elements.words.value==='' &&
+  !refreshed.innerText.includes('The sender has not confirmed delivery.'),'Clear the confirmed Tell on refresh.');
 """, add_item=False, reduced_motion=True)
+
+        closed = self.add("Closed report", number=2)
+        submission = list_page.submit(root, urlencode(self.fields(closed, "tell", words="Check the totals again.")))
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("Offline")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            self.assertIsInstance(list_page.deliver_with_outcome(submission), change_page.FailedDelivery)
+        _ = the_list.close(MORTY.id, closed.id, "The report is complete.", source=MORTY.name)
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=closed")
+            row = """document.querySelector('[data-number="2"]')"""
+            self.studio_wait(f"Boolean({row}?.getClientRects().length)")
+            self.studio_click(f'{row}.querySelector(".list-toggle")')
+            retry = f'recordDetails({row})?.querySelector("[data-words-retry] button")'
+            self.studio_wait(f"{retry}?.textContent==='Retry words'")
+            self.assertIn("Check the totals again.", str(self.studio_evaluate(f'{retry}.closest("li").innerText')))
+            self.studio_click(retry)
+            self.studio_wait(f"!recordDetails({row})?.querySelector('[data-words-retry]') && !{row}.innerText.includes('Not sent to ')")
 
     def test_missing_record_keeps_the_open_control(self) -> None:
         item = self.add("Read the request", marks=frozenset({list_records.ItemMark.NEEDS_ME}))

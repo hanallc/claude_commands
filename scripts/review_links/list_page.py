@@ -1371,20 +1371,10 @@ def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, l
             continue
         if notice.state == "sent" and not notice.action_words_unconfirmed:
             continue
-        if notice.carries_action_words or notice.choice_words and notice.action == "tell":
+        if notice.carries_action_words or notice.typed_words and notice.action != "action-words":
             yield notice.request, notice
         elif notice.action == "action-words":
             yield notice.request.removesuffix("-words"), notice
-
-
-def unconfirmed_works_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
-    """Find undelivered words from Works on a bug."""
-    if list_records.item_type(item) is not list_records.ItemType.BUG:
-        return
-    works = {receipt.request for entry in item.log if isinstance(receipt := entry.what, list_records.PageRequest)
-             and receipt.action is list_records.ReportVerdict.WORKS and list_records.is_page_source(entry.source)}
-    if works:
-        yield from ((request, notice) for request, notice in unconfirmed_list_words(item) if request in works)
 
 
 def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
@@ -1392,11 +1382,12 @@ def saved_words_retry_source(entry: ListRecord, secret: str) -> str:
     item = entry.item
     restriction = ""
     if item.state is list_records.ItemState.CLOSED:
-        requests = " ".join(request for request, _ in unconfirmed_works_words(item))
+        requests = " ".join(request for request, _ in unconfirmed_list_words(item))
         if not requests:
             return ''
         restriction = f' data-works-retry-requests="{html.escape(requests, quote=True)}"'
-    elif not any(ask.go_id for ask in item.asks) and not any(unconfirmed_list_words(item)):
+    elif (not any(ask.go_id for ask in item.asks) and not any(unconfirmed_list_words(item))
+          and not any(notice.typed_words and notice.action == "tell" for notice in the_list.feedback_requests(item).values())):
         return ''
     return f'<template data-saved-words-retries{restriction}>' + signed_form_fields(entry, secret) + '</template>'
 
@@ -1820,8 +1811,9 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
     return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
 
 
-def choice_failure_line(people: Iterable[staff.StaffId], names: staff_names.StaffNames) -> str:
-    missing = html.escape(missing_names(people, names.members))
+def choice_failure_line(people: Iterable[staff.StaffId], names: staff_names.StaffNames,
+                        saved: Mapping[staff.StaffId, str]) -> str:
+    missing = html.escape(missing_names(people, names.members, saved.items()))
     return f'<small data-choice-failure role="alert">Not sent to {missing}.</small>' if missing else ""
 
 
@@ -2209,13 +2201,11 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + buttons + '<span role="alert" hidden></span></form></section>')
 
 
-def choice_recipients(item: list_records.ListItem, target: staff.StaffId,
-                      members: staff.StaffSnapshot) -> tuple[staff.StaffId, ...]:
+def choice_recipients(item: list_records.ListItem, target: staff.StaffId) -> tuple[staff.StaffId, ...]:
     recipients = [target]
-    if not isinstance(item.owner, list_records.UnassignedOwner) and members.by_id(item.owner) is not None:
+    if not isinstance(item.owner, list_records.UnassignedOwner):
         recipients.append(item.owner)
-    if members.by_id(item.producer) is not None:
-        recipients.append(item.producer)
+    recipients.append(item.producer)
     return tuple(dict.fromkeys(recipients))
 
 
@@ -2230,7 +2220,7 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
     for ask in the_list.needs_me_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
         assert member is not None
-        recipients = choice_recipients(entry.item, ask.target, names.members) if ask.kind is list_records.AskKind.CHOICE else (member.id,)
+        recipients = choice_recipients(entry.item, ask.target) if ask.kind is list_records.AskKind.CHOICE else (member.id,)
         agents = ", ".join(names.html(person, names.members.page_name(person)) for person in recipients)
         box_id = html.escape(f"ask-{row_id}-{ask.ask_id}", quote=True)
         boxes.append(
@@ -2255,20 +2245,17 @@ def go_request_row(entry: ListRecord, ask: list_records.Ask, requesters: Request
                      "open", "automatic", requester_reference=ask.target, requesters=requesters, question_href=href)
 
 
-def go_rows(root: Path, members: staff.StaffSnapshot | None = None) -> tuple[for_you_page.GoRow, ...]:
+def go_rows(root: Path, members: staff.StaffSnapshot | None = None, *,
+            failures: record_store.RecordReadFailures | None = None) -> tuple[for_you_page.GoRow, ...]:
     """Read the open Go requests from the published List rows, each with the signed fields of its Go and No forms."""
     if members is None:
         members = staff.snapshot()
-    scan = the_list.list_projections()
-    if scan.unreadable:
-        raise list_records.IncompleteListScan("The List could not be read.")
-    if scan.unindexed:
-        raise list_records.IncompleteListScan("The List index is still refreshing.")
+    items = the_list.studio_request_items(failures if failures is not None else record_store.RecordReadFailures())
     requesters = Requesters(members)
     secret = form_secret(root)
     rows: list[for_you_page.GoRow] = []
-    for projection in scan.rows:
-        entry = ListRecord(projection.summary.keeper, projection.studio.display)
+    for row in items:
+        entry = ListRecord(row.keeper, row.item)
         for ask in the_list.go_requests(entry.item, members):
             token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
             fields = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
@@ -4054,11 +4041,28 @@ VALUE_PICKER_TEMPLATE = '<template id="list-value-picker">' + value_picker() + v
 OPEN_TAG_EDITOR_TEMPLATE = '<template id="list-open-tag-editor"><div data-open-tag-editor>' + TAG_EDIT_STATUS + '</div></template>'
 
 
+def answer_failures(root: Path, ids: Iterable[str], members: staff.StaffSnapshot,
+                    stamps: dict[Path, record_store.FileStamp] | None) -> dict[str, str]:
+    """Read only deliveries that the List reported as failed."""
+    messages: dict[str, str] = {}
+    for identity in ids:
+        try:
+            if stamps is not None:
+                path = root / go_ledger.LEDGER_FOLDER / f"{identity}.json"
+                stamps[path] = record_store.file_stamp(path)
+            entry = go_ledger.read(root, identity)
+        except (OSError, ValueError):
+            continue
+        missing = reported_recipients(entry, members)
+        messages[entry["ask"]] = f'{entry["what"]} Not sent to {missing}.' if missing else ""
+    return messages
+
+
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
               reviews: ReviewDisplay, *, model: list_settings.Model, pictures: PictureLinkStore,
               owner_cell: str, owner_sort: str, search_text: SearchText, parked: bool,
               open_question: bool, open_followup: bool, open_ask: bool, needs_me: bool, asked_after_park: bool = False,
-              agent_question: bool = False,
+              agent_question: bool = False, source_stamps: dict[Path, record_store.FileStamp] | None = None,
               visibility: list_question_delivery.WaitingForAnswer | list_question_delivery.QuestionAttention,
               replies: UnreadItemReplies, schedule: DisplayedSchedule, mark: TopPriorityMark,
               hidden: bool = False, links: ListLinks,
@@ -4104,6 +4108,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if ids := facts.get("answer_failures"):
+        attributes["answer-failures"] = json.dumps(answer_failures(pictures.root, ids, names.members, source_stamps))
     if conversation_membership(item) is not None:
         attributes["conversation-chip"] = reply.chip.value
     if delivery := delivered_key(key, item.state, facts["state_entered"]):
@@ -4181,7 +4187,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         else:
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
-    state += choice_failure_line(facts.get("choice_failures", ()), names)
+    state += choice_failure_line(facts.get("choice_failures", ()), names, facts.get("choice_names", {}))
     sent, recipient_id, alerted_to = facts["feedback"]
     if sent:
         recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
@@ -4787,6 +4793,7 @@ def action_words_request(root: Path, fields: dict[str, list[str]]) -> ListFeedba
 class WordsRetryPreview(TypedDict):
     words: str
     recipients: tuple[str, ...]
+    failed: NotRequired[tuple[str, ...]]
 
 
 class GoWordsRetryPreview(WordsRetryPreview):
@@ -4800,7 +4807,7 @@ class SavedWordsRetry(TypedDict):
 
 
 def words_preview_members() -> staff.StaffSnapshot:
-    """Use recipient IDs if the staff names are unavailable."""
+    """Use saved names when the staff record cannot load."""
     try:
         return staff.snapshot()
     except staff.StaffUnreadable:
@@ -4812,15 +4819,27 @@ def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
     if notice.action == "action-words" and not words:
         words = notice.form_words
-    if notice.choice_words and notice.action == "tell":
+    if notice.typed_words and notice.action in ("tell", list_records.ReportVerdict.NOT_FIXED):
         words = notice.words
-    recipients = tuple(owner_name(members, recipient) for recipient in notice.remaining_recipients(keeper))
-    return WordsRetryPreview(words=words, recipients=recipients)
+    if notice.typed_words and notice.action == "read" and not words:
+        words = notice.form_words
+    if notice.typed_words and notice.action == "remove":
+        words = notice.words.partition("\n\n")[2]
+    names = dict(notice.recipient_names)
+    recipients = tuple(members.page_name(recipient, names.get(recipient, staff.NAME_UNAVAILABLE))
+                       for recipient in notice.remaining_recipients(keeper))
+    preview = WordsRetryPreview(words=words, recipients=recipients)
+    if missed := notice.missed(keeper):
+        preview["failed"] = tuple(members.page_name(person, names.get(person, staff.NAME_UNAVAILABLE))
+                                  for person in missed)
+    return preview
 
 
 def go_words_preview(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) -> GoWordsRetryPreview:
     unconfirmed = entry.get("words_unconfirmed", ())
-    recipients = tuple(owner_name(members, staff.StaffId(recipient)) for recipient, sent in entry["sent"].items()
+    recipients = tuple(members.page_name(recipient, entry.get("target_name", staff.NAME_UNAVAILABLE)
+                                         if recipient == entry["target"] else staff.NAME_UNAVAILABLE)
+                       for recipient, sent in entry["sent"].items()
                        if not sent or recipient in unconfirmed)
     return GoWordsRetryPreview(words=entry.get("feedback", ""), recipients=recipients, what=entry["what"])
 
@@ -4835,15 +4854,14 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
     closed = item.state is list_records.ItemState.CLOSED
-    pending = unconfirmed_works_words(item) if closed else unconfirmed_list_words(item)
-    for request, notice in dict(pending).items():
+    for request, notice in dict(unconfirmed_list_words(item)).items():
         try:
             prefix, _ = ListFormRequestPrefix.parse(request)
         except question_record.AnswerRefused:
             continue
         token = signed_token(secret, keeper, identity, prefix.format())
         kind = "priority" if isinstance(notice.priority, list_records.PriorityWordsRequest) else "list"
-        if notice.choice_words and notice.action == "tell":
+        if notice.typed_words and notice.action == "tell":
             kind = "tell"
         retries.append(SavedWordsRetry(kind=kind, fields=dict(keeper=keeper, id=identity, request=request, token=token),
                                       preview=list_words_preview(keeper, notice, members)))
@@ -4883,10 +4901,10 @@ def words_delivery_status(delivery: ListFeedbackDelivery) -> change_page.Deliver
     notice = the_list.feedback_requests(item).get(delivery.request)
     if notice is not None and notice.state == "sent" and not notice.action_words_unconfirmed:
         return change_page.DeliveryConfirmed()
-    if notice is not None and notice.state == "alerted":
-        if notice.failed_recipients:
+    if notice is not None and (notice.state == "alerted" or notice.failed_recipients):
+        if missed := notice.missed(delivery.keeper):
             return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
-                                              item.id, missing_names(notice.failed_recipients, staff.snapshot()))
+                                              item.id, missing_names(missed, staff.snapshot(), notice.recipient_names))
         return change_page.FailedDelivery(delivery.request, list_records.folder(delivery.keeper) / f"{item.id}.md",
                                           item.id, "The showrunner was alerted.")
     return change_page.DeliveryUnconfirmed()
@@ -5270,10 +5288,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         saved = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
             origin=list_records.PageNoticeOrigin.STUDIO))
-        delivery = ListFeedbackDelivery(keeper, identity, request)
-        if saved.choice_words:
-            return ListActionWithWords(delivery, delivery)
-        return delivery if saved.state == "pending" else change_page.NoMessageDelivery()
+        return ListFeedbackDelivery(keeper, identity, saved.request)
     else:
         recipient = keeper if prefix.recipient is list_records.LegacyFeedbackRecipient.KEEPER else prefix.recipient
         raise question_record.AnswerRefused(f"Enter words for {owner_name(staff.snapshot(), recipient)}.")
@@ -5282,7 +5297,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         outcome = (UnparkOutcome(the_list.unpark_no_change_reason(changed, request).value)
                    if request not in the_list.feedback_requests(changed) else UnparkOutcome.CLEARED)
         return _with_action_words(keeper, changed, request, ListUnparkSubmission(outcome, delivery), words)
-    return _with_action_words(keeper, changed, request, delivery, words if action == "park" else "")
+    return _with_action_words(keeper, changed, request, delivery, words if action in ("park", "remove") else "")
 
 
 def _with_action_words(keeper: staff.StaffId, item: list_records.ListItem, request: str,
@@ -5300,7 +5315,7 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
     notice = the_list.feedback_requests(item).get(request)
     if notice is None or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
-    if notice.choice_words:
+    if notice.typed_words:
         return ListFeedbackDelivery(keeper, item.id, request)
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
@@ -5331,11 +5346,29 @@ def delivery_alert_targets(keeper: staff.StaffId, item: list_records.ListItem, m
             for row in change_page.staff_showrunner(parent.id, members):
                 if row.id not in missed:
                     return (row.id,)
-    return (runners[0].id,) if runners else (keeper,)
+    if runners:
+        return (runners[0].id,)
+    return next(((person,) for person in (keeper, item.producer, *missed)
+                 if isinstance(person, str) and members.by_id(person) is not None), ())
 
 
-def missing_names(people: Iterable[staff.StaffId], members: staff.StaffSnapshot) -> str:
-    return ", ".join(owner_name(members, person) for person in dict.fromkeys(people))
+def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, members: staff.StaffSnapshot, *,
+                       confirm: bool = True, pending: set[staff.StaffId] | None = None) -> list[change_page.DeliveryFailure]:
+    failures: list[change_page.DeliveryFailure] = []
+    for person in people:
+        if members.by_id(person) is None:
+            failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
+        else:
+            failures.extend(change_page.send_once(change_page.SENDER, (person,), text, key=key,
+                                                   confirm=confirm, pending_recipients=pending))
+    return failures
+
+
+def missing_names(people: Iterable[staff.StaffId], members: staff.StaffSnapshot,
+                  saved: Iterable[tuple[staff.StaffId, str]] = ()) -> str:
+    names = dict(saved)
+    return ", ".join(members.page_name(person, names.get(person, staff.NAME_UNAVAILABLE))
+                     for person in dict.fromkeys(people))
 
 
 def deliver(submission: ListActionSubmission) -> None:
@@ -5401,46 +5434,43 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         source = list_records.folder(delivery.keeper) / f"{item.id}.md"
         key = (feedback.priority.delivery_key.value if isinstance(feedback.priority, list_records.PriorityWordsRequest)
                else change_page.review_delivery_key(source, item.id, feedback.request))
-        feedback = the_list.save_choice_recipients(item, feedback)
         recipients = feedback.remaining_recipients(delivery.keeper)
         attempted = True
-        if feedback.choice_words:
+        if feedback.typed_words:
             members = staff.snapshot()
-            # The usual recipient stays, so that its failure shows and reaches a showrunner.
-            recipients = tuple(person for person in recipients
-                               if person == feedback.recipient_id(delivery.keeper) or members.by_id(person) is not None)
             failures: list[change_page.DeliveryFailure] = []
             confirmed = list(feedback.confirmed_recipients)
             for person in recipients:
-                note = the_list.choice_feedback_note(item, delivery.keeper, person)
+                note = the_list.choice_feedback_note(item, delivery.keeper, person, feedback.choice_ids)
                 text = message + "\n\n" + note if note else message
-                missed = change_page.send_once(change_page.SENDER, (person,), text, key=key, confirm=True)
+                missed = send_to_recipients((person,), text, key, members)
                 if missed:
                     failures.extend(missed)
                 else:
                     confirmed.append(person)
             failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
             missing = tuple(person for person in recipients if person not in confirmed and
-                            (person in feedback.failed_recipients or any(f.recipient == person for f in failed)))
+                            (person in feedback.missed(delivery.keeper) or any(f.recipient == person for f in failed)))
             feedback = replace(feedback, confirmed_recipients=tuple(confirmed), failed_recipients=missing)
             if failed:
                 targets = delivery_alert_targets(delivery.keeper, item, members, failed)
                 reached = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=message,
                     recipients=targets, attempt=feedback.request, title="List feedback needs attention",
                     allow_failed_recipient=True)
-                outcome = change_page.FailedDelivery(feedback.request, source, item.id, missing_names(missing, members))
-                return replace(feedback, state="alerted", alerted_to=missing_names(targets, members) if reached else "")
+                reason = (failed[-1].error if feedback.action == "action-words" and not feedback.choice_ids
+                          else missing_names(missing, members, feedback.recipient_names))
+                outcome = change_page.FailedDelivery(feedback.request, source, item.id, reason)
+                return replace(feedback, state="alerted" if reached else "pending",
+                               alerted_to=missing_names(targets, members) if reached else "")
             if missing:
                 return replace(feedback, state="alerted")
             if failures:
+                if feedback.carries_action_words:
+                    return replace(feedback, state="sent", action_words_unconfirmed=True, alerted_to="")
                 return replace(feedback, state="pending", alerted_to="")
             outcome = change_page.DeliveryConfirmed()
-            return replace(feedback, state="sent", alerted_to="")
+            return replace(feedback, state="sent", action_words_unconfirmed=False, alerted_to="")
         repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
-        if feedback.additional_recipients:
-            members = staff.snapshot()
-            recipients = tuple(person for person in recipients
-                               if person == feedback.recipient_id(delivery.keeper) or members.by_id(person) is not None)
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
@@ -5492,7 +5522,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     if not attempted:
         item = list_records.load(delivery.keeper, delivery.identity)
         feedback = the_list.feedback_requests(item).get(delivery.request)
-        if feedback is not None and feedback.choice_words:
+        if feedback is not None and feedback.typed_words:
             return words_delivery_status(delivery)
         if feedback is not None and (
                 feedback.action in ("action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
@@ -5583,7 +5613,7 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
                 detail = " ".join(str(error).splitlines())
                 print(f"review-links List Go {identity}: cannot route {staff.Duty.GO_COPIES}: {detail}", file=sys.stderr)
                 copy = None
-            recipients = choice_recipients(item, ask.target, members) if answer else (target.id,)
+            recipients = choice_recipients(item, ask.target) if answer else (target.id,)
             if copy is not None and copy.staff_id != target.id:
                 recipients += (copy.staff_id,)
             copy_fallback = copy.staff_id if copy is not None and copy.missing_duty else None
@@ -5627,6 +5657,9 @@ def save_go_no(root: Path, body: str) -> GoNo:
     return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
 
 
+NO_DELIVERY_UNCONFIRMED = "The sender has not confirmed delivery."
+
+
 def deliver_go_no(closed: GoNo) -> str:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
@@ -5635,7 +5668,7 @@ def deliver_go_no(closed: GoNo) -> str:
     text = (f"nate pressed No on the Go request {ask.ask_id} of {item.id} ({item.title}): {ask.what}\n"
             + "Drop this step. Do not do it.")
     failures = change_page.send_once(change_page.SENDER, (staff.StaffId(team),), text,
-                                     key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
+                                     key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"), confirm=True)
     failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
     if failed:
         print(f"review-links List No {item.id}: not sent to {team}", file=sys.stderr)
@@ -5644,7 +5677,7 @@ def deliver_go_no(closed: GoNo) -> str:
                                                 recipients=owners, attempt=ask.ask_id + "-no",
                                                 title="List No needs attention")
         return "The team did not receive No."
-    return "The sender has not confirmed delivery." if failures else ""
+    return NO_DELIVERY_UNCONFIRMED if failures else ""
 
 
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
@@ -5660,16 +5693,21 @@ def saved_go_words(root: Path, ledger: Path, body: str) -> str:
     return go_id
 
 
+def reported_recipients(entry: go_ledger.GoRecord, members: staff.StaffSnapshot) -> str:
+    pending = (staff.StaffId(person) for person, sent in entry["sent"].items()
+               if (not sent or person in entry.get("words_unconfirmed", ())) and entry["reported"].get(person))
+    return missing_names(pending, members, ((staff.StaffId(entry["target"]), entry.get("target_name", staff.NAME_UNAVAILABLE)),))
+
+
 def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     entry = go_ledger.read(ledger, go_id)
     pending = tuple(recipient for recipient, sent in entry["sent"].items() if not sent)
     if not pending and not entry.get("words_unconfirmed"):
         return change_page.DeliveryConfirmed()
-    if any(entry["reported"].get(recipient, False) for recipient in pending):
+    if missed := reported_recipients(entry, staff.snapshot()):
         found = go_ledger.closed_ask(entry, for_delivery=True)
         label = "answer" if found and found[2].kind is list_records.AskKind.CHOICE else "Go"
-        missed = (staff.StaffId(person) for person in pending if entry["reported"].get(person, False))
-        return change_page.FailedDelivery(go_id, ledger, entry["item"], f"The {label} did not reach {missing_names(missed, staff.snapshot())}.")
+        return change_page.FailedDelivery(go_id, ledger, entry["item"], f"The {label} did not reach {missed}.")
     return change_page.DeliveryUnconfirmed()
 
 
@@ -5711,11 +5749,10 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = change_page.send_once(change_page.SENDER, targets, text, key=key,
-                                         pending_recipients=pending_words if entry.get("feedback") else None)
+        failures = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
+                                      pending=pending_words if entry.get("feedback") else None)
         unconfirmed.update(failure.recipient for failure in failures
-                           if isinstance(failure, change_page.UnconfirmedDelivery)
-                           and failure.needs_staff_receipt and isinstance(failure.recipient, str))
+                           if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str))
         return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
@@ -5749,7 +5786,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     reason = failures[-1].error if failures else ""
     if failures and ask.kind is list_records.AskKind.CHOICE:
         missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
-        reason = missing_names(missed_people, members) + ": " + reason
+        reason = missing_names(missed_people, members, ((ask.target, entry.get("target_name", staff.NAME_UNAVAILABLE)),)) + ": " + reason
     if not new:
         if failures:
             return change_page.FailedDelivery(go_id, source, item.id, reason)
@@ -6177,9 +6214,10 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                 if has_picture_link_text(link.text):
                     pictures[link.text] = None
     feedback = ("", "", "")
+    notices = tuple(the_list.feedback_requests(item).values())
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
-        if notice.state == "alerted" and not notice.studio_save_notice and not notice.choice_words:
+        notice = tuple(notice for notice in notices if notice.can_deliver())[-1]
+        if notice.state == "alerted" and not notice.studio_save_notice and not notice.typed_words:
             feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)
     question_updates = (the_list.question_row_updates(item)
@@ -6205,8 +6243,11 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "follow_scheduled": the_list.follow_scheduled(item) is not None,
         "repair_step": bool(progress.repair_producer_html),
         "feedback": feedback,
-        "choice_failures": tuple(dict.fromkeys(person for notice in the_list.feedback_requests(item).values()
-                                               for person in notice.failed_recipients)),
+        "answer_failures": tuple(dict.fromkeys(entry.what.ask.go_id for entry in item.log
+                                               if isinstance(entry.what, list_records.GoNotDelivered))),
+        "choice_names": {person: name for notice in notices for person, name in notice.recipient_names
+                         if person in notice.failed_recipients},
+        "choice_failures": tuple(dict.fromkeys(person for notice in notices for person in notice.missed(keeper))),
         "review_version": html.unescape(review_version(item)),
         "question_review_key": the_list.original_question_link(item),
         "prose_numbers": numbers,
@@ -6217,8 +6258,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "replies": replies,
         "search_words": search_words_for_item(item),
         "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
-                                 for notice in the_list.feedback_requests(item).values())
-                             or bool(the_list.open_questions_back(item)),
+                                 for notice in notices) or bool(the_list.open_questions_back(item)),
     }
     if item.state is not list_records.ItemState.CLOSED:
         return facts, None
@@ -6233,7 +6273,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_read_updates": question_read_updates,
         "review_keys": linked_review_keys(item),
         "feedback": feedback,
-        "choice_failures": facts["choice_failures"],
+        "choice_failures": facts["choice_failures"], "choice_names": facts["choice_names"],
         "prose_numbers": numbers,
         "prose_tags": tags,
         "picture_urls": tuple(pictures),
@@ -6315,7 +6355,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
             state += verdicts.get(item.reviews[0], "")
     elif display["review_keys"]:
         state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
-    state += choice_failure_line(display.get("choice_failures", ()), names)
+    state += choice_failure_line(display.get("choice_failures", ()), names, display.get("choice_names", {}))
     sent, recipient_id, alerted_to = display["feedback"]
     if sent:
         recipient = names.html(recipient_id, owner_name(names.members, staff.StaffId(recipient_id)))
@@ -6630,7 +6670,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         row = item_rows(entry, names, today, index, secret, row_reviews, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
                         search_text=search_text, parked=parked, needs_me=needs_me, asked_after_park=asked_after_park,
                         open_question=open_question, open_followup=open_followup,
-                        open_ask=open_ask, agent_question=agent_question, visibility=visibility,
+                        open_ask=open_ask, agent_question=agent_question, visibility=visibility, source_stamps=source_stamps,
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked),
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
@@ -7326,6 +7366,8 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 }''' + record_table.ITEM_VIEW_STYLE + for_you_page.STOPS_STYLE + needs_me_items.STYLE + '''
 [data-answer-notice]{margin:8px 0 0;overflow-wrap:anywhere}
 .go-failure{color:var(--error)}
+[data-stops-now]:not([hidden]):has([data-action]:not([hidden])) + [data-waits-heading]:not([hidden])
+ + .list-table :is([data-empty-result],[data-empty]){display:none}
 .wait-item .for-you-notice[role=status]{color:var(--ink)}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
@@ -7831,7 +7873,7 @@ function placeChoiceFailure(row,message){
 function placeListNotices(){
  for(const line of content.querySelectorAll('[data-choice-failure]'))
   placeChoiceFailure(line.closest('[data-list-item]'));
- for(const [key,notice] of answerNotices) if(notice.failure) placeAnswerNotice(key);
+ for(const key of answerNotices.keys()) placeAnswerNotice(key);
  for(const [notice,{key,fixed}] of undoItems){
   const place=fixed && activeListCard()?.item?.dataset.key===key
    ? reviewDialog.querySelector('[data-list-card-undo]') : undoNotices;
@@ -9014,6 +9056,12 @@ function syncUnread(item,form,unread,unreadSort){
 }
 const approvalStates=new WeakMap();
 const answerNotices=new Map();
+function restoreAnswerFailures(){
+ for(const row of content.querySelectorAll('[data-answer-failures]')){
+  for(const [ask,message] of Object.entries(JSON.parse(row.dataset.answerFailures)))
+   answerNotice(row,message,true,ask,true);
+ }
+}
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
@@ -10822,14 +10870,15 @@ function bindFeedbackForm(form,view=tableView){
    const heldSave=saveAction && content.dataset.undoEnabled==='true';
    const asksQuestion=action==='question';
    if(rejectsRepair && repairRequests.sending(key)) return;
-   let choiceTell=false;
+   let typedTell=false;
    const submittedWords=rejectsRepair ? normalizeRepairWords(words.value) : words.value.trim();
    if((action==='tell' || asksQuestion) && !submittedWords) return;
    if(action==='tell'){
     const pending=[...(unresolvedActionWords.get(key)?.values() ?? [])].find(record=>
-     record.choiceTell && (record.data.get('words') ?? record.preview?.words)?.trim()===submittedWords);
+     record.typedTell && (record.data.get('words') ?? record.preview?.words)?.trim()===submittedWords);
     if(pending){
-     if(!pending.sending) await checkActionWords(item,view.startAction(item),pending.data,{...pending,view,retry:true});
+     if(pending.sending) bindActionWordsRetries(item,view);
+     else await checkActionWords(item,view.startAction(item),pending.data,{...pending,view,retry:true});
      return;
     }
    }
@@ -11089,7 +11138,7 @@ function bindFeedbackForm(form,view=tableView){
      showUnparkResult(result);
     }else if(rejectsRepair){
      showRepairDelivery(item,view,result,repairDelivered);
-    }else if(action==='tell' && !stale && !choiceTell){
+    }else if(action==='tell' && !stale && !typedTell){
      view.showActionResult(item,submission,'Item #'+item.dataset.number,{kind:'success',message:''});
     }else view.applyAction();
    };
@@ -11193,8 +11242,8 @@ function bindFeedbackForm(form,view=tableView){
        result.reason===''' + json.dumps(the_list.NEW_ANSWER_REFUSAL) + r''');
      throw new Error(result.reason || 'HTTP '+response.status);
     }
-    choiceTell=action==='tell' && result?.words_receipt===true;
-    if(saved && !choiceTell && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
+    typedTell=action==='tell' && result?.words_receipt===true;
+    if(saved && !typedTell && (usesWords || questionRead)) clearSavedDraft(stampAtSubmit,attempt.words);
     stale=!currentRequest();
     if(!latestRequest()) return;
     delete item.dataset.undoPending;
@@ -11271,8 +11320,8 @@ function bindFeedbackForm(form,view=tableView){
     priority?.confirm(result);
     if(staysInPlace) releaseFromShow(item);
     if(result.words_receipt){
-     void checkActionWords(item,submission,data,{check:result.delivery,choiceTell,view,
-      confirmed:choiceTell ? ()=>clearSavedDraft(stampAtSubmit,attempt.words) : undefined});
+     void checkActionWords(item,submission,data,{check:result.delivery,typedTell,view,
+      confirmed:typedTell ? ()=>clearSavedDraft(stampAtSubmit,attempt.words) : undefined});
     }else if(result.send_failure && carriesActionWords){
      hold.restore();
      applySavedState(result,{metadataOnly:true});
@@ -11582,7 +11631,12 @@ try{
  }
 }catch(_){}
 function bindActionWordsRetries(item,view){
- placeChoiceFailure(rowIn(content,item.dataset.key));
+ const failures=new Set();
+ for(const record of unresolvedActionWords.get(item.dataset.key)?.values() ?? []){
+  for(const name of record.failed ?? []) failures.add(name);
+ }
+ placeChoiceFailure(rowIn(content,item.dataset.key) ?? item,
+  failures.size ? 'Not sent to '+[...failures].join(', ')+'.' : undefined);
  const detail=recordDetails(item);
  const source=detail?.querySelector('[data-saved-words-retries]');
  const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
@@ -11595,7 +11649,14 @@ function bindActionWordsRetries(item,view){
  const controls=document.createElement('ul');
  controls.dataset.actionWordsRetries='';
  for(const [request,retry] of records){
-  if(retry.sending || (closed && !works?.includes(request))) continue;
+  if(closed && !works?.includes(request)) continue;
+  if(retry.typedTell && (retry.sending || !retry.failed?.length)){
+   const status=document.createElement('li');
+   status.setAttribute('role','status');
+   status.textContent=retry.sending ? 'Saved. Delivery is pending.' : 'The sender has not confirmed delivery.';
+   controls.append(status);
+  }
+  if(retry.sending) continue;
   const row=document.createElement('li');
   row.dataset.wordsRetry='';
   const context=document.createElement('div');
@@ -11623,7 +11684,7 @@ function bindActionWordsRetries(item,view){
   button.setAttribute('aria-describedby',context.id);
   button.onclick=async()=>{
    if(!row.isConnected || records.get(request)!==retry) return;
-   if(retry.go) answerNotice(item,'');
+   if(retry.go) answerNotice(item,'',true,retry.data.get('ask'));
    await checkActionWords(item,view.startAction(item),retry.data,{...retry,view,retry:true});
   };
   row.append(context,button);
@@ -11639,39 +11700,54 @@ function bindOpenActionWordsRetries(key){
   if(item?.dataset.key===key) bindActionWordsRetries(item,view);
  }
 }
-async function restoreSavedWordsRetries(item,source){
+async function restoreSavedWordsRetries(item,source,tell){
  const key=item.dataset.key;
- if(!source || source.hasAttribute('data-loaded') || readingSavedWords.has(key)) return;
+ if(readingSavedWords.has(key) || (!tell && (!source || source.hasAttribute('data-loaded')))) return;
  const checked=new Set();
  readingSavedWords.set(key,checked);
  const query=new URLSearchParams({'words-retries':'1'});
- for(const field of source.content.querySelectorAll('input')) query.set(field.name,field.value);
+ if(tell){
+  for(const name of ['keeper','id','request','token']) query.set(name,tell.data.get(name));
+ }else for(const field of source.content.querySelectorAll('input')) query.set(field.name,field.value);
  query.set('item-state',query.get('id'));
  try{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
   const {words_retries:retries}=await response.json();
   if(!Array.isArray(retries)) return;
-  source.setAttribute('data-loaded','');
+  source?.setAttribute('data-loaded','');
   const records=unresolvedActionWords.get(key) ?? new Map();
   for(const {kind,fields,preview} of retries){
    const go=kind==='go',priority=kind==='priority',identity=go ? fields.ask : fields.request;
    const existing=records.get(identity);
-   if(existing){existing.preview ??= preview;continue;}
-   if(checked.has(identity)) continue;
+   if(checked.has(identity) || existing?.sending) continue;
+   if(existing){
+    existing.preview=preview;
+    existing.failed=preview.failed;
+    continue;
+   }
    const data=new URLSearchParams(fields);
    if(go) data.set('page',location.href);
-   const choiceTell=kind==='tell';
-   if(choiceTell) data.set('words',preview.words);
-   records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview,choiceTell});
+   const typedTell=kind==='tell';
+   if(typedTell) data.set('words',preview.words);
+   records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview,typedTell,failed:preview.failed});
   }
-  if(!records.size) return;
-  unresolvedActionWords.set(key,records);
+  const pendingIds=new Set(retries.map(({fields})=>fields.request));
+  for(const [id,record] of records){
+   if((record.typedTell || record.failed) && !record.sending && !checked.has(id) && !pendingIds.has(id)){
+    if(record.typedTell) record.confirmed?.();
+    records.delete(id);
+   }
+  }
+  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
+  if(!checked.size) placeChoiceFailure(rowIn(content,key) ?? item,'');
   const pending=retries.findLast(record=>record.kind==='tell' && !checked.has(record.fields.request));
   const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
   if(pending && field && !field.value && !drafts.get(key)?.stamp){
    field.value=pending.preview.words;
    field.dispatchEvent(new Event('input'));
+   const saved=records.get(pending.fields.request);
+   if(saved) saved.confirmed=field.form.captureWords?.().clear;
   }
   bindOpenActionWordsRetries(key);
  }catch(_){}finally{
@@ -11679,22 +11755,22 @@ async function restoreSavedWordsRetries(item,source){
  }
 }
 async function checkActionWords(item,submission,data,{path=actionPath,go=false,check,unknown=false,retry=false,view=tableView,confirmed,
- choiceTell=false,priority=data.get('action')==='top'}={}){
+ typedTell=false,priority=data.get('action')==='top'}={}){
  const key=item.dataset.key,identity=data.get(go ? 'ask' : 'request');
  const latestKey=key+'\n'+identity,latest={};
  latestActionWordsChecks.set(latestKey,latest);
  const previousRecords=unresolvedActionWords.get(key) ?? new Map();
  const previous=previousRecords.get(identity);
- if(choiceTell && !confirmed){
+ if(typedTell){
   const draft=recordDetails(item)?.querySelector('[data-feedback-form]')?.captureWords?.();
   if(draft?.words.trim()===data.get('words')?.trim()) confirmed=draft.clear;
  }
- const checking=priority || previous || choiceTell ?
-  {data,path,go,priority,choiceTell,preview:previous?.preview,sending:retry || choiceTell} : undefined;
+ const checking=priority || previous || typedTell ?
+  {data,path,go,priority,typedTell,preview:previous?.preview,failed:previous?.failed,sending:retry || typedTell} : undefined;
  if(checking){
   previousRecords.set(identity,checking);
   unresolvedActionWords.set(key,previousRecords);
-  if(retry) bindOpenActionWordsRetries(key);
+  if(retry || typedTell) bindOpenActionWordsRetries(key);
  }
  let options={signal:listRequestSignal()};
  if(go || retry){
@@ -11740,36 +11816,35 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   prioritySaved && !priorityDelivered ? (result.send_failure || 'The sender has not confirmed delivery.') :
   (unknown && !priority ? 'The action result is unknown. ' : '')+
    (error || result.send_failure || (result.words_receipt ? '' : 'No saved words delivery was found.'));
- const keep=choiceTell ? result.words_delivery!=='delivered' : priority ? !priorityRefused && !priorityDelivered :
+ const keep=typedTell ? result.words_delivery!=='delivered' : priority ? !priorityRefused && !priorityDelivered :
   (error || result.send_failure) && (result.words_receipt || check || retry);
  if(keep){
   const preview=result.words_retry_preview ?? records.get(identity)?.preview;
-  records.set(identity,{data,path:go ? path : actionPath,go,priority,preview,confirmed,choiceTell});
+  const failed=!go && result.words_delivery==='failed' ?
+   (preview?.failed ?? result.send_failure?.replace(/^Delivery failed: /,'').split(', ') ?? preview?.recipients) : previous?.failed;
+  records.set(identity,{data,path:go ? path : actionPath,go,priority,preview,confirmed,typedTell,failed});
  }else if(priority || result.words_receipt || !error)
   records.delete(identity);
  if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
  if(priorityRefused || priorityDelivered) forgetPriorityWords(key,identity);
  if(priority && (unknown || retry)) refreshAfterListSave(true);
  const active=view.openItem?.dataset.key===key ? view.openItem : item;
+ if(!keep && previous?.failed) placeChoiceFailure(rowIn(content,key) ?? active,'');
  bindOpenActionWordsRetries(key);
  if(view.openItem!==active) bindActionWordsRetries(active,view);
- if(choiceTell){
-  const row=rowIn(content,key);
+ if(typedTell){
   if(!keep){
    confirmed?.();
-   placeChoiceFailure(row,'');
    refreshAfterListSave(true);
-  }else if(result.words_delivery==='failed'){
-   const names=result.send_failure?.replace(/^Delivery failed: /,'') || result.words_retry_preview?.recipients.join(', ');
-   placeChoiceFailure(row,'Not sent to '+names+'.');
   }else if(error) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
   return;
  }
  if(go){
   if(message.trim()){
-   answerNotice(item,(result.send_failure ? 'Not sent: ' : '')+message.trim());
+   answerNotice(item,goDeliveryNotice(result,message.trim()),true,identity,Boolean(result.send_failure));
    return;
   }
+  answerNotice(item,'',true,identity,true);
   confirmed?.();
  }
  if(message.trim())
@@ -11794,23 +11869,27 @@ document.addEventListener('click',event=>{
   {key,restore:()=>button.focus({preventScroll:true})},{answer:button.dataset.waitAnswer});
 });
 function placeAnswerNotice(key){
- const notice=answerNotices.get(key);
+ const notices=answerNotices.get(key);
+ if(notices) for(const notice of notices.values()) placeOneAnswer(key,notice);
+}
+function placeOneAnswer(key,notice){
+ const ask=notice.ask;
  const row=rowIn(content,key),dialog=activeListCard()?.item;
  const card=dialog?.dataset.key===key ? dialog : null;
- const wide=row?.querySelector('.wait-item .for-you-notice');
+ const wide=[...row?.querySelectorAll('.wait-item') ?? []].find(node=>
+  node.querySelector('[data-go-form]')?.elements.ask.value===ask)?.querySelector('.for-you-notice');
  const state=row?.querySelector('.list-row [data-label="State"]');
- const success=notice && !notice.failure;
- const detail=recordDetails(card);
+ const success=!notice.failure;
+ const detail=recordDetails(card) ?? (recordIsOpen(row) ? recordDetails(row) : null);
  const visible=row && !row.hidden && !row.closest('[hidden]');
  const useWide=visible && !detail && !waitsHeading().hidden && wide;
  if(wide){
-  showActionFailure(wide,notice && (success || useWide) ? notice.message : '');
+  showActionFailure(wide,success || useWide ? notice.message : '');
   wide.setAttribute('role',success ? 'status' : 'alert');
  }
- const places=[state,recordDetails(row),detail];
- for(const place of places) place?.querySelector('[data-answer-notice]')?.remove();
- if(!notice) return;
  if(success){
+  const places=new Set([state,recordDetails(row),detail]);
+  for(const place of places) place?.querySelector('[data-answer-notice]')?.remove();
   for(const place of places){
    if(!place || (place!==state && !place.firstElementChild)) continue;
    const line=document.createElement('p');
@@ -11827,24 +11906,38 @@ function placeAnswerNotice(key){
   line.remove();
   return;
  }
- const target=detail ?? (visible ? state : null);
+ const cell=visible && !waitsHeading().hidden ? row.querySelector('[data-wait-cell]') : null;
+ const target=detail?.querySelector('[data-ask='+CSS.escape(ask)+']') ?? detail ?? cell ?? (visible ? state : null);
  const message=target ? notice.message : notice.message+' (item '+notice.number+')';
  if(line.textContent!==message) line.textContent=message;
  if(target){
   if(line.parentNode!==target) target===detail ? detail.prepend(line) : target.append(line);
  }else if(line.parentNode!==content.parentNode) content.before(line);
 }
-function answerNotice(item,message,failure=true){
+function answerNotice(item,message,failure=true,ask='',saved=false){
  const {key,number}=item.dataset;
- if(!failure && answerNotices.get(key)?.failure) return;
- answerNotices.get(key)?.line?.remove();
- if(!message) answerNotices.delete(key);
- else if(failure){
+ const notices=answerNotices.get(key) ?? new Map();
+ const previous=notices.get(ask);
+ if(saved && previous?.message===message) return;
+ if(!saved && !message && previous?.saved) return;
+ if(!failure && [...notices.values()].some(other=>other.failure && other.ask!==ask)) return;
+ for(const host of [rowIn(content,key),activeListCard()?.item]){
+  if(host?.dataset.key===key) host.querySelectorAll('[data-answer-notice]').forEach(line=>line.remove());
+ }
+ for(const [id,old] of notices){
+  if(id!==ask && (old.saved || saved)) continue;
+  old.line?.remove();
+  for(const node of rowIn(content,key)?.querySelectorAll('.wait-item') ?? [])
+   if(node.querySelector('[data-go-form]')?.elements.ask.value===id) showActionFailure(node.querySelector('.for-you-notice'),'');
+  notices.delete(id);
+ }
+ if(message){
   const line=document.createElement('p');
   line.className='go-failure';
   line.setAttribute('role','alert');
-  answerNotices.set(key,{message,failure,number,line});
- }else answerNotices.set(key,{message,failure});
+  notices.set(ask,{message,failure,number,line,ask,saved});
+ }
+ if(notices.size) answerNotices.set(key,notices);else answerNotices.delete(key);
  placeAnswerNotice(key);
 }
 // A card can load while its approval is in flight. Keep the waits until the server accepts them.
@@ -11914,8 +12007,9 @@ document.addEventListener('submit',async event=>{
  const draft=feedback?.captureWords?.();
  data.set('words',draft?.words ?? '');
  const pressed=event.submitter;
- answerNotice(item,'');
- const finish=approvalState(row).begin(data.get('ask'));
+ const ask=data.get('ask');
+ answerNotice(item,'',true,ask);
+ const finish=approvalState(row).begin(ask);
  if(!finish) return;
  startListSave();
  const submission=view.startAction(item);
@@ -11927,18 +12021,18 @@ document.addEventListener('submit',async event=>{
    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
     'Not sent: '+unsentListWords(reason,data.get('words'));
    tableView.applyAction();
-   answerNotice(item,message);
+   answerNotice(item,message,true,ask);
    if(hadFocus) void view.settled().then(()=>{
     if(listOwnsFocus() && document.activeElement===document.body) pressed?.focus();
    });
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
-  },message=>answerNotice(item,message));
+  },message=>answerNotice(item,message,true,ask,true));
   if(!result) return;
   const state=finish(true);
   const confirmed=()=>{
    draft?.clear();
-   if(result.saved_answer) answerNotice(item,'You answered '+result.saved_answer+'.',false);
+   if(result.saved_answer) answerNotice(item,'You answered '+result.saved_answer+'.',false,ask);
   };
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery,confirmed});
   else if(!result.send_failure) confirmed();
@@ -12187,6 +12281,11 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   rows=delta ? applyStudioDelta(fresh,shown,delta) : studioRows(fresh,freshEtag);
  }catch(error){refreshNeeded=true;throw error;}
  if(fresh) decodeListKeys(fresh);
+ const currentCard=activeListCard()?.item ?? tableView.openItem;
+ if(currentCard){
+  const tell=[...(unresolvedActionWords.get(currentCard.dataset.key)?.values() ?? [])].find(record=>record.typedTell && !record.sending);
+  if(tell) void restoreSavedWordsRetries(currentCard,null,tell);
+ }
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;
@@ -12268,9 +12367,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
 }
 function applyListSnapshot(fresh){
  replaceListRows(fresh);
+ restoreAnswerFailures();
  for(const key of answerNotices.keys()){
   const row=rowIn(content,key);
-  if(row || answerNotices.get(key).failure) placeAnswerNotice(key);
+  if(row || [...answerNotices.get(key).values()].some(notice=>notice.failure)) placeAnswerNotice(key);
   else answerNotices.delete(key);
  }
 }
@@ -12413,6 +12513,7 @@ const reviewMotion=createCardMotion(()=>content);
 const listHost=window.frameElement?.matches('iframe[data-console-page="list"],iframe[data-console-page="studio"]')
  ? window.frameElement : null;
 let activeDialogCard=null,restoreDialogHost,refreshingReview=false;
+restoreAnswerFailures();
 function activeListCard(){return activeDialogCard?.kind==='list' ? activeDialogCard : null;}
 function activeReview(){return activeDialogCard?.kind==='review' ? activeDialogCard : null;}
 const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();

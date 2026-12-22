@@ -177,6 +177,10 @@ The usual recipient, the item owner and each open choice target receive nate's t
 
 `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
 
+A repeat question returns the open ask ID and keeps the original answers.
+nate's typed words leave the choice open unless he uses **Close item** or **Works**.
+If they answer the question, use `the_list.py withdraw-ask LN --ask A1 --reason "nate answered in words."`.
+
 For an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.

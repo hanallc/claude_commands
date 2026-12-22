@@ -1851,7 +1851,7 @@ def held_delivery_result(outcome: change_page.DeliveryOutcome, no_message: bool 
     if isinstance(outcome, change_page.FailedDelivery):
         return {"send_failure": "Delivery failed: " + outcome.last_error}
     if isinstance(outcome, change_page.DeliveryUnconfirmed):
-        return {"send_failure": "The sender has not confirmed delivery."}
+        return {"send_failure": "The sender has not confirmed delivery.", "delivery_unconfirmed": True}
     return {}
 
 
@@ -2046,13 +2046,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 with server.staff_read_scope():
                     snapshot = for_you.read_for_console(include_card_details=True, delivery_status=server.delivery_status)
-                    go_complete = snapshot.staff_complete
-                    try:
-                        go_rows = list_page.go_rows(root, snapshot.members) if go_complete else ()
-                    except list_records.IncompleteListScan as error:
-                        go_rows = ()
-                        go_complete = False
-                        failure = for_you.UnavailableSource("List", str(error))
+                    failures = record_store.RecordReadFailures()
+                    go_rows = list_page.go_rows(root, snapshot.members, failures=failures) if snapshot.staff_complete else ()
+                    go_complete = snapshot.staff_complete and not failures.unavailable
+                    if failures.unavailable:
+                        failure = for_you.UnavailableSource("List", for_you.READ_FAILURE, partial=True)
                         snapshot = replace(snapshot, unavailable=(*snapshot.unavailable, failure))
                     content = for_you_page.render(clear_token=server.new_item_token, snapshot=snapshot,
                                                   go_rows=go_rows, go_complete=go_complete)
@@ -5538,14 +5536,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         delivery = original.delivery if isinstance(original, list_page.ListUnparkSubmission) else original
         pending = not isinstance(delivery, change_page.NoMessageDelivery)
         repair_feedback = action == list_records.ReportVerdict.NOT_FIXED
-        has_words = isinstance(submission, list_page.ListActionWithWords)
+        has_words = action == "tell" or isinstance(submission, list_page.ListActionWithWords)
         state = "saved" if repair_feedback else {"read": "read", "question": "saved", "top": "saved", "clear-top": "saved",
                  "delete-picture": "saved",
                  list_page.ListTagAction.ADD: "saved", list_page.ListTagAction.REMOVE: "saved"}.get(action, "sent")
         reply = {"state": state, "delivery_pending": pending, **saved_fields}
         if action == "read":
             reply["words_saved"] = True
-        if isinstance(submission, list_page.ListActionWithWords):
+        if has_words:
             reply["words_receipt"] = True
         if current is not None and isinstance(original, list_page.ListUnparkSubmission):
             reply["unpark_outcome"] = original.response_outcome(current).value
@@ -5567,7 +5565,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if receipt_state == list_page.NotFixedReceiptState.DELIVERED:
                 self.clear_review_save_fault(review_save_bug.SavePage.STUDIO)
             return
-        if self.headers.get(send_hold.REPLAY_HEADER) == "1" and not (action == "tell" and has_words):
+        if self.headers.get(send_hold.REPLAY_HEADER) == "1" and action != "tell":
             try:
                 outcome = list_page.deliver_with_outcome(original)
             except OSError as error:
@@ -5691,6 +5689,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 reply.update(held_delivery_result(list_page.deliver_go(server.store_folder, go_id)))
             except (OSError, ValueError) as error:
                 print(f"review-links List Go delivery: {error}", file=sys.stderr)
+                reply["delivery_unconfirmed"] = True
                 reply["send_failure"] = f"The server saved the {label} but could not confirm delivery."
             self.json_response(200, reply)
             return
@@ -5724,10 +5723,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if self.headers.get("X-Review-Delivery-Result") == "go":
             try:
                 failure = list_page.deliver_go_no(closed)
+                unconfirmed = failure == list_page.NO_DELIVERY_UNCONFIRMED
             except (OSError, ValueError) as error:
                 print(f"review-links List No delivery: {error}", file=sys.stderr)
                 failure = "The server saved No but could not confirm delivery."
-            self.json_response(200, {"state": "closed", "send_failure": failure})
+                unconfirmed = True
+            result: dict[str, object] = {"state": "closed", "send_failure": failure}
+            if unconfirmed:
+                result["delivery_unconfirmed"] = True
+            self.json_response(200, result)
             return
         try:
             self.json_response(200, {"state": "closed"})

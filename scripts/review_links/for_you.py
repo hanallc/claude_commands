@@ -49,6 +49,9 @@ if TYPE_CHECKING:
     from scripts.review_links.change_page import DeliveryStatus
 
 
+READ_FAILURE = "At least one record could not be read."
+
+
 @dataclass(frozen=True)
 class UnavailableSource:
     """A source failure and whether it leaves its count known."""
@@ -56,6 +59,14 @@ class UnavailableSource:
     source: str
     reason: str
     partial: bool = False
+
+    @property
+    def label(self) -> str:
+        return self.source.partition(" could not be read:")[0]
+
+    def __post_init__(self) -> None:
+        if self.reason != READ_FAILURE:
+            print(f"For you {self.source}: {self.reason}", file=sys.stderr)
 
 
 @dataclass(frozen=True)

@@ -495,13 +495,16 @@ class PageFeedback:
     action_words_unconfirmed: bool = False
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
 
-    choice_words: bool = False
+    typed_words: bool = False
+    choice_ids: tuple[str, ...] = ()
+    delivered_at: Timestamp = NoTimestamp.UNSET
+    recipient_names: tuple[tuple[staff.StaffId, str], ...] = ()
     confirmed_recipients: tuple[staff.StaffId, ...] = ()
     failed_recipients: tuple[staff.StaffId, ...] = ()
 
     @property
     def retry_after_alert(self) -> bool:
-        return self.choice_words or self.studio_save_notice or self.action is ReportVerdict.NOT_FIXED
+        return self.typed_words or self.studio_save_notice or self.action is ReportVerdict.NOT_FIXED
 
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
@@ -522,6 +525,12 @@ class PageFeedback:
     def recipient_ids(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         recipient = self.recipient_id(keeper)
         return tuple(dict.fromkeys((recipient, *self.additional_recipients)))
+
+    def missed(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
+        # Older alerts did not save individual failures.
+        if self.typed_words and self.state == "alerted" and not self.failed_recipients:
+            return self.remaining_recipients(keeper)
+        return self.failed_recipients
 
     def remaining_recipients(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         return tuple(person for person in self.recipient_ids(keeper) if person not in self.confirmed_recipients)
@@ -3757,13 +3766,28 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
                                             staff.PriorityRequestKey.read(saved.get("delivery_key")))
         except staff.StaffRefused as error:
             raise ListError("invalid priority words delivery key") from error
+    choices = fields.get("choice_ids", [])
+    if not isinstance(choices, list):
+        raise ListError("invalid feedback choices")
+    names = fields.get("recipient_names", {})
+    if not isinstance(names, dict):
+        raise ListError("invalid feedback names")
     return PageFeedback(request, words, state, alerted_to,
                         UnreadUpdate(target) if target else NoUnreadUpdate.ABSENT,
                         ReportVerdict.NOT_FIXED if action == "not works" else action,
                         form_words, parked_until,
                         recipient=staff_id(recipient, "feedback recipient") if recipient else LegacyFeedbackRecipient.KEEPER,
                         additional_recipients=recipients("additional_recipient"), origin=origin,
-                        choice_words=fields.get("choice_words") is True,
+                        typed_words=fields.get("typed_words") is True or (
+                            state != "sent" and origin is not PageNoticeOrigin.CLI and (
+                                action == "tell" and (origin is PageNoticeOrigin.STUDIO or state == "alerted")
+                                or action == "not works" and bool(words.strip())
+                                or fields.get("carries_action_words") is True
+                                or action in ("action-words", "read", "unpause") and bool(form_words.strip()))),
+                        choice_ids=tuple(field_text(value, "feedback choice") for value in cast(list[object], choices)),
+                        delivered_at=time_value(field_text(fields.get("delivered_at", ""), "delivery time")),
+                        recipient_names=tuple((staff_id(person, "recipient"), field_text(name, "recipient name"))
+                                              for person, name in cast(dict[str, object], names).items()),
                         confirmed_recipients=recipients("confirmed_recipients"),
                         failed_recipients=recipients("failed_recipients"),
                         carries_action_words=fields.get("carries_action_words") is True,

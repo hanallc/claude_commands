@@ -1636,11 +1636,15 @@ class ListPageTests(ListPageFixture):
                                     "open", "automatic", question_href=href)
         rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
                                     NOW.isoformat(), "open", "manual")
+        go_item = go_ask = ""
         for kind, words in ((list_records.AskKind.GO, "Publish the change."),
                             (list_records.AskKind.APPROVAL, "Approve the report.")):
             item = self.add(words)
-            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what=words, why="Check the result.",
-                                 config=False, requester=MORTY.id, source="morty")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what=words, why="Check the result.",
+                                   config=False, requester=MORTY.id, source="morty")
+            if kind is list_records.AskKind.GO:
+                go_item = item.id
+                go_ask = ask.ask_id
         marks = frozenset({list_records.ItemMark.NEEDS_ME})
         marked = self.add("Check the page", marks=marks)
         parked = self.add("Check the new decision", marks=marks)
@@ -1680,6 +1684,7 @@ class ListPageTests(ListPageFixture):
  const checkStops=(kind,expected)=>{
   const cards=[...document.querySelectorAll('[data-stops-now] [data-action]:not([hidden])')];
   check(cards.length===1 && cards[0].dataset.action.startsWith(kind),'Only '+kind+' matches.');
+  check(!document.querySelector('[data-empty-result]')?.getClientRects().length,'Hide the empty result while a stop matches.');
   check(document.querySelector('[data-stops-count]').textContent==='1','One stop matches.');
   check(document.getElementById('filter-show-needs-me').dataset.filterCount===expected,'The chip counts the matching rows.');
   check(document.querySelector('[data-list-count]').textContent==='7 things need you · 3 stop work now','The total stays global.');
@@ -1687,6 +1692,10 @@ class ListPageTests(ListPageFixture):
  select('producer','staff:PRODUCER');await paint();
  check(document.querySelector('[data-filter-row=producer] [aria-pressed=true]').dataset.filterValue==='staff:PRODUCER','The producer stays selected.');
  checkStops('question/','1');
+ const stop=document.querySelector('[data-stops-now] [data-action]:not([hidden])');
+ stop.hidden=true;await paint();
+ check(document.querySelector('[data-reset-empty-filters]')?.getClientRects().length,'Restore Show all items after the last stop.');
+ stop.hidden=false;await paint();
  select('producer','all');await paint();
  select('type','question');await paint();
  checkStops('question/','2');
@@ -1707,12 +1716,28 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(self.studio_evaluate("document.querySelector('[data-list-count]').textContent"),
                              "6 things need you · 3 stop work now")
 
-        path = list_records.folder(MORTY.id) / f"{quiet.id}.md"
-        _ = path.write_bytes(b"unreadable record")
-        with patch.object(for_you, "read_for_console", return_value=snapshot):
+            folder = list_records.folder(MORTY.id)
+            path = folder / f"{quiet.id}.md"
+            original = path.read_bytes()
+            _ = path.write_bytes(b"unreadable record")
+            entry, = folder.parent.glob(f".*-projection/{go_item}.json.z")
+            entry.unlink()
             partial = console.for_you_payload(delivery_status=status)
-        self.assertEqual((partial.get("count"), partial.get("partial"), partial.get("stale"), partial.get("kept_parts")),
-                         (6, True, True, (for_you.ForYouCountPart.LIST,)))
+            self.assertEqual((partial.get("count"), partial.get("partial"), partial.get("stale"), partial.get("kept_parts")),
+                             (6, True, True, (for_you.ForYouCountPart.LIST,)))
+            page = str(self.studio_evaluate("fetch('/console/for-you.html').then(r=>r.text())"))
+            self.assertIn("Publish the change.", page)
+            self.assertIn("List: At least one record could not be read.", page)
+            self.assertIn('data-keep-rows="list-go"', page)
+            the_list.withdraw_ask(MORTY.id, go_item, go_ask, "Done elsewhere.", caller=MORTY)
+            refresh = "window.dispatchEvent(new Event('focus'))"
+            _ = self.studio_evaluate(refresh)
+            self.studio_wait("document.querySelector('[data-for-you-sources]').textContent.includes('List:')")
+            _ = self.studio_evaluate("document.querySelector('[data-go-box-form=go] button').click()")
+            self.studio_wait("document.querySelector('[data-go-failure]')?.textContent.includes('Not sent: This ask is no longer open.')")
+            _ = path.write_bytes(original)
+            _ = self.studio_evaluate(refresh)
+            self.studio_wait("!document.querySelector('[data-go-box-form=go]')")
 
     def test_go_requests_show_as_needs_me_rows_and_no_closes_one(self) -> None:
         # List 3193: open Go requests show oldest first in the rows that stop work now.
@@ -2590,7 +2615,8 @@ window.fetch=async(_path,options={})=>{
             list_page.recover_pending(self.root / "reviews")
             send.assert_called_once()
         self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id)),
-                         {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
+                         {key: replace(value, state="sent", confirmed_recipients=(MORTY.id,), delivered_at=NOW)
+                          for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
         def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
@@ -2630,7 +2656,9 @@ window.fetch=async(_path,options={})=>{
             self.assertEqual(send.call_count, 4)
             list_page.recover_pending(self.root / "reviews")
             self.assertEqual(send.call_count, 6)
-            self.assertEqual(list_records.load(MORTY.id, item.id), pending)
+            expected = tuple(replace(entry, what=replace(entry.what, failed_recipients=(MORTY.id,)))
+                             if isinstance(entry.what, list_records.PageFeedback) else entry for entry in pending.log)
+            self.assertEqual(list_records.load(MORTY.id, item.id), replace(pending, log=expected))
         with patch.object(change_page, "send_to_staff") as send:
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             send.assert_called_once()
