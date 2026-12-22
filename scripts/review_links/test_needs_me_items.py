@@ -789,6 +789,21 @@ window.reloadRetries=async row=>{
  edit('Different');
  finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
  check(field.value==='Different' && retryDraft(row.dataset.key)==='Different','Keep the newer Tell.');
+ readback=()=>({complete:true,words_retries:[restored]});
+ await reloadRetries(row);
+ edit(' Saved words ');
+ readback=()=>({complete:true,words_retries:[]});
+ await reloadRetries(row);
+ check(!field.value && !retryDraft(row.dataset.key),'Clear delivered words that have outer spaces.');
+ readback=()=>({complete:true,words_retries:[restored]});
+ await reloadRetries(row);
+ edit('Saved words');
+ field.form.querySelector('[data-words-retry] button').click();
+ row.querySelector('.list-toggle').click();await flush();
+ readback=()=>({complete:true,words_retries:[]});
+ finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ row.querySelector('.list-toggle').click();await flush();
+ check(!field.value && !retryDraft(row.dataset.key),'Clear delivered words on a collapsed card.');
  edit('Held words');submit('tell',field.form);finishPost({words_receipt:true,delivery:'check'});await flush();
  const count=requests.length;
  field.form.requestSubmit(field.form.querySelector('[value="tell"]'));await flush();
@@ -851,6 +866,11 @@ window.reloadRetries=async row=>{
  finishWordsStatus({words_receipt:false,priority_outcome:'unknown',words_delivery:'absent'});await flush();
  check(sessionStorage.getItem('studio-priority-words/'+current.dataset.key+'/pending')===priority.toString() &&
   refreshed.querySelector('[data-words-retry]')?.innerText.includes('First task'),'Keep a priority without a receipt.');
+ const kept=refreshed.querySelector('[data-words-retry] button');
+ kept.focus();
+ await reloadRetries(current);
+ finishWordsStatus({words_receipt:false,priority_outcome:'unknown',words_delivery:'absent'});await flush();
+ check(document.activeElement===kept,'Keep focus on the priority retry during a status check.');
 """, add_item=False, reduced_motion=True)
 
         closed_answer = the_list.close(MORTY.id, item.id, "The report is complete.", source=MORTY.name)

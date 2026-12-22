@@ -10577,7 +10577,8 @@ function bindFeedbackForm(form,view=tableView){
    catch(error){showActionFailure(notice,error.message);}
   };
   form.clearSentWords=(stamp,sent)=>{
-   if(words.value!==sent || (stamp!==undefined && draftStamp!==stamp)) return;
+   // The server removes outer spaces from the words that it sends.
+   if(words.value.trim()!==sent?.trim() || (stamp!==undefined && draftStamp!==stamp)) return;
    words.value='';syncTell();
   };
   const clearSentDraftFields=(stamp,sent)=>{
@@ -11442,7 +11443,7 @@ function bindActionWordsRetries(item,view){
  const works=source?.dataset.worksRetryRequests?.split(' ');
  const closed=item.dataset.state==='Closed' || Boolean(works);
  const signature=JSON.stringify([closed,works,...Array.from(records ?? [],([id,r])=>
-  [id,r.sending,r.typedTell,r.go,r.data.has('answer'),r.data.get('words'),r.preview,r.failed])]);
+  [id,Boolean(r.sending),Boolean(r.typedTell),Boolean(r.go),r.data.has('answer'),r.data.get('words'),r.preview,r.failed])]);
  if(previous?.retrySignature===signature) return;
  previous?.remove();
  if(!records?.size) return;
@@ -11506,9 +11507,9 @@ function confirmTell(key,record){
  const sent=record.preview?.words ?? record.data.get('words');
  if(!sent) return;
  const draft=drafts.get(key);
- const clear=draft?.words===sent;
+ const clear=draft?.words?.trim()===sent.trim();
  let notice;
- for(const item of [tableView.openItem,activeListCard()?.item]){
+ for(const item of new Set([rowIn(content,key),tableView.openItem,activeListCard()?.item])){
   if(item?.dataset.key!==key) continue;
   const detail=recordDetails(item);
   const form=detail?.querySelector('[data-feedback-form]');
