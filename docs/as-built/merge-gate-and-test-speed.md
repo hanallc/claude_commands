@@ -1236,13 +1236,18 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   With no job running, the governor always permits one job.
   Completed jobs update their peak records; jobs stopped at the time or memory limit do not.
   Samples do not change reservation sizes during the run.
-  A test module above this limit stops, whether it runs alone or beside other jobs.
-  The sample includes resident and swapped memory for the module and its descendants.
+  Admission, peak records and reports use the resident and swapped memory samples.
+  When a module and its descendants exceed the limit in one sample, the runner reads their proportional set size (PSS).
+  It adds `Pss` and `SwapPss` from each process's `/proc/<pid>/smaps_rollup`.
+  Each process counts only its share of shared pages.
+  The runner counts resident and swapped memory for a process it cannot read. An exited process counts zero.
+  The runner stops the module only when this fresh PSS total exceeds the limit.
+  The AWS box uses the same check with `gate_box_module_memory_gib`.
   The type-check job has no memory stop.
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.
   Another memory stop after the last allowed rerun fails the gate and retains the reason.
-  Each stop sends the `gate-alerts` duty holder a message with the gate, module, peak, limit, and next action.
+  The shared runner sends the `gate-alerts` duty holder the gate, module, PSS at the stop, limit and next action.
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.
