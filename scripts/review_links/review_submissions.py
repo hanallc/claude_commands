@@ -318,7 +318,7 @@ def _awaiting_reply(record: NativeSubmittedRecord) -> bool:
         case Issue():
             return proposal_issue.pending_review_reply(record)
         case investigation.Investigation():
-            return record.state == investigation.InvestigationState.OPEN
+            return investigation.awaits_reply(record)
 
 
 @dataclass(frozen=True)

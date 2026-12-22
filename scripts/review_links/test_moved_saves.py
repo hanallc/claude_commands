@@ -465,6 +465,41 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIn("Close item", notice.words)
         self.assertIn(review_page.card_url(key), notice.words)
 
+    def test_a_closed_item_keeps_the_request_of_a_moved_bug_open(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
+            saved = review_submissions.submit(case.submission_request(new_item_dialog.SubmissionKind.BUG, row.keeper),
+                                              initial_delivery=review_submissions.InitialDelivery())
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()):
+            review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
+        destination = investigation.load(saved.owner, saved.id).list_destination
+        assert isinstance(destination, ListDestination)
+        item = list_records.load(row.keeper, f"L{destination.number}")
+        plan = family_move.make_plan(Family.INVESTIGATIONS)
+        family_move.write_plan(plan)
+        for write in family_move.missing_words(plan).values():
+            write.save()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.INVESTIGATIONS: Route.MOVED})
+        original = saved.path.read_bytes()
+        closed = the_list.close(row.keeper, item.id, "Finished the work.", source="nate")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            change_page.recover_review_messages(change_page.DeliveryStatus(case.root))
+            sent.assert_called_once()
+            self.assertIn(saved.words, cast(str, sent.call_args.args[2]))
+            self.assertEqual(change_page.resend_submission_reply(saved.key), saved.id)
+            self.assertEqual(sent.call_count, 2)
+        self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+        self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+        with self.assertRaisesRegex(Exception, "not waiting for a reply"):
+            _ = change_page.resend_submission_reply(saved.key)
+        with self.assertRaisesRegex(Exception, "no longer accepts this reply"):
+            _ = review_submissions.answer(saved.key, "Another answer.", saved.reply_token)
+        current = list_records.load(row.keeper, item.id)
+        self.assertIs(current.state, list_records.ItemState.CLOSED)
+        self.assertEqual((current.owner, current.marks), (closed.owner, closed.marks))
+        self.assertEqual(investigation.load(saved.owner, saved.id).answer, "The label was wrong.")
+        self.assertEqual(saved.path.read_bytes(), original)
+
     def test_late_screenshot_uses_the_original_submission(self) -> None:
         case, _, row = self.filed_studio_team_question()
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, row.keeper),

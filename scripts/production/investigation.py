@@ -562,6 +562,14 @@ def history_fields(record: Investigation, report: list_records.ListReport) -> Mo
     return fields
 
 
+def awaits_reply(record: Investigation) -> bool:
+    """An answer or a read mark completes a request of nate. A Closed List item alone does not."""
+    return record.state is InvestigationState.OPEN or (
+        record.state is InvestigationState.READ and not record.answered and not record.read
+        and isinstance(record.submission, new_item_dialog.ReviewSubmission)
+        and isinstance(record.list_destination, ListDestination))
+
+
 def moved_destination(key: str) -> ListDestination | NoListDestination:
     lookup = cast(Callable[[str], ListDestination | NoListDestination],
                   import_module("scripts.production.family_move").investigation_destination)
@@ -1053,8 +1061,9 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
                 _ = delivery_state.question_exchange_for_reply(question, question_id, text.strip())
             except delivery_state.StaleQuestionExchange as error:
                 raise InvestigationError(str(error)) from None
-    repeated = item.state == InvestigationState.ANSWER_READY and item.answer == text
-    if item.state != InvestigationState.OPEN and not repeated:
+    repeated = (item.state is not InvestigationState.OPEN and bool(item.answered) and not item.read
+                and item.answer == text)
+    if not awaits_reply(item) and not repeated:
         if isinstance(reply, SubmissionReply):
             raise InvestigationError("This item no longer accepts this reply.")
         raise InvestigationError(f"{identity}: cannot answer an investigation in state {item.state}")
