@@ -443,6 +443,7 @@ Each request checks the service command and environment together.
 If either differs, the request replaces the timer once the service stops.
 After a code rollback, run `systemctl --user stop director-group-retry-linux.timer` on natedev.
 For the Mac timer, run `systemctl --user stop director-group-retry-darwin.timer` on natedev.
+After rollback, the old timers return only when a session starts with a saved group.
 The timer stays active when no group waits.
 The launcher checks batch files, retirement journals and staff mailboxes before it loads the delivery code.
 A missing folder counts as empty. The scan reports a folder that it cannot read.
@@ -461,8 +462,10 @@ An earlier pending group delays a later group for the same owner.
 The scan uses the retirement journal and staff receipt to recover groups for retired directors.
 A busy lock, a pending receipt or an unreadable file keeps the timer active.
 The first busy attempt prints one line to stderr. The delivery prints the wait time.
-The scan reports a missing retirement receipt on each attempt.
-A timer start failure reports an error and preserves the saved groups.
+The scan reports a missing staff receipt for a retirement journal on each attempt.
+For a saved group without a director or a local retirement journal, the scan logs one line and sends one notice to MESSAGE_OWNER_NOTICES.
+An empty retired mailbox needs no journal.
+If the timer fails to start, the caller reports the error and still starts direct delivery to a live director.
 A normal send checks for a due group before it saves the new message.
 
 Send tries immediate delivery to an active producer for messages with `--urgent` or the prefix `URGENT:`.

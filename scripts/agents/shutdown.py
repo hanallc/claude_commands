@@ -3707,16 +3707,28 @@ def release_retirement_groups(row: staff.StaffRow) -> bool:
     return True
 
 
-def release_saved_retirement_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> None:
+def report_unowned_group(target: str, receipt: str, reason: str, record: staff.StaffSnapshot) -> None:
+    from scripts.message import send
+
+    key = f"missing-recipient:owner:director-group:{target}:{receipt}"
+    if send.once_accepted(key):
+        return
+    reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+    _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
+                                 "Check the saved group and restore its delivery route.")
+    print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
+
+
+def release_saved_retirement_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
     """Retry only the group delivery from a local retirement journal."""
     from scripts.message import send
 
     try:
         row = retirement_receipt(identity, record)
         if isinstance(row, NoRetirementReceipt) or row.id != identity:
-            raise ValueError("the director's retirement journal is unavailable")
+            return report_missing_journal(identity, record)
         if not send.retired_director_groups_pending(identity, str(row.current_session)):
-            return
+            return 0
         if base_kind(row.kind) == "showrunner":
             saved = read_showrunner_retirement(row)
             host = showrunner_retirement_machine(row)
@@ -3734,8 +3746,36 @@ def release_saved_retirement_groups(identity: staff.StaffId, record: staff.Staff
                 raise ValueError("the local retirement journal has no staff receipt")
             require_retirement_receipt(row, token)
         send.release_retired_director_groups(row)
+        return 0
     except (RetirementDeferred, RetirementRace) as error:
         raise ValueError(str(error)) from error
+
+
+def report_unowned_session(session: str, record: staff.StaffSnapshot) -> int:
+    key = review_hold.BatchRecipientKey.director(session)
+    saved = review_hold.reservation_snapshot(key).saved
+    if not saved:
+        return 0
+    first = saved[0]
+    report_unowned_group(f"session:{session}", first.message_id or str(first.sent),
+                         "No current director owns this group.", record)
+    return 1
+
+
+def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
+    from scripts.message import send
+
+    groups = review_hold.scan_director_batches()
+    groups.require_complete()
+    pending = 0
+    for session in groups.conversations_for(identity, ""):
+        pending |= report_unowned_session(session, record)
+    mailbox = send.retired_director_mailbox(identity)
+    if mailbox:
+        report_unowned_group(send.staff_queue_key(identity), mailbox[0][0],
+                             "The director's retirement journal is unavailable.", record)
+        return 1
+    return pending
 
 
 def scan_director_group_recovery() -> int:
@@ -3764,7 +3804,12 @@ def scan_director_group_recovery() -> int:
                 if row is not None and row.kind in ("unit", "showrunner"):
                     owners.add(row.id)
                 elif row is None:
-                    report(f"{session}: no current director owns this group")
+                    try:
+                        with send.recipient_release_budget(deadline):
+                            if report_unowned_session(session, record):
+                                failed = True
+                    except RETIREMENT_IO_ERRORS as error:
+                        report(f"{session}: {error}")
             else:
                 owners.add(owner)
         for folder, pattern, prefix in ((retirement_journal_folder(), "*.json", ""),
@@ -3813,19 +3858,16 @@ def recover_director_groups(identity: staff.StaffId, record: staff.StaffSnapshot
         row = record.by_id(identity)
         if row is not None:
             return _release_live_director(row)
-        else:
-            if identity in record.retirement_cleanup:
-                release_saved_retirement_groups(identity, record)
-            else:
-                journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
-                current = ""
-                if not isinstance(journal, NoRetirementJournal):
-                    retired = staff.StaffRow.from_json(journal.get("completed_row"))
-                    if retired.id != identity:
-                        raise ValueError("the director's retirement journal names another owner")
-                    current = str(retired.current_session)
-                if send.retired_director_groups_pending(identity, current):
-                    raise OSError("the staff record does not confirm retirement for the saved groups")
+        if identity in record.retirement_cleanup:
+            return release_saved_retirement_groups(identity, record)
+        journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
+        if isinstance(journal, NoRetirementJournal):
+            return report_missing_journal(identity, record)
+        retired = staff.StaffRow.from_json(journal.get("completed_row"))
+        if retired.id != identity:
+            raise ValueError("the director's retirement journal names another owner")
+        if send.retired_director_groups_pending(identity, str(retired.current_session)):
+            raise OSError("the staff record does not confirm retirement for the saved groups")
     except RETIREMENT_IO_ERRORS as error:
         print(f"director group for {identity}: {error}", file=sys.stderr, flush=True)
         return 1

@@ -2024,7 +2024,9 @@ def arm_director_group_retry() -> None:
     unit = f"director-group-retry-{sys.platform}"
     shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
     command, environment = _timer_invocation([str(shell), "--retry"])
-    expected = f" ; argv[]={' '.join(command)} ; "
+    # The remote systemd-run resolves ssh on natedev.
+    program = "/run/current-system/sw/bin/ssh" if command[0] == "ssh" else command[0]
+    expected = f" ; argv[]={' '.join([program, *command[1:]])} ; "
     settings = {arg.removeprefix("--setenv=") for arg in environment}
 
     def retry_state() -> Literal["missing", "current", "busy", "stale"]:
@@ -2046,7 +2048,11 @@ def arm_director_group_retry() -> None:
             return "stale"
         return "busy"
 
-    state = retry_state()
+    try:
+        state = retry_state()
+    except OSError:
+        # A failed read cannot justify a stop. The unit name protects an existing timer.
+        state = "missing"
     if state in ("current", "busy"):
         return
     if state == "stale" and not _stop_timer(unit, known_active=True):
@@ -2081,9 +2087,11 @@ def migrate_director_group_retry(unit: str, identity: str = "") -> int:
 
 
 def start_director_batch_release(identity: StaffId) -> None:
-    arm_director_group_retry()
-    shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
-    _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
+    try:
+        arm_director_group_retry()
+    finally:
+        shutdown = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+        _start_release([sys.executable, str(shutdown), "_release-director-groups", identity])
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
