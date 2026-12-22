@@ -96,7 +96,6 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Per region and type streak")
         self.assertEqual(launch_problem.clears, "A confirmed launch in that region and type")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
-        self.assertIsInstance(launch_problem.sender, registry.Built)
         self.assertIs(launch_problem.switch, registry.Switch.ON)
 
     def test_aws_failure_alerts_route_to_the_aws_notices_duty(self) -> None:
@@ -149,9 +148,6 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(len(numbers), len(set(numbers)))
         for alert in registry.alerts():
             with self.subTest(alert=alert.number):
-                if isinstance(alert.sender, registry.Missing):
-                    self.assertIs(alert.switch, registry.Switch.LOCKED)
-                    continue
                 self.assertEqual(alert.switch is registry.Switch.LOCKED, bool(alert.locked))
                 for program in alert.program.split(", "):
                     if not program.startswith("/etc/"):
