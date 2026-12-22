@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -27,17 +27,19 @@ from scripts.review_links.list_page import owner_name
 
 
 GROUPS = ("Proposals", "Efficiency", "Next")
-HEADER = "| Source | Title | Owner | Age in days | Answer | Reason |"
-RULE = "| --- | --- | --- | ---: | --- | --- |"
+HEADER = "| Source | Title | Requester | Owner | Age in days | Answer | Reason |"
+RULE = "| --- | --- | --- | --- | ---: | --- | --- |"
 # An editor can align the columns.
 TABLE = re.compile(r"\s*\|\s*".join(map(re.escape, HEADER.strip("| ").split(" | "))) + r"\s*\|\s*\n[|: -]+$", re.MULTILINE)
 # These moves saved nate as the requester of each Proposal.
 MOVE_SOURCES = ("moved from Review", "efficiency ledger")
+REQUESTER_NOT_KNOWN = "requester not known"
 
 
 class CullRow(NamedTuple):
     source: str
     title: str
+    requester: str
     owner: str
     days: str
 
@@ -52,8 +54,21 @@ def age(now: datetime, opened: list_records.Timestamp) -> str:
     return str(max(0, (now - opened.astimezone(UTC)).days))
 
 
-def nate_asked(item: ListItem) -> bool:
-    return item.requested_by is RequestedBy.NATE and not (item.log and item.log[0].source in MOVE_SOURCES)
+def requester(item: ListItem, members: staff.StaffSnapshot) -> str:
+    if item.requested_by is not RequestedBy.NATE:
+        return owner_name(members, staff.StaffId(item.requested_by))
+    return REQUESTER_NOT_KNOWN if item.log and item.log[0].source in MOVE_SOURCES else "nate"
+
+
+def read_asked(path: Path) -> dict[str, str]:
+    """Read the items that nate asked for in the original record, with the words that prove it."""
+    asked: dict[str, str] = {}
+    for line in filter(str.strip, path.read_text(encoding="utf-8").splitlines()):
+        identity, _, proof = line.partition(" ")
+        if not re.fullmatch(r"L\d+", identity) or not proof.strip():
+            raise ValueError(f"{path}: expected an item number and the words of the record: {line}")
+        asked[identity] = proof.strip()
+    return asked
 
 
 def line_dates(path: Path, lines: list[str]) -> list[datetime]:
@@ -91,13 +106,15 @@ def next_rows(folders: Sequence[Path], now: datetime) -> list[CullRow]:
             owner = cell(path.name.removesuffix("-next.md"))
             for i in opened:
                 source = cell(f"{path}:{i + 1}")
-                rows.append(CullRow(source, cell(lines[i][5:].strip()), owner, age(now, dates[i])))
+                rows.append(CullRow(source, cell(lines[i][5:].strip()), REQUESTER_NOT_KNOWN, owner, age(now, dates[i])))
     return rows
 
 
-def cull(items: Iterable[ListItem], members: staff.StaffSnapshot, now: datetime, folders: Sequence[Path]) -> str:
+def cull(items: Iterable[ListItem], members: staff.StaffSnapshot, now: datetime, folders: Sequence[Path],
+         asked: Mapping[str, str]) -> str:
     proposals: list[CullRow] = []
     efficiency: list[CullRow] = []
+    proofs: list[str] = []
     both = requested = tagged = 0
     for item in items:
         if item.state is ItemState.CLOSED:
@@ -108,12 +125,15 @@ def cull(items: Iterable[ListItem], members: staff.StaffSnapshot, now: datetime,
             continue
         tagged += int(efficient)
         both += int(proposal and efficient)
-        if proposal and nate_asked(item):
+        who = requester(item, members)
+        if proposal and (who == "nate" or item.id in asked):
             requested += 1
+            if who != "nate":
+                proofs.append(f"- {item.id}, {cell(item.title)}: {cell(asked[item.id])}")
             continue
         group = proposals if proposal else efficiency
         owner = cell(owner_name(members, item.owner))
-        group.append(CullRow(item.id, cell(item.title), owner, age(now, item.opened)))
+        group.append(CullRow(item.id, cell(item.title), cell(who), owner, age(now, item.opened)))
     plans = next_rows(folders, now)
     lines = ["# Cull report", "", shown_time(now, labeled=True), "",
              f"- Open Proposals — Dec 5: 216. Now: {len(proposals) + requested}.",
@@ -122,6 +142,8 @@ def cull(items: Iterable[ListItem], members: staff.StaffSnapshot, now: datetime,
              f"- Items in both groups: {both}.",
              f"- Proposals that nate requested and the cull excludes: {requested}.", "",
              "Enter `keep as a Proposal` or `close` and a reason for each row.", ""]
+    if proofs:
+        lines.extend(("The original record shows that nate asked for these Proposals:", "", *proofs, ""))
     groups = dict(zip(GROUPS, (proposals, efficiency, plans), strict=True))
     for name, rows in groups.items():
         lines.append(f"- {name} rows: {len(rows)}")
@@ -151,10 +173,10 @@ def check(report: str) -> int:
             errors.append(f"{name}: expected {count[1]} rows. Found {len(rows)}.")
         for row in rows:
             cells = [part.strip() for part in re.split(r"(?<!\\)\|", row)]
-            if len(cells) != 8 or cells[0] or cells[-1]:
+            if len(cells) != 9 or cells[0] or cells[-1]:
                 errors.append(f"{name}: invalid row {row}")
                 continue
-            source, answer, reason = cells[1], cells[5], cells[6]
+            source, answer, reason = cells[1], cells[6], cells[7]
             expected[source] -= 1
             if answer not in ("keep as a Proposal", "close"):
                 errors.append(f"{source}: invalid answer." if answer else f"{source}: missing answer.")
@@ -190,6 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     report = commands.add_parser("cull")
     _ = report.add_argument("--next", type=Path, action="append", required=True)
+    _ = report.add_argument("--asked", type=Path, help="one item number and the words of its original record on each line")
     for command in (report, commands.add_parser("new")):
         _ = command.add_argument("--out", type=Path, required=True)
     _ = commands.add_parser("check").add_argument("file", type=Path)
@@ -203,8 +226,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         members, now = staff.snapshot(), the_list.now()
         if members.completeness is staff.StaffCompleteness.INCOMPLETE:
             raise ValueError("The staff record is not complete.")
-        text = (cull(items, members, now, cast(list[Path], args.next)) if verb == "cull"
-                else new_items(items, members, now))
+        if verb == "cull":
+            proof = cast(Path | None, args.asked)
+            text = cull(items, members, now, cast(list[Path], args.next), read_asked(proof) if proof else {})
+        else:
+            text = new_items(items, members, now)
         write_text_atomic(cast(Path, args.out), text)
         return 0
     except (OSError, ValueError) as error:

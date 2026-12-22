@@ -46,7 +46,7 @@ class CullReportTests(ListPageFixture):
             _ = the_list.add(MORTY.id, title, owner=OWNER.id, requested_by=requester, source="morty",
                              changes={"item_type": kind, "tags": tags})
         _ = the_list.close(MORTY.id, "L5", "Complete.", source="morty")
-        for source in cull_report.MOVE_SOURCES:
+        for source in (*cull_report.MOVE_SOURCES, "moved from Review"):
             _ = the_list.add(MORTY.id, f"From {source}", owner=OWNER.id, requested_by=list_records.RequestedBy.NATE,
                              source=source, changes={"item_type": ItemType.PROPOSAL})
         folder = self.root / "plans"
@@ -55,17 +55,21 @@ class CullReportTests(ListPageFixture):
         _ = plan.write_text("- [x] Done\n- [ ] Read the notes\n  - [ ] Nested\n")
         saved = (NOW - timedelta(days=3, hours=23)).timestamp()
         os.utime(plan, (saved, saved))
-        original = self.report("cull", "--next", str(folder))
-        self.assertIn("Dec 5: 216. Now: 4.", original)
+        asked = self.root / "asked.txt"
+        _ = asked.write_text("L8 You asked for a proposal.\n")
+        original = self.report("cull", "--next", str(folder), "--asked", str(asked))
+        self.assertIn("Dec 5: 216. Now: 5.", original)
         self.assertIn("Dec 5: 165. Now: 3.", original)
         self.assertIn("Dec 5: 108. Now: 1.", original)
         self.assertIn("both groups: 2", original)
-        self.assertIn("excludes: 1", original)
-        self.assertIn("| L1 | Fix A &#124; B | sdlc | 0 |  |  |", original)
+        self.assertIn("excludes: 2", original)
+        self.assertIn("| L1 | Fix A &#124; B | sdlc | sdlc | 0 |  |  |", original)
         self.assertIn("| L3 | Reduce the wait", original)
-        self.assertIn("| L6 | From moved from Review |", original)
-        self.assertIn("| L7 | From efficiency ledger |", original)
-        self.assertIn("builder-next.md:2 | Read the notes | builder | 3 |  |  |", original)
+        self.assertIn("| L6 | From moved from Review | requester not known |", original)
+        self.assertIn("| L7 | From efficiency ledger | requester not known |", original)
+        self.assertIn("builder-next.md:2 | Read the notes | requester not known | builder | 3 |  |  |", original)
+        self.assertIn("- L8, From moved from Review: You asked for a proposal.", original)
+        self.assertNotIn("| L8 |", original)
         for title in ("Keep private", "Other work", "Old proposal", "Nested"):
             self.assertNotIn(title, original)
         rows = [line for line in original.splitlines() if line.endswith("|  |  |")]
@@ -101,8 +105,8 @@ class CullReportTests(ListPageFixture):
         other.mkdir()
         _ = (other / "unit-next.md").write_text("- [ ] Third\n")
         report = self.report("cull", "--next", str(repo), "--next", str(other))
-        self.assertIn("unit-next.md:1 | First part | unit | 12 |", report)
-        self.assertIn("unit-next.md:2 | Second | unit | 2 |", report)
+        self.assertIn("unit-next.md:1 | First part | requester not known | unit | 12 |", report)
+        self.assertIn("unit-next.md:2 | Second | requester not known | unit | 2 |", report)
         self.assertIn("other/unit-next.md:1 | Third |", report)
 
     def test_new_groups_only_new_work(self) -> None:

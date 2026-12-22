@@ -14,7 +14,7 @@ Run these commands from the repository root. Keep the reports outside the List s
 1. Create the cull report.
 
    ```sh
-   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --out cull.md
+   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --asked asked.txt --out cull.md
    ```
 
 2. Read each item or plan line.
@@ -36,7 +36,9 @@ The cull counts each item outside Closed. It compares the totals with the counts
 A Proposal with the `efficiency` tag counts in both totals. It has one row under Proposals.
 The report counts Proposals that nate requested but gives them no rows.
 Two moves saved nate as the requester of each Proposal that they made: `moved from Review` and `efficiency ledger`.
-These Proposals have rows.
+These saved requesters prove nothing, thus each of these Proposals has a row with `requester not known`.
+When the original record shows that nate asked, put the item number and the words of the record on one line of the `--asked` file.
+The report then gives the item no row. It shows the words above the tables.
 
 Supply `--next` once for each folder. The tool reads lines that start with `- [ ]` in each `*-next.md` file.
 Git blame supplies the author time for each line. Outside Git, the tool uses the file modification time.
