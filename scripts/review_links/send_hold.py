@@ -1131,7 +1131,9 @@ class Holds:
     def expire(self) -> None:
         """Keep incomplete requests and files that the server cannot read."""
         oldest = time.time() - result_keep_seconds()
-        self._expire_refusals(oldest)
+        # A refusal stays as long as an applied result and its confirmation mark together.
+        oldest_refusal = oldest - result_keep_seconds()
+        self._expire_refusals(oldest_refusal)
         if not self._folder.is_dir():
             return
         for path in self._folder.iterdir():
@@ -1146,8 +1148,7 @@ class Holds:
                     saved = self._read_hold(path)
                     if saved is not BadFile.UNREADABLE and saved["state"] == "released":
                         if _refused(saved):
-                            # A refusal stays as long as an applied result and its confirmation mark together.
-                            if saved["released_at"] < oldest - result_keep_seconds():
+                            if saved["released_at"] < oldest_refusal:
                                 path.unlink(missing_ok=True)
                         elif saved["released_at"] < oldest:
                             self.confirm(path.stem)
