@@ -2634,7 +2634,40 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 return copy.hold(rule, path, 1, "site", "rename", "old", "new", self.blob(rule), "1")
 
             self._check_writer_rollback(copy, "INSERT ON held_findings", hold)
-            self.assertEqual(hold(), hold())
+            finding = hold()
+            self.assertEqual(finding, hold())
+            self.assertEqual(copy.judged_commit(finding), style_ledger.JudgedCommit(self.initial_tip))
+            self.assertEqual(copy.finding_anchor(finding), style_ledger.FindingAnchor(self.initial_tip, path, 1))
+            missing = replace(finding, follow=style_ledger.FollowedDeclaration(path, 1, "0" * 40))
+            self.assertEqual(copy.finding_anchor(missing), style_ledger.NeedsJudgment("last follow commit is missing"))
+            for context in (nullcontext(), copy.finding_reads()):
+                with context:
+                    self.assertEqual(copy.held_findings(style_ledger.AllHeldFindings()), (finding,))
+                    self.assertEqual(copy.held_findings(style_ledger.UnfiledFindingsFromOpenTickets()), (finding,))
+                    self.assertEqual(copy.held_findings(style_ledger.HeldFindingsInState("unfiled")), (finding,))
+                    self.assertEqual(copy.held_findings(style_ledger.HeldFindingsInState("waived")), ())
+            ticket = copy.ticket_get("1").copy()
+            ticket["cells"] = [[rule, path]]
+            self.assertEqual(copy.structure_phase_findings(ticket), (finding,))
+            ticket["files"] = []
+            self.assertEqual(copy.structure_phase_findings(ticket), ())
+            ticket["cells"] = []
+            ticket["files"] = [path]
+            self.assertEqual(copy.structure_phase_findings(ticket), ())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE held_findings SET state='waived',anchor_commit='' WHERE finding_id=?", (finding.finding_id,))
+            ticket["rules"] = []
+            ticket["files"] = []
+            ticket["cells"] = [[rule, "crates/alpha"]]
+            waived, = copy.structure_phase_findings(ticket)
+            self.assertEqual(waived.finding_id, finding.finding_id)
+            self.assertIsInstance(waived.state, style_ledger.Waived)
+            self.assertEqual(copy.finding_anchor(waived), style_ledger.NeedsJudgment("no source anchor matches the stored coordinate"))
+            ticket["cells"] = [["other", "crates/alpha"]]
+            self.assertEqual(copy.structure_phase_findings(ticket), ())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE held_findings SET state='unfiled',anchor_commit=? WHERE finding_id=?",
+                               (self.initial_tip, finding.finding_id))
             replies.append(self._held_output(copy))
             self.assertEqual(replies[-1][0], 0)
 
@@ -2866,11 +2899,28 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                           [finding.path], [rule], proposal=str(self.root / "decision.md"), finding_ids=(finding.finding_id,))
         ledger.ticket_assign("19001", "main")
         ledger.ticket_add("20001", ticket_owner_id("queued"), "read", "names", "crates/beta", [self.sources[2]], [rule])
+        original_rule = next(item for item in rules.load_rules(self.repo) if item.rule_id == rule)
         rule_file = self.rule_dir / "site-rule.md"
         _ = rule_file.write_text(rule_file.read_text() + "New requirement.\n")
         definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.judged_again_without(finding, original_rule), style_ledger.NotJudgedAgain())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute('INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,'
+                               + 'verdict_detail,ticket,worker,recorded_at,generation) '
+                               + 'SELECT rule,rule_blob,input_scope,input_fingerprint,path,"commit",'
+                               + "'clean','','other',worker,'9',generation FROM judgments WHERE ticket='4001'")
+                later = cast(int, db.execute("SELECT max(id) FROM judgments").fetchone()[0])
+            self.assertEqual(copy.judged_again_without(finding, original_rule), style_ledger.NotJudgedAgain())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE judgments SET input_fingerprint='old' WHERE ticket='4001'")
+            self.assertEqual(copy.judged_again_without(finding, original_rule),
+                             style_ledger.SupersedingJudgment(later, "clean", finding.rule_blob))
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE judgments SET input_fingerprint=(SELECT input_fingerprint FROM judgments WHERE id=?) "
+                               + "WHERE ticket='4001'", (later,))
+                _ = db.execute("DELETE FROM judgments WHERE id=?", (later,))
             self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.withdraw_superseded(definitions))
             plan = copy.withdraw_superseded(definitions)
             self.assertEqual([item.finding.finding_id for item in plan.withdrawn], [finding.finding_id])

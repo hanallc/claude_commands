@@ -8413,8 +8413,44 @@ class Ledger:
         except KeyError:
             raise LedgerError(f"unknown held finding {identity}") from None
 
+    def _anchor_read(self, writer: style_reader.TicketWriter, judging: JudgingTicket, read: str,
+                     finding: HeldFinding | None = None, recorded: str = "") -> dict[str, object]:
+        resolved: dict[str, str] = {}
+        request: dict[str, object] = {"read": read, "judging": judging, "recorded": recorded, "resolved": resolved}
+        if finding is not None:
+            request["expected"] = finding.text
+            if isinstance(finding.follow, FollowedDeclaration):
+                request["follow"] = finding.follow.commit
+        while True:
+            reply = json_object(_decision(writer, "finding-anchor", request))
+            if "resolve" in reply:
+                revision = text(reply["resolve"])
+                result = self._resolve_judgment(revision)
+                resolved[revision] = result.commit if isinstance(result, JudgedCommit) else ""
+            elif finding is not None and "blobs" in reply:
+                request["blobs"] = {commit: self._tip(commit).blobs.get(finding.path, "")
+                                    for commit in map(text, json_list(reply["blobs"]))}
+            elif finding is not None and "lines" in reply:
+                lines: dict[str, str] = {}
+                for commit in map(text, json_list(reply["lines"])):
+                    try:
+                        source = self._site_source(self._tip(commit), finding.path)
+                        lines[commit] = source.lines[finding.line - 1] if 1 <= finding.line <= len(source.lines) else ""
+                    except UnicodeDecodeError:
+                        lines[commit] = ""
+                request["lines"] = lines
+            elif finding is not None and "continuity" in reply:
+                base, checkpoint = map(text, json_list(reply["continuity"]))
+                request["continuity"] = (self._is_ancestor(base, checkpoint)
+                                         and self._unchanged_site_lines(base, checkpoint, finding.path).get(finding.line) == finding.line)
+            else:
+                return reply
+
     def _anchor_candidates(self, finding: HeldFinding) -> tuple[str, ...]:
         history = self._finding_history(finding)
+        if self._finding_reader is not None:
+            reply = self._anchor_read(self._finding_reader, history.judging, "candidates", finding, history.anchor_commit)
+            return tuple(map(text, json_list(reply["candidates"])))
         candidates = ((finding.follow.commit,) if isinstance(finding.follow, FollowedDeclaration)
                       else (history.anchor_commit,) if history.anchor_commit else history.judging[0] if history.judging else ())
         return tuple(dict.fromkeys(resolved.commit for candidate in candidates if candidate
@@ -8429,6 +8465,11 @@ class Ledger:
 
     def _prove_finding_anchor(self, finding: HeldFinding) -> FindingAnchor | NeedsJudgment:
         history = self._finding_history(finding)
+        if self._finding_reader is not None:
+            reply = self._anchor_read(self._finding_reader, history.judging, "proof", finding, history.anchor_commit)
+            if "reason" in reply:
+                return NeedsJudgment(text(reply["reason"]))
+            return FindingAnchor(text(reply["commit"]), finding.path, finding.line)
         candidates = self._anchor_candidates(finding)
         if isinstance(finding.follow, FollowedDeclaration) or history.anchor_commit:
             if not candidates:
@@ -8467,8 +8508,8 @@ class Ledger:
         return self._judged_again_without(finding, definition, self._synced_tip())
 
     def _judging_ticket(self, ticket_id: str) -> JudgingTicket:
-        if self._ticket_writer is not None:
-            origin = cast(tuple[str, str] | None, _decision(self._ticket_writer, "finding-origin", ticket_id))
+        if self._finding_reader is not None:
+            origin = cast(tuple[str, str] | None, _decision(self._finding_reader, "finding-origin", ticket_id))
             return ((origin[0], origin[1]),) if origin else ()
         return tuple(cast(list[tuple[str, str]], self._connection.execute(
             "SELECT checkpoint,base FROM tickets WHERE id=?", (ticket_id,),
@@ -8476,18 +8517,40 @@ class Ledger:
 
     def _judged_from(self, judging: JudgingTicket) -> JudgedCommit | NoJudgedCommit:
         """The judging ticket's checkpoint, else its start, from its row as read; reads git and not the ledger."""
+        if self._finding_reader is not None:
+            commit = text(self._anchor_read(self._finding_reader, judging, "judgment")["commit"])
+            return JudgedCommit(commit) if commit else NoJudgedCommit()
         for commit in (commit for commit in (judging[0] if judging else ()) if commit):
-            if self._maintaining_findings:
-                self._finding_objects.add(commit)
-            if commit not in self._resolved_commits:
-                resolved = _git_bytes(self.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", answers=GitExitAnswers(frozenset({0, 1})))
-                self._resolved_commits[commit] = NoJudgedCommit() if resolved.returncode else JudgedCommit(resolved.stdout.decode().strip())
-            judged = self._resolved_commits[commit]
+            judged = self._resolve_judgment(commit)
             if isinstance(judged, JudgedCommit):
                 return judged
         return NoJudgedCommit()
 
+    def _resolve_judgment(self, commit: str) -> JudgedCommit | NoJudgedCommit:
+        if self._maintaining_findings:
+            self._finding_objects.add(commit)
+        if commit not in self._resolved_commits:
+            resolved = _git_bytes(self.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", answers=GitExitAnswers(frozenset({0, 1})))
+            self._resolved_commits[commit] = NoJudgedCommit() if resolved.returncode else JudgedCommit(resolved.stdout.decode().strip())
+        return self._resolved_commits[commit]
+
     def held_findings(self, selection: AllHeldFindings | HeldFindingsInState | UnfiledFindingsFromOpenTickets) -> tuple[HeldFinding, ...]:
+        if self._finding_reader is not None:
+            request = ({"state": selection.state} if isinstance(selection, HeldFindingsInState)
+                       else "open" if isinstance(selection, UnfiledFindingsFromOpenTickets) else "all")
+            if not self._finding_reads:
+                selected = _decision(self._finding_reader, "finding-list", request)
+                return tuple(self._held_from(row) for row in cast(list[HeldFindingRow], selected))
+            stage = self._finding_reads[-1]
+            version = self.selection_version()
+            if stage.version != version:
+                stage.rows = tuple(cast(list[HeldFindingRow], _decision(self._finding_reader, "finding-list", "all")))
+                stage.findings = tuple(self._held_from(row) for row in stage.rows)
+                stage.version = version
+            if isinstance(selection, AllHeldFindings):
+                return stage.findings
+            indices = _decision(self._finding_reader, "finding-indices", request, [(row[10], row[29]) for row in stage.rows])
+            return tuple(stage.findings[index] for index in cast(list[int], indices))
         if self._finding_reads:
             stage = self._finding_reads[-1]
             version = self.selection_version()
@@ -8509,6 +8572,10 @@ class Ledger:
 
     def structure_phase_findings(self, ticket: TicketRecord) -> tuple[HeldFinding, ...]:
         """Read open sites in the ticket files and waived sites in its cell rules."""
+        if self._finding_reader is not None:
+            request = {"structure": {"rules": ticket["rules"], "files": ticket["files"], "cells": ticket["cells"]}}
+            selected = _decision(self._finding_reader, "finding-list", request)
+            return tuple(self._held_from(row) for row in cast(list[HeldFindingRow], selected))
         if not ticket["cells"]:
             return ()
         rows = self._held_rows(
@@ -9248,36 +9315,63 @@ class Ledger:
         for a followed finding whose holding ticket never judged its new cell, any such judgment of the inputs at tip.
         A ticket that holds the finding again takes it over, so that judgment read the changed file and did not hold
         it."""
-        cell = _finding_cell(definition, finding.path, tip)
-        created, followed, updated = cast(tuple[str, str, str], self._connection.execute(
-            "SELECT created_at,followed_at,updated_at FROM held_findings WHERE finding_id=?", (finding.finding_id,)).fetchone())
-        candidates = cast(list[tuple[int, Verdict, str, str, str, str, str, str, str]], self._connection.execute(
-            'SELECT id,verdict,ticket,input_fingerprint,"commit",input_scope,declared_scope,read_files,rule_blob FROM active_judgments '
-            + "WHERE rule=? AND path=? AND verdict!='removed' AND recorded_at>? ORDER BY recorded_at DESC,id DESC",
-            (finding.rule, cell, updated if followed else created),
-        ).fetchall())
-        rows = [row for row in candidates if rule_catalog.judged_text_unchanged(
-            row[8], definition, compared_blob=finding.rule_blob)][:1]
-        holder = {fingerprint for fingerprint, blob in cast(list[tuple[str, str]], self._connection.execute(
-            "SELECT input_fingerprint,rule_blob FROM active_judgments WHERE rule=? AND path=? AND ticket=?",
-            (finding.rule, cell, finding.ticket),
-        ).fetchall()) if rule_catalog.judged_text_unchanged(blob, definition, compared_blob=finding.rule_blob)}
-        if not rows or rows[0][2] == finding.ticket:
-            return NotJudgedAgain()
-        judgment_id, verdict, _, fingerprint, commit, scope, declared, reads, blob = rows[0]
-        # A followed finding's holding ticket judged its old file, so a judgment of its new file after the follow read
-        # that file again.
-        if not ((fingerprint not in holder) if holder else bool(followed)):
-            return NotJudgedAgain()
+        if self._finding_reader is not None:
+            request: dict[str, object] = {
+                "id": finding.finding_id, "rule": finding.rule, "path": finding.path, "ticket": finding.ticket,
+                "pin": finding.rule_blob, "current": definition.blob, "tier": definition.tier,
+                "scope": definition.input_scope, "crates": tip.crate_dirs,
+                "identities": {definition.blob: definition.judgment_identity},
+            }
+            result = _decision(self._finding_reader, "finding-later", request)
+            if result is not None and "pins" in (reply := json_object(result)):
+                pins = set(map(text, json_list(reply["pins"])))
+                request["identities"] = rule_catalog.historical_identities(pins | {definition.blob}, definition)
+                result = _decision(self._finding_reader, "finding-later", request)
+            if result is None:
+                return NotJudgedAgain()
+            reply = json_object(result)
+            if "pins" in reply:
+                raise ChangedBeforeLock("the finding judgments changed during validation")
+            cell = text(reply["cell"])
+            judgment_id, verdict, _, fingerprint, commit, scope, declared, reads, blob = cast(
+                tuple[int, Verdict, str, str, str, str, str, str, str], reply["row"])
+        else:
+            cell = _finding_cell(definition, finding.path, tip)
+            created, followed, updated = cast(tuple[str, str, str], self._connection.execute(
+                "SELECT created_at,followed_at,updated_at FROM held_findings WHERE finding_id=?", (finding.finding_id,)).fetchone())
+            candidates = cast(list[tuple[int, Verdict, str, str, str, str, str, str, str]], self._connection.execute(
+                'SELECT id,verdict,ticket,input_fingerprint,"commit",input_scope,declared_scope,read_files,rule_blob FROM active_judgments '
+                + "WHERE rule=? AND path=? AND verdict!='removed' AND recorded_at>? ORDER BY recorded_at DESC,id DESC",
+                (finding.rule, cell, updated if followed else created),
+            ).fetchall())
+            rows = [row for row in candidates if rule_catalog.judged_text_unchanged(
+                row[8], definition, compared_blob=finding.rule_blob)][:1]
+            holder = {fingerprint for fingerprint, blob in cast(list[tuple[str, str]], self._connection.execute(
+                "SELECT input_fingerprint,rule_blob FROM active_judgments WHERE rule=? AND path=? AND ticket=?",
+                (finding.rule, cell, finding.ticket),
+            ).fetchall()) if rule_catalog.judged_text_unchanged(blob, definition, compared_blob=finding.rule_blob)}
+            if not rows or rows[0][2] == finding.ticket:
+                return NotJudgedAgain()
+            judgment_id, verdict, _, fingerprint, commit, scope, declared, reads, blob = rows[0]
+            # A followed finding's holding ticket judged its old file, so a judgment of its new file after the follow read
+            # that file again.
+            if not ((fingerprint not in holder) if holder else bool(followed)):
+                return NotJudgedAgain()
         # A judgment of an older file at the cell did not read the file the finding is at now.
         judgment = Judgment(blob, fingerprint, commit, verdict, CellInputScope(scope), DeclaredInputScope(declared), _read_files(reads))
+        ancestor = False
         try:
-            current = (self._is_ancestor(commit, tip.commit)
-                       and self._judgment_inputs_match(judgment, tip, _cell_scope(definition, cell, tip), cell, definition.family))
+            ancestor = self._is_ancestor(commit, tip.commit)
+            current = ancestor and self._judgment_inputs_match(judgment, tip, _cell_scope(definition, cell, tip), cell, definition.family)
         except GitReadFailed:
             raise
         except LedgerError:
             current = False
+        if self._finding_reader is not None:
+            selected = _decision(self._finding_reader, "finding-current", (judgment_id, verdict, blob), ancestor, current)
+            if selected is None:
+                return NotJudgedAgain()
+            return SupersedingJudgment(*cast(tuple[int, Verdict, str], selected))
         return SupersedingJudgment(judgment_id, verdict, blob) if current else NotJudgedAgain()
 
     def _superseded(self, definitions: Mapping[str, Rule]) -> Withdrawal:
