@@ -10884,12 +10884,9 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
                       shown_sender: str = "") -> None:
     timeout = operation_deadline.remaining(delivery_timeout())
     if succeeded is None:
-        # Ordinary notices have one attempt, even if the sender refuses delivery.
-        with key_states(require_readable=True) as states:
-            if key in states and delay_notice_attempted(states[key]):
-                return
-            if not shown_sender:
-                states.setdefault(key, {"last": {}})["delay_notice_attempted"] = True
+        states = read_key_states(require_readable=True)
+        if key in states and delay_notice_attempted(states[key]):
+            return
     body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender,
                              message_id=key.removeprefix("group-delay:"))
     summary = ("Recipient has no staff record" if shown_sender else
@@ -10898,6 +10895,11 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
                      key, None, LocalThenPeer(), timeout, "note", NoUserRecipient(),
                      body, None, once_per_key=True))
     if succeeded is None and not shown_sender:
+        # A busy lock can stop the send before delivery. Only a completed attempt counts.
+        if result.outcome in ("retry", "pending"):
+            raise OSError(result.detail)
+        with key_states(require_readable=True) as saved:
+            saved.setdefault(key, {"last": {}})["delay_notice_attempted"] = True
         return
     if result.outcome not in ("sent", "queued", "kept") and not (
             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
