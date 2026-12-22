@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypeVar, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.production import change_review
 from scripts.production.store_owner import document_id
 from scripts.production import staff
@@ -185,6 +186,7 @@ def move_to_end(kind: str, production: Path | None, below: bool = False, *, key:
     return f"{kind}: moved to the end"
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest="action", required=True)

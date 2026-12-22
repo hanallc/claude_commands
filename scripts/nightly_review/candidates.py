@@ -42,6 +42,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import NamedTuple, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.console_text import check as console_text
 from scripts.notify import review
 
@@ -426,6 +427,7 @@ USAGE = ("usage: candidates.py [next | record <report> | outcome <E<n>> "
          "(accepted --applied '<repo> <sha>' | declined | deferred --waiting-why '<reason>' | done | relayed) [--ledger <path>]]")
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["outcome", identity, state, *options]:

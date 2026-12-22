@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple, TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file, file_lock
 from scripts.production import staff
 
@@ -68,6 +69,7 @@ def shown(item: QueuedItem) -> str:
     return f"{item.text} (after {item.after})" if item.after else item.text
 
 
+@admitted
 def rename_dependencies(identity: staff.StaffId, old: str, new: str) -> bool:
     """Update phase references in every unit queue under its write lock."""
     changed = False
@@ -86,6 +88,7 @@ def rename_dependencies(identity: staff.StaffId, old: str, new: str) -> bool:
     return changed
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)

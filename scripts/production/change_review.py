@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, Ty
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.console_text import check as console_text
 from scripts.notify.review import ConsoleDraft
@@ -1741,6 +1742,7 @@ def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
     return folder / f"{PREFIX}{old}.md", folder / f"{PREFIX}{new}.md"
 
 
+@admitted
 def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
     """Carry a showrunner's list in the same operation as its staff rename."""
     folder = change_routing.lists_directory_if_configured()
@@ -3557,6 +3559,7 @@ def unadded_merges(repo: Path, tip: str) -> list[str]:
             if any(not entry_added(have, saved.item, sha) for saved in delivery_store.records_for_merge(sha))]
 
 
+@admitted
 def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
                 record: staff.StaffSnapshot | None = None) -> list[str]:
     """List 2607: before main moves, add the change of each merge in origin/main..tip to its item.
@@ -3592,6 +3595,7 @@ def add_changes(repo: Path, production: Path, merge_branch: str, tip: str,
 BACKFILL_CLOSER = "List 2649 backfill"
 
 
+@admitted
 def close_backfilled_entries(keys: Collection[tuple[str, str]], verdict: str, production: Path, day: date, *,
                              write: bool = True, folder: Path | None = None) -> list[str]:
     """Move matching open entries to Reviewed as the backfill tool.
@@ -3639,6 +3643,7 @@ def _backfill_close(path: Path, row: str, keys: Collection[tuple[str, str]], ver
     return write
 
 
+@admitted
 def remove_changes(merge: str, production: Path) -> list[str]:
     """List 2607: a merge that never reaches main takes back the entries it added before its push."""
     folder = lists_directory()
@@ -3656,6 +3661,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
     return removed
 
 
+@admitted
 def take_back_changes(merges: Iterable[str], production: Path) -> list[str]:
     """List 2607 (Opus read point 3): merges that are undone before main has them take back their entries.
 
@@ -6915,6 +6921,7 @@ def list_ready(repo: Path, production: Path, merge_branch: str, *,
                                                    record=record, selection=selection, known_producer=known_producer)]
 
 
+@admitted
 def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
                     review_list: Path | None = None, record: staff.StaffSnapshot | None = None,
                     selection: ReadinessScan | CompletedStep | AddBeforePush = _READINESS_SCAN,
@@ -7948,6 +7955,7 @@ def _run(options: CommandLine) -> int:
     return 0
 
 
+@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "add-changes", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
