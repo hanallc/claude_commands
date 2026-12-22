@@ -2632,6 +2632,7 @@ window.fetch=async(_path,options={})=>{
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": sequence})
         _ = the_list.add(MORTY.id, "Set the time zone to Eastern time", owner=OTHER.id, source="nate",
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": one_time})
+        _ = the_list.update(MORTY.id, "L1", {"related_to": (2,)}, source="morty")
         first = list_records.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY"), limit)
         _ = the_list.add(MORTY.id, "Check the first run", owner=OWNER.id, source="nate",
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": first})
@@ -2730,8 +2731,14 @@ window.fetch=async(_path,options={})=>{
   const picker=form.querySelector('[data-later-menu]');
   if(picker.hidden) form.querySelector('[data-later-toggle]').click();
   const words=picker.querySelector('[data-schedule-words]');
+  const time=picker.querySelector('[data-later-time]');
+  time.focus();time.click();
+  const times=picker.querySelector('[data-later-times]');
+  check(times.matches(':popover-open'),'The time list opens.');
+  time.click();
   words.value='';
   words.dispatchEvent(new Event('input',{bubbles:true}));
+  check(!times.style.left && !times.style.top && !times.style.maxHeight,'Parking clears the compact position.');
   picker.querySelector('[value=park]').click();
   const dialog=document.querySelector('.schedule-dialog[open]');
   return {dialog,closePicker:()=>form.querySelector('[data-later-toggle]').click(),cancel:async()=>{
@@ -2756,8 +2763,20 @@ window.fetch=async(_path,options={})=>{
 })();
 """)
                 evaluate(r"""
-(() => {
+(async () => {
  const form=openItem(1);
+ recordDetails(row(1)).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const card=overlay.closest('dialog');
+ overlay.querySelector('[data-later-toggle]').click();
+ const date=overlay.querySelector('[data-schedule-date]');
+ const escape=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ date.click();
+ escape();
+ check(card.open && document.activeElement===date && !overlay.querySelector(':popover-open'),
+       'Escape closes the calendar and returns focus to the date.');
+ escape();
+ check(!card.open,'The second Escape closes the card.');
  form.querySelector('[data-later-toggle]').click();
  const select=form.querySelector('[data-repeat]');
  check(select.value==='weekly','The saved weekly rule selects the weekly preset.');
@@ -2784,6 +2803,9 @@ window.fetch=async(_path,options={})=>{
    'The schedule picker stays inside the viewport.');
   const instruction=picker.querySelector('[data-schedule-words]');
   const calendar=picker.querySelector('[data-schedule-date]');
+  const size=getComputedStyle(calendar).fontSize;
+  check(['[data-later-time]','[data-repeat]'].every(selector=>getComputedStyle(picker.querySelector(selector)).fontSize===size),
+   'The List date, time and repeat controls use the same font size.');
   const save=picker.querySelector('[value=park]');
   check(calendar.getBoundingClientRect().bottom<instruction.getBoundingClientRect().top,
    'The picker stacks the fields at this width.');
@@ -2940,8 +2962,15 @@ window.scheduleChecks=(async function*(){
  const words=form=>form.querySelector('[data-schedule-words]');
  const edit=control=>control.dispatchEvent(new Event('input',{bubbles:true}));
  const pickDate=(form,date)=>{
-  form.querySelector('[data-later-month-step="1"]').click();
-  form.querySelector('[data-date="'+date+'"]').click();
+  const calendar=form.querySelector('[data-calendar]');
+  if(!calendar.matches(':popover-open')) form.querySelector('[data-schedule-date]').click();
+  const click=selector=>{
+   const button=calendar.querySelector(selector);
+   check(button.checkVisibility() && !button.disabled,'The calendar must show an active button for '+selector);
+   button.click();
+  };
+  click('[data-later-month-step="1"]');
+  click('[data-date="'+date+'"]');
  };
  const waitForSave=async(form,save,scope,{lost=false,date,instruction,rule,repeatZone,refusal,
                                         advanceRun=false,reason,laterWords}={})=>{
@@ -3020,6 +3049,22 @@ window.scheduleChecks=(async function*(){
   if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
   form.elements.until.value='2026-11-30T09:00';edit(form.elements.until);
   words(form).value=task;edit(words(form));
+  if(number===6){
+   const time=form.querySelector('[data-later-time]');
+   const date=form.querySelector('[data-schedule-date]');
+   const move=step=>form.querySelector('[data-later-month-step="'+step+'"]').click();
+   date.click();
+   for(let month=0;month<4;month++) move(1);
+   form.querySelector('[data-date="2027-03-14"]').click();
+   time.value='02:30';edit(time);
+   check(form.querySelector('[value=park]').disabled &&
+    form.querySelector('[data-schedule-status]').textContent==='This time does not exist on this date.',
+    'The List editor must refuse the skipped hour.');
+   date.click();
+   for(let month=0;month<4;month++) move(-1);
+   form.querySelector('[data-date="2026-11-30"]').click();
+   time.value='09:00';edit(time);
+  }
   if(task){
    const select=form.querySelector('[data-repeat]');
    check([...select.options].map(option=>option.textContent).join('|')===

@@ -406,6 +406,7 @@ background:var(--card);color:var(--ink)}[data-later-menu] .primary{background:va
 [data-later-menu] [data-later-grid] button:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
 [data-later-menu] .later-time{position:relative;margin:0 0 10px}
 [data-later-menu] .later-time label{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:400}
+[data-schedule-picker] .schedule-date-row .later-time label{font-size:inherit}
 [data-later-menu] .later-time input{font:inherit;min-height:32px;width:120px;max-width:100%;box-sizing:border-box;padding:3px 28px 3px 8px;
 border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);color-scheme:light dark}
 [data-later-menu] .later-time input[aria-invalid=true]{border-color:var(--error);color:var(--error)}
@@ -1901,14 +1902,14 @@ function zoneParts(zone,epoch){
   .formatToParts(epoch).map(part=>[part.type,Number(part.value)]));
  return parts;
 }
-function zoneEpoch(zone,year,month,day,minutes){
+function zoneEpoch(zone,year,month,day,minutes,requireExact=false){
  // Use both offsets near the wall time. Choose the earlier repeat or advance through a skipped hour.
  const wall=Date.UTC(year,month-1,day,0,minutes);
  const shownWall=epoch=>{const shown=zoneParts(zone,epoch);
   return Date.UTC(shown.year,shown.month-1,shown.day,shown.hour,shown.minute,shown.second);};
  const offsets=new Set([-86400000,0,86400000].map(delta=>shownWall(wall+delta)-(wall+delta)));
  const candidates=[...offsets].map(offset=>wall-offset),exact=candidates.filter(epoch=>shownWall(epoch)===wall);
- return exact.length ? Math.min(...exact) : Math.max(...candidates);
+ return exact.length ? Math.min(...exact) : requireExact ? NaN : Math.max(...candidates);
 }
 function parseDateTimeDraft(wall){
  const match=/^(\d{4}-\d{2}-\d{2})T([^T]+)$/.exec(wall);
@@ -1919,8 +1920,8 @@ function parseDateTimeDraft(wall){
  if(!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10)!==day) return null;
  return {date,minutes};
 }
-function dateTimeEpoch(zone,date,minutes){
- return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes);
+function dateTimeEpoch(zone,date,minutes,requireExact=false){
+ return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes,requireExact);
 }
 function dateTimeMinutes(value){
  const text=value.trim(),match=/^(\d{1,2}):(\d{2})$/.exec(text) || /^(\d{2})(\d{2})$/.exec(text);
@@ -1931,9 +1932,9 @@ function dateTimeMinutes(value){
 function dateTimeClock(minutes){
  return String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');
 }
-function dateTimeDraftEpoch(zone,wall){
+function dateTimeDraftEpoch(zone,wall,requireExact=false){
  const draft=parseDateTimeDraft(wall);
- return draft ? dateTimeEpoch(zone,draft.date,draft.minutes) : NaN;
+ return draft ? dateTimeEpoch(zone,draft.date,draft.minutes,requireExact) : NaN;
 }
 let parkTimeListId=0;
 function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSummary,retryTime=()=>NaN}){
@@ -1957,17 +1958,20 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   const zone=currentZone();
   const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
   const clock=valid ? dateTimeClock(minutes) : '';
-  time.setAttribute('aria-invalid',String(!valid));
+  const epoch=selected && valid ? dateTimeEpoch(zone,selected,minutes,compact()) : NaN;
+  const missing=Boolean(selected && valid && !Number.isFinite(epoch));
+  time.setAttribute('aria-invalid',String(!valid || missing));
   if(valid && normalize) time.value=clock;
-  field.value=valid ? dayText(selected)+'T'+clock : '';
+  field.value=selected && valid ? dayText(selected)+'T'+clock : '';
+  field.toggleAttribute('data-missing-time',missing);
   field.dispatchEvent(new CustomEvent('input',{bubbles:Boolean(save),detail:{edited}}));
-  dateBox.textContent=dateLabel.format(selected);
+  dateBox.textContent=selected ? dateLabel.format(selected) : '';
   const offset=new Intl.DateTimeFormat('en-US',{timeZone:zone,timeZoneName:'longOffset'})
-   .formatToParts(dateTimeEpoch(zone,selected,valid ? minutes : 0)).find(part=>part.type==='timeZoneName').value;
-  zoneLabel.textContent=offset==='GMT' ? 'GMT+00' : offset.replace(/:00$/,'');
+   .formatToParts(Number.isFinite(epoch) ? epoch : Date.now()).find(part=>part.type==='timeZoneName').value;
+  zoneLabel.textContent=missing ? '' : offset==='GMT' ? 'GMT+00' : offset.replace(/:00$/,'');
   if(!save) return;
   const retry=retryTime();
-  const at=Number.isFinite(retry) ? retry : valid ? dateTimeEpoch(zone,selected,minutes) : NaN;
+  const at=Number.isFinite(retry) ? retry : epoch;
   custom.querySelector('[data-later-summary]').textContent=Number.isFinite(at)
    ? summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at)) : 'Choose a time';
   save.disabled=!Number.isFinite(retry) && !(at>Date.now());
@@ -1985,10 +1989,9 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
  };
  const openCalendar=()=>{
   display=new Date(selected<today(currentZone()) ? today(currentZone()) : selected);
-  draw();
   calendar.showPopover();
+  draw();
   dateBox.setAttribute('aria-expanded','true');
-  place(dateBox,calendar);
   focusCalendar();
  };
  dateBox.onclick=()=>calendar.matches(':popover-open') ? closeCalendar() : openCalendar();
@@ -2065,7 +2068,7 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
  });
  const draw=(edited=false)=>{
   const zone=currentZone();
-  const current=today(zone),currentText=dayText(current),selectedText=dayText(selected);
+  const current=today(zone),currentText=dayText(current),selectedText=selected ? dayText(selected) : '';
   const step=settings().step,now=zoneParts(zone,Date.now());
   const firstTime=compact() ? 0 : (Math.floor((now.hour*60+now.minute)/step)+1)*step;
   const clockValues=[];
@@ -2109,12 +2112,12 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
     if(compact()){closeCalendar();dateBox.focus();}else focusCalendar();});row.append(button);
   }
   update(false,edited);
+  if(compact() && calendar.matches(':popover-open')) place(dateBox,calendar);
  };
  custom.querySelectorAll('[data-later-month-step]').forEach(button=>button.addEventListener('click',()=>{
   const hadFocus=document.activeElement===button;
   display=new Date(Date.UTC(display.getUTCFullYear(),display.getUTCMonth()+Number(button.dataset.laterMonthStep),1));
   draw();
-  if(compact() && calendar.matches(':popover-open')) place(dateBox,calendar);
   if(hadFocus && button.disabled) focusCalendar();
  }));
  time.addEventListener('input',()=>{showTimes(false);update(false,true);});
@@ -2133,9 +2136,12 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
    grid.querySelector('[tabindex="0"]').tabIndex=-1;next.tabIndex=0;next.focus();
   }else{selected=date;display=new Date(date);draw(true);focusCalendar();}
  });
- function reset(){
+ function reset(unfinished){
   const zone=currentZone(),draft=parseDateTimeDraft(field.value);
-  if(draft && (compact() || Number.isFinite(retryTime()) || dateTimeEpoch(zone,draft.date,draft.minutes)>Date.now())){
+  if(unfinished){
+   selected=unfinished.day ? new Date(unfinished.day+'T00:00:00Z') : null;
+   time.value=unfinished.time;
+  }else if(draft && (compact() || Number.isFinite(retryTime()) || dateTimeEpoch(zone,draft.date,draft.minutes)>Date.now())){
    selected=draft.date;time.value=dateTimeClock(draft.minutes);
   }else{
    selected=today(zone);selected.setUTCDate(selected.getUTCDate()+1);
@@ -2152,13 +2158,17 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   timeChoices.hidden=enabled;
   for(const popup of [calendar,times]){
    if(enabled) popup.setAttribute('popover','auto');
-   else popup.removeAttribute('popover');
+   else{
+    popup.removeAttribute('popover');
+    for(const key of ['left','top','maxHeight']) popup.style[key]='';
+   }
   }
   custom.toggleAttribute('data-schedule-picker',enabled);
   for(const button of calendar.querySelectorAll('[data-later-month-step]')) button.tabIndex=enabled ? 0 : -1;
   if(time.value && field.value) reset();
  }
- return {reset,setCompact,openCalendar,focus:()=>compact() ? dateBox.focus() : focusCalendar(),
+ const unfinished=()=>field.value ? undefined : {day:selected ? dayText(selected) : '',time:time.value};
+ return {reset,unfinished,setCompact,openCalendar,focus:()=>compact() ? dateBox.focus() : focusCalendar(),
   close:()=>{closeCalendar();showTimes(false);},normalize:()=>update(true)};
 }
 '''

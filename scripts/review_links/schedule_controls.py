@@ -172,7 +172,6 @@ function dateInZone(zone,epoch){
 function scheduleDialog(template,parent){
  const dialog=document.getElementById(template).content.firstElementChild.cloneNode(true);
  parent.append(dialog);
- if(!dialog.hasAttribute('data-custom-repeat')) dialog.classList.add('schedule-dialog');
  dialog.addEventListener('close',()=>dialog.remove(),{once:true});
  dialog.addEventListener('keydown',event=>{
   event.stopPropagation();
@@ -314,6 +313,7 @@ function bindRepeat(panel,until,zone,edit,openCalendar,startChanged=()=>true){
   }
  }
  function repeatStartError(repeat,changedStart){
+  if(until.hasAttribute('data-missing-time')) return 'This time does not exist on this date.';
   if(!changedStart && repeat===undefined) return '';
   const nextRule=repeatParts(repeat ?? rule);
   if(!nextRule.BYDAY && !nextRule.BYMONTHDAY && !nextRule.UNTIL) return '';
@@ -381,17 +381,17 @@ function bindNew(panel,settings,edit){
  function restore(draft){
   zone=draft?.zone || settings.zone;
   start.value=draft?.start || '';
-  picker.reset();
+  picker.reset(draft?.unfinished);
   repeat.restore(draft?.repeatState ?? (draft?.repeat ? {choice:'custom',rule:draft.repeat} : undefined));
  }
  start.addEventListener('input',event=>{if(event.detail?.edited) edit();});
  function valid(){
   repeat.update();
-  if(!(dateTimeDraftEpoch(zone,start.value)>Date.now())) status.textContent='Select a time in the future.';
+  if(!start.hasAttribute('data-missing-time') && !(dateTimeDraftEpoch(zone,start.value)>Date.now())) status.textContent='Select a time in the future.';
   return !status.textContent;
  }
  const payload=()=>({start:start.value,zone,repeat:repeat.change() ?? ''});
- return {restore,valid,payload,draft:()=>({...payload(),repeatState:repeat.draft()})};
+ return {restore,valid,payload,draft:()=>({...payload(),unfinished:picker.unfinished(),repeatState:repeat.draft()})};
 }
 return {dialog:scheduleDialog,bindRepeat,bindNew};
 })();

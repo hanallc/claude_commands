@@ -3045,7 +3045,10 @@ function bindDraft(dialog, fresh = false) {
   selectedRecipient = original.recipient_id;
   selectedAssignee = original.assignee_id || null;
   words.value = original.words;
-  if (original.start) scheduleEditor().restore({...original, repeatState: draft.repeatState});
+  if (original.kind === 'scheduled') {
+   scheduleEditor().restore(original.start ? {...original, repeatState: draft.repeatState} :
+    {unfinished: {day: '', time: ''}});
+  }
   includePage.checked = draft.includeScreenshot ?? Boolean(original.capture_key);
   const url = original.page_state?.url ? new URL(original.page_state.url) : null;
   pageContext = draft.pageContext || {
