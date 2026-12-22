@@ -99,7 +99,71 @@ class CargoPlacementTests(unittest.TestCase):
                         made = make(replace(request, identity=identity), request.owner.pid)
                         assert isinstance(made, wire.PlacementRequest), made
                         self.assertEqual([c.destination.target for c in made.constraints.candidates], ['mac'])
-                        self.assertEqual(candidates(made, 'cargo-aws'), ())
+                        pinned = candidates(made, 'cargo-aws')
+                        assert isinstance(pinned, tuple), pinned
+                        self.assertEqual([(c.destination.target, c.eligibility) for c in pinned],
+                                         [('cargo-aws', placement.FixedExclusion('macOS tests run on the Mac'))])
+
+    def test_macos_fact_excludes_waiting_and_saved_cargo_candidates(self) -> None:
+        from collections.abc import Callable
+        from scripts.build_queue import admission_protocol as wire, admission_service as service
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / 'build_targets.conf', REGISTRY)
+            _ = write_config_fixture(fixture.root / 'cloud_gate.conf', 'execution_transport=hana-gpu\n')
+            current = cast(Callable[[wire.PlacementRequest], dict[str, placement.AllowedHost | placement.FixedExclusion]],
+                           getattr(fixture.server, '_current_fixed_eligibility'))
+            request = placement_request(fixture)
+            with mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('cargo-liner')):
+                for saved in (False, True):
+                    with self.subTest(saved=saved), mock.patch.object(service, '_provider_configuration',
+                                                                     return_value=service.ProviderConfiguration()):
+                        constraints = build_targets.fixed_placement_constraints(fixture.root, 'sample', 'test',
+                            COMMAND, request.constraints.session, 'source', selection=Pinned('cargo-aws') if saved else ROUTED)
+                        first = replace(request, constraints=constraints)
+                        if not saved:
+                            self.assertEqual(current(first)['cargo-aws'], placement.AllowedHost())
+                        later = replace(first, identity=replace(first.identity, facts=('macos',)),
+                            constraints=service.episode_constraints(constraints, request.constraints))
+                        exclusion = placement.FixedExclusion('macOS tests run on the Mac')
+                        self.assertEqual(current(later)['cargo-aws'], exclusion)
+                        self.assertEqual(current(first)['cargo-aws'], placement.AllowedHost())
+                        destination = next(c.destination for c in constraints.candidates if c.destination.target == 'cargo-aws')
+                        key = placement.HostEvidenceKey(destination, constraints.session, COMMAND, 'generation')
+                        shared = placement.FreshHostEvidence(key, fixture.clock.now(), 'generation', placement.AllowedHost())
+                        evidence = cast(Callable[[wire.PlacementRequest, placement.PlacementDestination],
+                                                 placement.HostEvidence | placement.EvidenceNeeded],
+                                        getattr(fixture.server, '_request_host_evidence'))
+                        with (mock.patch.object(fixture.server, 'host_evidence_key', return_value=key),
+                              mock.patch.object(fixture.server, 'host_evidence', return_value=shared)):
+                            self.assertEqual(evidence(later, destination), replace(shared, eligibility=exclusion))
+                            self.assertEqual(evidence(first, destination), shared)
+
+    def test_macos_cargo_pin_ends_without_a_registered_mac(self) -> None:
+        import socket
+        from scripts.build_queue import admission_protocol as wire, admission_service as service, named_machines
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / 'build_targets.conf', REGISTRY)
+            _ = write_config_fixture(fixture.root / 'cloud_gate.conf', 'execution_transport=hana-gpu\n')
+            fixture.step_candidates = cast(service.StepCandidates, getattr(service, '_configured_candidates'))
+            fixture.caller_role = lambda _: named_machines.NotProducer('the unit verify', 'unit-id')
+            request = placement_request(fixture)
+            request = replace(request, identity=replace(request.identity, facts=('macos',)),
+                constraints=replace(request.constraints, repository=str(fixture.root), command=COMMAND, candidates=()))
+            fixture.server.machine_permissions['unit-id'] = wire.MachinePermission(
+                'unit-id', 'verify', 'bob', 'cargo-aws', 'proof', fixture.clock.now() + 60, request.run)
+            peer, other = socket.socketpair()
+            with (peer, other, mock.patch.object(fixture.server, '_unproved_macos', return_value=''),
+                  mock.patch.object(eligibility, 'repository_identity', return_value=eligibility.KnownRepository('cargo-liner'))):
+                replies = fixture.server.handle_request(request, service.Connection(peer))
+            self.assertEqual(len(replies), 1)
+            reply = replies[0]
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual(reply.state, placement.ClosedAssignment('macOS tests run on the Mac'))
+            self.assertEqual(reply.retry, placement.DoNotRetry('macOS tests run on the Mac'))
 
     def test_lane_and_retry(self) -> None:
         with TemporaryDirectory() as directory:

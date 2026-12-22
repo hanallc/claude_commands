@@ -385,6 +385,7 @@ scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
 
 The controller sends separate Git packs for the guest and the local cargo-liner commit.
 For a queued test, the local commit includes edits, deletions and untracked files that Git does not ignore.
+The box does not receive files inside Git submodules.
 The queued Cargo worker saves the offer order before it uploads the two packs in sequence.
 Each pack uses the same host lock as a Python gate.
 The worker checks the key after it gets each pack lock and before each launch attempt.
