@@ -1829,16 +1829,17 @@ def issue_item(issue: Issue, owner: staff.StaffId, members: staff.StaffSnapshot,
     """Project a proposal for the Review index and its body."""
     issue = Issue(proposal_path(issue.path), issue.fields)
     row = proposals_table.issue_row(issue, members, sources=sources)
-    key = proposal_record_key(issue.path)
+    title = issue.value("title") if new_records.list_path(issue.path) else issue.path.stem
+    key = proposal_key(issue)
     proposer = proposal_issue.proposal_proposer(issue, members)
     if not isinstance(row.progress, proposal_issue.AwaitingApproval):
         filed = moment(issue.value('date_created') or '1970-01-01', zone)
         return proposal_item(key, issue, owner, proposer or owner,
-                             issue.path.stem, filed, members)
+                             title, filed, members)
     after = prerequisite(issue.path, row.entry.after) if prerequisite is not None and row.entry.after else ''
-    entry = replace(row.entry, after=after)
+    entry = replace(row.entry, after=after, item=row.entry.item._replace(proposal=title))
     filed = aware(entry.since, zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
-    return proposal_item(key, issue, owner, proposer, issue.path.stem, filed,
+    return proposal_item(key, issue, owner, proposer, title, filed,
                          members, entry, 'proposal-'+owner)
 
 
@@ -1849,8 +1850,14 @@ def question_record_key(record: update_registration.QuestionRecord) -> str:
 investigation_record_key = investigation.investigation_record_key
 
 
+def proposal_key(issue: Issue) -> str:
+    if new_records.list_path(issue.path):
+        return f"proposal/{proposal_issue.proposal_owner(issue)}/{issue.path.stem}"
+    return f"proposal/{issue.path}"
+
+
 def proposal_record_key(path: Path) -> str:
-    return f"proposal/{path}"
+    return proposal_key(proposal_issue.read_proposal(path)) if new_records.list_path(path) else f"proposal/{path}"
 
 
 def submission_review_key(saved: review_submissions.SavedSubmission) -> str:
@@ -1859,7 +1866,7 @@ def submission_review_key(saved: review_submissions.SavedSubmission) -> str:
     if isinstance(record, update_registration.QuestionRecord):
         return question_record_key(record)
     if isinstance(record, Issue):
-        return proposal_record_key(saved.path)
+        return proposal_key(record)
     return investigation_record_key(record)
 
 
@@ -1972,6 +1979,15 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     if isinstance(shown_id, ReviewShownId):
         scopes = {scope: owner for scope, owner in scopes.items() if shown_id.matches_owner(owner, members)}
 
+    on_list: list[Issue] = []
+    if own is None:
+        for saved, _ in proposal_issue.list_proposals(selection.owner if exact else None, selection.path.stem if exact else ""):
+            owner = proposal_issue.proposal_owner(saved)
+            if include_registered and (not isinstance(shown_id, ReviewShownId) or shown_id.matches_owner(owner, members)):
+                if owner not in scopes.values():
+                    scopes[owner] = owner
+            if owner in scopes.values() and selection.includes(saved.path):
+                on_list.append(saved)
     paths_by_scope: dict[Path, list[Path | staff.StaffId]] = {}
     if own is None:
         folders: dict[Path, list[Path | staff.StaffId]] = {}
@@ -2025,6 +2041,8 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 selected_issues[scope].append(issue)
 
     if own is None:
+        for saved in on_list:
+            add_issue(saved, (scope for scope, owner in scopes.items() if owner == proposal_issue.proposal_owner(saved)))
         for path, candidates in sorted(paths_by_scope.items()):
             with guard_record(path, sources, skip=(FileNotFoundError, ValueError), stage='issue header') as readable:
                 if not readable or not path.is_file():
@@ -2262,6 +2280,8 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
         if number.startswith('L'):
+            for saved, _ in proposal_issue.list_proposals(owner_id, number):
+                return issue_item(saved, owner_id, members, zone=zone)
             paths_for_number = investigation.investigation_paths(owner_id, number)
             if paths_for_number:
                 path = paths_for_number[0]
@@ -2317,6 +2337,8 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     elif kind in ('proposal', 'efficiency'):
         documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                        for doc in (record_store.local_document(member),) if doc is not None))
+        if kind == "proposal" and re.fullmatch(r"[^/]+/L[1-9][0-9]*", value):
+            selected = records_by_key(root, key, members)
         path = Path(value if kind == 'proposal' else value.rpartition('/')[0])
         if path.is_absolute() and (kind == 'proposal' or value.rpartition('/')[2].isdecimal()):
             selection = ReviewRecordPath(path, key)
@@ -2363,7 +2385,7 @@ def read_sent_proposal(selection: ExactReviewRecord, previous: Issue, members: s
     """Read a sent proposal and its named prerequisite directly."""
     path = selection.path
     sources: list[Path] = []
-    issue = Issue(path, record_store.read_header(path, sources=sources, strict=True))
+    issue = proposal_issue.read_proposal(path, sources=sources)
     origin = sent_proposal_origin(issue)
     prior = sent_proposal_origin(previous)
     if (not isinstance(origin, new_item_dialog.ReviewSubmission)
@@ -2492,6 +2514,10 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
         if path.is_file():
             selection = ReviewRecordPaths({path: frozenset({key})})
             items = change_items(root, members, zone=zone, states=states, selection=selection)
+    elif kind == "proposal" and ReviewType.PROPOSAL in kinds and owner and re.fullmatch(r"L[1-9][0-9]*", filename):
+        items = [issue_item(saved, staff.StaffId(owner), members, zone=zone)
+                 for saved, _ in proposal_issue.list_proposals(staff.StaffId(owner), filename)
+                 if proposal_state(saved) in states]
     elif kind in ('proposal', 'efficiency') and (review_type := ReviewType(kind)) in kinds:
         path, _, index = value.rpartition('/')
         if kind == 'proposal':

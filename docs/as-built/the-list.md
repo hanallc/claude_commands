@@ -446,6 +446,9 @@ No command changes these settings in this release.
   When a family is moved, the server refuses a new Review save of its records with status 410 and the Studio address of the item.
   It saves nothing to the old record. A send that Undo already holds, and a repeated accepted save, still finish.
   The server reads this setting again for each save.
+- On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
+- On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
+  The List stores the proposal under `proposal/<owner>/L<n>`.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.

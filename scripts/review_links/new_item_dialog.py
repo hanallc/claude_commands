@@ -654,7 +654,7 @@ class QuestionId(str):
         return cls(value) if isinstance(value, str) and re.fullmatch(cls.pattern, value) else None
 
 
-NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "P",
+NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "[PL]",
                     SubmissionKind.INVESTIGATION: "[IL]", SubmissionKind.BUG: "[IL]"}
 
 

@@ -32,7 +32,16 @@ class InvestigationDetails(TypedDict):
     review_submission: NotRequired[dict[str, object]]
 
 
-type RecordDetails = dict[str, InvestigationDetails | dict[str, object]]
+class ProposalDetails(TypedDict):
+    fields: dict[str, list[str]]
+    requested_path: NotRequired[str]
+    draft_digest: NotRequired[str]
+    review_submission: NotRequired[dict[str, object]]
+    waiting_why: NotRequired[str]
+    improvement: NotRequired[bool]
+
+
+type RecordDetails = dict[str, ProposalDetails | InvestigationDetails | dict[str, object]]
 
 
 def investigation_details(details: RecordDetails, key: str) -> InvestigationDetails:
@@ -57,8 +66,9 @@ def list_path(path: Path) -> bool:
     return path.parent.name == "list" and path.stem.startswith("L")
 
 
-def command_reservation(owner: staff.StaffId, title: str, words: str, reason: str) -> Path:
+def command_reservation(owner: staff.StaffId, title: str, words: str, reason: str, *,
+                        family: str = "investigations") -> Path:
     from scripts.production import record_store
 
     request = json.dumps([owner, title.strip(), words, reason]).encode()
-    return record_store.state_root() / "pending-investigations" / hashlib.sha256(request).hexdigest()
+    return record_store.state_root() / f"pending-{family}" / hashlib.sha256(request).hexdigest()

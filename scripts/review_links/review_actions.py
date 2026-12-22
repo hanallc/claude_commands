@@ -110,6 +110,8 @@ def migrate_report_words(item: review_items.ReviewItem) -> str:
         proof = source.row.get(change_review.CHECK, '').strip()
         return proof or item.title
     if isinstance(source, review_items.ProposalSource):
+        if "body" in source.record.fields and source.record.value("proposal_id").startswith("L"):
+            return source.record.value("body")
         original = proposal_issue.read_issue(source.record.path)
         body = original.partition('\n---\n')[2].strip() if original.startswith('---\n') else original.strip()
         return body or item.title

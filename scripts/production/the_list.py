@@ -4686,6 +4686,11 @@ def report_from_investigation(record: investigation.Investigation, kind: ReportK
     return ListReport(kind, key, words, record.submission_scope or NoReportScope.NATIVE_RECORD)
 
 
+def reserve_record_path(keeper: staff.StaffId, reservation: Path) -> tuple[list_destination.ListDestination, Path]:
+    destination = reserve_record_number(keeper, reservation)
+    return destination, item_store(destination.keeper).path(f"L{destination.number}")
+
+
 def file_new_investigation(filing: investigation.NewInvestigation) -> investigation.Investigation:
     from scripts.review_links import review_submissions
 
@@ -4700,9 +4705,8 @@ def file_new_investigation(filing: investigation.NewInvestigation) -> investigat
         source = f"{member.name if member else owner} via investigation file"
     with record_store.list_destination_lock():
         keeper = route["keeper"] if isinstance(route, dict) else report_route(owner, members).keeper
-        destination = reserve_record_number(keeper, reservation)
-        identity = f"L{destination.number}"
-        path = item_store(destination.keeper).path(identity)
+        destination, path = reserve_record_path(keeper, reservation)
+        identity = path.stem
         if record_store.saved_path_exists(path):
             filing.before_write(identity, path)
             return investigation.read_review_record(path)

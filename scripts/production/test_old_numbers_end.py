@@ -14,9 +14,11 @@ from uuid import uuid4
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import proposal_issue, record_store
 from scripts.production import investigation, staff_rows_test_support, test_investigation
 from scripts.production import list_records, list_settings, staff, the_list, update_registration as questions
 from scripts.production.list_settings import Family, Route
+from scripts.review_links import decision_items
 from scripts.review_links import change_page, review_actions, review_items, review_link
 from scripts.review_links.review_links_test_support import capture_sender
 from scripts.review_links import new_item_dialog, review_submissions, test_answer_sources, test_review_submissions
@@ -227,3 +229,118 @@ class OldNumbersEndTests(unittest.TestCase):
             change_page.deliver(message, status)
             self.assertEqual(sent.call_count, 1)
             self.assertIn(saved.words, cast(str, sent.call_args.args[2]))
+
+    def test_proposals(self) -> None:
+        for maker, route in (("draft", Route.MOVED), ("form", Route.MOVED), ("decision", Route.MOVED),
+                             ("improvement", Route.MOVED), ("improvement", Route.SOURCE), ("draft", Route.SOURCE)):
+            with self.subTest(maker=maker, route=route), ExitStack() as cleanup:
+                if maker == "decision":
+                    keeper, owner, folder, identity = self.style_proposal(cleanup)
+                else:
+                    keeper = self.page_keeper(cleanup)
+                    list_settings.write_routes(list_records.folder(keeper), {Family.PROPOSALS: route})
+                    owner = test_review_submissions.OWNER
+                    root = record_store.state_root().parent
+                    folder = root / "issues"
+                    folder.mkdir(exist_ok=True)
+                    if maker == "form":
+                        owner = keeper
+                        folder = record_store.state_root() / owner / "proposals"
+                        identity = self.form_proposal(owner)
+                    elif maker == "draft":
+                        draft = root / "draft.md"
+                        path = folder / "Improve the menu.md"
+                        body = "\nKeep both rows.\n\nUse the same order.\n"
+                        _ = draft.write_text(f"---\ntags: [issue, proposal]\nproposed_by: {owner}\n---\n" + body)
+                        arguments = ["number", "--draft-file", str(draft), str(path)]
+                        with redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(proposal_issue.main(arguments), 0)
+                            self.assertEqual(proposal_issue.main(arguments), 0)
+                        first, second = output.getvalue().splitlines()
+                        self.assertEqual(first, second)
+                        identity = first.split()[-1]
+                        if route is Route.SOURCE:
+                            self.assertEqual((identity, proposal_issue.read_proposal(path).value("proposal_id")), ("P1", "P1"))
+                            continue
+                        _ = draft.write_text(draft.read_text() + "Add a row.")
+                        with self.assertRaisesRegex(FileExistsError, "already exists"):
+                            _ = proposal_issue.publish_numbered_draft(path, draft, START.date())
+                        self.assertEqual(proposal_issue.read_proposal(list_records.item_store(keeper).path(identity)).value("body"), body)
+                    else:
+                        doc = root / "checkout/production.md"
+                        ledger = root / "checkout/improvements.md"
+                        _ = doc.write_text(doc.read_text() + f"- **Improvement queue:** {ledger}\n")
+                        arguments = ["add-improvement", owner, "Improve the menu"]
+                        if route is Route.SOURCE:
+                            _ = ledger.write_text(f"- 2026-12-01 {arguments[-1]} — proposed\n")
+                            with redirect_stdout(io.StringIO()) as output:
+                                self.assertEqual(decision_items.main(arguments), 0)
+                                list_settings.write_routes(list_records.folder(keeper), {Family.PROPOSALS: Route.MOVED})
+                                self.assertEqual(decision_items.main(arguments), 0)
+                            first, second = output.getvalue().splitlines()
+                            existing, = the_list.records(keeper)
+                            self.assertEqual((first.split()[-1], second.split()[-1]), (str(existing.number), existing.id))
+                            continue
+                        _ = ledger.write_text("# Improvements\n")
+                        with redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(decision_items.main(arguments), 0)
+                            self.assertEqual(decision_items.main(arguments), 0)
+                        first, second = output.getvalue().splitlines()
+                        self.assertEqual(first, second)
+                        identity = first.split()[-1]
+                        self.assertEqual(ledger.read_text(), "# Improvements\n")
+                item, = the_list.records(keeper)
+                self.assertEqual(identity, item.id)
+                self.assertRegex(identity, r"^L[1-9][0-9]*$")
+                assert isinstance(item.report, list_records.ListReport)
+                self.assertEqual((item.report.kind, item.report.evidence_key),
+                                 (list_records.ReportKind.PROPOSAL, f"proposal/{owner}/{identity}"))
+                self.assertEqual(list(folder.glob("*.md")), [])
+                self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])
+
+    def form_proposal(self, owner: staff.StaffId) -> str:
+        request = replace(test_review_submissions.request(new_item_dialog.SubmissionKind.PROPOSAL, recipient=owner),
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.PRODUCER, words="Keep the menu.\nUse two rows.")
+        delivery = review_submissions.InitialDelivery()
+        saved = review_submissions.submit(request, initial_delivery=delivery)
+        self.deliver_first(saved)
+        repeat = review_submissions.submit(request, initial_delivery=delivery)
+        self.assertEqual((repeat.key, repeat.words), (saved.key, request.words))
+        found = review_submissions.locate_native_submission(saved.address, review_submissions.NoRequestFile())
+        assert isinstance(found, review_submissions.LocatedSubmission)
+        self.assertEqual(found.destination.path, list_records.item_store(owner).path(saved.id))
+        self.assertTrue(new_item_dialog.matches_reply_token(found.details, saved.reply_token))
+        card, = review_items.records_by_key(saved.path.parent, review_items.submission_review_key(saved), staff.snapshot())
+        self.assertEqual(card.title, "Keep the menu.")
+        return saved.id
+
+    def style_proposal(self, cleanup: ExitStack) -> tuple[staff.StaffId, staff.StaffId, Path, str]:
+        from scripts.style import style_proposals, test_style_proposals
+        from scripts.style.style_reader_test_support import python_reader
+
+        _ = cleanup.enter_context(python_reader())
+        fixture = test_style_proposals.StyleProposalsTests()
+        _ = cleanup.callback(fixture.doClassCleanups)
+        fixture.setUpClass()
+        _ = cleanup.callback(fixture.doCleanups)
+        fixture.setUp()
+        fixture.standing_units("names")
+        keeper = fixture.configure_list_keeper().id
+        list_settings.write_routes(list_records.folder(keeper), {Family.PROPOSALS: Route.MOVED})
+        with fixture.ledger() as ledger, redirect_stdout(io.StringIO()):
+            first = fixture.hold(ledger, rule=fixture.always)
+            writer = style_proposals.decision_writer(ledger, fixture.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            path = style_proposals.file_decision(writer, key, (first,)).issue
+            self.assertEqual(writer.create(key, (first,), {}), path)
+            second = fixture.hold(ledger, rule=fixture.always, line=2)
+            self.assertEqual(style_proposals.file_decision(writer, key, (second,)).issue, path)
+            self.assertEqual({row.finding_id for row in ledger.proposal_findings(path)}, {first.finding_id, second.finding_id})
+            issue = proposal_issue.read_proposal(path)
+            self.assertEqual((issue.value("approved_by"), issue.value("stage")), (f"rule {first.rule}", "active"))
+            original = path.read_bytes()
+            with self.assertRaisesRegex(proposal_issue.Refusal, f"{path.stem}: this change of a List proposal is not available"):
+                _ = proposal_issue.edit(path, {"status": "closed"}, START.date())
+            self.assertEqual(path.read_bytes(), original)
+            assert writer.owner is not None
+            return keeper, writer.owner, fixture.proposals, path.stem

@@ -32,7 +32,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production.new_records import ListFilingRoute as ListFilingRoute, NoListFiling as NoListFiling
 from scripts.production import (
-    investigation, issues, list_settings, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, list_settings, new_records, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -287,7 +287,9 @@ class SavedSubmission(NativeSubmissionDestination):
                 return item.get("question", item["text"])
             case investigation.Investigation(question=question):
                 return question
-            case Issue(path=path):
+            case Issue(path=path) as issue:
+                if new_records.list_path(path):
+                    return issue.value("body")
                 text = path.read_text(encoding="utf-8").removeprefix("---\n")
                 return text.partition("\n---\n")[2].removeprefix("\n").removesuffix("\n")
 
@@ -1177,7 +1179,7 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                     item = records[0].item
                     return _located(address, path, owner, item.get("review_id", ""), records[0])
             case SubmissionKind.PROPOSAL:
-                issue = Issue(path, record_store.read_header(path, strict=True))
+                issue = proposal_issue.read_proposal(path)
                 if ("proposal" in issue.fields.get("tags", [])
                         and proposal_issue.proposal_owner(issue, members=members) == owner):
                     return _located(address, path, owner, issue.value("proposal_id"), issue)
@@ -1923,7 +1925,8 @@ def recipient_options(members: staff.StaffSnapshot, *,
 
 def _recipient_option(row: staff.StaffRow, members: staff.StaffSnapshot) -> RecipientOption:
     try:
-        can_receive_proposals = isinstance(proposal_folder(row, members), Path)
+        can_receive_proposals = (isinstance(_list_filing_producer(row, members), staff.StaffRow)
+                                 if proposal_issue.moved() else isinstance(proposal_folder(row, members), Path))
     except OSError:
         can_receive_proposals = False
     option = RecipientOption(id=row.id, name=row.name, proposal=can_receive_proposals)
@@ -2029,6 +2032,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: 
         case SubmissionKind.PROPOSAL:
             assert isinstance(folder, Path)
             return proposal_issue.file_review_proposal(folder, recipient.id, title, words, why, details,
+                                                       route=route if isinstance(route, dict) else None,
                                                        before_write=before_write)
         case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
             return investigation.write_record(recipient.id, title, words, waiting_why=why,
@@ -2871,7 +2875,8 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                         or isinstance(hint, NativeSubmissionDestination) and hint.owner != recipient.id):
                     raise SubmissionError("Pick a producer.")
                 _check_same_request(hint, request, fingerprints)
-            destination = proposal_folder(recipient, current) if kind == SubmissionKind.PROPOSAL else NoNativeFolder(kind)
+            destination = ((folder if proposal_issue.moved() else proposal_folder(recipient, current))
+                           if kind == SubmissionKind.PROPOSAL else NoNativeFolder(kind))
             if kind == SubmissionKind.PROPOSAL and isinstance(destination, NoNativeFolder):
                 raise SubmissionError("Select a recipient with a native proposal folder.")
             route: ListFilingRoute | ListFilingUnavailable | NoListFiling = NoListFiling()

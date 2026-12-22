@@ -25,7 +25,7 @@ from pathlib import Path
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, new_records
 from scripts.console_text import check as console_text
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
@@ -95,15 +95,13 @@ class MovePlan:
     close: list[tuple[list_destination.ListDestination, str]]
 
 
-def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot, *,
-              filing: review_submissions.ListFilingRoute | None = None,
-              reservation: Path | the_list.NextNumber | list_destination.ListDestination = the_list.NextNumber.AVAILABLE,
-              submission_scope: str = "") -> list_destination.ListDestination:
-    """File one report and confirm its List destination before saving the move marker."""
+def filing_route(decision: Decision, recipient: staff.StaffId, members: staff.StaffSnapshot,
+                 filing: review_submissions.ListFilingRoute | None) -> tuple[
+                     the_list.ReportRoute, list_records.ItemOwner, str, str | the_list.ReviewListUnit, list_records.ListRequester]:
     requested_by: list_records.ListRequester = list_records.RequestedBy.NATE
     if filing is None:
-        route = the_list.report_route(item.owner, members)
-        owner = item.owner or list_records.UnassignedOwner.NOT_RECORDED
+        route = the_list.report_route(recipient, members)
+        owner = recipient or list_records.UnassignedOwner.NOT_RECORDED
         source = decision.source
         unit = route.unit
     else:
@@ -113,6 +111,40 @@ def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.
         unit = the_list.ReviewListUnit(filing["unit_id"]) if "unit_id" in filing else route.unit
         if "author" in filing:
             requested_by = the_list.filing_requester(filing["author"], members)
+    return route, owner, source, unit, requested_by
+
+
+def file_new_proposal(filing: proposal_issue.NewProposal) -> Issue:
+    route, owner, source, unit, requester = filing_route(DECISIONS["proposal"], filing.owner, staff.snapshot(), filing.route)
+    submission = filing.submission
+    reservation = (review_submissions.list_filing_reservation(submission) if submission is not None else
+                   new_records.command_reservation(filing.owner, filing.title, filing.words, str(filing.details),
+                                                   family="proposals"))
+    with record_store.list_destination_lock():
+        destination, path = the_list.reserve_record_path(route.keeper, reservation)
+        if record_store.saved_path_exists(path):
+            filing.before_write(path.stem, path)
+            return proposal_issue.read_proposal(path)
+        key = f"proposal/{filing.owner}/{path.stem}"
+        scope = "" if submission is None else review_submissions.submission_key(
+            review_submissions.SubmissionKind.PROPOSAL, filing.owner, path.stem, submission.request_id)
+        report = list_records.ListReport(list_records.ReportKind.PROPOSAL, key, filing.words, scope)
+        reserved = new_records.ReservedRecord(destination, {key: filing.details})
+        state = list_records.ItemState.WORKING if filing.approved else list_records.ItemState.NEW
+        with filing.publication(path):
+            _ = the_list.file_report(destination.keeper, report, filing.title, owner=owner, producer=route.producer,
+                                     unit=unit, source=source, reservation=reserved, state=state, requested_by=requester)
+        if submission is None:
+            reservation.unlink(missing_ok=True)
+        return proposal_issue.read_proposal(path)
+
+
+def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot, *,
+              filing: review_submissions.ListFilingRoute | None = None,
+              reservation: Path | the_list.NextNumber | list_destination.ListDestination = the_list.NextNumber.AVAILABLE,
+              submission_scope: str = "") -> list_destination.ListDestination:
+    """File one report and confirm its List destination before saving the move marker."""
+    route, owner, source, unit, requested_by = filing_route(decision, item.owner, members, filing)
     report = list_records.ListReport(decision.report, item.key, decision.words(item), submission_scope)
     # A sent Proposal gets its title from the description. The file name omits punctuation and case.
     title = review_submissions.submission_title(report.words) if filing is not None else " ".join(item.title.split())
@@ -144,6 +176,8 @@ def file_proposal(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId
 
 def file_sent_proposal(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
                        members: staff.StaffSnapshot, reservation: Path) -> list_destination.ListDestination:
+    if new_records.list_path(saved.path):
+        return list_destination.ListDestination(staff.StaffId(saved.path.parent.parent.name), int(saved.id[1:]))
     item = review_items.submission_item(saved, members)
     return file_item(DECISIONS["proposal"], item, members, filing=route,
                      reservation=reservation, submission_scope=saved.key)
@@ -183,6 +217,13 @@ def add_improvement(owner: staff.StaffId, title: str, members: staff.StaffSnapsh
                          and proposals_table.BACKLOG_FILE.sub("", match["title"]) == title), None)
         if existing is not None and existing["state"] != "proposed":
             raise ValueError("The Improvement queue already has a deferred entry with this title.")
+        if existing is None and proposal_issue.moved():
+            with record_store.list_destination_lock():
+                issue = next((saved for saved, details in proposal_issue.list_proposals(owner)
+                              if details.get("improvement") and saved.value("title") == title), None)
+                if issue is None:
+                    issue = file_new_proposal(proposal_issue.NewProposal(owner, title, title, {"fields": {}, "improvement": True}))
+                return list_destination.ListDestination(staff.StaffId(issue.path.parent.parent.name), int(issue.path.stem[1:]))
         if existing is None:
             write_text_atomic(ledger, "\n".join((*lines, f"- {today} {title} — proposed")) + "\n")
             try:
@@ -289,7 +330,7 @@ def record_decision(item: list_records.ListItem, decision: the_list.ListDecision
     report = item.report
     assert isinstance(report, list_records.ListReport)
     if report.kind is list_records.ReportKind.PROPOSAL:
-        if not report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY):
+        if report.evidence_key not in item.record_details and not report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY):
             record_proposal_decision(item, Path(report.evidence_key.removeprefix("proposal/")), decision)
     else:
         record_efficiency_decision(item, report.evidence_key, decision)
@@ -365,7 +406,8 @@ def main(arguments: list[str]) -> int:
             except (OSError, ValueError, staff.StaffRefused) as error:
                 print(f"Cannot file the improvement: {error}", file=sys.stderr)
                 return 1
-            print(f"List item {destination.number}")
+            prefix = "L" if proposal_issue.moved() else ""
+            print(f"List item {prefix}{destination.number}")
             return 0
         case _:
             print(USAGE, file=sys.stderr)

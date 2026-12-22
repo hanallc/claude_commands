@@ -187,7 +187,8 @@ If the recipient's production document is missing, Send names its path and the p
 If the page has no default recipient, the button opens the dialog with no recipient selected.
 Select a recipient to enable Send.
 Select any other chip to change the recipient.
-Proposal limits the row to recipients with a native proposal folder.
+On the `source` route, a Proposal needs a native proposal folder and gets a P number.
+On the `moved` route, a Proposal needs a List route and gets only an L number.
 The proposal writer checks the title and body before it creates the record.
 `/issue` passes a private draft to `proposal_issue.py number --draft-file`.
 Numbering checks the title and body before it takes the locks.
