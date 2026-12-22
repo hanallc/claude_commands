@@ -1,7 +1,7 @@
 # Switch the List model
 
 The sneezy director runs these commands from one shell on natedev.
-simone reads the report and decides whether to release or restore.
+simone reads the reports, decides whether to release or restore, and sends the messages to nate.
 
 Two full runs on fresh sealed copies gave these times on 2026-12-23.
 The sealed copy has one server. The live run also restarts the server on the Mac.
@@ -21,16 +21,18 @@ The stop continues until simone decides and the director runs row 7.
 
 ## 1. Prepare the release
 
-1. Wait for workqueue to confirm nate's Go on the step 30 report.
-2. Wait for workqueue to confirm the change from dopey on main.
+1. Wait for workqueue to confirm that main is held from row 1 to row 7.
+   A commit on main in this time changes the revision, and the run then restores.
+2. Wait for workqueue to confirm nate's Go on the step 30 report.
+3. Wait for workqueue to confirm the change from dopey on main.
    During a stop, the page must read queue order files from the backup.
-3. Confirm that main includes `list_copy.py validate` from step 30.
-4. Confirm that main includes `list_copy.py compare` from step 30.
-5. Confirm that main includes `workflow_scan_job.py start` from step 28.
-6. Check each marked command against today's main before the stop. Run the scan start only in row 8.
-7. Use the approved report folder as `APPROVED`.
-8. Keep the report folder outside the List stores. The `mktemp` command creates it there.
-9. Run the following commands one at a time. Stop on an error.
+4. Confirm that main includes `list_copy.py validate` from step 30.
+5. Confirm that main includes `list_copy.py compare` from step 30.
+6. Confirm that main includes `workflow_scan_job.py start` from step 28.
+7. Check each marked command against today's main before the stop. Run the scan start only in row 8.
+8. Use the approved report folder as `APPROVED`.
+9. Keep the report folder outside the List stores. The `mktemp` command creates it there.
+10. Run the following commands one at a time. Stop on an error.
 
 ```sh
 cd ~/.claude
@@ -51,20 +53,22 @@ Each proof check must print PASS and its time.
 Both checkouts and both servers must show R.
 Check the start times. Review open files on natedev. They do not stop the change.
 
-Give morty the owner counts and the items for each producer.
+Give simone the owner counts and the items for each producer.
+simone gives each producer its items.
 Each producer corrects the owner when a named unit does the work.
 Keep the owner if the producer does not answer. Correct it after release.
 
-On a difference, give morty the new report for a new Go from nate.
+On a difference, give simone the new report for a new Go from nate.
+If the revision of main changes after the validation, repeat row 1.
 On a machine fault, repair it and repeat row 1. The List still runs the old model.
 
 ## 2. Stop the List
 
-The director tells nate and starts one command for rows 2 through 6.
+simone tells nate. The director starts one command for rows 2 through 6.
 Run it once. Use the commands in rows 3 through 6 to inspect the result.
 
 ```sh
-scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=sneezy --value title="List cutover" --value description="The List change starts now. New actions will wait."
+scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="List cutover" --value description="The List change starts now. New actions will wait."
 scripts/lib/py scripts/production/cutover.py run --revision "$R" --report "$REPORT"
 RUN_STATUS=$?
 printf 'Run status %s\n' "$RUN_STATUS"
@@ -139,10 +143,10 @@ A notice alone does not indicate a record fault.
 Working items stay Working. The queue keeps its items and gains only the planned entries.
 A fault after the switch restores the files and restarts both servers.
 If either revision changed, repeat row 1.
-On simone's “restore”, use row 2 and tell nate the result.
+On simone's “restore”, use row 2. simone tells nate the result.
 
 ```sh
-scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=sneezy --value title="List cutover" --value description="The List runs the old model again."
+scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="List cutover" --value description="The List runs the old model again."
 ```
 
 ## 7. Release the stop
@@ -168,12 +172,12 @@ Each held action applies once. Repair any later fault on the new model.
 ## 8. Start the daily scan
 
 The copy tool deletes each sealed copy when its command ends.
-Keep the reports. The director starts the scan. morty tells nate.
+Keep the reports. The director starts the scan. simone tells nate.
 
 ```sh
 # Director, check this command on today's main before the stop.
 scripts/lib/py scripts/production/workflow_scan_job.py start
-scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=morty --value title="List cutover" --value description="The List runs the new model. The daily scan is on."
+scripts/lib/py scripts/message/send.py --to user --text-id nate.adhoc --value sender=simone --value title="List cutover" --value description="The List runs the new model. The daily scan is on."
 ```
 
 Expect one daily Scheduled item and a send result of `SENT`.
