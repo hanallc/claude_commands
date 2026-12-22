@@ -278,6 +278,7 @@ if fail_once.exists():
 if (state / "gate-red").exists() and "-E" not in args:
     print("    FAIL [  0.1s] (1/1) fixture bump_contract_failed", flush=True)
     print(" Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped", flush=True)
+    print("    FAIL [  0.1s] (1/1) fixture bump_contract_failed", flush=True)
     raise SystemExit(1)
 '''.replace("__TEST_REPOSITORY__", repr(str(Path(__file__).resolve().parents[2])))
 

@@ -684,8 +684,20 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
         self.assertEqual(output.getvalue().splitlines(), [
             "mac_test: full nextest log: nextest.fixture", first, "  stderr ───", "",
             "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:", "    assertion failed: decoded",
-            second, "  stdout ───", "    other panic text", summary,
+            second, "  stdout ───", "    other panic text", summary, first, second,
         ])
+
+    def test_tail_sends_the_summary_once_and_keeps_only_whole_final_rows(self) -> None:
+        failed = "        FAIL [   0.010s] (1/1) alpha known"
+        summary = "     Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped"
+        log = io.BytesIO(f"{failed}\n────────────\n{summary}\n{failed}\nerror: test run failed\n".encode())
+        for limit in (1024, len(summary) + 8):
+            with self.subTest(limit=limit):
+                wire = io.BytesIO()
+                nextest_log.replay_log(log, Path("nextest.fixture"), 100, nextest_log.NextestOutputLimits(1024, limit), wire)
+                lines = wire.getvalue().decode().splitlines()
+                self.assertEqual(lines.count(summary), 1)
+                self.assertEqual(lines[lines.index(summary) + 1:], [failed] if limit == 1024 else [])
 
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"

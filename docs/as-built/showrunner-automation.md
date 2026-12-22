@@ -394,10 +394,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      After a failure, the planner accepts only commands from the authorized gate in their original order.
      It records no pass or attempt for commands that did not run.
      The land group records each retry with its package. The first package receives retries without a matching package.
-     The checkpoint adds the failure counts from all nextest summaries, including timeouts and execution failures.
-     A joined call uses the full output before the gate separates the packages.
-     At least one summary must exist. The total must match the number of distinct failed test names.
-     The gate retries individual tests only if the counts match and the package has only known flaky failures.
+     The checkpoint requires one nextest run and one summary for a filtered retry.
+     A partial count such as `3/10` prevents a filtered retry.
+     The gate reads the final failure rows after the summary. It counts distinct test names without the binary names.
+     The count must match all failures in the summary, including timeouts and execution failures.
+     For a joined call, the gate checks the count before it separates the packages.
+     If these checks pass, the gate retries individual tests only when all failures in that package name known flaky tests.
      Otherwise, it retries the whole failed package.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
@@ -428,7 +430,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      If the gate executable is missing, the batch records a test failure for each row.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
-     If nextest reports only known flaky tests as final failures, run those tests again.
+     Use a filtered retry only when the complete summary and final rows meet the rules in step 6.
      Use `verify.sh test [<package>[,<package>...]] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.

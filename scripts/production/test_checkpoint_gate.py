@@ -34,6 +34,7 @@ from scripts.build_targets.gate_targets import TARGET_NOT_CONFIGURED
 from scripts.buildlog import treekey
 from scripts.copies import copies
 from scripts.lib import build_folders, process_stat
+from scripts.mac_test import nextest_log
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS, gate_job_from_process,
@@ -878,6 +879,14 @@ class CheckpointPackageTests(unittest.TestCase):
         one = "     Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 0 skipped\n"
         two = "     Summary [   0.100s] 2 tests run: 0 passed, 2 failed, 0 skipped\n"
         recovered = "  FLAKY 2/2 [   0.010s] alpha crash\n"
+        end = "error: test run failed\n"
+        first = recovered + known.replace("FAIL", "SIGKILL") + one + known.replace("FAIL", "SIGKILL") + end
+        restart = "killed for memory: cargo nextest run; retrying once\n    Starting 2 tests across 1 binary\n"
+        partial = "     Summary [   1.000s] 3/10 tests run: 2 passed, 1 failed, 0 skipped\n"
+        leak = " FAIL + LEAK [   0.020s] (2/2) alpha leak\n"
+        wire = io.BytesIO()
+        nextest_log.replay_log(io.BytesIO((known + one + known + end).encode()), Path("nextest.fixture"), 100,
+                                nextest_log.NextestOutputLimits(1024, 1024), wire)
         for case, status, output, filtered in (
             ("leak", 100, known + " FAIL + LEAK [   0.020s] (2/2) alpha leak\n" + two, False),
             ("second run", 100, recovered + known + " SIGSEGV [   0.020s] (2/2) alpha crash\n" + two, False),
@@ -886,7 +895,11 @@ class CheckpointPackageTests(unittest.TestCase):
             ("same name", 100, known.replace("alpha ", "alpha::first ")
              + " SIGSEGV [   0.020s] (2/2) alpha::second known\n" + two, False),
             ("two summaries", 100, known + one + known + one, False),
-            ("known", 100, known + one, True),
+            ("known", 100, known + one + known + end, True),
+            ("unfinished restart", 137, first + restart + " SIGSEGV [   0.020s] (1/2) alpha crash\n", False),
+            ("partial", 100, known + partial + known + end, False),
+            ("captured", 100, leak + "  stdout ───\n    " + known + one + leak + end, False),
+            ("Mac tail", 100, wire.getvalue().decode(), True),
         ):
             with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
                 subprocess.CompletedProcess([], status, output, ""), subprocess.CompletedProcess([], 0, "", ""),
@@ -904,7 +917,7 @@ class CheckpointPackageTests(unittest.TestCase):
         for failures in (2, 3):
             summary = f" Summary [   0.100s] {failures} tests run: 0 passed, {failures} failed, 0 skipped\n"
             with self.subTest(failures=failures), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
-                subprocess.CompletedProcess([], 100, rows, summary), passed, passed,
+                subprocess.CompletedProcess([], 100, rows, summary + rows + "error: test run failed\n"), passed, passed,
             ]) as run:
                 _ = checkpoint_gate.run_test_steps(fixture.production, steps, frozenset({"alpha", "beta"}),
                                                    frozenset({"known", "other"}), fixture.log)
@@ -928,7 +941,8 @@ class CheckpointPackageTests(unittest.TestCase):
             summary = (" Summary [   1.100s] 2 tests run: 0 passed, 2 failed, 0 skipped\n" if whole else
                        " Summary [   1.100s] 2 tests run: 1 passed, 1 failed, 0 skipped\n")
             with self.subTest(case=case), mock.patch.object(checkpoint_gate, "run_test_command", side_effect=[
-                subprocess.CompletedProcess([], 1, known + extra + summary, ""), subprocess.CompletedProcess([], 0, "", ""),
+                subprocess.CompletedProcess([], 1, known + extra + summary + known + (extra if whole else ""), ""),
+                subprocess.CompletedProcess([], 0, "", ""),
             ]) as run:
                 def check() -> str:
                     return checkpoint_gate.run_test_steps(fixture.production, [step], frozenset(),
@@ -1037,7 +1051,8 @@ COMMAND = ["python3", "gate.py", "--tests-only"]
 
 REASON = "mac_linux_no_answer"
 RED_OUTPUT = ("  FAIL [  0.1s] (1/1) check known_flake\n"
-              + " Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped\n--- lib/test_infrastructure.py exit=1 ---\n")
+              + " Summary [   0.100s] 1 test run: 0 passed, 1 failed, 0 skipped\n"
+              + "  FAIL [  0.1s] (1/1) check known_flake\n--- lib/test_infrastructure.py exit=1 ---\n")
 
 
 class BatchProbeTests(GateSuitesFixture):

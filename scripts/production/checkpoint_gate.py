@@ -669,10 +669,25 @@ def failed_tests(output: str) -> frozenset[str]:
     return _filter_names(_nextest_failures(output, verify_retry_names(output)))
 
 
-def _summary_failures(output: str) -> int:
-    """Count failures across all nextest runs. No summary gives zero."""
-    return sum(summary_counts(match[2])["failed"] for line in TERMINAL_COLOR.sub("", output).splitlines()
-               if (match := SUMMARY.match(line)))
+def _confirmed_failures(output: str) -> dict[str, str]:
+    """Use only the final list from one complete nextest run for a filtered retry."""
+    text = TERMINAL_COLOR.sub("", output)
+    if VERIFY_MEMORY_RETRY.search(text):
+        return {}
+    lines = text.splitlines()
+    summaries = [(i, match) for i, line in enumerate(lines) if (match := SUMMARY.match(line))]
+    if len(summaries) != 1:
+        return {}
+    index, summary = summaries[0]
+    if summary[0].startswith("/", summary.end(1)):
+        return {}
+    for prefix in ("Nextest run ID ", "Starting "):
+        starts = [i for i, line in enumerate(lines) if line.lstrip().startswith(prefix)]
+        if len(starts) > 1 or (starts and starts[0] > index):
+            return {}
+    rows = takewhile(lambda line: not line.startswith("error: test run failed"), lines[index + 1:])
+    failures = _nextest_failures("\n".join(rows), frozenset())
+    return failures if len(_filter_names(failures)) == summary_counts(summary[2])["failed"] else {}
 
 
 # The gate starts its headings at column 0 and indents module output.
@@ -938,18 +953,17 @@ def package_rounds(packages: Sequence[CheckpointTestStep], folder: Path,
             yield [PackageResult(step, result, frozenset(retries[key])) for key, step in current.items()]
             return
         failures: dict[str, dict[str, str]] = {}
-        final = _nextest_failures(output, retried)
-        for name, line in final.items():
+        confirmed = _confirmed_failures(output)
+        for name, line in (confirmed or _nextest_failures(output, retried)).items():
             package = nextest_package(name)
             if package in current:
                 failures.setdefault(package, {})[name] = line
         if not failures:
             break
-        complete = _summary_failures(output) == len(_filter_names(final))
         reds: list[PackageResult] = []
         for key, step in current.items():
             if rows := failures.get(key):
-                red = JoinedPackageFailure(step, result.returncode, rows, complete)
+                red = JoinedPackageFailure(step, result.returncode, rows, bool(confirmed))
                 reds.append(PackageResult(step, red, frozenset(retries[key]), frozenset(rows)))
         yield reds
         packages = [step for key, step in current.items() if key not in failures]
@@ -1228,10 +1242,11 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
             if not retry_failed_steps:
                 report("test", "ok", f"{count} commands ran; 1 red; log {log}")
                 raise unit_red((RedStep(step, names | rerun_red),), log)
-            tests = failed_tests(output_text)
-            complete = (result.complete if isinstance(result, JoinedPackageFailure)
-                        else _summary_failures(output_text) == len(tests))
-            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), tests if complete else frozenset()))
+            if isinstance(result, JoinedPackageFailure):
+                tests = failed_tests(output_text) if result.complete else frozenset[str]()
+            else:
+                tests = _filter_names(_confirmed_failures(output_text))
+            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), tests))
     red_steps: list[RedStep] = []
     for first, tests in failed:
         step = first.step

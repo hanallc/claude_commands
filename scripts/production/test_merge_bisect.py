@@ -697,6 +697,11 @@ class MergeBisectTests(unittest.TestCase):
             self._no_extra_attempts(fixture)
 
     def test_short_red_on_main_cannot_blame_a_row_for_an_unrun_command(self) -> None:
+        for scope in (_SCOPE, frozenset({"q/src/lib.rs"})):
+            with self.subTest(scope=scope):
+                self.check_short_main(scope)
+
+    def check_short_main(self, scope: frozenset[str]) -> None:
         row = _Gate((_CommandResult(_TEST), _CommandResult(_SECOND, ("Y",))))
         fixture = _GateTable(("A", "B"), table={
             (_MAIN, ("A", "B")): (_red("X"),),
@@ -711,7 +716,8 @@ class MergeBisectTests(unittest.TestCase):
             result = bisect.GateResult(_MAIN, "main-tree", (_TEST,), {_TEST: bisect.Failed(frozenset({"X"}))})
             plan = bisect.observe(plan, gate, result)
         self.assertEqual(plan.stop, bisect.Hold.MAIN_RED)
-        plan = fixture.finish(bisect.continue_after_input_refusal(plan, "B", _SCOPE))
+        plan = fixture.finish(bisect.continue_after_input_refusal(plan, "B", scope))
+        self.assertIsNone(bisect.next_action(plan))
         self.assertEqual(fixture.tries[_MAIN, ("A",)], 2)
         self.assertEqual(plan.stop, bisect.Hold.UNSETTLED)
         self.assertFalse(any(decision.row == "A" for decision in plan.decided))

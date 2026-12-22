@@ -109,14 +109,22 @@ def replay_failures(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO
     """Send failed tests and the final Summary. Keep the tail for other errors."""
     scan_bytes = conf.read("mac_test").whole("nextest.summary_scan_bytes")
     summary = b""
+    final_rows = False
     header = ""
     copying = False
     sent = False
     for line in parse.bounded_displayed_lines(log, scan_bytes):
         if parse.SUMMARY.match(line):
             summary = line.encode()[:limits.summary_bytes]
+            final_rows = True
             copying = False
             header = ""
+        elif final_rows:
+            row = b"\n" + line.encode()
+            if line.startswith("error: test run failed") or len(summary) + len(row) > limits.summary_bytes:
+                final_rows = False
+            else:
+                summary += row
         elif match := parse.TEST_LINE.match(line):
             copying = False
             word = match[2]
@@ -135,18 +143,26 @@ def replay_failures(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO
             sent = True
             header = ""
     if not sent:
-        replay_tail(log, limits, output)
+        replay_tail(log, limits, output, omit_summary=bool(summary))
     if summary:
         _ = output.write(summary + b"\n")
 
 
-def replay_tail(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO) -> None:
+def replay_tail(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO, *, omit_summary: bool = False) -> None:
     size = log.seek(0, os.SEEK_END)
     start = max(0, size - limits.tail_bytes)
     _ = log.seek(start)
     if start:
         _ = output.write(b"mac_test: tail fragment: ")
     tail = log.read(size - start)
+    if omit_summary:
+        # The bounded summary follows the tail. Exclude its original copy.
+        offset = 0
+        for raw in tail.splitlines(keepends=True):
+            if parse.SUMMARY.match(parse.clean_line(raw.decode(errors="replace").rstrip("\n"))):
+                tail = tail[:offset]
+                break
+            offset += len(raw)
     _ = output.write(tail)
     if tail and not tail.endswith(b"\n"):
         _ = output.write(b"\n")

@@ -701,8 +701,7 @@ def _row_decision(plan: Plan, history: _History, row: str, run: Run,
         return None
     main = history.complete.get((plan.main_commit, (), plan.scope))
     evidence = frozenset((command, name) for command, name in _stable(history, gate.gate)
-                         if main is None or history.passed(main.gate.tree, command)
-                         or (main.gate.green and command not in main.gate.selected))
+                         if main is not None and (main.gate.green or history.passed(main.gate.tree, command)))
     if not evidence:
         return None
     return RowResult(row, Outcome.SENT_BACK, frozenset(name for _, name in evidence), evidence=evidence)
