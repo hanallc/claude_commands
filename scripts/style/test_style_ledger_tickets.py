@@ -3175,6 +3175,28 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.finding_need(held.finding_id, need)
                 self.assertEqual(copy.finding_needs(held.finding_id, acquired_only=True), (need,))
 
+            built = replace(first, state=style_ledger.Built(Path("decision.md")))
+            read = replace(built, reading=style_ledger.ReadByPerson("nate"))
+            missing = approved_renames.RenameNotApplied(path)
+            hint = f"built, but not in the code at {self.initial_tip[:7]}: run style_proposals.py reopen --all (issue decision.md)\n"
+            failure = style_ledger.GitReadFailed(("git", "show"), 1, "missing")
+            for row, proof, calls, code, error in (
+                (first, missing, 0, 0, ""),
+                (read, missing, 0, 0, ""),
+                (built, missing, 1, 0, hint),
+                (built, approved_renames.AppliedInCode(), 1, 0, ""),
+                (built, style_ledger.LedgerError("no tip"), 1, 0, ""),
+                (built, failure, 1, 2, f"style_ledger: {failure}\n"),
+            ):
+                with (mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)),
+                      mock.patch.object(copy, "hold", return_value=row),
+                      mock.patch.object(copy, "applied_check", side_effect=[proof]) as checked):
+                    result = self.cli("held", "add", "--rule", rule, "--path", path, "--line", "1",
+                                      "--text", "site", "--kind", "rename", "--before", "old", "--after", "new",
+                                      "--rule-blob", first.rule_blob, "--ticket", "outside", success=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (code, first.finding_id + "\n", error))
+                self.assertEqual(checked.call_count, calls)
+
         self.compare_ticket_writers(ledger, ("hold", "hold", "finding-need", "hold"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

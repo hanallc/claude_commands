@@ -15401,6 +15401,40 @@ def _command_writer(ledger: Ledger) -> style_reader.TicketWriter | None:
     return cast(style_reader.TicketWriter | None, getattr(ledger, "_ticket_writer"))
 
 
+def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
+    writer = _command_writer(ledger)
+    if writer is None:
+        if not isinstance(finding.state, Built) or not isinstance(finding.reading, NotReadByPerson):
+            return
+        try:
+            tip = ledger.synced_commit()
+            check = ledger.applied_check(finding, tip)
+        except GitReadFailed:
+            raise
+        except LedgerError:
+            return
+        if not isinstance(check, RenameNotApplied):
+            return
+    else:
+        plan = _decision(writer, "command", {"reopen": {
+            "state": held_state_name(finding.state), "person_read": isinstance(finding.reading, ReadByPerson)}})
+        if plan is None:
+            return
+        actions = json_object(plan)
+        try:
+            tip = ledger.synced_commit()
+            check = ledger.applied_check(finding, tip)
+        except LedgerError as error:
+            failure = "GitReadFailed" if isinstance(error, GitReadFailed) else "LedgerError"
+            if actions[failure] == "fail":
+                raise
+            return
+        if actions.get(type(check).__name__) != "hint":
+            return
+    proposal = cast(Built, finding.state).proposal
+    print(f"built, but not in the code at {tip[:7]}: run style_proposals.py reopen --all (issue {proposal})", file=sys.stderr)
+
+
 def _merge_command(ledger: Ledger, ticket: str) -> None:
     merged = ledger.ticket_merge(ticket)
     writer = _command_writer(ledger)
@@ -15725,21 +15759,7 @@ def main() -> None:
                     finding = ledger.hold(args.rule, args.path, args.line, args.text, cast(FindingKind, args.kind),
                                           args.before, args.after, args.rule_blob, args.ticket)
                     print(finding.finding_id)
-                    # A re-add changes no state, so a built row whose rename is not in the code waits for reopen.
-                    # The add already succeeded, so a hint that cannot be checked is left out. Reopen keeps a person's
-                    # reading of a built row, so the hint is left out for it too.
-                    if isinstance(finding.state, Built) and isinstance(finding.reading, NotReadByPerson):
-                        try:
-                            tip = ledger.synced_commit()
-                            check = ledger.applied_check(finding, tip)
-                        except GitReadFailed:
-                            raise
-                        except LedgerError:
-                            pass
-                        else:
-                            if isinstance(check, RenameNotApplied):
-                                print(f"built, but not in the code at {tip[:7]}: run style_proposals.py reopen --all "
-                                      + f"(issue {finding.state.proposal})", file=sys.stderr)
+                    _reopen_hint(ledger, finding)
                 elif args.action == "need":
                     ledger.finding_need(args.finding_id, args.path)
                 elif args.action == "replace":
