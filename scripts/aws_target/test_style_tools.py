@@ -13,8 +13,8 @@ from unittest import mock
 
 from scripts.aws_target import gate_box, gate_source
 from scripts.build_targets import target_config
-from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 class StyleToolsTests(unittest.TestCase):
@@ -53,6 +53,9 @@ class StyleToolsTests(unittest.TestCase):
         from scripts.aws_target import style_tools
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / 'config'
+        _ = write_config_fixture(config / 'cloud_gate.conf', 'git_network_timeout_s=17\n')
+        self.enterContext(mock.patch.dict(os.environ, {'CONF_DIR': str(config)}))
         repo = root / 'cargo-liner'
         repo.mkdir()
         _ = gate_source.git(repo, 'init', '-q')
@@ -102,7 +105,7 @@ class StyleToolsTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, 'timed out')):
                 _ = style_tools.pack(state, commit, repo, builder=fail)
             git.assert_called_with(['git', '--no-replace-objects', '-C', str(repo), 'fetch', '--no-tags', 'origin', commit],
-                                   check=True, timeout=conf.read_or_repository('cloud_gate').number('git_network_timeout_s'))
+                                   check=True, timeout=17)
             with self.assertRaisesRegex(ValueError, 'cargo-style build failed: fixture'):
                 _ = style_tools.pack(state, commit, repo, builder=fail)
             self.assertFalse(list(state.rglob('*.tar.gz')))

@@ -1327,6 +1327,9 @@ class RetiredTests(unittest.TestCase):
             "scripts/production/gate.py": GATE_FIXTURE,
         }.items():
             self.write(self.checkout, path, content)
+        from scripts.aws_target.cloud_gate_test_support import fixture_pack
+
+        _ = fixture_pack(Path(self.env["HOME"]) / ".local/state/build-targets/aws", repo=self.checkout)
         copy_test_runner(self.checkout)
         (self.checkout / "scripts/lib/py").chmod(0o755)
         _ = self.git("add", ".")
