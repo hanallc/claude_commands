@@ -35,15 +35,24 @@ def read(owner: staff.StaffId, *, keeper: staff.StaffId | AllItems = AllItems.IN
 
 
 def take(keeper: staff.StaffId, identity: str, owner: staff.StaffId, *, source: str) -> Taken | NotTaken:
-    """Read outside the lock. Retry only if the selected item changed before the start."""
+    """Read outside the lock. Read again if the item changed or a dependency opened."""
+    def selected() -> WorkRow | NoWork:
+        return next((row for row in read(owner, keeper=keeper) if row.item.id == identity), NoWork.NOT_IN_WORK)
+
     while True:
-        row = next((row for row in read(owner, keeper=keeper) if row.item.id == identity), NoWork.NOT_IN_WORK)
+        row = selected()
         if isinstance(row, NoWork) or row.action is not WorkAction.TAKE:
             return NotTaken(row)
         try:
             return Taken(the_list.start_item(keeper, identity, {}, source=source, expected=row.item))
         except the_list.StartItemChanged:
             continue
+        except the_list.TaskWaiting:
+            # An unreadable Plan member can keep the start unsafe even when the work read still offers it.
+            current = selected()
+            if isinstance(current, WorkRow) and current.action is WorkAction.TAKE:
+                raise
+            return NotTaken(current)
 
 
 def _action(row: WorkRow) -> str:

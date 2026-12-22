@@ -66,10 +66,12 @@ def work_read(owner: staff.StaffId, items: Iterable[ListItem], *, order: tuple[s
     mine: list[ListItem] = []
     for item in items:
         states[item.number] = item.state
-        after[item.number] = tuple(link.number for link in item.blocked_by if link.condition == AFTER_CONDITION)
+        kind = item_type(item)
+        after[item.number] = tuple(link.number for link in item.blocked_by
+                                   if kind is ItemType.TASK or link.condition == AFTER_CONDITION)
         if isinstance(item.part_of, int):
             members[item.part_of].append(item)
-        if item_type(item) is ItemType.PLAN:
+        if kind is ItemType.PLAN:
             plans.append(item)
         if item.owner == owner and item.state is not ItemState.ANSWERED and not is_question_type(item):
             mine.append(item)
@@ -115,7 +117,8 @@ def work_read(owner: staff.StaffId, items: Iterable[ListItem], *, order: tuple[s
                 reasons = result.reasons
             else:
                 case = WorkCase.READY
-                if not found_ready or (kind is ItemType.TASK and after[item.number]):
+                linked_task = kind is ItemType.TASK and any(link.condition == AFTER_CONDITION for link in item.blocked_by)
+                if not found_ready or linked_task:
                     action = WorkAction.TAKE
                 found_ready = True
         elif holds:

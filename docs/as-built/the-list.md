@@ -87,6 +87,7 @@ Questions do not follow other items.
 The wait ends when the last item before it enters Delivered or Closed.
 Closing a Delivered item keeps its delivery time. If the log has no change, the List uses the close time.
 A later link change or manual move to Queued excludes an earlier end.
+The new model omits unchanged `blocked_by` values from the update log.
 A move to Queued at the end of the wait keeps that end until the List saves the notice.
 Removing the last open dependency also ends the wait in the same write.
 
@@ -467,6 +468,7 @@ The List folder can contain three settings files. Atomic writes keep unknown key
 No command changes these settings in this release.
 
 - `.model.json` selects old or new. The default is old.
+  A switch to new saves the UTC time in `since`. Another write of new keeps that time.
 - `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
@@ -555,6 +557,51 @@ The last delivery sets Delivered. Then nate can close the item.
 When a repeat is Working, **Close item** asks which runs to close.
 A reopened Task or Scheduled item starts again with No ETA yet unless it must wait for another item.
 The List saves the item before it updates the queue order. An order error does not stop the other starts or messages.
+
+## Earliest start time and missed waits
+
+With the new model, nate, the producer or the owner can set, move or remove the time.
+An owner can use `the_list.py update L42 --not-before 2026-12-23T09:00+07:00`.
+The producer options and the owner and producer refusal messages include `--not-before`.
+The time needs a UTC offset or a zone such as `[America/New_York]`.
+Use `--not-before none` to set the time to the moment of the edit.
+
+The header field `scheduled_check` includes the earliest start time of a Queued item with an owner.
+The first scheduled check at or after that time sends the owner an “Item N can start” message.
+If the item has no owner or leaves Queued, the check waits until both conditions apply again.
+The message does not start work or clear marks.
+A mark or an open After link does not prevent the message. The end of a wait has its own notice.
+
+The job sends outside the List write lock with the key `not-before:N:T`. T is the saved ISO time.
+A successful send or a skipped duplicate lets the job record `NotBeforePassed(T)`.
+The job reads the item again under the lock and records the entry only if T still matches.
+A failed send leaves the time due. The next turn uses the same key.
+A new time has its own key and entry.
+
+With `since`, the job reads each header before it sends messages.
+It checks New, Queued and Working items whose links can all end.
+In cursor order, it checks each due time and then repairs the wait for that item.
+The job checks for an unhandled end before it takes the write lock and again under the lock.
+It checks file stamps for Plan membership and reads changed headers again.
+An unreadable header or member keeps the affected Plan open for this check.
+
+New links and Task starts use the counted state of the Plan.
+An approved Plan reaches Delivered when all members finish and at least one has a delivery.
+The latest member completion gives the end time.
+For a Closed Plan, the List uses the count at the close. Later changes to member states have no effect.
+The log must show `PlanApproved` or a saved state other than New or Closed to prove approval.
+If the Plan had no counted delivery at the close, the close ends the wait.
+The job repairs only waits that ended after `since`. Without `since`, it skips repairs.
+A direct close or delivery uses the same wait rules without that time limit.
+If a stop interrupts a close before the followers change, the next turn can complete the change.
+A Queued item that loses its last hold can then receive its notice.
+The job resumes an interrupted scan on the next turn.
+
+A pending `follower-start` notice sets `scheduled_check` to `ready` even if the last link has gone.
+The job retries that notice with the saved key. This retry does not depend on `since`.
+The job skips sent notices.
+Each repair and each notice uses the scheduled send time limit within the job deadline.
+A timeout leaves the notice pending. The job reports the failure and continues.
 
 ## Questions on a List item
 
@@ -676,7 +723,7 @@ Without `--json`, the last two columns show the action and reasons.
 `the_list.py take <item>` reads the caller's work before it takes the List write lock.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
 Only TAKE permits a start. The command checks the item again under the lock.
-If the item changed, it releases the lock and reads the work again.
+If the item changed or a Task dependency opened again, it releases the lock and reads the work again.
 One write saves Working, the ETA, the first step, the Working count, the caller and the time.
 The start removes the item from the queue order.
 Success prints `L<n> Working`. A second take prints `not taken:` with the state, action and reasons.
@@ -687,6 +734,7 @@ The result excludes Questions and old Answered items.
 It uses the counted state for approved Plans and omits Delivered and Closed items.
 Plan counts and After links include items of other owners and Closed items.
 An After link to a Plan uses its counted state.
+Readiness checks all dependencies of a Task. For other types, it checks only After links.
 
 The rows follow this order.
 

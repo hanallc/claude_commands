@@ -178,7 +178,7 @@ def wait_end(item: ListItem, befores: Iterable[ListItem] | Mapping[int, ListItem
 
 **Ruled out:** a message when the last link of a held item is removed: the queue read shows the item as ready. A shared Plan check in `_settle_task`: it reads only the stored Plan state, so the take keeps its exception.
 
-### Phase 4 — The "not before" wake (step 23B)  · status: todo
+### Phase 4 — The "not before" wake (step 23B)  · status: done
 
 **Depends on:** Phase 3
 

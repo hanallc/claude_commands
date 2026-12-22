@@ -103,7 +103,7 @@ class WorkReadTests(unittest.TestCase):
         held = replace(TASK, number=8, marks=frozenset({ItemMark.PAUSED}), blocked_by=(after(99),))
         top = replace(TASK, number=7)
         style = replace(TASK, number=6)
-        ordinary = replace(TASK, blocked_by=(ItemDependency(99, "Review"),))
+        ordinary = TASK
         feature = replace(TASK, number=2, item_type=ItemType.FEATURE, blocked_by=(after(5),))
         last = replace(TASK, number=3, blocked_by=(after(5),))
         items = (last, feature, ordinary, style, top, held, replace(CLOSED, number=5))
@@ -116,6 +116,16 @@ class WorkReadTests(unittest.TestCase):
         self.check_row(fourth, ordinary, WorkCase.READY, WorkAction.NOTHING, 4)
         self.check_row(fifth, feature, WorkCase.READY, WorkAction.NOTHING, 5)
         self.check_row(sixth, last, WorkCase.READY, WorkAction.TAKE, 6)
+
+    def test_task_waits_for_any_link_condition(self) -> None:
+        open_item = replace(WORKING, number=4, owner=OTHER)
+        for target, reason in ((4, "After item 4"), (99, "After item 99: no such item")):
+            with self.subTest(target=target):
+                task = replace(TASK, blocked_by=(ItemDependency(target, "Review"),))
+                bug = replace(task, number=2, item_type=ItemType.BUG)
+                first, second = work_read(OWNER, (task, bug, open_item), order=(), now=NOW, zone=ZONE)
+                self.check_row(first, task, WorkCase.NOT_READY, WorkAction.NOTHING, 1, (reason,))
+                self.check_row(second, bug, WorkCase.READY, WorkAction.TAKE, 2)
 
     def test_other_owner_cycle_and_time(self) -> None:
         linked = replace(TASK, blocked_by=(after(4),))

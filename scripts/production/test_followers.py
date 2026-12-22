@@ -3,22 +3,26 @@
 import io
 import json
 import os
+import subprocess
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
-from typing import override
+from typing import cast, override
 from unittest.mock import patch
 
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import list_destination, list_exchange, update_registration
 from scripts.production import followers, list_settings, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production import list_records as r
 from scripts.production.list_records import ItemMark, ItemState, ItemType
 from scripts.production.staff_rows_test_support import RUNNER
 from scripts.production.test_list_workflows import KEEPER, PROOF
+from scripts.production.test_not_before import turn
 from scripts.production.test_the_list import START
 from scripts.production.test_work_read import TASK
-from scripts.review_links import list_page, staff_names
+from scripts.review_links import answer_sources, list_page, staff_names, test_answer_sources
 
 LATER = START + timedelta(hours=1)
 LAST = LATER + timedelta(hours=1)
@@ -52,6 +56,32 @@ class WaitTests(unittest.TestCase):
         self.assertIs(followers.wait_end(replace(mixed, item_type=ItemType.BUG), (first, second)),
                       followers.NoWaitEnd.ABSENT)
 
+    def test_closed_plan_ends_the_wait_only_once(self) -> None:
+        waits = replace(TASK, opened=START, blocked_by=(link(2),))
+        approval = r.ItemChange(START, r.PlanApproved("v7", "Add to queue"), "nate")
+        plan = replace(TASK, number=2, item_type=ItemType.PLAN, state=ItemState.CLOSED, closed=LAST, log=(approval,))
+        member = replace(TASK, number=3, part_of=plan.number, state=ItemState.WORKING, opened=START)
+        delivered = r.ItemChange(LATER, r.FieldChange("Updated", {"state": ItemState.DELIVERED}), "runner")
+        done = replace(member, number=4, state=ItemState.DELIVERED, log=(delivered,))
+        for members, end in (((), LAST), ((member,), LAST), ((done, member), LAST), ((done,), LATER)):
+            with self.subTest(members=[item.number for item in members]):
+                self.assertEqual(followers.wait_end(waits, (plan, *members)), end)
+        queued = r.ItemChange(START, r.FieldChange("Added", {"state": ItemState.QUEUED}), "runner")
+        later = LAST + timedelta(hours=1)
+        reopened = r.ItemChange(later, r.Reopened(), "nate")
+        open_again = replace(done, state=ItemState.WORKING, log=(delivered, reopened))
+        late = replace(done, log=(queued, replace(delivered, time=later)))
+        for name, closed, child, expected in (
+            ("no approval", replace(plan, log=()), done, LAST),
+            ("reopened after close", plan, open_again, LATER),
+            ("delivered after close", plan, late, LAST),
+            ("saved queue state", replace(plan, log=(queued,)), done, LATER),
+        ):
+            with self.subTest(history=name):
+                self.assertEqual(followers.wait_end(waits, (closed, child)), expected)
+        handled = r.ItemChange(LATER, r.PageFeedback("sent", "Ready", "sent", action="follower-start"), "runner")
+        self.assertIs(followers.wait_end(replace(waits, log=(handled,)), (plan, done)), followers.NoWaitEnd.ABSENT)
+
     def test_wait_must_exist_at_the_end(self) -> None:
         done = replace(TASK, number=2, state=ItemState.CLOSED, closed=LATER)
         waits = replace(TASK, opened=START, blocked_by=(link(2),), item_type=ItemType.BUG)
@@ -82,7 +112,8 @@ class SavedFollowerTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         _ = os.environ.pop("SHOWRUNNER_STATE_DIR", None)
-        list_settings.write_model(r.folder(KEEPER), list_settings.Model.NEW)
+        with patch.object(list_settings, "now", return_value=START - timedelta(minutes=1)):
+            list_settings.write_model(r.folder(KEEPER), list_settings.Model.NEW)
 
     @cached_property
     def leader(self) -> r.ListItem:
@@ -94,6 +125,206 @@ class SavedFollowerTests(unittest.TestCase):
             "item_type": ItemType.BUG, "state": state, "marks": marks,
             "blocked_by": (link(self.leader.number),), "start_delay_hours": delay,
         })
+
+    def test_switch_time_and_extra_settings(self) -> None:
+        folder = r.folder(KEEPER)
+        path = folder / list_settings.MODEL_FILE
+        _ = path.write_text(json.dumps({"model": "old", "extra": "keep"}))
+        with patch.object(list_settings, "now", return_value=START):
+            list_settings.write_model(folder, list_settings.Model.NEW)
+        with patch.object(list_settings, "now", return_value=LATER):
+            list_settings.write_model(folder, list_settings.Model.NEW)
+        self.assertEqual(list_settings.read_model(folder), list_settings.Model.NEW)
+        self.assertEqual(list_settings.read_since(folder), START)
+        self.assertEqual(r.json_fields(cast(object, json.loads(path.read_text())))["extra"], "keep")
+        list_settings.write_model(folder, list_settings.Model.OLD)
+        with patch.object(list_settings, "now", return_value=LAST):
+            list_settings.write_model(folder, list_settings.Model.NEW)
+        self.assertEqual(list_settings.read_since(folder), LAST)
+
+    def test_missed_close_and_release_of_a_hold(self) -> None:
+        task = self.fixture.add("Send the chart", changes={
+            "item_type": ItemType.TASK, "blocked_by": (r.ItemDependency(self.leader.number, "Review"),)})
+        held = self.follower("Check the labels", ItemState.QUEUED, marks=BLOCKED | {ItemMark.PAUSED})
+        self.fixture.notices.clear()
+        with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
+            _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
+        self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
+        with patch.object(the_list, "now", return_value=LATER):
+            result = self.fixture.command("update", "--id", task.id, "--blocked-by",
+                                          f"{self.leader.id}:Review", "--source", "morty")
+            self.assertEqual(result, (0, "", ""))
+        updated = r.load(KEEPER, task.id)
+        self.assertEqual(updated.blocked_by, task.blocked_by)
+        for entry in updated.log[len(task.log):]:
+            if isinstance(entry.what, r.FieldChange):
+                self.assertNotIn("blocked_by", entry.what.fields)
+        turn(LATER)
+        self.fixture.check_working(task.id, 1, r.WorkStep.TASK_WORKING)
+        self.assertEqual(notices(r.load(KEEPER, held.id)), [])
+        self.assertEqual(len(self.fixture.notices), 1)
+        _ = the_list.update(KEEPER, held.id, {"marks": r.NO_ITEM_MARKS}, source="runner")
+        turn(LAST)
+        with patch.object(record_store.NumberedRecords, "locked", side_effect=AssertionError("second write lock")):
+            turn(LAST)
+        self.fixture.check_working(task.id, 1, r.WorkStep.TASK_WORKING)
+        for item in (task, held):
+            notice, = notices(r.load(KEEPER, item.id))
+            self.assertEqual(self.fixture.notices.count((RUNNER.id, notice.words)), 1)
+        self.assertEqual(len(self.fixture.notices), 2)
+
+    def test_repair_uses_the_report_type_and_keeps_question_history(self) -> None:
+        report = r.ListReport(r.ReportKind.VALIDATION, "runner/C1", "Review the chart.")
+        destination = the_list.file_report(KEEPER, report, "Validate the chart", owner=RUNNER.id,
+                                           producer=KEEPER, unit="", source="morty")
+        task = the_list.update(KEEPER, f"L{destination.number}", {
+            "blocked_by": (r.ItemDependency(self.leader.number, "Review"),)}, source="morty")
+        self.assertEqual(task.state, ItemState.QUEUED)
+        bug = self.follower("Correct the scale", ItemState.QUEUED)
+        key = f"question/{RUNNER.id}/chart.md"
+        exchange = list_exchange.FiledExchange(
+            list_exchange.Source.STAFF_QUESTION, key, "initial", list_exchange.Direction.QUESTION_TO_NATE,
+            "Which scale?", START, RUNNER.id, list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.CLOSED)
+        origin = r.NativeQuestionItem(r.QuestionItemKind.TO_NATE, key)
+        store = r.item_store(KEEPER)
+        with store.locked():
+            the_list.save_item(store, replace(bug, native_question=origin, filed_exchanges=(exchange,)))
+        self.fixture.notices.clear()
+        with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
+            _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
+        turn(LATER)
+        self.assertEqual(r.load(KEEPER, task.id).state, ItemState.WORKING)
+        saved = r.load(KEEPER, bug.id)
+        self.assertEqual((saved.state, saved.native_question), (ItemState.QUEUED, origin))
+        self.assertNotIn(ItemMark.BLOCKED, saved.marks)
+        for item in (task, bug):
+            notice, = notices(r.load(KEEPER, item.id))
+            self.assertEqual(self.fixture.notices.count((RUNNER.id, notice.words)), 1)
+
+    def test_timed_out_notice_stays_pending_and_next_item_runs(self) -> None:
+        first = self.follower("Check the title", ItemState.QUEUED)
+        second = self.follower("Check the units", ItemState.QUEUED)
+        with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
+            _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
+        limit = test_the_list.scheduled_send_seconds()
+        self.fixture.send_patch.stop()
+
+        def send(command: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+            del options
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, limit)
+            if first.title in command[command.index("--text") + 1]:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, "SENT: delivered", "")
+
+        errors = io.StringIO()
+        with patch.object(subprocess, "run", new=send), redirect_stderr(errors):
+            turn(LATER)
+        self.assertIn(first.id, errors.getvalue())
+        pending, = notices(r.load(KEEPER, first.id))
+        sent, = notices(r.load(KEEPER, second.id))
+        self.assertEqual((pending.state, sent.state), ("pending", "sent"))
+
+    def test_no_repair_without_a_later_end(self) -> None:
+        task = self.fixture.add("Send the chart", changes={
+            "item_type": ItemType.TASK, "blocked_by": (link(self.leader.number),)})
+        self.fixture.notices.clear()
+        with patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit):
+            _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
+        path = r.folder(KEEPER) / list_settings.MODEL_FILE
+        for settings in ({"model": "old"}, {"model": "new"}, {"model": "new", "since": START.isoformat()},
+                         {"model": "new", "since": LATER.isoformat()}):
+            with self.subTest(settings=settings):
+                _ = path.write_text(json.dumps(settings))
+                turn(LAST)
+                self.assertEqual(r.load(KEEPER, task.id), task)
+                self.assertEqual(self.fixture.notices, [])
+
+    def test_plan_finishes_with_the_last_member(self) -> None:
+        base = self.fixture.add("Prepare the report", changes={"item_type": ItemType.BUG, "state": ItemState.QUEUED})
+        store = r.item_store(KEEPER)
+        with store.locked():
+            the_list.save_item(store, replace(base, item_type=ItemType.PLAN))
+        first = self.fixture.add("Check the title", changes={"item_type": ItemType.TASK})
+        last = self.fixture.add("Check the units", changes={"item_type": ItemType.TASK})
+        with store.locked():
+            for member in (first, last):
+                the_list.save_item(store, replace(member, part_of=base.number))
+        task = self.fixture.add("Send the report", changes={
+            "item_type": ItemType.TASK, "blocked_by": (link(base.number),)})
+        _ = the_list.deliver(KEEPER, first.id, PROOF, source="runner")
+        list_settings.write_model(store.folder(), list_settings.Model.OLD)
+        with patch.object(list_settings, "now", return_value=LATER):
+            list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        turn(LATER)
+        self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
+        with patch.object(the_list, "now", return_value=LAST):
+            _ = the_list.deliver(KEEPER, last.id, PROOF, source="runner")
+        self.assertEqual(r.load(KEEPER, base.id).state, ItemState.QUEUED)
+        self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
+        self.fixture.notices.clear()
+        turn(LAST)
+        turn(LAST)
+        self.fixture.check_working(task.id, 1, r.WorkStep.TASK_WORKING)
+        notice, = notices(r.load(KEEPER, task.id))
+        self.assertEqual(self.fixture.notices, [(RUNNER.id, notice.words)])
+
+        with patch.object(the_list, "now", return_value=LAST + timedelta(minutes=1)):
+            bug = self.fixture.add("Fix the report", changes={"item_type": ItemType.BUG})
+            request = r.PageRequest("after-plan", "link-item", json.dumps([base.number, "after"]))
+            linked = the_list.save_link_item(KEEPER, bug.id, request)
+            self.assertEqual(linked.blocked_by, (link(base.number),))
+            self.assertNotIn(ItemMark.BLOCKED, linked.marks)
+            follow = self.fixture.add("Archive the report", changes={
+                "item_type": ItemType.TASK, "blocked_by": (link(base.number),)})
+            self.assertEqual(follow.state, ItemState.WORKING)
+
+    def test_plan_members_change_after_the_scan(self) -> None:
+        base = self.fixture.add("Check the plan", changes={"item_type": ItemType.BUG, "state": ItemState.QUEUED})
+        first = self.fixture.add("Check the title", changes={"item_type": ItemType.TASK})
+        extra = self.fixture.add("Check the labels", changes={"item_type": ItemType.TASK})
+        store = r.item_store(KEEPER)
+        with store.locked():
+            the_list.save_item(store, replace(base, item_type=ItemType.PLAN))
+            the_list.save_item(store, replace(first, part_of=base.number))
+        task = self.fixture.add("Send the chart", changes={
+            "item_type": ItemType.TASK, "blocked_by": (link(base.number),)})
+        _ = the_list.deliver(KEEPER, first.id, PROOF, source="runner")
+
+        candidates = followers.WaitScan.candidates
+
+        def add_member(scan: followers.WaitScan) -> set[int]:
+            selected = candidates(scan)
+            with store.locked():
+                the_list.save_item(store, replace(extra, part_of=base.number))
+            return selected
+
+        with patch.object(followers.WaitScan, "candidates", new=add_member):
+            turn(LATER)
+        self.assertEqual(r.load(KEEPER, extra.id).part_of, base.number)
+        self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
+        bug = self.fixture.add("Fix the scale", changes={"item_type": ItemType.BUG})
+        request = r.PageRequest("wait-for-plan", "link-item", json.dumps([base.number, "after"]))
+        path = store.path(extra.id)
+        original = path.read_bytes()
+        try:
+            _ = path.write_bytes(b"---\npart_of: \xff\n---\n")
+            with redirect_stderr(io.StringIO()):
+                turn(LATER)
+                linked = the_list.save_link_item(KEEPER, bug.id, request)
+            self.assertEqual(linked.blocked_by, (link(base.number),))
+            self.assertIn(ItemMark.BLOCKED, linked.marks)
+            self.assertEqual(r.load(KEEPER, task.id).state, ItemState.QUEUED)
+        finally:
+            _ = path.write_bytes(original)
+        with patch.object(the_list, "now", return_value=LAST):
+            _ = the_list.deliver(KEEPER, extra.id, PROOF, source="runner")
+        self.fixture.notices.clear()
+        turn(LAST)
+        turn(LAST)
+        self.fixture.check_working(task.id, 1, r.WorkStep.TASK_WORKING)
+        notice, = notices(r.load(KEEPER, task.id))
+        self.assertEqual(self.fixture.notices, [(RUNNER.id, notice.words)])
 
     def test_delivery_and_repeat(self) -> None:
         queued = self.follower("Review the chart", ItemState.QUEUED, delay=2)
@@ -181,6 +412,30 @@ class SavedFollowerTests(unittest.TestCase):
         notice, = notices(r.load(KEEPER, other.id))
         self.assertEqual(self.fixture.notices, [(RUNNER.id, notice.words)])
 
+    def test_job_retries_the_saved_notice_after_a_stop(self) -> None:
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                before = self.fixture.add("Prepare the chart", changes={"item_type": ItemType.TASK})
+                item = self.fixture.add("Check the units", changes={
+                    "item_type": ItemType.BUG, "state": ItemState.QUEUED, "marks": BLOCKED,
+                    "blocked_by": (link(before.number),)})
+                with patch.object(the_list, "_send_assignment_notice", side_effect=SystemExit), self.assertRaises(SystemExit):
+                    _ = the_list.close(KEEPER, before.id, "Done.", source="nate")
+                saved = r.load(KEEPER, item.id)
+                pending, = notices(saved)
+                self.assertEqual(pending.state, "pending")
+                if remove:
+                    words = json.dumps([before.number, [], "after"])
+                    request = r.PageRequest("remove", "unlink-item", words)
+                    _ = the_list.save_related_item_action(KEEPER, item.id, request)
+                    self.assertEqual(r.load(KEEPER, item.id).blocked_by, ())
+                with patch.object(the_list, "_send_assignment_notice") as send:
+                    turn(LATER)
+                    turn(LAST)
+                send.assert_called_once_with(RUNNER, pending.words, once_key=pending.request)
+                settled, = notices(r.load(KEEPER, item.id))
+                self.assertEqual(settled, replace(pending, state="sent"))
+
     def test_unlink_saves_the_notice_before_send(self) -> None:
         item = self.follower("Check the labels", ItemState.QUEUED)
         words = json.dumps([self.leader.number, [], "after"])
@@ -212,3 +467,54 @@ class SavedFollowerTests(unittest.TestCase):
         _ = the_list.close(KEEPER, self.leader.id, "Done.", source="nate")
         saved = r.load(KEEPER, item.id)
         self.assertEqual((saved.state, notices(saved)), (ItemState.WORKING, []))
+
+
+class QuestionRecoveryTests(unittest.TestCase):
+    def test_close_and_filing_resume_once(self) -> None:
+        for route in ("close", "filing"):
+            with self.subTest(route=route):
+                self.check_question(route)
+
+    def check_question(self, route: str) -> None:
+        fixture = test_answer_sources.AnswerSourceTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        for name in ("send", "postmaster", "codex_daemon"):
+            _ = write_config_fixture(fixture.root / "config" / f"{name}.conf")
+        _ = write_config_fixture(fixture.root / "config" / "the_list.conf", "late_working_time=23:59\n")
+        keeper = test_answer_sources.KEEPER.id
+        asker = test_answer_sources.ASKER
+        members = test_answer_sources.MEMBERS
+        start = test_answer_sources.START
+        end = test_answer_sources.FIRST_REPLY
+        with patch.object(list_settings, "now", return_value=start):
+            list_settings.write_model(r.folder(keeper), list_settings.Model.NEW)
+        record = fixture.cut_native_question("choose-runner")
+        with patch.object(the_list, "now", return_value=start):
+            answer_sources.file_saved_question(record, members, required=True)
+            question, = the_list.records(keeper)
+            _ = the_list.update(keeper, question.id, {"marks": r.NO_ITEM_MARKS}, source="morty")
+            task = the_list.add(keeper, "Run the check", owner=asker.id, source="nate", changes={
+                "item_type": ItemType.TASK, "blocked_by": (link(question.number),)})
+        with (patch.object(the_list, "now", return_value=end),
+              patch.object(the_list, "_start_followers", side_effect=SystemExit), self.assertRaises(SystemExit)):
+            if route == "close":
+                _ = the_list.close(keeper, question.id, "Done.", source=asker.name,
+                                   assigned_to=the_list.ListCloseCaller(asker, False))
+            else:
+                withdrawal = update_registration.ListQuestionWithdrawal(
+                    list_destination.ListDestination(keeper, question.number), asker.id, asker.name, "Done.", end,
+                    update_registration.WithdrawalListState.NEW)
+                with update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)):
+                    saved = update_registration.save_list_question_withdrawal(record, withdrawal)
+                answer_sources.file_saved_question(saved, members, required=True)
+        self.assertEqual(r.load(keeper, question.id).state, ItemState.CLOSED)
+        self.assertEqual(r.load(keeper, task.id).state, ItemState.QUEUED)
+        with patch.object(the_list, "_send_assignment_notice") as send:
+            turn(end)
+            turn(end)
+        started = r.load(keeper, task.id)
+        self.assertEqual((started.state, started.working_count), (ItemState.WORKING, 1))
+        notice, = notices(started)
+        self.assertIn(f"Item {task.number} can start", notice.words)
+        send.assert_called_once_with(asker, notice.words, once_key=notice.request)

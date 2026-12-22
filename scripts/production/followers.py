@@ -1,14 +1,17 @@
 """Find an unhandled end of a wait and calculate the next state."""
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+import json
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum, auto
 from typing import cast
 
+from scripts.production import plan_state
 from scripts.production.list_records import (
-    AFTER_CONDITION, FieldChange, ItemMark, ItemState, ItemType, ListItem, ListSummary, LogFields, PageFeedback,
-    Reopened, UnassignedOwner, is_question_type, item_type, with_marks,
+    AFTER_CONDITION, FieldChange, ItemMark, ItemState, ItemType, ListItem, ListSummary, LogFields, NoTimestamp,
+    PageFeedback, Reopened, Timestamp, UnassignedOwner, is_question_type, item_type, read_dependencies,
+    read_stored_state, with_marks,
 )
 from scripts.production.readiness import HOLDING_MARKS
 
@@ -32,12 +35,16 @@ def before_done(item: ListItem | ListSummary) -> bool:
     return item.state in (ItemState.DELIVERED, ItemState.CLOSED)
 
 
-def done_since(item: ListItem) -> datetime | NoWaitEnd:
-    """Find the first delivery or close after the last return to open work."""
-    if not before_done(item):
+def done_since(item: ListItem, moment: Timestamp = NoTimestamp.UNSET) -> datetime | NoWaitEnd:
+    """Find the first delivery or close of the uninterrupted period that includes the given moment."""
+    if isinstance(moment, NoTimestamp) and not before_done(item):
         return NoWaitEnd.ABSENT
-    start = item.closed if isinstance(item.closed, datetime) else NoWaitEnd.ABSENT
+    start = NoWaitEnd.ABSENT
+    if isinstance(item.closed, datetime) and (isinstance(moment, NoTimestamp) or item.closed <= moment):
+        start = item.closed
     for entry in reversed(item.log):
+        if isinstance(moment, datetime) and entry.time > moment:
+            continue
         event = entry.what
         if isinstance(event, Reopened) or event == "Reopened":
             break
@@ -47,6 +54,23 @@ def done_since(item: ListItem) -> datetime | NoWaitEnd:
             elif "state" in event.fields:
                 break
     return start
+
+
+def _dependency_end(before: ListItem, records: Mapping[int, ListItem]) -> datetime | NoWaitEnd:
+    if item_type(before) is not ItemType.PLAN:
+        return done_since(before)
+    close = NoTimestamp.UNSET
+    if before.state is ItemState.CLOSED:
+        end = before.closed if isinstance(before.closed, datetime) else done_since(before)
+        if not isinstance(end, datetime):
+            return NoWaitEnd.ABSENT
+        close = end
+    members = [item for item in records.values() if item.part_of == before.number]
+    if plan_state.approved(before) and any(plan_state.was_delivered(item, close) for item in members):
+        times = [end for item in members if isinstance(end := done_since(item, close), datetime)]
+        if len(times) == len(members):
+            return max(times)
+    return close if isinstance(close, datetime) else NoWaitEnd.ABSENT
 
 
 def _can_wait(item: ListItem) -> bool:
@@ -68,7 +92,7 @@ def wait_end(item: ListItem, befores: Iterable[ListItem] | Mapping[int, ListItem
     ends: list[datetime] = []
     for link in item.blocked_by:
         before = by_number.get(link.number)
-        if before is None or not isinstance(end := done_since(before), datetime):
+        if before is None or not isinstance(end := _dependency_end(before, by_number), datetime):
             return NoWaitEnd.ABSENT
         ends.append(end)
     last = max(ends)
@@ -100,13 +124,20 @@ def clear_last_delay(before: ListItem, changed: ListItem) -> ListItem:
     return changed
 
 
+def link_done(number: int, befores: Mapping[int, ListItem]) -> bool:
+    before = befores.get(number)
+    if before is None:
+        return False
+    if item_type(before) is ItemType.PLAN:
+        return plan_state.counted(before, befores.values()).state in (ItemState.DELIVERED, ItemState.CLOSED)
+    return before_done(before)
+
+
 def removal_ends_wait(item: ListItem, changed: ListItem, befores: Mapping[int, ListItem]) -> bool:
     """A removed open link can end a wait before its target finishes."""
-    if not _can_wait(item) or any(link.number not in befores or not before_done(befores[link.number])
-                                  for link in changed.blocked_by):
+    if not _can_wait(item) or any(not link_done(link.number, befores) for link in changed.blocked_by):
         return False
-    return (any(link.number not in befores or not before_done(befores[link.number]) for link in item.blocked_by)
-            or isinstance(wait_end(item, befores), datetime))
+    return any(not link_done(link.number, befores) for link in item.blocked_by) or isinstance(wait_end(item, befores), datetime)
 
 
 def finish(item: ListItem, moment: datetime, start_task: Callable[[ListItem, datetime], ListItem]) -> ListItem:
@@ -120,6 +151,13 @@ def finish(item: ListItem, moment: datetime, start_task: Callable[[ListItem, dat
     if item.state is ItemState.WORKING:
         return replace(item, state=ItemState.QUEUED, work_group="")
     return item
+
+
+def pending_notices(item: ListItem) -> Iterator[PageFeedback]:
+    for entry in item.log:
+        notice = entry.what
+        if isinstance(notice, PageFeedback) and notice.action == "follower-start" and notice.state == "pending":
+            yield notice
 
 
 def needs_notice(item: ListItem) -> bool:
@@ -138,3 +176,32 @@ def changed_fields(before: ListItem, after: ListItem) -> LogFields:
     if isinstance(after.not_before, datetime) and before.not_before != after.not_before:
         fields["not_before"] = after.not_before
     return fields
+
+
+WAIT_FIELDS = frozenset({"state", "blocked_by", "part_of"})
+
+
+@dataclass
+class WaitScan:
+    """Use headers to exclude open dependencies before the job reads full items."""
+
+    members: dict[int, list[int]] = field(default_factory=dict)
+    done: set[int] = field(default_factory=set)
+    waits: dict[int, tuple[int, ...]] = field(default_factory=dict)
+
+    def collect(self, number: int, fields: Mapping[str, list[str]]) -> None:
+        if fields.get("part_of"):
+            self.members.setdefault(int(fields["part_of"][0]), []).append(number)
+        if not fields.get("state"):
+            return
+        state = read_stored_state(fields["state"][0])
+        if state in (ItemState.DELIVERED, ItemState.CLOSED):
+            self.done.add(number)
+        elif state in (ItemState.NEW, ItemState.QUEUED, ItemState.WORKING) and fields.get("blocked_by"):
+            links = read_dependencies(cast(object, json.loads(fields["blocked_by"][0])))
+            if links:
+                self.waits[number] = tuple(link.number for link in links)
+
+    def candidates(self) -> set[int]:
+        possible = self.done | {plan for plan, members in self.members.items() if self.done.issuperset(members)}
+        return {number for number, targets in self.waits.items() if possible.issuperset(targets)}
