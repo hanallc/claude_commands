@@ -2118,7 +2118,8 @@ class SendTests(SendFixture):
                     send.deliver_kept(worker.id)
                     self.assertTrue(any(body in item["text"] for item in send.read_queue(target)), body[-1])
                     self.assertEqual(len(send.read_queue(source)), 2)
-            for _ in bodies:
+            # The earlier handoffs also need a turn to settle their receipts.
+            for _ in send.read_queue(target):
                 send.deliver_kept(director.id)
             for body in bodies:
                 self.assertTrue(any(body in item.text and item.to.endswith("director.sock") for item in self.relayed))
