@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from scripts.lib import atomic_file
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, plan_approval, queue_order, test_the_list, the_list
+from scripts.production import list_records, list_settings, plan_approval, queue_order, record_store, test_the_list, the_list
 from scripts.production.list_records import (
     ItemChange, ItemMark, ItemState, ItemType, ListItem, PageFeedback, PlanApproved, StepStarted, UnassignedOwner,
 )
