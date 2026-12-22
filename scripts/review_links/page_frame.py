@@ -1978,8 +1978,23 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
   });
  });
 }
+let clicked;
+document.addEventListener('click',event=>{
+ clicked=event.target.closest?.('button');
+ queueMicrotask(()=>{clicked=undefined;});
+},true);
+function includesTypedWords(body,control){
+ const scope=control?.closest('form,[data-item],[data-list-item],dialog') || document;
+ const boxes=scope.querySelectorAll('textarea[name],input[type=text][name],input[name]:not([type])');
+ if(!boxes.length) return false;
+ let submitted=body;
+ if(!(body instanceof URLSearchParams)){
+  try{submitted=new URLSearchParams(JSON.parse(body));}catch{return false;}
+ }
+ return [...boxes].some(box=>box.value.trim() && submitted.getAll(box.name).includes(box.value));
+}
 async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,allowUndo=true,onPending,onRequestId,
-                          slot,replace,onStored,itemName,buttonName,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
+                          slot,replace,onStored,itemName,buttonName,hasWords,undoText='',undoLabel,onUndo,releaseOnPageHide=true,joinHold=false,...init}={},
                           receiver,onHold,holdId,onUndoEnd){
  const headers=new Headers(init.headers);
  if(allowUndo && !headers.has('X-Undo-Hold')) headers.set('X-Undo-Hold','1');
@@ -1992,13 +2007,14 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  onRequestId?.(request.id);
  headers.set(SEND_REQUEST_HEADER,request.id);
  const keepalive=body.length<=KEEPALIVE_LIMIT && new TextEncoder().encode(body).length<=KEEPALIVE_LIMIT;
- const control=document.activeElement;
+ const control=clicked || document.activeElement;
  const row=control?.closest('[data-item],[data-list-item]');
  const item=itemName ?? row?.dataset.key ?? row?.dataset.item ?? document.title;
- const button=buttonName ?? undoLabel ?? (control?.closest('button')?.textContent.trim() ||
-  headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || '');
- const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button || document.title,
-  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body));
+ const pressed=control?.closest('button');
+ const button=buttonName?.trim() || pressed?.getAttribute('aria-label') || pressed?.textContent.trim() ||
+  undoLabel || headers.get('X-Action') || (init.body instanceof URLSearchParams && init.body.get('action')) || 'Save';
+ const entry=saveOutbox.start(request.id,path,headers,body,item || document.title,button,
+  requestTimeoutSeconds,slot,replace,window.takePastedPictures?.(body),hasWords ?? includesTypedWords(init.body,control));
  const closing=new AbortController();
  const stop=()=>closing.abort();
  addEventListener('pagehide',stop,{once:true});

@@ -8716,7 +8716,7 @@ const repairRequests=(()=>{
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    itemName:listItemName(key),buttonName:'Not fixed',allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
+    itemName:listItemName(key),buttonName:'Not fixed',hasWords:Boolean(record.payload.words.trim()),allowUndo:!accepted,onPending:pending,onStored},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -10309,8 +10309,8 @@ function bindAgentReply(form,item,view){
   let saved=false;
   try{
    const response=await heldFetch(actionPath,{method:'POST',body:data,allowUndo:false,
-    onStored:stored=>{pending.stored=stored;form.hidden=stored;},
-    itemName:listItemName(item.dataset.key),buttonName:button.textContent.trim(),requestTimeoutSeconds:listRequestSeconds()});
+    hasWords:Boolean(field.value.trim()),onStored:stored=>{pending.stored=stored;form.hidden=stored;},
+    itemName:listItemName(item.dataset.key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),requestTimeoutSeconds:listRequestSeconds()});
    const result=await response.json();
    if(result.applied===false){pending.sending=false;form.hidden=false;return;}
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
@@ -11058,7 +11058,8 @@ function bindFeedbackForm(form,view=tableView){
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
     const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,onStored:previewSave,
-     itemName:listItemName(key),buttonName:submitter?.textContent.trim() || action,
+     itemName:listItemName(key),buttonName:submitter?.getAttribute('aria-label') || submitter?.textContent.trim() || action,
+     hasWords:Boolean(action==='schedule' ? schedule.words.trim() : !workAction && data.get('words')?.trim()),
      allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
@@ -12827,7 +12828,7 @@ async function saveListTitle(key,signed,before,title){
  startListSave();
  let saved=false;
  try{
-  const result=await postListEdit(body,'The title could not be saved.',reason=>
+  const result=await postListEdit(body,Boolean(title.trim()),'The title could not be saved.',reason=>
    item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined);
   if(result.applied===false){
    saved=true;
@@ -13027,7 +13028,7 @@ async function submitDescriptionEditor(form){
   const [keeper,id]=key.split('/');
   const body=new URLSearchParams({keeper,id,request:freshListRequest(form.dataset.request),token:form.dataset.token,
    action:'edit-description',words:JSON.stringify([before,words]),until:''});
-  const result=await postListEdit(body,'The description could not be saved.');
+  const result=await postListEdit(body,Boolean(words.trim()),'The description could not be saved.');
   if(result.applied===false){
    saved=true;
    text.replaceChildren(...previous);
@@ -13091,10 +13092,10 @@ function sequenceError(section,message){
 function signedSequence(section){
  return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
 }
-async function postListEdit(body,failure,refused){
+async function postListEdit(body,hasWords,failure,refused){
  const key=body.get('keeper')+'/'+body.get('id');
  const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
-  itemName:listItemName(key),buttonName:'Save',requestTimeoutSeconds:listRequestSeconds()});
+  itemName:listItemName(key),buttonName:'Save',hasWords,requestTimeoutSeconds:listRequestSeconds()});
  const result=await response.json();
  if(!response.ok){
   const reason=result.reason || failure;
@@ -13113,7 +13114,7 @@ async function saveLinkedItem(key,signed,action,words,request,showError,submit){
  startListSave();
  let saved=false;
  try{
-  const result=await (submit ? submit(body) : postListEdit(body,'The link could not be saved.'));
+  const result=await (submit ? submit(body) : postListEdit(body,false,'The link could not be saved.'));
   if(result.sequence_key && result.sequence_key!==key){
    const text=await readListDetail(key,'action:'+request);
    const detail=document.createElement('template');detail.innerHTML=text;
@@ -13163,7 +13164,7 @@ function deleteListPicture(button){
  const body=new URLSearchParams({keeper,id,request:freshListRequest(request),token,
   action:'delete-picture',words:picture,until:''});
  void finishPictureDelete(picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
-  itemName:listItemName(key),buttonName:button.textContent.trim(),headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
+  itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),hasWords:false,headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
    return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
@@ -13311,7 +13312,7 @@ async function unlinkListItem(button){
   showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
  },async body=>{
   const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
-   itemName:listItemName(key),buttonName:button.textContent.trim(),joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
+   itemName:listItemName(key),buttonName:button.getAttribute('aria-label') || button.textContent.trim(),joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
    hold=>pendingSequenceRemovals.set(group,{number,id:hold}),id);
   return readSequenceHold(response);
  });

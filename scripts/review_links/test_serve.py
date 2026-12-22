@@ -12,6 +12,7 @@ import importlib.util
 import json
 import gzip
 import os
+import stat
 import re
 import select
 import shutil
@@ -78,6 +79,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual((second.status, second.body), (200, first.body))
         self.assertEqual(list(folder.iterdir()), [probe])
         self.assertEqual(probe.read_bytes(), data)
+
+        for directory in (False, True):
+            def fail_sync(descriptor: int) -> None:
+                if stat.S_ISDIR(os.fstat(descriptor).st_mode) == directory:
+                    raise OSError("Disk sync failed.")
+
+            with self.subTest(directory=directory), patch.object(os, "fsync", fail_sync):
+                reply = self.request("/console/health")
+                self.assertEqual((reply.status, cast(object, json.loads(reply.body))), (503, {"code": "console_down"}))
 
     def test_console_health_reports_a_read_only_hold_folder(self) -> None:
         folder = self.root / send_hold.HOLD_FOLDER

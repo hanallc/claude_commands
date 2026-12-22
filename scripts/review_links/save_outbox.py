@@ -70,6 +70,20 @@ SCRIPT = r'''window.saveOutbox || (() => {
   // Return the words receipt to the page before starting the uploads.
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
+ function changed(){window.dispatchEvent(new Event('console-save-changed'));}
+ function lastPress(){
+  let last;
+  try{
+   for(const key of Object.keys(localStorage)){
+    if(!key.startsWith(prefix)) continue;
+    const entry=read(key);
+    if(!entry?.stored || !entry.pressedAt) continue;
+    if(!last || entry.pressedAt>last.pressedAt ||
+       entry.pressedAt===last.pressedAt && entry.order>last.order) last=entry;
+   }
+  }catch{}
+  return last;
+ }
  function write(entry){
   try{localStorage.setItem(entry.key,JSON.stringify(entry));return true;}
   catch{return false;}
@@ -89,7 +103,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   active.delete(entry.key);
   senders.delete(entry);
   if(!entry.stored || read(entry.key)===unavailable) return;
-  try{localStorage.removeItem(entry.key);}catch{}
+  try{localStorage.removeItem(entry.key);changed();}catch{}
  }
  function failed(entry,code){
   entry.failedAt??=Date.now();
@@ -179,7 +193,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const entry=read(key);
   return entry===unavailable ? undefined : entry;
  }
- function start(id,url,headers,body,item,button,seconds,slot,replace,pasted){
+ function start(id,url,headers,body,item,button,seconds,slot,replace,pasted,hasWords){
   const key=prefix+id;
   const existing=active.get(key) ?? read(key);
   if(existing && existing!==unavailable){staged.delete(id);return existing;}
@@ -189,12 +203,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(batch) headers.set('X-Save-Pictures',encodeURIComponent(JSON.stringify(
    batch.rows.map(({id,name,number,count})=>({id,name,number,count})))));
   const entry={id,key,slot,order:++order,
-   path:path.pathname+path.search,headers:[...headers],body,item,button,pressedAt:Date.now(),
+   path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
    stored:true,timeout:(seconds ?? 30)*1000};
   active.set(entry.key,entry);
 
   if(batch) entry.pictures=batch.rows;
   entry.stored=existing!==unavailable && write(entry);
+  if(entry.stored) changed();
   if(slot && replace){
    for(const older of active.values()){
     if(older!==entry && older.slot===slot && !older.sent && (!older.stored || entry.stored && read(older.key)!==unavailable)){
@@ -240,6 +255,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(replies.size>64) replies.delete(replies.keys().next().value);
  }
  addEventListener('storage',event=>{
+  if(!event.key || event.key.startsWith(prefix)) changed();
   if(!event.key?.startsWith(prefix) || !event.newValue) return;
   try{
    const entry=JSON.parse(event.newValue);
@@ -351,8 +367,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
   if(replies.has(prefix+id)) return saved({key:prefix+id});
   return send({id,key:prefix+id,hold:id,timeout:(seconds ?? 30)*1000},undefined,undefined,onPending);
  }
- function resume(){
+ async function resume(){
+  // Each frame shares this queue. Let each retry enter fetch before recovery ends.
   for(const wake of wakeups) wake();
+  await Promise.resolve();
   if(window!==window.top) return;
   let keys;
   try{keys=Object.keys(localStorage);}catch{return;}
@@ -364,7 +382,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,draftTransaction,describe,stage};
+ window.saveOutbox={start,send,cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,lastPress,draftTransaction,describe,stage};
  if(window===window.top){
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
   else resume();

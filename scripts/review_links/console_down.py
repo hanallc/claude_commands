@@ -27,7 +27,7 @@ STYLE = """
 
 VIEW = """
 <dialog id="console-down" aria-labelledby="down-since">
-<h2></h2>
+<h2>The Studio</h2>
 <h3 id="down-since">The console is down since <span></span></h3>
 <p>You do not need to do anything. This page opens again by itself.</p>
 <dl>
@@ -60,86 +60,97 @@ const outage = (() => {
       (_,sign,h,m) => sign+h.padStart(2,'0')+(m || ''));
     return parts.hour+':'+parts.minute+' '+zone;
   }
-  function hasWords(body) {
-    let fields;
-    try { fields = JSON.parse(body); }
-    catch { fields = Object.fromEntries(new URLSearchParams(body)); }
-    return ['words','text','note','answer','description','message','feedback','comment'].some(
-      name => typeof fields?.[name] === 'string' && fields[name].trim());
-  }
-  function show(since) {
-    dialog.querySelector('h2').textContent = document.querySelector('[data-title][aria-current]')?.dataset.title || document.title;
+  function updateTimes(since) {
     dialog.querySelector('h3 span').textContent = time(since);
     dialog.querySelector('dt span').textContent = time(since+ASK_MS);
+  }
+  function updatePress() {
     const press = dialog.querySelector('#down-press');
-    let last;
-    for (const entry of saveOutbox.active.values()) {
-      if (!last || entry.pressedAt >= last.pressedAt) last = entry;
-    }
+    const last = saveOutbox.lastPress();
     press.hidden = !last;
     if (last) {
       press.querySelector('b').textContent = last.button;
       press.querySelector('span').textContent = ' on “'+last.item+'”'+
-        (hasWords(last.body) ? ', with your words' : '')+', at '+time(last.pressedAt)+'.';
+        (last.hasWords ? ', with your words' : '')+', at '+time(last.pressedAt)+'.';
     }
-    dialog.showModal();
   }
+  addEventListener('console-save-changed', () => { if (dialog.open) updatePress(); });
 
   // Keep the original fetch so the health read cannot start another page check.
   const health = window.fetch.bind(window);
   const retry = Number(shell.dataset.frameRetrySeconds)*1000;
+  const reads = new Set();
   let current;
-  function clear() {
+  async function clear() {
     if (!current) return;
     clearTimeout(current.next);
     clearInterval(current.repeat);
     clearTimeout(current.show);
+    for (const read of reads) {
+      if (read.silent) read.controller.abort();
+    }
+    delete dialog.dataset.cause;
     current = undefined;
     if (dialog.open) {
-      saveOutbox.resume();
-      for (const frame of document.querySelectorAll('iframe')) {
-        try { frame.contentWindow.saveOutbox?.resume(); } catch {}
-      }
+      await saveOutbox.resume();
       dialog.close();
     }
   }
   function display(check) {
     if (current !== check || dialog.open) return;
-    show(check.since);
+    updateTimes(check.since);
+    updatePress();
+    dialog.showModal();
     clearTimeout(check.next);
     check.repeat = setInterval(() => read(check),retry);
   }
   function failed(check, silent) {
     if (current !== check || dialog.open) return;
-    check.since ??= Date.now();
-    const remaining = check.since+AFTER_MS-Date.now();
-    if (remaining <= 0) return display(check);
+    const now = Date.now();
+    check.since ??= now;
     if (silent) {
-      // Give the second read the full grace period. The first read can still answer.
-      check.show ??= setTimeout(() => display(check),remaining);
+      check.countFrom = now;
+      clearTimeout(check.show);
+      check.show = setTimeout(() => display(check),AFTER_MS);
       void read(check);
-    } else {
-      check.next = setTimeout(() => read(check),Math.min(retry,remaining));
+      return;
     }
+    check.countFrom ??= now;
+    const remaining = check.countFrom+AFTER_MS-now;
+    if (remaining <= 0) return display(check);
+    check.next = setTimeout(() => read(check),Math.min(retry,remaining));
   }
   async function read(check) {
-    let silent = false;
+    if (current !== check) return;
+    if (reads.size >= 2) {
+      if (!dialog.open) check.next = setTimeout(() => read(check),retry);
+      return;
+    }
+    const request = {controller:new AbortController(),silent:false};
+    reads.add(request);
     const timer = setTimeout(() => {
-      silent = true;
+      request.silent = true;
+      // Retain the first connection for a late reply. Replace only a silent retry.
+      if (current !== check || reads.values().next().value !== request) {
+        request.controller.abort();
+        reads.delete(request);
+      }
       failed(check,true);
     }, NO_ANSWER_MS);
     try {
-      const response = await health('/console/health',{cache:'no-store'});
-      // A late success also ends a newer series of failures.
-      if (response.status === 200) return clear();
-      const answer = response.status === 503 && await response.json().catch(() => null);
+      const response = await health('/console/health',{cache:'no-store',signal:request.controller.signal});
+      if (response.status === 200 || response.status === 404) return clear();
+      const answer = response.status === 503 && await response.json();
       if (answer?.code !== 'console_down') {
-        if (current === check && !dialog.open) clear();
+        if (current === check && !dialog.open) void clear();
         return;
       }
     } catch {}
-    finally { clearTimeout(timer); }
-    if (!silent) failed(check,false);
+    finally {
+      clearTimeout(timer);
+      reads.delete(request);
+    }
+    if (!request.silent) failed(check,false);
   }
   function check() {
     if (!current) {
@@ -147,7 +158,15 @@ const outage = (() => {
       void read(current);
     }
   }
-  addEventListener('console-save-failed', check);
+  addEventListener('console-save-failed', ({detail}) => {
+    check();
+    if (detail?.failedAt && (!current.since || detail.failedAt < current.since)) {
+      current.since = detail.failedAt;
+      if (dialog.open) updateTimes(current.since);
+    }
+    if (detail?.code === 'console_down') dialog.dataset.cause = detail.code;
+    else delete dialog.dataset.cause;
+  });
   function watch(request) {
     const timer = setTimeout(check,PAGE_MS);
     return request.then(response => {
