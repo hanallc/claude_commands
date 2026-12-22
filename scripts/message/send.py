@@ -5701,7 +5701,9 @@ def _staff_recipient_match(
     if target.startswith(STAFF_PREFIX):
         return _checked_staff_recipient(target, membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX))))
     if target.startswith(SESSION_PREFIX):
-        return _checked_staff_recipient(target, _conversation_staff_owner(target.removeprefix(SESSION_PREFIX), membership))
+        conversation = target.removeprefix(SESSION_PREFIX)
+        owner = _conversation_staff_owner(conversation, membership) or membership.session_alias(conversation)
+        return _checked_staff_recipient(target, owner)
     reference = target
     if target.startswith(WORKER_PREFIX):
         for entry in observed:
@@ -6060,6 +6062,12 @@ def resolve_recipient(
     from scripts.message import roster
 
     membership = staff.snapshot() if membership is None else membership
+    if isinstance(target, str) and target.startswith(SESSION_PREFIX) and not isinstance(scope, NamedMachine):
+        if records is not None:
+            membership = replace(membership, running_sessions=frozenset(record["sessionId"] for record in records))
+        alias = membership.session_alias(target.removeprefix(SESSION_PREFIX))
+        if alias is not None:
+            target = staff_queue_key(alias.id)
     to = target.to if isinstance(target, FixedStaffLookup) else target
     fixed_member = target.member(membership) if isinstance(target, FixedStaffLookup) else NoStaffRecipient()
     if isinstance(fixed_member, RecipientLookupFailed):
@@ -10032,6 +10040,11 @@ class StaleContinuation(Result):
 
 
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
+    if (isinstance(options.selection, RosterLookup) and options.to.startswith(SESSION_PREFIX)
+            and not isinstance(options.scope, NamedMachine)):
+        alias = membership.session_alias(options.to.removeprefix(SESSION_PREFIX))
+        if alias is not None:
+            options = options._replace(selection=RosterLookup(staff_queue_key(alias.id)))
     if isinstance(options.sender_origin, RuntimeSender) and options.sender_origin.stamp is None and options.to != USER:
         options = options._replace(sender_origin=RuntimeSender(sender_stamp()))
     if not keeps_failed_send(options):
@@ -11300,13 +11313,15 @@ def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False)
 
 
 def release_legacy_review(session: str, membership: staff.StaffSnapshot, *, previous_session: str = "") -> Result:
-    row = membership.by_current_session(session)
+    row = membership.by_current_session(session) or membership.session_alias(session)
     if previous_session:
         previous = membership.by_current_session(previous_session)
         if row is not None and previous is not None and row.id != previous.id:
             return Result("refused", "the previous session belongs to another staff member")
         row = row or previous
     keys = review_hold.direct_review_keys(session, row, previous_session=previous_session)
+    if row is None:
+        keys = tuple(key for key in keys if membership.by_id(staff.StaffId(key.value)) is None)
     if not review_files_present(keys):
         return Result("skipped", "no old review messages are due")
     identity = staff.StaffId(session) if row is None else row.id
@@ -12418,6 +12433,32 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     return 0
 
 
+def needs_session_retry(row: QueueRow) -> bool:
+    if not isinstance(row, ReadableQueueRow):
+        return False
+    entry = row.message
+    return ("kept_after_busy" not in entry and not entry.get("delivered_unconfirmed")
+            and _saved_mailbox_key(entry).startswith(SESSION_PREFIX)
+            and entry["reason"].startswith("no live session answers to "))
+
+
+def restore_session_retries(path: Path) -> list[QueueRow]:
+    """Read again under the lock so a scan cannot replace a concurrent send."""
+    delay = conf.read("send").number("session_batch_minutes") * 60
+    with locked():
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if not isinstance(row, ReadableQueueRow) or not needs_session_retry(row):
+                continue
+            entry = row.message
+            entry["kept_notice_at"] = datetime.fromisoformat(entry["time"]).timestamp() + delay
+            entry["kept_after_busy"] = True
+            entry["kept_id"] = uuid.uuid4().hex
+            rows[index] = _new_queue_row(entry)
+        _rewrite_queue(path, rows)
+        return rows
+
+
 def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                          socket_mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
@@ -12425,6 +12466,8 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
     for path in (STATE / "queue").glob("*.jsonl"):
         try:
             rows = _read_queue_rows(path)
+            if any(map(needs_session_retry, rows)):
+                rows = restore_session_retries(path)
         except (OSError, ValueError) as error:
             report_release_error(path.name, f"kept notice scan: {path}: {error}")
             continue
@@ -12488,6 +12531,18 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
             membership = staff.authority_snapshot()
             if "broadcast_notice" in entry:
                 queue_delivery_notice(entry, membership, "The retry deadline passed.")
+                record_once(notice_key)
+                continue
+            if entry.get("review_batch") and "notice_targets" in entry and "initial_receipt" not in entry:
+                missing = False
+                for target in entry["notice_targets"].split():
+                    if not target.startswith(STAFF_PREFIX) or membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX))) is None:
+                        missing = True
+                    else:
+                        send_delay_notice(target, entry["to"], entry["text"], f"{notice_key}:{target}")
+                if missing:
+                    _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
+                                        kept_attempt_key(entry), membership)
                 record_once(notice_key)
                 continue
             address = queued_reader(entry, membership)
@@ -13340,12 +13395,20 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     def queue_claude(queued: Message, result: Result, mailbox: ClaudeMailbox, order: QueueOrder | LegacyQueueOrder,
                      *, attempted: bool = False, initial_receipt: RelayTranscriptReceipt | None = None,
                      generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION) -> Result:
-        kept = result.outcome == "kept" or (result.outcome == "queued" and ordinary_delivery)
+        kept = result.outcome == "kept" or (result.outcome == "queued" and (
+            ordinary_delivery or isinstance(plan, SessionIdWithoutLiveRecipient)))
         if kept and (no_notice := reply_without_notice(message, started, membership)) is not None:
             return no_notice
+        targets = ""
+        if kept and isinstance(producer_release, review_hold.ReservedMessageBatch):
+            authors, complete = director_notice_recipients(producer_release.messages, membership)
+            addresses = [staff_queue_key(author) for author in authors]
+            if not complete:
+                addresses.append("owner")
+            targets = " ".join(addresses)
         enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
                 order=order, membership=membership, mailbox=mailbox, generation=generation,
-                kept_after_busy=kept, attempted=attempted, initial_receipt=initial_receipt)
+                notice_targets=targets, kept_after_busy=kept, attempted=attempted, initial_receipt=initial_receipt)
         _save_transport_proof(queued.acceptance, "rejected")
         if kept and initial_receipt is not None:
             _ = notices.callback(review_hold.request_kept_delivery, kept_identity(mailbox))

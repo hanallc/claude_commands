@@ -1223,7 +1223,7 @@ class SendTests(SendFixture):
                     self.assertEqual([item.to for item in self.relayed], [f"uds:{self.root / (destination + '.sock')}"])
                 else:
                     self.assertEqual(self.relayed, [])
-                    entry, = send.read_queue(send.queue_path(address.replace(":", "-")))
+                    entry, = send.read_queue(send.queue_for(address))
                     self.assertTrue(entry.get("kept_after_busy"))
                     self.assertIn("kept_notice_at", entry)
                     start.assert_any_call(address)
@@ -1285,7 +1285,7 @@ class SendTests(SendFixture):
                 group, = self.relayed
                 self.assertEqual(group.to, f"uds:{self.root / (current + '.sock')}")
                 for report in reports:
-                    self.assertEqual(group.text.count(report), 1)
+                    self.assertEqual(self.batch_text(group).count(report), 1)
                 self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_session_address_after_clear_joins_the_waiting_producer_group(self) -> None:
@@ -1304,28 +1304,31 @@ class SendTests(SendFixture):
         group, = self.relayed
         self.assertEqual(group.to, f"uds:{self.root / 'after-clear.sock'}")
         for report in ("First report.", "Second report."):
-            self.assertEqual(group.text.count(report), 1)
+            self.assertEqual(self.batch_text(group).count(report), 1)
 
     def test_missing_review_session_keeps_the_group_and_notifies_the_owner_once(self) -> None:
         self.session("owner", "owner")
         self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        del self.staff_rows["absent"]
+        self.session("impl", "impl")
         key = review_hold.BatchRecipientKey("absent")
         at = send.now()
         reports = write_legacy_hold(key.state_path, at.timestamp())
         address = staff.StaffId("session:absent")
-        with mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stdout(io.StringIO()):
+        with mock.patch.object(review_hold, "start_kept_delivery") as start:
             _ = send.main(["release-legacy-review", key.value])
-            entry, = send.read_queue(send.queue_path(address.replace(":", "-")))
+            entry, = send.read_queue(send.queue_for(address))
             self.assertTrue(entry.get("kept_after_busy"))
             start.assert_any_call(address)
             self.assertTrue(review_hold.kept_marker(address).exists())
             with mock.patch.object(send, "now", return_value=at + timedelta(days=1)):
                 _ = send.deliver_kept(address)
                 _ = send.deliver_kept(address)
+            self.assertEqual([item.to for item in self.relayed], [f"uds:{self.root / 'impl.sock'}"])
             notice, = send.read_queue(send.queue_path("staff:owner"))
             for report in reports:
-                self.assertIn(report, notice["text"])
-            self.assertEqual(len(send.read_queue(send.queue_path(address.replace(":", "-")))), 1)
+                self.assertIn(report, self.batch_text(send.Message(address, "send.py", "", notice["text"], None)))
+            self.assertEqual(len(send.read_queue(send.queue_for(address))), 1)
 
     def test_fixed_staff_recipient_requires_the_current_kind_before_transport(self) -> None:
         self.session("runner-session", "runner label")

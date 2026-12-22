@@ -1498,6 +1498,30 @@ class StaffSnapshot:
     def by_current_session(self, session_id: str) -> StaffRow | None:
         return self.rows_by_current_session.get(session_id)
 
+    def session_alias(self, reference: str) -> StaffRow | None:
+        """Return a member only when the address does not select an exact conversation."""
+        if not reference or self.by_current_session(reference) is not None:
+            return None
+        if any(reference in (row.id, row.current_session) for row in self.retired_producers):
+            return None
+        row = self.rows_by_id.get(StaffId(reference))
+        if row is None:
+            candidates = [member for member in self.rows if _current_staff_row(member)
+                          and (member.id.startswith(reference) or member.current_session.startswith(reference))]
+            if len(candidates) != 1:
+                return None
+            row = candidates[0]
+        if not _current_staff_row(row):
+            return None
+        if self.running_sessions is None:
+            from scripts.message import session_records
+
+            if any(record["sessionId"] == reference for record in session_records.running_sessions()):
+                return None
+        elif reference in self.running_sessions:
+            return None
+        return row
+
     def by_member_reference(self, reference: str) -> StaffRow | None:
         """Resolve a persisted fixed member id or its current conversation."""
         row = self.rows_by_id.get(StaffId(reference)) or self.by_current_session(reference)
@@ -3045,7 +3069,7 @@ def current_session_target(target: str) -> str:
     """Resolve a retained member address when delivering to its live conversation."""
     if not target.startswith("session:"):
         return target
-    row = initial_snapshot().rows_by_id.get(StaffId(target[8:]))
+    row = initial_snapshot().session_alias(target[8:])
     return "session:" + row.current_session if row is not None else target
 
 
