@@ -20,6 +20,7 @@ import os
 import sys
 import tomllib
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -104,10 +105,22 @@ def built_rules(remote: str) -> str:
     return built
 
 
-def refresh(running: set[str], reload: Callable[[str], bool]) -> bool:
+@dataclass(frozen=True)
+class KeptOverride:
+    """Upkeep needs the reason and the identity of the rejected download."""
+
+    download_hash: str
+    reason: str
+
+    def __bool__(self) -> bool:
+        # A false result means that refresh wrote no override.
+        return False
+
+
+def refresh(running: set[str], reload: Callable[[str], bool]) -> bool | KeptOverride:
     """Build the override and reload sessions that have not confirmed its current version.
 
-    Return True when the override was written. The callback returns True only
+    Return True when refresh writes the override. The callback returns True only
     for a confirmed reload. Failed sessions retry on the next pass; an
     interruption before the receipt is written retries the whole running set.
 
@@ -122,7 +135,7 @@ def refresh(running: set[str], reload: Callable[[str], bool]) -> bool:
         built = built_rules(remote)
     except RulesChanged as error:
         print(f"herdr detection rules: kept the old override: {error}", file=sys.stderr)
-        return False
+        return KeptOverride(sha256(remote.encode("utf-8")).hexdigest(), str(error))
     target = override_path()
     written = True
     try:

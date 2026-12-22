@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -11,22 +12,23 @@ from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
-from typing import Literal, override
+from typing import Literal, cast, override
 from unittest.mock import Mock, call, patch
 
 from scripts.accounts import accounts
 from scripts.agents import member_launch, pane_record, remote, restart, shutdown, shutdown_record, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.maintenance import herdr_upkeep as job
 from scripts.hooks import staff_session_identity
-from scripts.herdr import herdr, detection_rules, herdr_types
+from scripts.herdr import herdr, detection_rules, herdr_types, pane_end
+from scripts.herdr.test_detection_rules import REMOTE
 from scripts.lib import operation_deadline
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import sessions
+from scripts.message import session_send, sessions
 from scripts.message.codex_test_support import write_codex_account
 from scripts.production import gate, showrunners, staff, the_list
-from scripts.production.staff_test_support import fixture_member, isolated_staff_file, private_publication_peer
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file, private_publication_peer
 from scripts.whoami import account
 
 
@@ -135,6 +137,72 @@ class UpkeepTests(unittest.TestCase):
         layout.assert_called_once_with({"shared"})
         rules.assert_called_once_with({"shared"}, herdr.reload_agent_rules)
         self.assertEqual(self.scheduled_starts, [timedelta(seconds=120)])
+
+    def test_rules_notice_follows_the_download_and_retries_a_failed_send(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
+        for name in ("send", "postmaster", "codex_daemon"):
+            _ = write_config_fixture(self.root / f"{name}.conf")
+        sender = self.root / "sender.py"
+        _ = sender.write_text(r"""
+import json, sys
+from pathlib import Path
+with Path(__file__).with_suffix(".calls").open("a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+if Path(__file__).with_suffix(".fail").is_file():
+    sys.exit("sender unavailable\ntry later")
+print("SENT: fixture")
+""")
+        with (patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / "config")}),
+              staff.supplied_snapshot(staff.StaffSnapshot((holder,))),
+              patch.object(session_send, "SEND_SCRIPT", sender),
+              patch.object(herdr, "restore_server"), patch.object(herdr, "refresh_pane_shell", return_value=""),
+              patch.object(herdr, "live_sessions", return_value=[]), patch.object(herdr, "save_shared_layout"),
+              patch.object(pane_end, "sweep", return_value=[]),
+              patch.object(accounts, "producer_upkeep_members", return_value=()),
+              patch.object(gate, "check_nightly_assignments")):
+            remote = detection_rules.remote_path()
+            remote.parent.mkdir(parents=True)
+            _ = remote.write_text(REMOTE)
+            job.upkeep()
+            target = detection_rules.override_path()
+            receipt = target.with_suffix(".loaded")
+            before = target.read_bytes()
+            loaded = receipt.read_bytes()
+            changed = REMOTE.replace("❯", ">")
+            other = changed + "\n# new download\n"
+            keys: dict[str, str] = {}
+            for label, download, fail in (("first", changed, False), ("same", changed, False),
+                                          ("changed", other, True), ("retry", other, False)):
+                with self.subTest(label=label):
+                    _ = remote.write_text(download)
+                    failure = sender.with_suffix(".fail")
+                    if fail:
+                        failure.touch()
+                    else:
+                        failure.unlink(missing_ok=True)
+                    with redirect_stderr(io.StringIO()) as errors:
+                        job.upkeep()
+                    calls = sender.with_suffix(".calls").read_text().splitlines()
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual(receipt.read_bytes(), loaded)
+                    self.assertEqual(len(self.scheduled_starts), len(calls) + 1)
+                    self.assertIn("kept the old override", errors.getvalue())
+                    self.assertEqual(len(errors.getvalue().splitlines()), 2 if fail else 1, errors.getvalue())
+                    self.assertEqual("sender unavailable try later" in errors.getvalue(), fail)
+                    args = cast(list[str], json.loads(calls[-1]))
+                    self.assertEqual(args[args.index("--to") + 1], f"staff:{holder.id}")
+                    self.assertNotIn("--urgent", args)
+                    self.assertIn("--once-per-key", args)
+                    text = args[args.index("--text") + 1]
+                    self.assertIn("live_prompt_box changed its prompt-line match", text)
+                    self.assertIn("permission dialog still shows as blocked", text)
+                    self.assertIn("scripts/herdr/detection_rules.py", text)
+                    key = args[args.index("--key") + 1]
+                    if download in keys:
+                        self.assertEqual(key, keys[download])
+                    else:
+                        self.assertNotIn(key, keys.values())
+                        keys[download] = key
 
     def test_nightly_check_runs_last_and_retries_all_due_alerts_when_the_owner_returns(self) -> None:
         _ = write_config_fixture(self.root / "gate.conf", "nightly_result_push=off\nnightly_assign_minutes=30\n")

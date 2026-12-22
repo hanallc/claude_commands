@@ -26,6 +26,7 @@ from scripts.maintenance.settings import Schedule, schedule
 
 if TYPE_CHECKING:
     from scripts.agents import pane_record
+    from scripts.herdr import detection_rules
     from scripts.production import staff
 
 
@@ -115,6 +116,38 @@ def _already_running(row: staff.StaffRow, *, entries: dict[str, pane_record.Pane
     return isinstance(folder, account.ConfiguredClaudeFolder) and folder.path == row.home.path
 
 
+def _report_rules_change(change: detection_rules.KeptOverride) -> None:
+    from scripts.lib.process_failure import failure_detail
+    from scripts.message import send_budget, send_result, session_send
+    from scripts.production import duty_alert, staff
+
+    try:
+        recipient = duty_alert.recipient(staff.Duty.UNIT_ANOMALIES)
+        message = (
+            "The new herdr rules for Claude do not fit our two edits.\n"
+            + f"{change.reason.rstrip('.')}.\n"
+            + "Herdr still uses the old rules, so a permission dialog still shows as blocked.\n"
+            + "Repair scripts/herdr/detection_rules.py."
+        )
+        command = session_send.send_argv("--to", recipient.address, "--from", "herdr-upkeep",
+                                         "--text", recipient.message(message),
+                                         "--key", f"herdr-claude-rules:{change.download_hash}",
+                                         "--once-per-key", urgent=False)
+        # Leave at least half the remaining time for the other upkeep tasks.
+        timeout = min(send_budget.seconds(), operation_deadline.remaining() / 2)
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+        outcome = send_result.send_outcome(result.returncode, result.stdout)
+        if (isinstance(outcome, send_result.ConfirmedSendOutcome)
+                and outcome.header.outcome in ("sent", "kept", "queued", "skipped", "replaced")):
+            return
+        detail = failure_detail(result)
+    except subprocess.TimeoutExpired:
+        detail = "the sender exceeded its time limit"
+    except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        detail = str(error)
+    print("herdr-upkeep: cannot send the rules notice: " + " ".join(detail.splitlines()), file=sys.stderr)
+
+
 def _upkeep_herdr() -> None:
     from scripts.accounts import accounts
     from scripts.agents import shutdown_record, stop_resume
@@ -134,7 +167,9 @@ def _upkeep_herdr() -> None:
             print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)
         running = {session["name"] for session in herdr.live_sessions()}
         herdr.save_shared_layout(running)
-        _ = detection_rules.refresh(running, herdr.reload_agent_rules)
+        refresh = detection_rules.refresh(running, herdr.reload_agent_rules)
+        if isinstance(refresh, detection_rules.KeptOverride):
+            _report_rules_change(refresh)
         try:
             for line in pane_end.sweep(herdr.shared_session()):
                 print(f"herdr-upkeep: {line}")
