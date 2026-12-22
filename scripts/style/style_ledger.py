@@ -5266,20 +5266,21 @@ class Ledger:
             raise LedgerError(f"{operation}: cannot read a separate snapshot during a transaction")
         action = operation.replace("_", "-") if operation in ("yield_path", "yield_findings") else "checkpoint"
         try:
-            request = json.dumps({"operation": operation, **inputs})
+            request: dict[str, object] = {"operation": operation, **inputs}
             if (operation in ("recheck_merged", "quiet_follow") or (operation == "rename_proofs" and "applied_only" in inputs)
                     or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
             else:
                 if self._ticket_writer is not None and operation in ("build_proof", "yield_path", "fold_members"):
                     binary, requirements = _requirements(self._ticket_writer)
-                    request = json.dumps({"operation": "checked_read", "requirements": requirements, "request": request})
+                    request = {"operation": "checked_read", "requirements": requirements, "request": request}
                 else:
                     binary = style_reader.reader_binary(use="ticket")
                 result = subprocess.run([binary, "ticket", action, "--repo", self.repo,
-                                         "--ledger", self.database], input=request,
+                                         "--ledger", self.database], input=json.dumps(request),
                                         text=True, capture_output=True, check=False)
                 if result.returncode:
+                    # Remove this check when the minimum reader version supports checked reads.
                     if "checked_read" in result.stderr:
                         raise LedgerError(f"{binary} does not support checked ticket reads. Update cargo-style.")
                     raise LedgerError(result.stderr.strip() or f"ticket {action} exited {result.returncode}")
@@ -5503,7 +5504,7 @@ class Ledger:
                 request = json_object(_decision(writer, "proof-rows", request))
             with _rule_request.session(_requirements(writer)):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
-                                           request=json.dumps(request))
+                                           request=request)
         except (OSError, sqlite3.Error, style_reader.ReaderError, json.JSONDecodeError) as error:
             raise LedgerError(str(error)) from error
         if reply.get("status") == "changed":
@@ -5949,7 +5950,7 @@ class Ledger:
         allowed = approved()
         overlap = _decision(writer, "reservation-approved", identity, added, sorted(allowed))
         if overlap == "queued":
-            request = json.dumps({"operation": "widen_overlap", "id": identity, "paths": added})
+            request = {"operation": "widen_overlap", "id": identity, "paths": added}
             try:
                 with _rule_request.session(_requirements(writer)):
                     reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
@@ -12989,7 +12990,7 @@ class Ledger:
                 request["source"] = {"transaction": source}
             try:
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
-                                           request=json.dumps(request))
+                                           request=request)
             except OSError as error:
                 raise LedgerError(str(error)) from error
             if reply.get("status") == "changed":
@@ -13752,7 +13753,7 @@ class Ledger:
             self._refill_changes += self._connection.total_changes - before
 
     def _candidate_snapshot(self, decision: dict[str, object]) -> dict[str, object]:
-        request = json.dumps({"operation": "candidates", "decision": decision})
+        request = {"operation": "candidates", "decision": decision}
         try:
             with _rule_request.session(_requirements(self._ticket_writer) if self._ticket_writer is not None else None):
                 reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
