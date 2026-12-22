@@ -824,9 +824,14 @@ class MessageKeyTests(unittest.TestCase):
         self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.base: Path = self.root / "keys.json"
         self.changes: Path = self.root / "keys.changes"
-        self.initial: dict[str, object] = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * review_hold.LARGE_KEY_FILE}}
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
+        self.limit(512)
+        self.initial: dict[str, object] = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
         review_hold.write_message_keys(self.root, self.initial)
         review_hold.prepare_message_keys(self.root)
+
+    def limit(self, size: int) -> None:
+        _ = write_config_fixture(self.root / "send.conf", f"key_file_join_bytes={size}")
 
     def read(self) -> review_hold.MessageKeyRecords:
         records = review_hold.read_message_keys(self.root, require_readable=True)
@@ -876,8 +881,8 @@ class MessageKeyTests(unittest.TestCase):
         expected["three"] = {"last": {"reader": "new"}}
         inode = self.base.stat().st_ino
         records["three"] = expected["three"]
-        with mock.patch.object(review_hold, "LARGE_KEY_FILE", self.changes.stat().st_size + 1):
-            review_hold.write_message_keys(self.root, records)
+        self.limit(self.changes.stat().st_size + 1)
+        review_hold.write_message_keys(self.root, records)
         self.assertNotEqual(self.base.stat().st_ino, inode)
         self.assertEqual(json.loads(self.base.read_bytes()), expected)
         self.assertEqual(dict(self.read()), expected)
@@ -944,8 +949,8 @@ class MessageKeyTests(unittest.TestCase):
         records["one"] = {"last": {"reader": "first"}}
         review_hold.write_message_keys(self.root, records)
         records["one"] = {"last": {"reader": "second"}}
-        with (mock.patch.object(review_hold, "LARGE_KEY_FILE", self.changes.stat().st_size + 1),
-              mock.patch.object(Path, "unlink", side_effect=OSError("stop")),
+        self.limit(self.changes.stat().st_size + 1)
+        with (mock.patch.object(Path, "unlink", side_effect=OSError("stop")),
               self.assertRaisesRegex(OSError, "stop")):
             review_hold.write_message_keys(self.root, records)
         joined = cast(dict[str, object], json.loads(self.base.read_bytes()))

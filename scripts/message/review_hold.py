@@ -205,7 +205,14 @@ def _logged_review_asks(log: Path) -> Generator[str]:
 # Keep the file a JSON object. A tab on its own line identifies the record layout.
 KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
-LARGE_KEY_FILE = 1024 * 1024
+
+
+def key_file_join_bytes() -> int:
+    try:
+        return conf.read("send").whole("key_file_join_bytes")
+    except conf.Unusable:
+        # Use full writes while the installed configuration lacks this setting.
+        return sys.maxsize
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -292,7 +299,8 @@ class MessageKeyRecords(MutableMapping[str, object]):
         path = directory / "keys.changes"
         # A stop after the rename can leave both files. They must agree on the last edit.
         size = _append_changes(path, updates)
-        if size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
+        limit = key_file_join_bytes()
+        if size >= limit or base.stat().st_size < limit:
             text = base.read_bytes()
             changes = _read_changes(path)
             if text.startswith(KEY_HEADER) and text.endswith(KEY_FOOTER):
@@ -359,7 +367,7 @@ def prepare_message_keys(directory: Path) -> None:
     try:
         with path.open("rb") as stream:
             source = os.fstat(stream.fileno())
-            if source.st_size < LARGE_KEY_FILE or stream.read(len(KEY_HEADER)) == KEY_HEADER:
+            if source.st_size < key_file_join_bytes() or stream.read(len(KEY_HEADER)) == KEY_HEADER:
                 return
             _ = stream.seek(0)
             records = cast(object, json.load(stream))
@@ -400,7 +408,7 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
                     continue
                 if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
                     continue
-                if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                if source.st_size >= key_file_join_bytes() and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
                     return MessageKeyRecords(data, changes)
                 decoded = cast(object, json.loads(data))
                 if changes:
