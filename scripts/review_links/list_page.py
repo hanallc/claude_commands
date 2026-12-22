@@ -59,9 +59,7 @@ FIELD_LABELS = {
     "marks": "Marks",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
-           *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Tags")
-# The Tags column sorts nothing; each sort button stands before it.
-SORTED_HEADERS = HEADERS[:-1]
+           *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")))
 # The characters before the first scheme letter can belong to the previous URL.
 ITEM_URL_BOUNDARY = re.compile(r'[\s<>"]|(?<![A-Za-z0-9+.-])[0-9+.-]*(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://')
 BRACKETED_URL_HOST = re.compile(r"https?://[^/?#\[\]]*\[[^/?#\[\]]+\]", re.IGNORECASE)
@@ -2494,110 +2492,58 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
             + repair + '<span role="status" data-send-status hidden></span></form>')
 
 
-TagChipAction = Literal["all", "filter", "row", "remove", "choice", "create"]
-
-
-class NoTagCount(Enum):
-    HIDDEN = "hide the count"
-
-
-class TagCountSlot(Enum):
-    TEMPLATE = "fill the count in the browser"
-
-
-def tag_chip(text: str, action: TagChipAction, count: int | NoTagCount | TagCountSlot = NoTagCount.HIDDEN,
-             *, pressed: bool = False) -> str:
-    value = html.escape(text, quote=True)
-    attrs = f'data-tag-{action} data-list-tag="{value}"'
-    if action in ("all", "filter", "row"):
-        attrs += f' aria-pressed="{str(pressed).lower()}"'
-    elif action == "remove":
-        attrs += f' aria-label="Remove tag {value}"'
-    if action == "filter" and count == 0:
-        attrs += ' data-tag-empty'
-    label = f'<span data-tag-label>{value}</span>'
-    if action == "remove":
-        label += '<span aria-hidden="true">×</span>'
-    if isinstance(count, int):
-        label += f'<b>{count}</b>'
-    elif count is TagCountSlot.TEMPLATE:
-        label += '<b></b>'
-    return f'<button type="button" class="list-tag-chip" {attrs}>{label}</button>'
+def fuzzy_chip(value: str, label: str, *, kind: str = "tag", filtered: bool = False) -> str:
+    escaped_value, escaped_label = html.escape(value, quote=True), html.escape(label, quote=True)
+    hashed_attr = ' data-hash-tag' if label.startswith("#") else ''
+    filtered_attr = ' data-filtered-tag' if filtered else ''
+    return (f'<span class="list-tag-pill" data-tag-pill="{escaped_value}"{hashed_attr}{filtered_attr}>'
+            f'<span data-tag-label>{escaped_label}</span><button type="button" data-tag-remove '
+            f'aria-label="Remove {kind} {escaped_label}">×</button></span>')
 
 
 def tag_templates() -> str:
-    chips = (tag_chip("", "filter", TagCountSlot.TEMPLATE) + tag_chip("", "row") + tag_chip("", "remove")
-             + tag_chip("", "choice", TagCountSlot.TEMPLATE) + tag_chip("", "create"))
-    return ('<template id="list-tag-chips">' + chips + '</template>'
-            + '<template id="list-row-tag">' + row_tag_html("", pressed=False) + '</template>')
+    return '<template id="list-tag-chips">' + fuzzy_chip("", "") + '</template>'
 
 
-def row_tag_html(tag: str, *, pressed: bool) -> str:
-    """List 1088: a row tag filters the List; its x removes the tag from the item."""
-    value = html.escape(tag, quote=True)
-    return (f'<span class="list-row-tag" data-row-tag="{value}">' + tag_chip(tag, "row", pressed=pressed)
-            + f'<button type="button" class="list-row-tag-remove" data-tag-remove data-list-tag="{value}"'
-            + f' aria-label="Remove tag {value}" title="Remove tag {value}">×</button></span>')
+def fuzzy_field(values: Iterable[tuple[str, str]], label: str, *, input_id: str = "", kind: str = "tag",
+                placeholder: str = "Add tag", filtered: frozenset[str] = frozenset()) -> str:
+    """Show the selected values and a field for fuzzy search."""
+    chips = ''.join(fuzzy_chip(value, text, kind=kind, filtered=value in filtered) for value, text in values)
+    identity = f' id="{input_id}"' if input_id else ''
+    return (f'<div class="list-tag-field" data-tag-field data-fuzzy-kind="{kind}">'
+            f'<span class="list-tag-pills" data-tag-pills>{chips}</span>'
+            f'<input type="text" data-tag-input{identity} role="combobox" aria-label="{label}" '
+            f'autocomplete="off" placeholder="{placeholder}" aria-autocomplete="list" aria-expanded="false">'
+            f'<div data-tag-choices role="listbox" aria-label="{kind.title()} suggestions" hidden></div></div>')
 
 
 def tag_cell(item: the_list.ListItem, selected_tags: frozenset[str]) -> str:
-    """List 1088: the Tags column holds the tags of the item and the field that adds one."""
-    chips = ''.join(row_tag_html(tag.text, pressed=tag.text in selected_tags) for tag in item.tags)
-    group = f'<div class="list-row-tags" data-row-tags>{chips}</div>' if chips else ''
-    return ('<div class="list-tag-cell" data-tag-editor>' + group
-            + tag_field("Add tag") + '<p data-tag-pending role="status" hidden></p>'
-            + '<p data-tag-error role="status" hidden></p></div>')
+    """Show the tags under the item title."""
+    return ('<div class="list-item-tags" data-tag-editor>'
+            + fuzzy_field(((tag.text, tag.text) for tag in item.tags), "Add item tag", filtered=selected_tags)
+            + '<p data-tag-pending role="status" hidden></p><p data-tag-error role="status" hidden></p></div>')
 
 
-def tag_field(label: str) -> str:
-    return ('<div class="list-tag-field"><input type="text" data-tag-input'
-            + f' aria-label="{label}" autocomplete="off" placeholder="+ tag">'
-            + '<div data-tag-choices role="group" aria-label="Tag suggestions" hidden></div></div>')
+def tag_filter(selected: frozenset[str]) -> str:
+    tags = sorted(selected, key=lambda tag: tag.encode("utf-16-be"))
+    return ('<div id="list-tag" class="list-tag-filter" role="group" aria-label="Tag filter">'
+            + '<label for="list-tag-search">Tag</label>'
+            + fuzzy_field(((tag, tag) for tag in tags), "Filter by tag", input_id="list-tag-search")
+            + '<button type="button" data-tag-chip hidden></button></div>')
 
 
-def tag_filter(counts: Counter[str], all_count: int, selected: frozenset[str]) -> str:
-    """Render the tag choices of the Tag pop-up, the most used tag first."""
-    chips = tag_chip("All", "all", all_count, pressed=not selected) + ''.join(
-        tag_chip(tag, "filter", counts[tag], pressed=tag in selected)
-        for tag in sorted(counts.keys() | selected, key=lambda tag: (-counts[tag], tag.encode("utf-16-be"))))
-    return record_table.labelled_chip_row(
-        "Tag", '<div data-tag-filter-chips>' + chips + '</div>'
-        + '<button type="button" data-tag-chip hidden></button>',
-        chip_classes="list-tag-filter", chip_id="list-tag")
-
-
-def filter_picker(key: str, name: str, value: str, count: int, *, selected: bool, typing: str,
-                  input_id: str, choices: str) -> str:
-    """Render one Filter line pill with its pop-up to select or type a value."""
-    pop = f'list-{key}-picker'
-    state = ' data-picker-selected' if selected else ''
-    return (f'<div class="list-picker" data-picker="{key}"{state}><span class="list-picker-pill">'
-            + f'<button type="button" data-picker-open aria-expanded="false" aria-controls="{pop}">'
-            + f'<span class="list-picker-name">{name}</span><span data-picker-value>{html.escape(value)}</span>'
-            + f'<b data-picker-count>{count}</b><span class="list-picker-caret" aria-hidden="true">▼</span></button>'
-            + f'<button type="button" data-picker-clear aria-label="Clear the {name} filter"'
-            + f'{"" if selected else " hidden"}>✕</button></span>'
-            + f'<div class="list-picker-pop" id="{pop}" data-picker-pop hidden>'
-            + f'<input type="text" id="{input_id}" data-picker-input aria-label="{typing}" placeholder="{typing}"'
-            + ' autocomplete="off">' + choices + '</div></div>')
-
-
-def filter_line(owners: list[record_table.Chip], owner_selected: str, tag_counts: Counter[str],
-                tag_all_count: int, tags: frozenset[str], tag_selected_count: int) -> str:
-    """Render the one Filter line with the Owner pill and the Tag pill."""
-    owner = next((chip for chip in owners if chip.value == owner_selected), owners[0])
-    owner_name = html.unescape(re.sub(r'<[^>]*>', '', owner.label_html))
-    owner_picker = filter_picker(
-        "owner", "Owner", owner_name, owner.count or 0, selected=owner.value != "all", typing="Type an owner",
-        input_id="list-owner-type",
-        choices=record_table.chip_row('Owner', owners, owner_selected, encode_values=True))
-    tag_order = sorted(tags, key=lambda tag: tag.encode("utf-16-be"))
-    tag_picker = filter_picker(
-        "tag", "Tag", ', '.join(tag_order) or "All", tag_selected_count if tags else tag_all_count,
-        selected=bool(tags), typing="Type a tag", input_id="list-tag-search",
-        choices=tag_filter(tag_counts, tag_all_count, tags))
+def filter_line(owners: list[record_table.Chip], owner_selected: str, tags: frozenset[str]) -> str:
+    """Show the Owner filter and the Tag field on one row."""
+    selected = [(chip.value, html.unescape(chip.label_html))
+                for chip in owners if chip.value == owner_selected and chip.value != "all"]
+    owner_field = ('<div class="list-tag-filter" role="group" aria-label="Owner filter">'
+                   + '<label for="list-owner-type">Owner</label>'
+                   + fuzzy_field(selected, "Filter by owner", input_id="list-owner-type",
+                                 kind="owner", placeholder="All")
+                   + '<div hidden>' + record_table.chip_row('Owner', owners, owner_selected, encode_values=True)
+                   + '</div></div>')
     return ('<div class="record-filter-row list-filter-line"><span aria-hidden="true">Filter</span>'
-            + '<div role="group" aria-label="Filter">' + owner_picker + tag_picker + '</div></div>')
+            + '<div role="group" aria-label="Filter">' + owner_field + tag_filter(tags) + '</div></div>')
 
 
 def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisplay,
@@ -2816,6 +2762,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
+    title += tag_cell(item, selected_tags)
     state = (state_badge(item.state) if item.marks else row_state_badge(item.state, chip))
     state += mark_badges(item) + waits_html(item, links)
     if (unread_answers or change_unread is not None) and the_list.ItemMark.NEW_ANSWER not in item.marks:
@@ -2857,8 +2804,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                 + f'<span class="list-eta-text">{eta_lines_html(short_eta)}</span>'
                 + f'<span class="list-eta-full" aria-hidden="true">{full_eta}</span></span>')
     cells = (number, owner_cell, field_html("producer", item.producer, today, names),
-             title, state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html(), eta_cell,
-             tag_cell(item, selected_tags))
+             title, state, "—" if item.state == the_list.ItemState.CLOSED else progress.next_step_html(), eta_cell)
     row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
                   + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
     hidden_attr = ' hidden' if hidden else ''
@@ -4337,9 +4283,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     untyped = any(isinstance(the_list.item_type(entry.item), the_list.NoItemType) for entry in (*items, *closed))
     selection = ListQuery.read(query, items, producers, aliases, untyped=untyped)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
-    tag_totals: Counter[str] = Counter()
-    tag_all_count = 0
-    tag_selected_count = 0
     search = normalize_search_text(selection.words.strip(QUERY_WHITESPACE))
     owners: set[the_list.ItemOwner] = set()
     rows: list[str] = []
@@ -4381,10 +4324,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": chip,
                             "owner": entry.item.owner, "producer": entry.item.producer},
             selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
-        tag_all_count += matches_other_filters
-        tag_selected_count += matches_other_filters and matches_tags
-        for tag in tags:
-            tag_totals[tag] += matches_other_filters
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
@@ -4416,15 +4355,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
-        counted = show_closed and selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False) and (
-            record_table.count_filter_row(
+        if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False):
+            _ = record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
-                selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags))
-        tag_all_count += counted
-        tag_selected_count += counted and matches_tags
-        for tag in tags:
-            tag_totals[tag] += counted
+                selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         # A Related to link opens its closed item before the Closed rows load.
         if the_list.destination_key(entry.destination) in linked_records:
             rows.append(closed_row(entry, index, names=names, today=today, secret=secret,
@@ -4449,15 +4384,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
-        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(SORTED_HEADERS)
-    ) + f'<th scope="col">{HEADERS[-1]}</th>'
+        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
+    )
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col">{colored_producer if label == producer_label else label}</th>'
                              for label in HEADERS)
-    # List 1088: the Item column takes the room; the number, names, ETA and tags stay narrow.
+    # Keep the number, names, and ETA narrow so the Item column has more room.
     columns = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
                '<col><col class="list-state-column"><col class="list-next-step-column"><col class="list-eta-column">'
-               '<col class="list-tags-column"></colgroup>')
+               '</colgroup>')
     request_timeout = settings.whole("page_request_timeout_seconds")
     undo_seconds = settings_page.undo_seconds(root, settings)
     delivery_window = record_table.delivery_window_seconds(settings)
@@ -4503,8 +4438,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch())
                + '<div data-record-filters>'
-               + filter_line(owner_chips, owner_selected, tag_totals, tag_all_count, selection.tags,
-                             tag_selected_count)
+               + filter_line(owner_chips, owner_selected, selection.tags)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
@@ -4601,88 +4535,50 @@ SCHEDULE_TEMPLATES = """
 
 TAG_STYLE = """
 .list-filter-line>div{align-items:center;gap:8px}
-.list-picker{position:relative;max-width:100%}
-.list-picker-pill{display:inline-flex;align-items:center;max-width:100%;box-sizing:border-box;min-height:28px;
-border:1px solid var(--line);border-radius:999px;background:var(--card)}
-.list-picker-pill:hover{border-color:var(--ink-3)}
-.list-picker-pill button{display:inline-flex;align-items:center;gap:6px;min-width:0;margin:0;padding:3px 10px;
-border:0;border-radius:999px;background:none;color:inherit;font:inherit;font-size:13px;line-height:1.35;cursor:pointer}
-.list-picker-pill [data-picker-value]{overflow-wrap:anywhere}
-.list-picker-pill b{font-variant-numeric:tabular-nums}
-.list-picker-name,.list-picker-caret,[data-picker-clear]{color:var(--ink-2)}
-.list-picker-caret{font-size:11px}
-[data-picker-selected] .list-picker-caret{display:none}
-[data-picker-selected] .list-picker-pill{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink);
-color:var(--filter-selected-ink)}
-[data-picker-selected] :is(.list-picker-name,[data-picker-clear]){color:inherit}
-.list-picker-pill [data-picker-open]+[data-picker-clear]{padding-inline:2px 10px}
-.list-picker-pill [data-picker-clear][hidden]{display:none}
-.list-picker-pill:has([aria-expanded=true]){border-color:var(--accent)}
-.list-picker-pop{position:absolute;z-index:20;top:calc(100% + 6px);left:0;box-sizing:border-box;
-width:min(39rem,calc(100vw - 32px));padding:8px;border:1px solid var(--line);border-radius:10px;
-background:var(--card);box-shadow:0 10px 28px rgba(0,0,0,.5)}
-.list-picker-pop[hidden]{display:none}
-.list-picker-pop [data-picker-input]{box-sizing:border-box;width:100%;margin:0 0 8px;padding:5px 9px;font:inherit;
-font-size:13px;border:1px solid var(--accent);border-radius:8px;background:var(--bg);color:var(--ink)}
-.list-picker-pop .record-filter-row{display:block;margin:0}
-.list-picker-pop .record-filter-row>span{display:none}
-.list-picker-pop #list-tag{display:block}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]){display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));
-gap:2px 10px;max-height:min(60vh,24rem);overflow:auto}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button{display:flex;align-items:baseline;gap:10px;min-height:28px;
-margin:0;padding:4px 8px;border:0;border-radius:6px;background:none;color:var(--ink);font-size:13px;text-align:start}
-.list-picker-pop [data-tag-filter-chips] [data-tag-empty]:not([aria-pressed=true]){opacity:.6}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button:hover{background:color-mix(in srgb,var(--ink) 8%,transparent)}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button b{margin-inline-start:auto;color:var(--ink-2);font-weight:600}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button[aria-pressed=true]{background:var(--filter-selected-bg);
-color:var(--filter-selected-ink)}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) button[aria-pressed=true] b{color:inherit}
-.list-picker-pop :is(#list-owner,[data-tag-filter-chips]) [data-picker-miss]{display:none}
-.list-tag-controls,.list-row-tags,.list-tag-filter,
-[data-tag-filter-chips],[data-tag-editor-chips],[data-tag-undo-slot]{
-display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;max-width:100%}
-[data-tag-editor-chips]:empty,[data-tag-undo-slot]:empty{display:none}
-.list-row-tags:not(:empty){margin-top:4px}
-.list-tag-filter{min-height:36px}
-.list-tag-chip,.list-tag-field input{
-box-sizing:border-box;padding:3px 8px;font:inherit;font-size:13px;line-height:1.35;
-border:1px solid var(--line);background:var(--card);color:var(--ink);max-width:100%}
-.list-tag-chip{display:inline-flex;align-items:center;gap:6px;margin:0;min-height:26px;
-border-radius:999px;overflow-wrap:anywhere;cursor:pointer}
-.list-tag-chip b{font-variant-numeric:tabular-nums}.list-tag-chip b:empty{display:none}
-.list-tag-chip [aria-hidden]{color:var(--ink-2)}
-.list-tag-chip:hover{border-color:var(--ink-3)}
-.list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink);
-color:var(--filter-selected-ink)}
-/* Item 941: a tag under the title is a small filled pill with a #, so it differs from the unit words. */
-.list-row-tags .list-tag-chip{min-height:22px;padding:1px 8px;font-size:12px;
-background:color-mix(in srgb,var(--accent) 12%,var(--card));border-color:transparent}
-.list-row-tags .list-tag-chip [data-tag-label]::before{content:"#";color:var(--ink-2);margin-right:1px}
-.list-row-tags .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink)}
-.list-tag-field{position:relative;max-width:100%}
-.list-tag-field input{width:8rem;min-height:26px;border-radius:8px}
-.list-tag-field input:is(:focus,:not(:placeholder-shown)){border-color:var(--accent)}
-[data-tag-choices]{position:absolute;z-index:3;inset-block-start:calc(100% + 4px);inset-inline-start:0;
-display:grid;justify-items:start;gap:4px;box-sizing:border-box;width:max-content;
-max-width:min(18rem,70vw,var(--tag-menu-width,100vw));max-height:min(14rem,var(--tag-menu-height,100vh));
-overflow:auto;padding:4px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
-[data-tag-choices][data-tag-above]{inset-block-start:auto;inset-block-end:calc(100% + 4px)}
-[data-tag-choices][hidden]{display:none}
-.list-tag-editor .list-tag-controls{margin-bottom:4px}
-[data-tag-pending],[data-tag-error]{margin:4px 0 0;font-size:13px}
+:is(.list-tag-pill,[data-filter-row="type"] button,[data-filter-row="show"] button){
+ box-sizing:border-box;min-height:22px;padding-block:1px;line-height:16px;border-radius:999px}
+.list-tag-pill{display:inline-flex;align-items:center;max-width:100%;border:1px solid var(--line);background:var(--card)}
+.list-tag-pill:focus-within{border-color:var(--ink-3)}
+.list-tag-filter,.list-tag-field{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%}
+.list-tag-filter{gap:7px;color:var(--ink-2);font-size:13px}
+.list-tag-field{flex-wrap:wrap;cursor:text}
+.list-tag-pills{display:contents}
+.list-tag-pill{gap:4px;padding-inline:7px 4px;color:var(--ink);font-size:12px;overflow-wrap:anywhere}
+.list-tag-pill [data-tag-remove]{display:grid;place-items:center;width:15px;height:16px;min-height:0;margin:0;padding:0;border:0;border-radius:50%;
+ background:none;color:var(--ink-3);font:inherit;font-size:15px;line-height:1;cursor:pointer}
+.list-tag-pill [data-tag-remove]:is(:hover,:focus-visible){background:var(--hover);color:var(--ink)}
+.list-tag-pill[data-filtered-tag]{border-color:var(--filter-selected-bg)}
+.list-item-tags:not(:has(.list-tag-pills:empty)),.list-row.open .list-item-tags{margin-top:5px}
+.list-row:not(.open) .list-item-tags [data-tag-input]{display:none}
+.list-row:not(.open) .list-item-tags .list-tag-pill:not([data-hash-tag]) [data-tag-label]::before{content:"#";color:var(--ink-2)}
+.list-tag-field input{box-sizing:border-box;min-height:22px;width:4rem;max-width:100%;padding:0 3px;
+ border:0;border-radius:4px;background:none;color:var(--ink);font:inherit;font-size:13px;line-height:18px;caret-color:var(--ink)}
+.list-tag-field input:focus{outline:none;caret-animation:manual}
+.list-tag-field input:focus::placeholder{color:transparent}
+.list-tag-field input::placeholder{color:var(--ink-3);opacity:1}
+[data-fuzzy-kind="owner"]:has([data-tag-pill]) input::placeholder{color:transparent}
+.list-tag-filter label{cursor:text}
+[data-tag-choices]{position:fixed;z-index:25;width:12.5rem;max-width:calc(100vw - 16px);
+ max-height:var(--tag-menu-height,218px);overflow:auto;box-sizing:border-box;padding:4px;border:1px solid var(--line);
+ border-radius:8px;background:var(--bg);box-shadow:0 6px 16px #0006;
+ scrollbar-width:thin;scrollbar-color:var(--ink-3) var(--hover);overscroll-behavior:contain}
+[data-tag-choices] button{display:flex;align-items:center;gap:8px;width:100%;min-height:26px;margin:0;padding:2px 7px;border:0;
+ border-radius:5px;background:none;color:var(--ink);font:inherit;font-size:13px;text-align:start;cursor:pointer}
+[data-tag-choices] button span{min-width:0;overflow-wrap:anywhere}
+[data-tag-choices] button b{margin-inline-start:auto;color:var(--ink-2);font-size:12px;font-weight:400;font-variant-numeric:tabular-nums}
+[data-tag-choices] button[aria-selected=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
+[data-tag-choices] button[aria-selected=true] b{color:inherit}
+[data-tag-choices] mark{background:none;color:inherit;font-weight:700;text-decoration:underline;
+ text-decoration-color:var(--accent);text-underline-offset:2px}
+[data-tag-pending],[data-tag-error]{margin:4px 0 0;font-size:12px}
 [data-tag-pending]{color:var(--ink-2)}[data-tag-error]{color:var(--error)}
-@media(min-width:961px) and (max-height:650px){
- .list-tag-editor{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px}
- .list-tag-editor h3,.list-tag-editor .list-tag-controls{margin:0}
- .list-tag-editor :is([data-tag-pending],[data-tag-error]){flex-basis:100%}
-}
-[data-tag-empty]:not([aria-pressed=true]){color:var(--ink-3)}
 #list-tag-notices,[data-list-card-undo]{position:fixed;z-index:3;inset:auto 16px 24px;display:grid;justify-items:center;pointer-events:none}
 .list-tag-notice{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px;padding:2px 8px;max-width:100%;
 border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:13px;
 overflow-wrap:anywhere;pointer-events:auto}
 .list-tag-notice button{border:none;background:none;color:var(--accent);font:inherit;cursor:pointer;padding:2px}
 [data-title-controls]{display:contents}
+[data-title-tail]{display:inline-block;max-width:100%;overflow-wrap:anywhere}
 [data-title-line] [data-edit-title]{display:none}
 [data-list-item]:not([data-state="Closed"]) .list-row.open [data-edit-title]{display:inline-flex;
 vertical-align:middle;align-items:center;justify-content:center;min-width:24px;min-height:24px;
@@ -5072,7 +4968,7 @@ width:max-content;max-width:min(28rem,calc(100vw - 4rem));padding:6px 8px;backgr
 border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta:focus-visible .list-eta-full{display:block}
 /* List 1088: the approved Studio design of the List rows and the open item. */
-.list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:82px}.list-tags-column{width:100px}
+.list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:82px}
 @media(min-width:961px){
 .list-number-column{width:70px}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
@@ -5081,7 +4977,6 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table .list-row>td{padding:13px 8px 14px}
 .list-table .list-row>td:first-child{padding-left:20px}
 .list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
-.list-table td[data-label="Tags"]{text-align:left}
 .list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
 .list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
  display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
@@ -5095,24 +4990,6 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
 .list-eta.warning .list-eta-text small{color:var(--warning)}
-.list-tag-cell{display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0}
-.list-tag-cell .list-row-tags{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin:0}
-.list-tag-cell .list-row-tags:empty{display:none}
-.list-row-tag{display:inline-flex;align-items:center;max-width:100%}
-.list-tag-cell .list-tag-chip{min-height:22px;height:auto;padding:1px 9px;border:0;border-radius:999px;font-size:12px;
- line-height:20px;color:var(--ink);background:color-mix(in srgb,var(--accent) 20%,var(--card))}
-.list-tag-cell .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
-.list-row-tag-remove{display:none;margin:0 0 0 2px;padding:0 4px;min-height:22px;border:0;border-radius:6px;
- background:none;color:var(--ink-3);font:inherit;font-size:13px;line-height:1;cursor:pointer}
-.list-row-tag-remove:hover{color:var(--ink)}
-.list-row:is(:hover,:focus-within) .list-row-tag-remove{display:inline-block}
-.list-tag-cell .list-tag-field{width:100%}
-.list-tag-cell .list-tag-field input{width:100%;min-height:22px;height:22px;padding:0 9px;border:1px dashed #55534d;
- border-radius:999px;background:transparent;font-size:12px;line-height:20px}
-.list-tag-cell .list-tag-field input::placeholder{color:var(--ink-3);opacity:1}
-.list-tag-cell .list-tag-field input:focus{border-style:solid;border-color:var(--accent);outline:0}
-.list-tag-cell [data-tag-choices]{min-width:10rem}
-.list-tag-cell :is([data-tag-pending],[data-tag-error]){margin:0;font-size:12px}
 .list-panel .list-lead-cards>section{border:1px solid var(--line);border-radius:10px;background:var(--card)}
 .list-panel .list-lead-cards>.list-field-latest_status{padding:13px 16px 15px;border-color:color-mix(in srgb,var(--accent) 38%,var(--line));
  background:color-mix(in srgb,var(--accent) 9%,var(--card))}
@@ -5120,7 +4997,6 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
 .list-panel-column :is(p,li){text-wrap:pretty}
 .list-panel-column .description-box{padding:0;border:0;border-radius:0}
-.list-tag-cell .list-tag-chip [data-tag-label]::before{content:none}
 .item-links .link-table>li.link-head,.list-changes .link-table>li.link-head{font-size:12px;font-weight:400;letter-spacing:0;
  text-transform:none;color:var(--ink-3);padding:2px 0 7px}
 .item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 88px 78px 94px 50px;column-gap:10px;
@@ -5200,11 +5076,13 @@ content:attr(data-label) ': ';color:var(--ink-3)}
 
 TAG_SCRIPT = r"""
 const tagChipTemplate=document.querySelector('#list-tag-chips').content;
-const rowTagTemplate=document.querySelector('#list-row-tag').content;
 const undoNotices=document.querySelector('#list-tag-notices');
 const tagDrafts=new Map(),tagErrors=new Map(),tagSaves=new Map(),undoItems=new Map();
 const tagRequests=new Map();
-let tagCatalog=new Set(),tagCounts=new Map(),selectedTags=[],tagAllCount=0,selectedTagCount=0;
+const fuzzyFields=new WeakMap();
+const fuzzyTextWidth=document.createElement('canvas').getContext('2d');
+let tagCatalog=new Set(),tagCounts=new Map(),selectedTags=[],tagFilterText='',ownerFilterText='';
+let activeFuzzyField=null;
 let savedTagFilter='',savedTagSelection=[];
 const tagControlOrSurrogate=/[\p{Cc}\p{Cs}]/u;
 function listTagSelection(value){
@@ -5217,53 +5095,38 @@ function listTagSelection(value){
  return savedTagSelection;
 }
 function listTags(item){return item?.dataset.tags ? JSON.parse(item.dataset.tags) : [];}
-function listTagChip(tag,kind,count){
- const button=tagChipTemplate.querySelector('[data-tag-'+kind+']').cloneNode(true);
- button.dataset.listTag=tag;
- button.querySelector('[data-tag-label]').textContent=kind==='create' ? 'Create "'+tag+'"' : tag;
- if(kind==='remove') button.setAttribute('aria-label','Remove tag '+tag);
- if(count!==undefined) button.querySelector('b').textContent=count;
- return button;
+const tagEntry=tag=>({value:tag,label:tag});
+function fuzzyPill(kind,{value,label}){
+ const pill=tagChipTemplate.firstElementChild.cloneNode(true);
+ pill.dataset.tagPill=value;
+ pill.toggleAttribute('data-hash-tag',label.startsWith('#'));
+ pill.querySelector('[data-tag-label]').textContent=label;
+ pill.querySelector('[data-tag-remove]').setAttribute('aria-label','Remove '+kind+' '+label);
+ return pill;
+}
+function showFuzzyPills(field,entries){
+ const pills=field.querySelector('[data-tag-pills]');
+ const previous=[...pills.children];
+ if(previous.length!==entries.length || previous.some((pill,i)=>pill.dataset.tagPill!==entries[i].value ||
+    pill.querySelector('[data-tag-label]').textContent!==entries[i].label)){
+  pills.replaceChildren(...entries.map(entry=>fuzzyPill(field.dataset.fuzzyKind,entry)));
+ }
 }
 function showListTagSelection(active,rows,matches){
  selectedTags=listTagSelection(active.filters.tag);
  const selection={...active,filters:{...active.filters,tag:''}};
  tagCatalog=new Set();tagCounts=new Map();
- let allCount=0,selectedCount=0;
  for(const row of rows){
   const tags=listTags(row),included=matches(row,selection);
-  if(included) allCount++;
-  if(included && selectedTags.every(tag=>tags.includes(tag))) selectedCount++;
   for(const tag of tags){
    tagCatalog.add(tag);
    if(included) tagCounts.set(tag,(tagCounts.get(tag) ?? 0)+1);
   }
  }
- const chips=content.querySelector('[data-tag-filter-chips]');
- const all=chips.querySelector('[data-tag-all]');
- all.setAttribute('aria-pressed',String(!selectedTags.length));
- all.querySelector('b').textContent=allCount;
- tagAllCount=allCount;selectedTagCount=selectedCount;
- const choices=new Set([...tagCatalog,...selectedTags]);
- for(const chip of chips.querySelectorAll('[data-tag-filter]')){
-  if(!choices.has(chip.dataset.listTag)) chip.remove();
- }
- const existing=new Map([...chips.querySelectorAll('[data-tag-filter]')].map(chip=>[chip.dataset.listTag,chip]));
- let previous=all;
- // The most used tag comes first.
- const order=[...choices].sort((one,two)=>(tagCounts.get(two) ?? 0)-(tagCounts.get(one) ?? 0) || (one<two ? -1 : one>two ? 1 : 0));
- for(const tag of order){
-  const count=tagCounts.get(tag) ?? 0;
-  const chip=existing.get(tag) ?? listTagChip(tag,'filter',count);
-  if(previous.nextElementSibling!==chip) previous.after(chip);
-  previous=chip;
-  chip.querySelector('b').textContent=count;
-  chip.setAttribute('aria-pressed',String(selectedTags.includes(tag)));
-  chip.toggleAttribute('data-tag-empty',count===0);
- }
- for(const chip of content.querySelectorAll('[data-tag-row]')){
-  const pressed=String(selectedTags.includes(chip.dataset.listTag));
-  if(chip.getAttribute('aria-pressed')!==pressed) chip.setAttribute('aria-pressed',pressed);
+ const filter=content.querySelector('#list-tag [data-tag-field]');
+ showFuzzyPills(filter,selectedTags.map(tagEntry));
+ for(const pill of content.querySelectorAll('[data-tag-editor] [data-tag-pill]')){
+  pill.toggleAttribute('data-filtered-tag',selectedTags.includes(pill.dataset.tagPill));
  }
 }
 function setListTagSelection(tags){
@@ -5272,182 +5135,195 @@ function setListTagSelection(tags){
  control.click();
 }
 function normalizeListTag(value){return value.trim().toLowerCase().replace(/\s+/g,' ');}
-function bindTagField(field,{currentTags,choose,removeLast,writeText,create=false}){
- const input=field.querySelector('[data-tag-input]'),choices=field.querySelector('[data-tag-choices]');
- const hide=()=>{choices.hidden=true;choices.replaceChildren();};
- const select=tag=>{hide();choose(tag);input.focus({preventScroll:true});};
- const suggest=()=>{
-  const query=normalizeListTag(input.value);
-  const chosen=currentTags();
-  const matches=query ? [...tagCatalog.keys()].filter(tag=>tag.startsWith(query) && !chosen.includes(tag)).sort() : [];
-  const options=matches.map(tag=>{
-   const choice=listTagChip(tag,'choice',create ? undefined : (tagCounts.get(tag) ?? 0));
-   choice.addEventListener('click',()=>select(tag));
-   return choice;
-  });
-  if(create && query && query!=='none' && !query.includes(',') && !tagCatalog.has(query) &&
-    !tagControlOrSurrogate.test(input.value)){
-   const choice=listTagChip(query,'create');
-   choice.addEventListener('click',()=>select(input.value));
-   options.push(choice);
-  }
-  choices.replaceChildren(...options);
-  choices.hidden=!options.length;
-  if(options.length){
-   const card=field.closest('[data-tag-editor]')?.getBoundingClientRect();
-   const left=Math.max(8,card?.left ?? 0);
-   const right=Math.min(document.documentElement.clientWidth-8,card?.right ?? Infinity);
-   choices.style.setProperty('--tag-menu-width',Math.max(0,right-left)+'px');
-   choices.style.marginInlineStart='';
-   choices.style.removeProperty('--tag-menu-height');
-   choices.removeAttribute('data-tag-above');
-   const box=choices.getBoundingClientRect();
-   const offset=Math.max(left,Math.min(box.left,right-box.width))-box.left;
-   if(offset) choices.style.marginInlineStart=offset+'px';
-   const panel=field.closest('.list-panel')?.getBoundingClientRect();
-   if(panel && box.bottom>panel.bottom){
-    const above=field.getBoundingClientRect().top-panel.top-4;
-    const below=panel.bottom-box.top;
-    const opensAbove=above>below;
-    choices.toggleAttribute('data-tag-above',opensAbove);
-    choices.style.setProperty('--tag-menu-height',Math.max(0,opensAbove ? above : below)+'px');
-   }
-  }
-  return matches;
+function fuzzyMatch(label,query){
+ const text=label.toLowerCase(),start=text.indexOf(query);
+ if(start>=0) return {rank:start===0 ? 0 : 1,positions:Array.from({length:query.length},(_,i)=>start+i)};
+ const positions=[];
+ let from=0;
+ for(const letter of query){
+  const offset=text.indexOf(letter,from);
+  if(offset<0) return null;
+  positions.push(offset);from=offset+letter.length;
+ }
+ return {rank:2,positions};
+}
+function markFuzzyMatch(node,label,positions){
+ if(!positions.length){node.textContent=label;return;}
+ let offset=0,mark=null;
+ for(const letter of label){
+  const end=offset+letter.toLowerCase().length;
+  if(positions.some(position=>position>=offset && position<end)){
+   if(!mark){mark=document.createElement('mark');node.append(mark);}
+   mark.append(letter);
+  }else{mark=null;node.append(letter);}
+  offset=end;
+ }
+}
+function placeFuzzyChoices(field){
+ const input=field.querySelector('[data-tag-input]'),menu=field.querySelector('[data-tag-choices]');
+ if(menu.hidden) return;
+ const rect=input.getBoundingClientRect(),style=getComputedStyle(input);
+ fuzzyTextWidth.font=style.font;
+ const prefix=input.value.slice(0,input.selectionStart);
+ const offset=parseFloat(style.paddingInlineStart)+fuzzyTextWidth.measureText(prefix).width-input.scrollLeft;
+ const left=Math.max(8,Math.min(rect.left+offset,document.documentElement.clientWidth-menu.offsetWidth-8));
+ const below=innerHeight-rect.bottom-8,above=rect.top-8;
+ const height=Math.min(218,menu.scrollHeight+2);
+ const flip=below<height && above>below;
+ menu.style.setProperty('--tag-menu-height',Math.min(218,flip ? above : below)+'px');
+ menu.style.left=left+'px';
+ menu.style.top=(flip ? rect.top-menu.offsetHeight-3 : rect.bottom+3)+'px';
+}
+function bindFuzzyField(field,{values,choices,choose,remove,writeText,single=false,createChoice}){
+ const input=field.querySelector('[data-tag-input]'),menu=field.querySelector('[data-tag-choices]');
+ menu.id=input.id+'-choices';input.setAttribute('aria-controls',menu.id);
+ let active=null;
+ const highlight=row=>{
+  active?.setAttribute('aria-selected','false');
+  active=row;
+  if(!row){input.removeAttribute('aria-activedescendant');return;}
+  row.setAttribute('aria-selected','true');
+  input.setAttribute('aria-activedescendant',row.id);
  };
+ const hide=()=>{
+  menu.hidden=true;input.setAttribute('aria-expanded','false');highlight(null);
+  if(activeFuzzyField===field) activeFuzzyField=null;
+ };
+ const finish=()=>{
+  input.focus({preventScroll:true});
+  if(single) hide();
+  else suggest();
+ };
+ const select=value=>{
+  input.value='';writeText('');
+  choose(value);finish();
+ };
+ const option=({value,label,count},positions,index)=>{
+  const button=document.createElement('button'),words=document.createElement('span');
+  button.type='button';button.tabIndex=-1;button.dataset.tagChoice='';
+  button.id=menu.id+'-'+index;button.role='option';button.setAttribute('aria-selected','false');
+  markFuzzyMatch(words,label,positions);button.append(words);
+  if(count!==undefined){
+   const total=document.createElement('b');total.textContent=count;button.append(total);
+  }
+  button.addEventListener('pointermove',()=>{if(active!==button) highlight(button);});
+  button.addEventListener('click',()=>select(value));
+  return button;
+ };
+ const suggest=()=>{
+  const query=normalizeListTag(input.value),chosen=values();
+  const matches=choices().filter(entry=>!chosen.includes(entry.value))
+   .map(entry=>[entry,fuzzyMatch(entry.label,query)]).filter(([,match])=>match)
+   .sort(([a,x],[b,y])=>x.rank-y.rank || a.label.localeCompare(b.label));
+  const options=matches.map(([entry,match],index)=>option(entry,match.positions,index));
+  const creation=createChoice?.(input.value,query);
+  if(creation) options.push(option(creation,[],options.length));
+  menu.replaceChildren(...options);
+  menu.scrollTop=0;
+  menu.hidden=!options.length;
+  input.setAttribute('aria-expanded',String(!menu.hidden));
+  highlight(options[0] ?? null);
+  activeFuzzyField=menu.hidden ? null : field;
+  placeFuzzyChoices(field);
+  return options;
+ };
+ fuzzyFields.set(field,{suggest,remove,finish});
  input.addEventListener('input',()=>{writeText(input.value);suggest();});
+ field.addEventListener('click',event=>{
+  if(event.target===field || event.target===input){
+   input.focus({preventScroll:true});
+   if(menu.hidden) suggest();
+  }
+ });
+ field.addEventListener('pointerdown',event=>{
+  if(event.target.closest('[data-tag-choice],[data-tag-remove]') && input.getClientRects().length) event.preventDefault();
+ });
  field.addEventListener('focusout',event=>{if(!field.contains(event.relatedTarget)) hide();});
  field.addEventListener('keydown',event=>{
   if(event.isComposing) return;
-  if(event.key==='Escape' && !choices.hidden){
-   event.preventDefault();event.stopPropagation();hide();input.focus({preventScroll:true});
+  if(event.key==='Escape' && !menu.hidden){
+   event.preventDefault();event.stopPropagation();input.focus({preventScroll:true});hide();return;
+  }
+  if(event.key==='ArrowDown' || event.key==='ArrowUp'){
+   const wasHidden=menu.hidden,options=wasHidden ? suggest() : [...menu.children];
+   if(!options.length) return;
+   event.preventDefault();
+   const step=event.key==='ArrowDown' ? 1 : -1;
+   const index=wasHidden ? (step>0 ? 0 : options.length-1) : (options.indexOf(active)+step+options.length)%options.length;
+   const next=options[index];
+   highlight(next);next.scrollIntoView({block:'nearest'});
   }
   if(event.target!==input) return;
-  if(event.key==='ArrowDown'){
-   if(choices.hidden) suggest();
-   const first=choices.firstElementChild;
-   if(first){event.preventDefault();first.focus();}
-  }
   if(event.key==='Backspace' && !input.value && !event.repeat){
-   const last=currentTags().at(-1);
-   if(last!==undefined){event.preventDefault();removeLast(last);}
+   const last=values().at(-1);
+   if(last!==undefined){event.preventDefault();remove(last);finish();}
   }
   if(event.key==='Enter'){
    event.preventDefault();
-   if(create) select(input.value);
-   else{
-    const matches=suggest();
-    const tag=matches.find(tag=>tag===normalizeListTag(input.value)) ?? matches[0];
-    if(tag!==undefined) select(tag);
-   }
+   (menu.hidden ? suggest()[0] : active)?.click();
   }
  });
 }
-function bindListTags(){
- const chips=content.querySelector('#list-tag [data-tag-filter-chips]');
- const choose=tag=>setListTagSelection([...new Set([...selectedTags,tag])]);
- chips.addEventListener('click',event=>{
-  const chip=event.target.closest('[data-tag-filter],[data-tag-all]');
-  if(!chip) return;
-  const tag=chip.dataset.listTag;
-  setListTagSelection(chip.hasAttribute('data-tag-all') ? [] : selectedTags.includes(tag)
-   ? selectedTags.filter(value=>value!==tag) : [...selectedTags,tag]);
+function ownerEntry(button){
+ return {value:button.dataset.filterValue,label:button.firstChild.textContent.trim(),count:button.dataset.filterCount};
+}
+function ownerChoice(){
+ return content.querySelector('#list-owner [aria-pressed="true"]');
+}
+function showOwnerSelection(){
+ const owner=ownerChoice(),field=content.querySelector('[data-fuzzy-kind="owner"]');
+ showFuzzyPills(field,owner && owner.dataset.filterValue!=='all' ? [ownerEntry(owner)] : []);
+}
+function bindListFilters(){
+ const owner=content.querySelector('[data-fuzzy-kind="owner"]');
+ const ownerOptions=()=>[...content.querySelectorAll('#list-owner [data-filter-value]')].filter(button=>!button.hidden);
+ const chooseOwner=value=>ownerOptions().find(button=>button.dataset.filterValue===value)?.click();
+ owner.querySelector('[data-tag-input]').value=ownerFilterText;
+ bindFuzzyField(owner,{
+  values:()=>[ownerChoice()?.dataset.filterValue].filter(value=>value && value!=='all'),
+  choices:()=>ownerOptions().filter(button=>button.dataset.filterValue!=='all').map(ownerEntry),
+  choose:chooseOwner,remove:()=>{
+   owner.querySelector('[data-tag-input]').value=ownerFilterText='';
+   chooseOwner('all');
+  },
+  writeText:text=>{ownerFilterText=text;},single:true,
+ });
+ const filter=content.querySelector('#list-tag [data-tag-field]');
+ const input=filter.querySelector('[data-tag-input]');
+ input.value=tagFilterText;
+ bindFuzzyField(filter,{
+  values:()=>selectedTags,choices:()=>[...tagCatalog].map(tag=>({...tagEntry(tag),count:tagCounts.get(tag) ?? 0})),
+  choose:tag=>setListTagSelection([...selectedTags,tag]),
+  remove:tag=>setListTagSelection(selectedTags.filter(value=>value!==tag)),writeText:text=>{tagFilterText=text;},
  });
  content.addEventListener('click',event=>{
-  const chip=event.target.closest('[data-tag-row]');
-  if(chip) choose(chip.dataset.listTag);
-  const remove=event.target.closest('.list-row [data-tag-remove]');
-  const item=remove?.closest('[data-list-item]');
-  if(item) void queueTagSave(item.dataset.key,'remove-tag',remove.dataset.listTag);
+  const button=event.target.closest('[data-tag-remove]');
+  if(!button) return;
+  const field=button.closest('[data-tag-field]'),row=button.closest('[data-list-item]');
+  const tag=button.closest('[data-tag-pill]').dataset.tagPill;
+  if(row) mountTagEditor(row);
+  const control=fuzzyFields.get(field),input=field.querySelector('[data-tag-input]');
+  const focused=document.activeElement===button;
+  control.remove(tag);
+  if(input.getClientRects().length){
+   control.finish();
+  }else if(focused){
+   (field.querySelector('[data-tag-remove]') ?? row.querySelector('.list-toggle')).focus({preventScroll:true});
+  }
  });
  content.addEventListener('focusin',event=>{
-  const item=event.target.closest?.('.list-row [data-tag-input]')?.closest('[data-list-item]');
-  if(item) mountTagEditor(item);
+  const input=event.target.closest('[data-tag-input]');
+  if(!input) return;
+  const row=input.closest('[data-list-item]');
+  if(row) mountTagEditor(row);
+  fuzzyFields.get(input.closest('[data-tag-field]'))?.suggest();
  });
 }
-// L1018: the Filter line has an Owner pill and a Tag pill. Each pill opens a pop-up to select or type a value.
-let openPicker='',pickerText='';
-const pickerChoiceSelector='[data-filter-value],[data-tag-all],[data-tag-filter]';
-function pickerChoiceName(choice){
- const label=choice.querySelector('[data-tag-label]');
- if(label) return label.textContent.trim();
- return [...choice.childNodes].filter(node=>node.nodeName!=='B').map(node=>node.textContent).join('').trim();
+function repositionFuzzyChoices(event){
+ if(activeFuzzyField?.isConnected && !activeFuzzyField.contains(event.target)) placeFuzzyChoices(activeFuzzyField);
 }
-function matchPickerChoices(picker,text){
- const words=text.trim().toLowerCase();
- for(const choice of picker.querySelectorAll(pickerChoiceSelector))
-  choice.toggleAttribute('data-picker-miss',Boolean(words) && !pickerChoiceName(choice).toLowerCase().includes(words));
-}
-function showPicker(name,{focus=false}={}){
- openPicker=name;
- if(!name) pickerText='';
- for(const picker of content.querySelectorAll('[data-picker]')){
-  const shown=picker.dataset.picker===name,pop=picker.querySelector('[data-picker-pop]');
-  const input=pop.querySelector('[data-picker-input]');
-  picker.querySelector('[data-picker-open]').setAttribute('aria-expanded',String(shown));
-  if(!shown){
-   if(pop.hidden) continue;
-   pop.hidden=true;input.value='';matchPickerChoices(picker,'');
-   continue;
-  }
-  input.value=pickerText;matchPickerChoices(picker,pickerText);
-  pop.hidden=false;
-  pop.style.removeProperty('left');
-  const box=pop.getBoundingClientRect(),edge=document.documentElement.clientWidth-16;
-  if(box.right>edge) pop.style.left=Math.max(16-box.left,edge-box.right)+'px';
-  if(focus) input.focus({preventScroll:true});
- }
-}
-function showFilterPills(){
- const setPill=(picker,value,count,selected)=>{
-  const shown=picker.querySelector('[data-picker-value]'),total=picker.querySelector('[data-picker-count]');
-  if(shown.textContent!==value) shown.textContent=value;
-  if(total.textContent!==String(count)) total.textContent=count;
-  picker.toggleAttribute('data-picker-selected',selected);
-  picker.querySelector('[data-picker-clear]').hidden=!selected;
- };
- const owners=content.querySelector('#list-owner');
- const owner=owners.querySelector('[aria-pressed="true"]') ?? owners.querySelector('[data-filter-value="all"]');
- setPill(content.querySelector('[data-picker="owner"]'),pickerChoiceName(owner),owner.dataset.filterCount,
-  owner.dataset.filterValue!=='all');
- const tags=[...selectedTags].sort();
- setPill(content.querySelector('[data-picker="tag"]'),tags.join(', ') || 'All',
-  tags.length ? selectedTagCount : tagAllCount,tags.length>0);
-}
-function bindFilterPickers(){
- for(const picker of content.querySelectorAll('[data-picker]')){
-  const name=picker.dataset.picker,open=picker.querySelector('[data-picker-open]');
-  const pop=picker.querySelector('[data-picker-pop]'),input=pop.querySelector('[data-picker-input]');
-  const close=()=>{showPicker('');open.focus({preventScroll:true});};
-  open.addEventListener('click',()=>showPicker(openPicker===name ? '' : name,{focus:true}));
-  picker.querySelector('[data-picker-clear]').addEventListener('click',()=>{
-   if(name==='tag') setListTagSelection([]);
-   else content.querySelector('#list-owner [data-filter-value="all"]').click();
-   showPicker('');open.focus({preventScroll:true});
-  });
-  input.addEventListener('input',()=>{pickerText=input.value;matchPickerChoices(picker,input.value);});
-  pop.addEventListener('click',event=>{if(event.target.closest(pickerChoiceSelector)) queueMicrotask(close);});
-  pop.addEventListener('keydown',event=>{
-   if(event.isComposing) return;
-   const shown=[...pop.querySelectorAll(pickerChoiceSelector)].filter(choice=>!choice.hasAttribute('data-picker-miss'));
-   if(event.key==='Escape'){event.preventDefault();event.stopPropagation();close();}
-   else if(event.key==='Enter' && event.target===input){
-    event.preventDefault();
-    const words=input.value.trim().toLowerCase();
-    (shown.find(choice=>pickerChoiceName(choice).toLowerCase()===words) ?? shown[0])?.click();
-   }
-   else if(event.key==='ArrowDown' && event.target===input && shown.length){event.preventDefault();shown[0].focus();}
-  });
-  picker.addEventListener('focusout',event=>{
-   if(openPicker===name && event.relatedTarget && !picker.contains(event.relatedTarget)) showPicker('');
-  });
- }
- showFilterPills();
- if(openPicker) showPicker(openPicker);
-}
-document.addEventListener('pointerdown',event=>{
- if(openPicker && !event.target.closest?.('[data-picker="'+openPicker+'"]')) showPicker('');
-});
+document.addEventListener('scroll',repositionFuzzyChoices,true);
+addEventListener('resize',()=>{if(activeFuzzyField?.isConnected) placeFuzzyChoices(activeFuzzyField);});
 function listTagEditor(item){return item?.querySelector('.list-row [data-tag-editor]');}
 function tagRequest(key,keeper,id){
  const form=recordDetails(rowIn(content,key))?.querySelector('[data-feedback-form]');
@@ -5481,11 +5357,11 @@ function showTagEditorStatus(key,editor=listTagEditor(rowIn(content,key))){
  pending.textContent=count===1 ? 'Saving tag…' : count ? count+' tag edits pending.' : '';
  pending.hidden=!count;
 }
-// List 1088: the Tags cell of each row holds the tag field; it binds at its first focus.
+// Bind the item tag field when the item opens or a tag receives focus.
 function mountTagEditor(item){
  const editor=listTagEditor(item);
- if(!editor || editor.dataset.tagBound==='true') return;
- editor.dataset.tagBound='true';
+ const field=editor?.querySelector('[data-tag-field]');
+ if(!field || fuzzyFields.has(field)) return;
  const key=item.dataset.key,input=editor.querySelector('[data-tag-input]');
  input.id='list-tag-add-'+key;
  const status=editor.querySelector('[data-tag-error]'),pending=editor.querySelector('[data-tag-pending]');
@@ -5495,9 +5371,11 @@ function mountTagEditor(item){
  const [keeper,id]=key.split('/');
  void Promise.resolve(tagRequest(key,keeper,id)).catch(()=>{});
  showTagEditorStatus(key,editor);
- bindTagField(editor.querySelector('.list-tag-field'),{
-  currentTags:()=>pendingTags(key),choose:tag=>void queueTagSave(key,'add-tag',tag),
-  removeLast:tag=>void queueTagSave(key,'remove-tag',tag),create:true,
+ bindFuzzyField(field,{
+  values:()=>pendingTags(key),choices:()=>[...tagCatalog].map(tagEntry),
+  choose:tag=>void queueTagSave(key,'add-tag',tag),remove:tag=>void queueTagSave(key,'remove-tag',tag),
+  createChoice:(value,query)=>query && query!=='none' && !query.includes(',') && !tagCatalog.has(query) &&
+   !tagControlOrSurrogate.test(value) ? {value,label:'Create “'+query+'”'} : null,
   writeText:text=>{
    tagDrafts.set(key,{text});
    tagErrors.delete(key);
@@ -5505,33 +5383,18 @@ function mountTagEditor(item){
   }
  });
 }
-function rowTag(tag){
- const pair=rowTagTemplate.firstElementChild.cloneNode(true);
- pair.dataset.rowTag=tag;
- const chip=pair.querySelector('[data-tag-row]'),remove=pair.querySelector('[data-tag-remove]');
- chip.dataset.listTag=tag;chip.querySelector('[data-tag-label]').textContent=tag;
- chip.setAttribute('aria-pressed',String(selectedTags.includes(tag)));
- remove.dataset.listTag=tag;
- remove.setAttribute('aria-label','Remove tag '+tag);remove.title='Remove tag '+tag;
- return pair;
+function showItemTagPills(item){
+ const field=listTagEditor(item)?.querySelector('[data-tag-field]');
+ if(!field) return;
+ showFuzzyPills(field,pendingTags(item.dataset.key).map(tagEntry));
+ for(const pill of field.querySelectorAll('[data-tag-pill]')){
+  pill.toggleAttribute('data-filtered-tag',selectedTags.includes(pill.dataset.tagPill));
+ }
 }
-function updateListTags(item,tags,keepFocus){
+function updateListTags(item,tags){
  if(tags.length) item.dataset.tags=JSON.stringify(tags);
  else delete item.dataset.tags;
- const editor=listTagEditor(item);
- if(!editor) return;
- let chips=editor.querySelector('[data-row-tags]');
- const refocus=keepFocus && chips?.contains(document.activeElement);
- if(tags.length){
-  if(!chips){
-   chips=document.createElement('div');
-   chips.className='list-row-tags';
-   chips.dataset.rowTags='';
-   editor.prepend(chips);
-  }
-  chips.replaceChildren(...tags.map(rowTag));
- }else chips?.remove();
- if(refocus) editor.querySelector('[data-tag-input]').focus({preventScroll:true});
+ showItemTagPills(item);
 }
 function placeUndoNotices(){
  for(const [notice,{key,fixed,row}] of undoItems){
@@ -5576,12 +5439,14 @@ function queueTagSave(key,action,tag,{undo=false}={}){
  const queue=tagSaves.get(key) ?? {tail:Promise.resolve(),edits:[]};
  tagSaves.set(key,queue);
  queue.edits.push(edit);
+ showItemTagPills(rowIn(content,key));
  tagErrors.delete(key);
  startListSave();
  showTagEditorStatus(key);
  queue.tail=queue.tail.then(()=>saveListTag(key,edit,draft,undo)).finally(()=>{
   queue.edits.shift();
   if(!queue.edits.length) tagSaves.delete(key);
+  showItemTagPills(rowIn(content,key));
   showTagEditorStatus(key);
   saving--;
   refreshAfterListSave(true);
@@ -5624,13 +5489,10 @@ async function saveListTag(key,edit,draft,undo){
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
  }
  const tags=result?.tags;
- const item=rowIn(content,key),editor=listTagEditor(item);
- if(saved && action==='add-tag' && !undo && tagDrafts.get(key)===draft){
-  tagDrafts.delete(key);
-  if(editor) editor.querySelector('[data-tag-input]').value='';
- }
+ const item=rowIn(content,key);
+ if(saved && action==='add-tag' && !undo && tagDrafts.get(key)===draft) tagDrafts.delete(key);
  if(item && tags) tableView.preserveRecordRowTop(()=>{
-  updateListTags(item,tags,listOwnsFocus());
+  updateListTags(item,tags);
   tableView.apply();
  });
  if(action==='remove-tag'){
@@ -6877,7 +6739,7 @@ const tableView=createRecordTable({content:()=>content,
   ...activeChipLabels(root,'[data-filter-row] [aria-pressed="true"]:not([data-filter-value="all"])'),
   ...listTagSelection(filters.tag).map(tag=>'Tag: '+tag),
  ],
- firstFilter:root=>root.querySelector('[data-picker="owner"] [data-picker-open]'),
+ firstFilter:root=>root.querySelector('#list-owner-type'),
  closeHiddenItem:changingFilters=>changingFilters || !saving,
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
@@ -6909,7 +6771,7 @@ const tableView=createRecordTable({content:()=>content,
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
-  showFilterPills();
+  showOwnerSelection();
   mountTitleControls(tableView.openItem);
   placeUndoNotices();
  },
@@ -6960,7 +6822,7 @@ function sizeListColumns(){
  }
  // Studio redesign: the Item column is the widest. Owner, State and Next step share the room
  // that the fixed columns leave, so Item stays the widest at each desktop width.
- const fixedWidth=['number','producer','eta','tags'].reduce((sum,name)=>
+ const fixedWidth=['number','producer','eta'].reduce((sum,name)=>
   sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,0);
  const ownerWidth=Math.min(ownerName,(tableWidth-fixedWidth)*.25);
  const room=tableWidth-fixedWidth-ownerWidth;
@@ -6973,8 +6835,7 @@ function bindListControls(){
  for(const retry of content.querySelectorAll('[data-retry-list-read]'))
   retry.onclick=()=>void pageRefresh.refresh(true);
  content.querySelector('[data-retry-linked-read]')?.addEventListener('click',()=>void loadListCounts());
- bindListTags();
- bindFilterPickers();
+ bindListFilters();
  const ownerNames=content.querySelectorAll('.list-owner-name');
  ownerNameWidth=0;
  if(ownerNames.length){
@@ -9116,6 +8977,15 @@ function studioReviewCard(link,row){
  return new URL(reviewPagePath+'?'+new URLSearchParams({body:key,view:'card',from:studioCardSource}),location.href).href;
 }
 const titleSaves=new Set();
+function setTitleText(title,text){
+ const pencil=title.closest('[data-title-line]')?.querySelector('[data-edit-title]');
+ if(!pencil){title.textContent=text;return;}
+ const lastWord=text.match(/\S+\s*$/)?.index ?? 0;
+ const tail=document.createElement('span');
+ tail.dataset.titleTail='';
+ tail.append(text.slice(lastWord),pencil);
+ title.replaceChildren(text.slice(0,lastWord),tail);
+}
 function mountTitleControls(item){
  if(!item?.dataset.titleRequest) return;
  const cell=item.querySelector('[data-label="Item"]');
@@ -9129,10 +8999,14 @@ function mountTitleControls(item){
  const title=cell.querySelector('strong');
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
+ setTitleText(title,title.textContent);
 }
 function unmountTitleControls(item){
  const controls=item.querySelector('[data-title-controls]');
- if(controls) controls.replaceWith(controls.querySelector('strong'));
+ if(!controls) return;
+ const title=controls.querySelector('strong');
+ title.textContent=title.textContent;
+ controls.replaceWith(title);
 }
 function resetTitleEditor(form,focus=false){
  if(!form || form.hidden) return;
@@ -9175,7 +9049,7 @@ function showListTitle(key,title,titleSort){
  keepRowBelowHeader(()=>{
   for(const item of [row,overlay?.dataset.key===key ? overlay : null]){
    if(!item) continue;
-   item.querySelector('[data-label="Item"] strong').textContent=title;
+   setTitleText(item.querySelector('[data-label="Item"] strong'),title);
    item.dataset.title=normalizeWords(title);
    const sort=JSON.parse(item.dataset.sortValues);
    sort[3]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
