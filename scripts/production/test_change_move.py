@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.agents.remote import local_machine
 from scripts.message import session_send
-from scripts.production import change_move as move, change_review, change_routing, list_exchange as exchange
+from scripts.production import change_move as move, change_review, change_routing, item_changes, list_exchange as exchange
 from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
 from scripts.review_links import change_page, console, list_page, review_events
@@ -397,6 +398,58 @@ class ChangeMoveTests(ListPageFixture):
             list_page.recover_pending(self.root / "reviews", send_notice=self.fail)
             send.assert_not_called()
             staff_send.assert_not_called()
+
+    def test_moved_question_keeps_its_orders(self) -> None:
+        doc = self.root / "sdlc-production.md"
+        _ = doc.write_text("# sdlc\n")
+        members = staff.StaffSnapshot((MORTY, replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
+        item = self.add("Check the orders", ItemState.WORKING)
+        cells = row("C1", item, events=(ASK,)) | {"Producer": str(OWNER.id), "Production": str(OWNER.id)}
+        _ = self.path.write_text(table(cells))
+        _ = self.delivery(question={"question_id": SLOT, "text": QUESTION}, handed_at=ASKED.isoformat())
+        store = r.item_store(MORTY.id)
+        sent: list[tuple[staff.StaffId, str]] = []
+
+        def orders(moment: datetime) -> list[tuple[staff.StaffId, str]]:
+            sent.clear()
+            for minutes in (0, 20, 60):
+                with patch.object(the_list, "now", return_value=moment + timedelta(minutes=minutes)):
+                    the_list.remind_unanswered_questions(store, members)
+            return list(sent)
+
+        def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(urgent)
+            self.assertIn(f"on change {KEY} (List item {item.number})", text)
+            tag = once_key.removeprefix(f"list-question-late:{item.id}-").rpartition("-")[0]
+            self.assertIn(f"change_page.py answer-question --item {KEY} --question {tag} ", text)
+            sent.append((target.id, tag))
+
+        page = change_page.ReviewPage(self.path, doc, ("C1",), "")
+        status = change_page.DeliveryStatus(self.root / "reviews")
+        with (patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent), "REVIEW_LINKS_ROOT": str(status.root)}),
+              patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+            before = orders(ASKED + timedelta(hours=1))
+            self.assertEqual(before, [(OWNER.id, SLOT), (item.producer or MORTY.id, SLOT)])
+            saved = self.save(item, self.history(item))
+            list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+            self.assertEqual([question.question_id for _, question in item_changes.open_questions(saved)], [SLOT])
+            self.assertEqual(orders(ASKED + timedelta(days=1)), [])
+            for end in ("answer", "verdict"):
+                with self.subTest(end=end):
+                    if end == "answer":
+                        _ = status.save_question_answer(page, "C1", SLOT, ANSWER)
+                    asked = status.ask(page, "C1", f"Which {end} is next?")
+                    assert isinstance(asked, change_page.QuestionDelivery)
+                    later = datetime.now(ASKED.tzinfo) + timedelta(hours=1)
+                    due = the_list.due_change_question_orders(store, members, later)
+                    self.assertEqual([order.question.question_id for order in due], [asked.question_id])
+                    if end == "answer":
+                        self.assertEqual(orders(later), [(target, asked.question_id) for target, _ in before])
+                        _ = status.save_question_answer(page, "C1", asked.question_id, ANSWER)
+                    else:
+                        _ = change_review.record_verdict(self.path, "C1", "works", MOMENT.date(), page.production)
+                    self.assertEqual(the_list.due_change_question_orders(store, members, later), [])
 
     def test_question_of_a_change_with_a_verdict_does_not_wait(self) -> None:
         def marks(item: r.ListItem) -> tuple[str, str]:

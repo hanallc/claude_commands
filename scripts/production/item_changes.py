@@ -17,7 +17,7 @@ from scripts.production import change_routing, list_exchange, list_records, list
 from scripts.production.item_refs import ConflictingCheckpoints, InvalidFastTrackRange, NoWorkListItem, Visible, WorkListItem
 from scripts.production.list_records import ListItem, ListReport, ReportKind, ScannedListRow
 from scripts.production.new_records import ChangeDetails, ChangeValidation
-from scripts.review_links import image_store, review_events
+from scripts.review_links import image_store, question_record, review_events
 
 
 _NO_OWNER = staff.StaffId("")
@@ -164,6 +164,22 @@ def _row(item: ListItem, report: ListReport, details: ChangeDetails,
     if verdict := details.get("verdict"):
         row.update(Verdict=verdict["words"], Date=verdict["date"])
     return row
+
+
+def open_questions(item: ListItem) -> Iterator[tuple[str, question_record.Question]]:
+    """Read each question of nate that waits on a change. Feedback and a change with a verdict do not wait."""
+    if item.conversation is None:
+        return
+    answered = item.conversation.replies().keys() | item.conversation.cancelled
+    for message in item.conversation.messages:
+        key = message.id.rpartition("/")[0]
+        if message.recipient is None or not message.source_slot or message.id in answered or key not in item.record_details:
+            continue
+        details = cast(ChangeDetails, item.record_details[key])
+        if details.get("withdrawn") or details.get("verdict") or message.source_slot in details.get("feedback_ids", []):
+            continue
+        asked = message.time.isoformat() if isinstance(message.time, datetime) else ""
+        yield key, question_record.Question(message.source_slot, asked, message.words)
 
 
 class Index:

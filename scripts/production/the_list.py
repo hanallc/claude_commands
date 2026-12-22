@@ -6969,6 +6969,7 @@ class QuestionReminder(StrEnum):
 
 
 _QUESTION_WATCH_FIELDS = frozenset({"questions", "state"})
+_CHANGE_QUESTION_WATCH_FIELDS = frozenset({"conversation", "state"})
 
 
 def _question_receipts(keeper_folder: Path) -> Path:
@@ -7156,6 +7157,27 @@ def _delivery_question_order(store: record_store.NumberedRecords, key: str, row:
     return change_question_order(store, key, row.get("Item", ""), question, owner, members, moment)
 
 
+def _moved_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
+                                  moment: datetime) -> list[QuestionOrder]:
+    """Read the open questions on changes from the conversations of their List items."""
+    from scripts.production import item_changes
+    due: list[QuestionOrder] = []
+    for path in sorted(store.folder().glob("L*.md")):
+        operation_deadline.check()
+        try:
+            fields = record_store.read_header(path, keys=_CHANGE_QUESTION_WATCH_FIELDS)
+            if fields.get("state") == [ItemState.CLOSED.value] or "source_slot" not in "".join(fields.get("conversation", [])):
+                continue
+            item = list_records.load(store.owner, path.stem)
+            for key, question in item_changes.open_questions(item):
+                owner = _change_question_owner(item_changes.cells(item, key), members)
+                if owner is not None and (order := change_question_order(store, key, item.id, question, owner, members, moment)):
+                    due.append(order)
+        except (ListError, ValueError, OSError) as error:
+            print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
+    return due
+
+
 def due_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
                                moment: datetime) -> list[QuestionOrder]:
     """Return the due orders for the questions on open changes.
@@ -7164,7 +7186,9 @@ def due_change_question_orders(store: record_store.NumberedRecords, members: sta
     """
     from scripts.production import change_review, change_routing, list_settings
     folder = change_routing.lists_directory_if_configured()
-    if folder is None or list_settings.read_routes(store.folder())[list_settings.Family.CHANGES] is list_settings.Route.MOVED:
+    if list_settings.read_routes(store.folder())[list_settings.Family.CHANGES] is list_settings.Route.MOVED:
+        return _moved_change_question_orders(store, members, moment)
+    if folder is None:
         return []
     root = change_routing.review_root()
     deliveries = {path.name: path for path in root.glob(change_routing.DELIVERY_PREFIX + "*")}

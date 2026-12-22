@@ -144,7 +144,7 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
 - A fault in the change read does not stop the orders for List items.
 - `.question-reminders/<item>-<question id>-<owner or producer>` in the List folder records each sent order. A change uses the number of its List item. A change with no item uses its key, for example `linus-C12`.
-- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. If a question is open on a change with no item, the move must rename its receipts to the number of the new item. The job does not read questions in a conversation.
+- When `.routes.json` has `changes` as moved, the job does not read the change tables. The move keeps the question ID and puts the question in the conversation of the same item. The receipt name stays the same, so no second order comes after the move. If a question is open on a change with no item, the move must rename its receipts to the number of the new item. The job then reads each open question on a change from that conversation. An answer, a cancel or a verdict ends its orders.
 
 The producer starts work in Working.
 After testing, the producer sets Delivered and records one line on how to check the result.

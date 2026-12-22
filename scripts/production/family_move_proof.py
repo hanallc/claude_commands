@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from threading import Event, Thread
 from typing import cast
@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.console_text import check as console_text
 from scripts.for_you.action import ActionListItem
 from scripts.lib.atomic_file import temporary_target
 from scripts.lib.showrunner_state import state_root
@@ -346,6 +347,103 @@ def recover_verdict(keeper: staff.StaffId, saved: StoppedVerdict, proof: Proof) 
                 and saved.table.read_bytes() == saved.table_bytes, 0)
 
 
+@dataclass(frozen=True)
+class AskedChange:
+    """An open change with a question of nate. Both orders for it went out before the move."""
+    key: str
+    page: change_page.AssignedReviewPage
+    question_id: str
+    orders: tuple[tuple[staff.StaffId, str], ...]
+
+
+def question_orders(keeper: staff.StaffId, moment: datetime, *hours: int) -> tuple[tuple[staff.StaffId, str], ...]:
+    """Run the reminder job at each hour after the moment. Keep each order and send nothing."""
+    sent: list[tuple[staff.StaffId, str]] = []
+
+    def record(target: staff.StaffRow, text: str, *, urgent: bool, once_key: str) -> None:
+        assert urgent and text
+        sent.append((target.id, once_key))
+
+    store, members = list_records.item_store(keeper), staff.snapshot()
+    with patch.object(the_list, "_send_assignment_notice", side_effect=record):
+        for hour in hours:
+            with patch.object(the_list, "now", return_value=moment + timedelta(hours=hour)):
+                the_list.remind_unanswered_questions(store, members)
+    return tuple(sent)
+
+
+def ask_change(plan: family_move.Plan, stopped: str) -> AskedChange:
+    """Put a sent question of nate on the last open change that can take one."""
+    status = change_page.DeliveryStatus(review_link.review_root())
+    members = staff.snapshot()
+    for row in reversed(plan.moved()):
+        key, path = row["key"], Path(row["path"])
+        number = key.partition("/")[2]
+        if (not row["open"] or key in (stopped, ANSWERED_CHANGE, "hana/A1", "hana/D1") or row["item"] in ("new", "L5698")
+                or sum(other["item"] == row["item"] for other in plan.moved()) != 1):
+            continue
+        item = list_records.load(plan.keeper, row["item"])
+        snapshot = change_review.review_snapshot(path)
+        cells = next((entry for entry in snapshot.pending if entry["#"] == number), None)
+        if (cells is None or cells.get("Verdict") or cells.get(change_review.ITEM) != item.id
+                or item.state is list_records.ItemState.CLOSED or not item.producer
+                or item.parked_until is not list_records.NoTimestamp.UNSET):
+            continue
+        assignment = change_page.list_routing({path: snapshot}).owner_and_production(path, cells)
+        unit = members.by_id(staff.StaffId(cells.get("Producer", "")))
+        if (isinstance(assignment.owner, change_routing.UnroutedChange) or not isinstance(assignment.production, Path)
+                or unit is None or unit not in staff.active(members, unit.kind)):
+            continue
+        page = change_page.AssignedReviewPage(path, assignment.production, (number,), secrets.token_urlsafe(), assignment.owner)
+        slots = status.slots(page, number)
+        if not isinstance(slots.question, change_page.NoQuestion):
+            continue
+        identity = secrets.token_hex(12)
+        question = change_page.OpenQuestion(identity, "Which color does this change use?", change_page.NoDelivery())
+        with status.locked():
+            status.write_slots(page, number, replace(slots, question=question), new_handoff=True)
+        orders = question_orders(plan.keeper, the_list.now(), 1, 2)
+        found = tuple(order for order in orders if identity in order[1])
+        assert [target for target, _ in found] == [unit.id, item.producer], orders
+        print(f"The question on {key} ({item.id}) sent its two orders before the move.", flush=True)
+        return AskedChange(key, page, identity, found)
+    raise RuntimeError("The plan has no open change for a new question.")
+
+
+def check_question_orders(keeper: staff.StaffId, asked: AskedChange, proof: Proof) -> None:
+    """Follow the questions on a moved change until an answer or a verdict ends them."""
+    status, number = change_page.DeliveryStatus(review_link.review_root()), asked.page.rows[0]
+    targets = [target for target, _ in asked.orders]
+
+    def ask(words: str) -> str:
+        delivery = status.ask(asked.page, number, words)
+        assert isinstance(delivery, change_page.QuestionDelivery)
+        return delivery.question_id
+
+    def answer(identity: str) -> None:
+        words = "It uses the blue color."
+        with patch.object(console_text, "settle", return_value=console_text.Settled(words)):
+            _ = status.save_question_answer(asked.page, number, identity, words)
+
+    def waiting() -> list[str]:
+        orders = the_list.due_change_question_orders(list_records.item_store(keeper), staff.snapshot(),
+                                                     the_list.now() + timedelta(days=2))
+        return [order.question.question_id for order in orders]
+
+    answer(asked.question_id)
+    second = ask("Which shape does this change use?")
+    proof.check(f"a new question on the moved {asked.key} waits for its orders", second in waiting(), 0)
+    orders = [order for order in question_orders(keeper, the_list.now(), 1, 2, 3) if second in order[1]]
+    proof.check("the new question sends one order to the unit and one to the producer",
+                [target for target, _ in orders] == targets, 0)
+    answer(second)
+    third = ask("Which size does this change use?")
+    proof.check("the next question on the change waits for its orders", third in waiting(), 0)
+    _ = change_review.record_verdict(asked.page.review_list, number, "works", change_review.today(), asked.page.production)
+    proof.check("an answer or a verdict ends the orders of each question",
+                not {asked.question_id, second, third} & set(waiting()), 0)
+
+
 def content(family: Family) -> dict[str, backup.Entries]:
     saved = {store.name: backup.scan(store) for store in list_stop.read_settings().stores}
     for path in family_move.backup_files(family):
@@ -571,12 +669,12 @@ def show_marks(plan: family_move.Plan) -> dict[str, tuple[str, str]]:
     return marks
 
 
-def answer_card(key: str) -> str:
-    """Read the questions and answers that nate sees at the check of the change."""
-    root = review_link.review_root()
-    cache = review_page.ReviewSnapshotCache(root, start_worker=False)
-    card = cache.get().linked_card(root, key, view=review_page.ReviewBodyView.STUDIO_QUESTION,
-                                   surface=review_page.CardSurface.STUDIO_LINKED).decode()
+def answer_card(plan: family_move.Plan) -> str:
+    """Read the questions and answers that nate sees when he opens the change on its List item."""
+    identity = next(row["item"] for row in plan.moved() if row["key"] == ANSWERED_CHANGE)
+    if list_records.load(plan.keeper, identity).state is list_records.ItemState.CLOSED:
+        return ""
+    card = list_page.linked_change_card(review_link.review_root(), f"{plan.keeper}/{identity}", ANSWERED_CHANGE)
     section = re.search(r"<section [^>]*data-change-exchange>(.*?)</section>", card, re.DOTALL)
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", section[1])).split()) if section else ""
 
@@ -591,10 +689,15 @@ def check_marks(plan: family_move.Plan, proof: Proof, before: dict[str, tuple[st
     proof.check(f"{len(before)} items keep their Show group and mark, except {sorted(waiting)} and the planned deliveries",
                 before.keys() <= after.keys() and changed <= waiting.keys() | set(plan.delivered)
                 and all(before[identity][0] == after[identity][0] for identity in changed - waiting.keys()), 0)
-    shown = answer_card(ANSWERED_CHANGE)
+    shown = answer_card(plan)
     if shown != card:
         print(f"{ANSWERED_CHANGE} card before: {card}\n{ANSWERED_CHANGE} card after: {shown}", flush=True)
-    proof.check(f"nate sees the same answer at the check of {ANSWERED_CHANGE}", "Answer from" in shown and shown == card, 0)
+    # After a verdict or a close, equal cards are sufficient.
+    identity = next(row["item"] for row in plan.moved() if row["key"] == ANSWERED_CHANGE)
+    done = (bool(change_move.source_verdicts()[ANSWERED_CHANGE])
+            or list_records.load(plan.keeper, identity).state is list_records.ItemState.CLOSED)
+    proof.check(f"nate sees the same answer at the check of {ANSWERED_CHANGE}",
+                shown == card and (done or "Answer from" in shown), 0)
 
 
 def _check_done_questions(plan: family_move.Plan, proof: Proof, items: dict[str, list_records.ListItem],
@@ -1235,8 +1338,12 @@ def _withdrawn_retry(plan: family_move.Plan, proof: Proof, *, restored: bool) ->
             held = saved.reviews.count(key) == 1 and len(matches) == 1 and matches[0].get("Item") == identity
         else:
             held = saved == original and item_changes.cells(saved, key).get("Verdict") == change_review.WITHDRAWN
-        proof.check(f"retry after {step} keeps one withdrawn {key} on {identity} and removes the journal",
-                    not journal.exists() and before == set(store.folder().glob("L*.md")) and held
+        # The source route removes its own journal. The moved route marks the journal of an earlier run and keeps it.
+        ended = (not journal.exists() if restored else journal.exists()
+                 and cast(dict[str, object], json.loads(journal.read_bytes())).get("complete") is True)
+        proof.check(f"retry after {step} {'removes' if restored else 'keeps and marks'} the journal of {key}", ended, 0)
+        proof.check(f"retry after {step} keeps one withdrawn {key} on {identity}",
+                    before == set(store.folder().glob("L*.md")) and held
                     and [change_review.row_id(row) for row in rows] == ["C4136"]
                     and len(matches) == 1 and matches[0].get("Verdict") == change_review.WITHDRAWN, 0)
     finally:
@@ -1489,12 +1596,14 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
 
     items = {identity: list_records.load(plan.keeper, identity) for identity in {row["item"] for row in plan.moved()}}
     check_marks(plan, proof, marks, card)
+    original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
     waiting = _waiting_changes(plan)
     for identity, prompt in waiting.items():
         item = items[identity]
         thread = item.conversation
-        proof.check(f"{identity} stays New and waits for its producer",
-                    item.state is list_records.ItemState.NEW and thread is not None and thread.turn == item.producer
+        state = list_records.ItemState.DELIVERED if identity in plan.delivered else original[identity]["state"]
+        proof.check(f"{identity} is {state} and waits for its producer",
+                    item.state == state and thread is not None and thread.turn == item.producer
                     and prompt not in thread.cancelled and prompt not in thread.replies()
                     and [m.recipient for m in thread.messages if m.id == prompt] == [item.producer], 0)
     closed = [item for item in items.values() if item.state is list_records.ItemState.CLOSED and item.conversation]
@@ -1504,7 +1613,6 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
     proof.check("the waiting changes need no question reminders", not any(item.id in waiting for item, _, _ in due), 0)
     stored = {row["key"] for row in plan.records if row["item"] == family_move.STORED}
     saved: dict[str, str] = {}
-    original = cast(family_move.Inventory, json.loads(family_move.inventory_path(plan.family).read_bytes()))
     _check_done_questions(plan, proof, items, original)
     verdicts = original_verdicts(plan, original, verdicts)
     withdrawn = {key for key, verdict in verdicts.items() if verdict == change_review.WITHDRAWN}
@@ -1559,9 +1667,10 @@ def main() -> int:
     initial = family_move.make_plan(family)
     claim = stop_answer(initial)
     verdict = stop_verdict(initial) if family is Family.CHANGES else None
+    asked = ask_change(initial, verdict.key) if verdict else None
     plan = family_move.make_plan(family)
     marks = show_marks(plan) if family is Family.CHANGES else {}
-    card = answer_card(ANSWERED_CHANGE) if family is Family.CHANGES else ""
+    card = answer_card(plan) if family is Family.CHANGES else ""
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
     pictures = change_move.picture_files() if family is Family.CHANGES else {}
@@ -1740,6 +1849,9 @@ def main() -> int:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
         _check_changes(plan, proof, verdicts, seen, feedback, marks, card)
+        assert asked
+        proof.check(f"the question on {asked.key} gets no second order after the move",
+                    not any(asked.question_id in name for _, name in question_orders(plan.keeper, the_list.now(), 3, 4, 48)), 0)
     if view is not None:
         # A record that did not name its item shows before the move. Its item hides it after the move, as each other item does.
         after_move = NateView.read(family)
@@ -1792,6 +1904,8 @@ def main() -> int:
         retry_saved_publication(plan.keeper, path, change_review.production_doc("linus", record=record), record, proof)
         _close_efficiencies(plan, proof)
         _change_forms(plan, proof)
+        assert asked
+        check_question_orders(plan.keeper, asked, proof)
         _released_history(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():
