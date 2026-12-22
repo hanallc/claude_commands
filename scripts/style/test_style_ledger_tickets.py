@@ -1176,6 +1176,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
                 self.assertEqual((counts.current, counts.stale), (len(self.sources) - 1, 1))
 
+            counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
             db = cast(sqlite3.Connection, getattr(copy, "_connection"))
             calls: list[str] = []
             with copy.selection_write():
