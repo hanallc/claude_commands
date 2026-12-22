@@ -159,7 +159,6 @@ class ForYouSnapshot:
 
     rows: tuple[ForYouRow, ...]
     unavailable: tuple[UnavailableSource, ...]
-    rebuild_machines: tuple[str, ...] = ()
     comparison_refresh_due: bool = False
     comparison_deadline: int = 0
     count: ForYouOpenCount | CountFromRows = CountFromRows()
@@ -861,7 +860,6 @@ def read(config: Path | None = None, *,
             changes = dict(rebuild_row.read_compared_changes(config, answer))
         except (OSError, ValueError, KeyError, TypeError) as error:
             unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
-    visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
     compared_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in compared)
     visible_needs = tuple(summary for summary in needs if summary.newest["machine"] in machines)
     visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
@@ -892,7 +890,7 @@ def read(config: Path | None = None, *,
             parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
-    return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
+    return ForYouSnapshot(tuple(rows), tuple(unavailable), answer.refresh_due,
                           answer.comparison_deadline, count, members=members,
                           uses_retained_store_count=uses_retained_store_count)
 
@@ -914,7 +912,7 @@ def read_for_status_line(config: Path | None = None, *,
                     read_only=read_only)
     except RecursionError as error:
         answer = rebuild if rebuild is not None else rebuild_row.read(config, read_only=read_only)
-        return ForYouSnapshot((), (UnavailableSource("For you", str(error)),), answer.machines, answer.refresh_due,
+        return ForYouSnapshot((), (UnavailableSource("For you", str(error)),), answer.refresh_due,
                               answer.comparison_deadline)
 
 
@@ -975,7 +973,7 @@ def console_status_line_actions() -> StatusLineActions:
     fields = _console_count_payload()
     partial = fields.get("partial") is True
     if fields.get("available") is True or partial:
-        count = fields.get("other_count", fields.get("count"))
+        count = fields.get("other_count")
         if type(count) is int and count >= 0:
             return StatusLineActions(count, partial=partial)
     return StatusLineActions()

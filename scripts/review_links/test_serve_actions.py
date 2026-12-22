@@ -2393,6 +2393,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
        'The action shows the cause and the machine.');
  check(rebuild.querySelector('h2').textContent==='Rebuild natedev' &&
        rebuild.textContent.includes('Run on natedev in /etc/nixos.'),'The rebuild shows the working directory.');
+ check(rebuild.textContent.includes('The new backup settings are ready to apply.'),'The rebuild shows its reason.');
  const clipboard={writeText:text=>{window.copied=text;return Promise.resolve();}};
  Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
  access.querySelector('[data-copy-code]').click();
@@ -2941,7 +2942,7 @@ const until=async(test,message)=>{
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,
                                "mac", "/fixture", "sdlc", "Login", "Release", "", "open", "manual", "")
         rebuild = replace(row, key="rebuild/mac", kind="rebuild", title="Rebuild mac", command="rebuild")
-        snapshot = for_you.ForYouSnapshot((row, rebuild), (), ("mac",))
+        snapshot = for_you.ForYouSnapshot((row, rebuild), ())
         with patch.object(for_you, "read", return_value=snapshot) as read:
             status, headers, body = self.head("/console/for-you.json?view=count")
         self.assertEqual(status, 200)
