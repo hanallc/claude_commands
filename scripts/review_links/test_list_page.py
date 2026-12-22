@@ -1989,6 +1989,33 @@ addEventListener('load',async()=>{
             with self.subTest(page=state):
                 self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check Studio drafts.")
+    def test_browser_studio_keeps_words_after_another_session_closes_the_item(self) -> None:
+        self.browser_action_sequence(r'''
+ const initial=document.querySelector('[data-list]'),key=row.dataset.key;
+ const current=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+ const field=form.elements.words;
+ field.value='Keep this note.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ const page=new DOMParser().parseFromString(listSnapshot(),'text/html');
+ page.querySelector('[data-list-item]').remove();
+ refreshMarkup=studioFixtureMarkup(page.documentElement);
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await waitForAction(()=>!initial.isConnected);
+ check(current() && recordIsOpen(current()) && !current().hidden,'Keep the open card.');
+ const words=()=>recordDetails(current()).querySelector('textarea[name="words"]');
+ check(words().value==='Keep this note.','Keep the words.');
+ current().querySelector('.list-toggle').click();
+ await flush();
+ check(current() && !current().hidden,'Keep the collapsed row.');
+ current().querySelector('.list-toggle').click();
+ await waitForAction(()=>words());
+ check(words().value==='Keep this note.','Restore the words.');
+ words().value='';
+ words().dispatchEvent(new Event('input',{bubbles:true}));
+ await waitForAction(()=>!current());
+''', reduced_motion=True)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
     def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
         self.browser_action_sequence(r'''

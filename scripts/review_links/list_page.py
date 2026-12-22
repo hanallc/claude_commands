@@ -8582,7 +8582,47 @@ function scheduleParkExpiry({readAt},requestStarted){
  schedule();
 }
 const logFolds = createCountedFolds(button => recordFromDetail(button)?.dataset.key);
-const drafts=new Map();
+const drafts=new Map(),retainedRows=new Set(),linkedReviewDrafts=new Map();
+const studioDraftKey='studio-words:'+location.pathname;
+function rowHasWords(row){
+ if(!row) return false;
+ const key=row.dataset.key;
+ if(drafts.get(key)?.words?.trim()) return true;
+ for(const form of recordDetails(row)?.querySelectorAll('[data-review-form]') ?? []){
+  if(reviewDraftWords(reviewFormKey(form))) return true;
+ }
+ return Boolean(linkedReviewDrafts.get(key)?.edit?.draft.feedback);
+}
+function releaseDraftRows(){
+ for(const key of retainedRows){
+  const row=rowIn(content,key);
+  if(rowHasWords(row)) continue;
+  retainedRows.delete(key);
+  if(tableView.openItem===row) tableView.closeCard(key);
+  row?.remove();
+  tableView.replace();
+  tableView.apply(false);
+ }
+}
+reviewDraftsChanged=()=>queueMicrotask(releaseDraftRows);
+try{
+ const saved=JSON.parse(sessionStorage.getItem(studioDraftKey) || '{}');
+ for(const [key,draft] of saved.words ?? []) drafts.set(key,draft);
+ for(const [key,edit] of saved.review ?? []) reviewDrafts.set(key,{edit,message:''});
+ for(const [key,edit] of saved.linked ?? []) linkedReviewDrafts.set(key,{edit,message:''});
+ for(const [key,html] of saved.rows ?? []){
+  if(rowIn(content,key)) continue;
+  studioTable(content).insertAdjacentHTML('beforeend',html);
+  retainedRows.add(key);
+ }
+}catch{}
+addEventListener('pagehide',()=>{
+ const edits=map=>[...map].filter(([,draft])=>draft.edit?.draft.feedback).map(([key,draft])=>[key,draft.edit]);
+ const words=[...drafts].filter(([,draft])=>draft.words?.trim()).map(([key,{words,stamp}])=>[key,{words,stamp}]);
+ const rows=[...content.querySelectorAll('[data-list-item]')].filter(rowHasWords).map(row=>[row.dataset.key,row.outerHTML]);
+ try{sessionStorage.setItem(studioDraftKey,JSON.stringify({words,rows,review:edits(reviewDrafts),linked:edits(linkedReviewDrafts)}));}catch{}
+});
+
 const repairRequests=(()=>{
  const records=new Map(),active=new Set();
  const namespace=location.origin+'/console/list-not-fixed-v1/';
@@ -9629,7 +9669,7 @@ const tableView=createRecordTable({content:()=>content,
   }
   owner.focusValuePicker();
  },
- closeHiddenItem:changingFilters=>changingFilters || !saving,
+ closeHiddenItem:changingFilters=>!rowHasWords(tableView.openItem) && (changingFilters || !saving),
  ownsFocus:listOwnsFocus,
  keepItemOnMissingLink:true,
  rememberItem:item=>{
@@ -9664,6 +9704,7 @@ const tableView=createRecordTable({content:()=>content,
  },
  readTextSelection:query=>query || listSearchQuery ? selectedListText() : null,
  applied:(items,active,{rows,matches,count,textSelection})=>{
+  for(const row of rows) if(row.hidden && rowHasWords(row)) row.hidden=false;
   closedRowsSelection={active,matches,count};
   loadRowSearch(active);
   const showRow=filterControl.row(content,'show');
@@ -10405,7 +10446,7 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
-    if(!metadataOnly) view.closeCard(key);
+    if(!metadataOnly && !rowHasWords(item)) view.closeCard(key);
    }
    const unread=result.unread==='true';
    if(['true','false'].includes(result.parked))
@@ -10596,6 +10637,7 @@ function bindFeedbackForm(form,view=tableView){
    words.removeAttribute('data-send-pending');
    draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;
    retain();persistDraft();
+   if(!words.value.trim()) queueMicrotask(releaseDraftRows);
   };
   const onParkClose=view===tableView ? undefined : refreshAfterOverlayPark;
   const scheduleEditor=form.querySelector('[data-schedule-template]')
@@ -10666,6 +10708,7 @@ function bindFeedbackForm(form,view=tableView){
    if(latest?.stamp!==stamp || latest.words!==sent) return;
    drafts.set(key,{...latest,words:''});
    clearSentDraftFields(stamp,sent);
+   queueMicrotask(releaseDraftRows);
    persistDraft();
   };
   form.captureWords=()=>{
@@ -11141,6 +11184,7 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!latestRequest()) return;
     if(result?.applied===false){
+     if(result.words_saved) clearSavedDraft(stampAtSubmit,attempt.words);
      delete item.dataset.undoPending;
      restoreAnswering();
      restoreLink?.();
@@ -11245,7 +11289,7 @@ function bindFeedbackForm(form,view=tableView){
      const show=item.dataset.keptShow;
      keptByFilter=unparking && show!==undefined && show===item.dataset.keptMatch &&
       show===closedRowsSelection?.active.show && !listFilterChips(item.dataset).includes(show);
-     if(wasVisible && (item.hidden || keptByFilter) && view.opened.has(key)){
+     if(wasVisible && !rowHasWords(item) && (item.hidden || keptByFilter) && view.opened.has(key)){
       const focus=document.activeElement;
       const inside=recordDetails(item).contains(focus);
       focusParkedAfterClose=focusUnpark && (inside || focus===document.body);
@@ -11791,7 +11835,7 @@ document.addEventListener('submit',async event=>{
     recordDetails(target)?.querySelector('[data-feedback-form]')?.applySavedState?.(updated);
    }
    tableView.applyAction();
-   if(row.hidden && tableView.opened.has(key)){tableView.closeCard(key);tableView.applyAction();}
+   if(row.hidden && !rowHasWords(row) && tableView.opened.has(key)){tableView.closeCard(key);tableView.applyAction();}
   });
   if(hadFocus && listOwnsFocus()){
    if(item.hidden) focusAfterQuestion(wide ? null : item);
@@ -12167,6 +12211,18 @@ function replaceListRows(fresh){
  }else{
   installStudioRows(fresh);
   keepClosedRows(fresh);
+  for(const row of content.querySelectorAll('[data-list-item]')){
+   const key=row.dataset.key;
+   if(!rowHasWords(row)) continue;
+   const next=rowIn(fresh,key);
+   if(next && next.dataset.state!=='Closed'){
+    retainedRows.delete(key);
+    continue;
+   }
+   if(next) next.replaceWith(row);
+   else studioTable(fresh).append(row);
+   retainedRows.add(key);
+  }
  }
  const linkedArrives=missingLink && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
@@ -12255,7 +12311,7 @@ const listHost=window.frameElement?.matches('iframe[data-console-page="list"],if
 let activeDialogCard=null,restoreDialogHost,refreshingReview=false;
 function activeListCard(){return activeDialogCard?.kind==='list' ? activeDialogCard : null;}
 function activeReview(){return activeDialogCard?.kind==='review' ? activeDialogCard : null;}
-const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
+const savedReviews=new Set(),returnedReviews=[];
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
  if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
@@ -12427,7 +12483,7 @@ function listEditorOpen(scope=document){
 }
 function closeReviewCard(){
  const card=activeReview();
- if(!card || card.frame.hasAttribute('data-saving')) return;
+ if(!card || card.frame.hasAttribute('data-saving') || card.frame.reviewDraft?.hasDraft()) return;
  reviewMotion.finish();
  if(activeDialogCard!==card) return;
  removeReviewFrame(card);
@@ -12454,6 +12510,7 @@ async function refreshSavedReview(){
  }
  for(const card of cards){
   savedReviews.delete(card);
+  if(card.frame.reviewDraft?.hasDraft()) continue;
   if(activeDialogCard===card)
    void reviewMotion.switchCard(card.frame,null,()=>{if(activeDialogCard===card) closeActiveDialogCard();});
   else card.frame.remove();

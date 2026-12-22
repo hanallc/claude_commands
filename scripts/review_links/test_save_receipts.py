@@ -563,36 +563,75 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         self.assertEqual([(row["request_id"], row["pressed_ms"], row["delay_seconds"]) for row in rows
                           if row["state"] == "confirmed"], [(key, 1780000000000, 1.54)])
 
+    def test_response_repeats_only_the_missing_message(self) -> None:
+        _ = self.enterContext(patch.object(review_link, "review_root", return_value=self.server.review_attempts.folder.parent))
+        failed = self.failed_delivery_on_one_hold()
+        with patch.object(change_page, "send_to_staff", return_value="sent") as send:
+            self.finish_response(failed.hold_id)
+            for _ in range(2):
+                self.assertFalse(self.server.send_holds.send_now(failed.hold_id))
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{failed.hold_id}")[0], 200)
+                result = save_receipts.check(review_page.PAGE_PATH, {review_page.SAVE_ATTEMPT_HEADER: failed.attempts[0]},
+                                             failed.form.encode(), failed.hold_id)
+                self.assertIsInstance(result, Done)
+            send.assert_called_once()
+            assert send.call_args is not None
+            self.assertEqual((send.call_args.args[0], send.call_args.kwargs["key"]), (failed.owner.id, failed.original_key))
+        alert, recovery = self.save_alerts
+        self.assertIn("save failed", alert)
+        self.assertIn("work again", recovery)
+
+    def test_response_repeats_after_inbox_acceptance_without_a_second_copy(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-review-owner")
+        member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(UTC))
+        key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
+        form = case.card_body(snapshot, key, "read", "Keep these words once.")
+        request = send_hold.new_hold_id()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        headers = {send_hold.REQUEST_HEADER: request, review_page.SAVE_ATTEMPT_HEADER: uuid4().hex,
+                   send_hold.HOLD_HEADER: "1", "Origin": f"http://127.0.0.1:{self.port}"}
+        with self.lose_first_staff_delivery_reply(member.id) as calls:
+            status, reply = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 202, reply)
+            self.release_pending_response(request)
+            with patch.object(self.server, "review_attempts", serve.ReviewSaveAttempts(self.server.review_attempts.folder)):
+                self.finish_response(request)
+                for _ in range(2):
+                    self.assertFalse(self.server.send_holds.send_now(request))
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")[0], 200)
+        self.assertEqual(calls, [calls[0], calls[0]])
+        alert, recovery = self.save_alerts
+        self.assertIn("save failed", alert)
+        self.assertIn("work again", recovery)
+
     def test_review_recovery_stores_the_final_reply(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         self.server.verified_tailscale_address = self.server.bound_address
-        # Each case leaves a pending request. The server orders requests for the same card.
-        for path, card, extra in (
-                (review_page.SAVE_FAILURE_PATH, "page-owner/C1", {"feedback": "Yes.", "reason": "Lost"}),
-                (review_page.DELIVERY_RETRY_PATH, "page-owner/C2", {})):
-            with self.subTest(path=path):
-                form = review_page.review_fields(case.card_body(cache.get(), card, "works", "Yes."))
-                attempt = uuid4().hex
-                fields = {name: form[name][0] for name in ("row", "token")}
-                fields["failure_attempt"] = attempt
-                target = serve.ResponseFeedbackDeliveryTarget(fields["row"], case.root / "response.md", "Yes.")
-                self.server.review_attempts.finish(attempt, serve.SavedReviewAttempt(
-                    True, delivery_id=uuid4().hex, response_delivery=target))
-                unknown = uuid4().hex
-                self.server.review_attempts.finish(unknown, serve.ReviewSaveAttemptState.UNKNOWN)
-                key = send_hold.new_hold_id()
-                headers = {send_hold.REQUEST_HEADER: key, "Content-Type": "application/x-www-form-urlencoded"}
-                status, _, reply = self.held_http("POST", path, urlencode({**fields, **extra}).encode(), headers=headers)
-                self.assertEqual((status, reply), (200, {"outcome": "saved", "words_saved": True}))
-                # The direct POST can answer before its handler stores the final reply.
-                stored = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
-                self.assertIsInstance(stored, send_hold.HeldResponse)
-                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (200, reply))
-                pending = send_hold.new_hold_id()
-                headers[send_hold.REQUEST_HEADER] = pending
-                report = urlencode({**fields, **extra, "failure_attempt": unknown}).encode()
-                self.assertEqual(self.held_http("POST", path, report, headers=headers)[::2], (202, {"outcome": "unknown"}))
-                self.assertIs(self.server.send_holds.result(pending, wait=0), send_hold.HoldState.PENDING)
+        path, card = review_page.SAVE_FAILURE_PATH, "page-owner/C1"
+        extra = {"feedback": "Yes.", "reason": "Lost"}
+        form = review_page.review_fields(case.card_body(cache.get(), card, "works", "Yes."))
+        attempt = uuid4().hex
+        fields = {name: form[name][0] for name in ("row", "token")}
+        fields["failure_attempt"] = attempt
+        target = serve.ResponseFeedbackDeliveryTarget(fields["row"], case.root / "response.md", "Yes.")
+        self.server.review_attempts.finish(attempt, serve.SavedReviewAttempt(
+            True, delivery_id=uuid4().hex, response_delivery=target))
+        unknown = uuid4().hex
+        self.server.review_attempts.finish(unknown, serve.ReviewSaveAttemptState.UNKNOWN)
+        key = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: key, "Content-Type": "application/x-www-form-urlencoded"}
+        status, _, reply = self.held_http("POST", path, urlencode({**fields, **extra}).encode(), headers=headers)
+        self.assertEqual((status, reply), (200, {"outcome": "saved", "words_saved": True}))
+        # The direct POST can answer before its handler stores the final reply.
+        stored = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
+        self.assertIsInstance(stored, send_hold.HeldResponse)
+        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (200, reply))
+        pending = send_hold.new_hold_id()
+        headers[send_hold.REQUEST_HEADER] = pending
+        report = urlencode({**fields, **extra, "failure_attempt": unknown}).encode()
+        self.assertEqual(self.held_http("POST", path, report, headers=headers)[::2], (202, {"outcome": "unknown"}))
+        self.assertIs(self.server.send_holds.result(pending, wait=0), send_hold.HoldState.PENDING)
 
     def test_recovery_reads_the_setting_and_pause_state(self) -> None:
         key = send_hold.new_hold_id()
@@ -818,11 +857,10 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             self.server.review_attempts.finish(attempt, serve.SavedReviewAttempt(
                 True, delivery_id=uuid4().hex, response_delivery=target))
             recovered = save_receipts.check(review_page.PAGE_PATH, {}, b"outcome=question&row=page-owner/C1", hold)
-            for path in (review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH):
-                report = urlencode({"failure_attempt": attempt, "row": "page-owner/C1"}).encode()
-                result = save_receipts.check(path, {}, report, send_hold.new_hold_id())
-                assert isinstance(result, Done)
-                self.assertEqual((result.response["outcome"], result.response["words_saved"]), ("saved", True))
+            report = urlencode({"failure_attempt": attempt, "row": "page-owner/C1"}).encode()
+            result = save_receipts.check(review_page.SAVE_FAILURE_PATH, {}, report, send_hold.new_hold_id())
+            assert isinstance(result, Done)
+            self.assertEqual((result.response["outcome"], result.response["words_saved"]), ("saved", True))
             assert isinstance(recovered, Done)
             self.assertIsInstance(recovered.response["answer"], str)
             self.assertIs(recovered.response["words_saved"], True)

@@ -79,7 +79,6 @@ QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts"
 AWS_IMAGE_READ_PATH = "/console/aws/image-read"
 # A send to one of these pages, or to a change browser, can wait for Undo. The largest is a New item with its images.
 NEW_ITEM_PATHS = frozenset((review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH))
-REVIEW_RECOVERY_PATHS = frozenset((review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH))
 CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
@@ -1246,14 +1245,18 @@ class SavedReviewAttempt:
                     else ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE)
         return replace(self, delivery_outcome=delivery)
 
+    def pending_response(self) -> bool:
+        return (self.words_saved and isinstance(self.response_delivery, ResponseFeedbackDeliveryTarget)
+                and self.delivery_outcome is not ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE)
+
     def reply_fields(self) -> dict[str, object]:
         fields: dict[str, object] = {'words_saved': self.words_saved}
         if isinstance(self.hold_id, str):
             fields['hold'] = self.hold_id
-        if isinstance(self.delivery_outcome, ReviewDeliveryFailure):
+        if self.pending_response():
+            fields.update(delivery_pending=True, detail_closed=True, answer="feedback sent")
+        elif isinstance(self.delivery_outcome, ReviewDeliveryFailure):
             fields['send_failure'] = self.delivery_outcome.message
-            if isinstance(self.response_delivery, ResponseFeedbackDeliveryTarget):
-                fields['retry_delivery'] = True
         return fields
 
 
@@ -1699,6 +1702,11 @@ class ReviewSaveAttempts:
         except (OSError, ValueError) as error:
             print(f"review-links Review hold outcome {hold_id}: {error}", file=sys.stderr)
         return response
+
+    def pending_response_fields(self, hold_id: str) -> dict[str, object]:
+        with self._lock:
+            _, receipt = self._record(hold_id)
+            return receipt.reply_fields() if isinstance(receipt, SavedReviewAttempt) and receipt.pending_response() else {}
 
     def outcome(self, attempt: str, status: change_page.DeliveryStatus) -> ReviewSaveOutcome:
         with self._lock:
@@ -2817,7 +2825,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.save_for_list_release(route)
             return
         if (self.headers.get(send_hold.REPLAY_HEADER) != "1" and
-                (route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH) or route.path in REVIEW_RECOVERY_PATHS
+                (route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH) or route.path == review_page.SAVE_FAILURE_PATH
                  or self.held_send_path(route.path))):
             self.store_direct(route, lambda: self.apply_post(route))
             return
@@ -2839,9 +2847,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == page_frame.PAGE_SAVE_REPORT_PATH:
             self.page_save_report_post(route.query)
-            return
-        if route.path == review_page.DELIVERY_RETRY_PATH:
-            self._write_post(lambda: self.review_delivery_retry_post(route.query))
             return
         if route.path in ATTACHMENT_PATHS:
             self.html_response(405, change_page.document("<p>Use GET to open this attachment.</p>", "Review attachment"))
@@ -4518,7 +4523,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def review_save_page(self) -> review_save_bug.SavePage:
         source = urlsplit(self.path).path
-        if source in REVIEW_RECOVERY_PATHS:
+        if source == review_page.SAVE_FAILURE_PATH:
             try:
                 source = urlsplit(self.headers.get("Referer", "")).path
             except ValueError:
@@ -4658,7 +4663,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         and target.card_key != key):
                     self.json_response(404, {"reason": "The saved Response delivery is unavailable."})
                     return
-                if isinstance(failure := outcome.delivery_outcome, ReviewDeliveryFailure):
+                if not outcome.pending_response() and isinstance(failure := outcome.delivery_outcome, ReviewDeliveryFailure):
                     result.update(self.review_failure_fields(failure.message, source, failure.failure_attempt))
                 self.json_response(200, result)
             case RefusedReviewSave(reason=reason, attempt=refused_attempt):
@@ -4700,7 +4705,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                               target: ResponseFeedbackDeliveryTarget, delivery_id: str) -> ReviewSaveOutcome:
         if receipt.delivery_outcome is ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE:
             return receipt
-        running = ReviewDeliveryInProgress(secrets.token_hex(16), receipt.last_failure())
+        running = ReviewDeliveryInProgress(receipt.delivery_outcome.failure_attempt, receipt.last_failure())
         try:
             server.review_attempts.prepare_delivery(attempt, replace(receipt, delivery_outcome=running))
             claimed = target.claim(server.delivery_status, delivery_id)
@@ -4717,53 +4722,21 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                   if isinstance(claimed, change_page.MessageDelivery) else claimed)
         return self.record_review_delivery(server, attempt, receipt, result, running.failure_attempt)
 
-    def review_delivery_retry_post(self, query: str) -> None:
-        if not self.same_origin(required=True):
-            self.json_response(403, {"reason": "Retry the delivery from Review."})
-            return
-        try:
-            fields = self.review_attempt_fields(query, frozenset())
-            if not self.signed_review_save(fields):
-                self.json_response(403, {"reason": "Retry the delivery from Review."})
-                return
-        except (OSError, ValueError):
-            self.json_response(400, {"reason": "Use the Review delivery retry."})
-            return
-        server = cast(ReviewLinksServer, self.server)
-        attempt, key = (fields[field][0] for field in ('failure_attempt', 'row'))
-        try:
-            outcome = server.review_attempts.outcome(attempt, server.delivery_status)
-            if outcome in (ReviewSaveAttemptState.PENDING, ReviewSaveAttemptState.UNKNOWN,
-                           ReviewSaveAttemptState.REPLAY_INTERRUPTED):
-                self.json_response(202, {"outcome": "pending" if outcome is ReviewSaveAttemptState.PENDING else "unknown"})
-                return
-            # Each reply goes out after retrying ends, so the next retry never meets this one as pending.
-            retried: ReviewSaveOutcome | None = None
-            with server.review_attempts.retrying(attempt) as receipt:
-                if receipt is ReviewSaveAttemptState.PENDING:
-                    retried = receipt
-                elif (isinstance(receipt, SavedReviewAttempt)
-                        and isinstance(target := receipt.response_delivery, ResponseFeedbackDeliveryTarget)
-                        and isinstance(delivery_id := receipt.delivery_id, str) and target.card_key == key):
-                    retried = self.retry_review_delivery(server, attempt, receipt, target, delivery_id)
-        except ValueError as error:
-            self.json_response(409, {"reason": str(error)})
-            return
-        except OSError as error:
-            print(f"review-links Review delivery retry: {error}", file=sys.stderr)
-            self.json_response(503, {"reason": "The saved delivery could not retry."})
-            return
-        if retried is None:
-            self.json_response(404, {"reason": "The saved Response delivery is unavailable."})
-            return
-        if not isinstance(retried, SavedReviewAttempt):
-            self.review_attempt_reply(retried)
-            return
-        try:
-            self.json_response(200, {"outcome": "saved", **retried.reply_fields()})
-        finally:
-            if isinstance(failure := retried.delivery_outcome, ReviewDeliveryFailure):
-                _ = self.review_failure_fields(failure.message, key, failure.failure_attempt)
+    def repeat_response_delivery(self, server: ReviewLinksServer, attempt: str, key: str) -> bool:
+        """Repeat only the message of a Response that the server already saved."""
+        with server.review_attempts.retrying(attempt) as receipt:
+            if (not isinstance(receipt, SavedReviewAttempt) or not receipt.pending_response()
+                    or not isinstance(target := receipt.response_delivery, ResponseFeedbackDeliveryTarget)
+                    or target.card_key != key or not isinstance(receipt.delivery_id, str)):
+                return False
+            retried = self.retry_review_delivery(server, attempt, receipt, target, receipt.delivery_id)
+        if isinstance(retried, SavedReviewAttempt) and not retried.pending_response():
+            self.clear_review_save_fault(self.review_save_page())
+            self.json_response(200, {"answer": "feedback sent", "detail_closed": True,
+                                     "delivery_pending": False, **retried.reply_fields()})
+        else:
+            self.json_response(202, {"pending": True, **receipt.reply_fields()})
+        return True
 
     def review_save_attempt(self) -> str:
         attempt = self.headers.get(review_page.SAVE_ATTEMPT_HEADER, '')
@@ -4832,6 +4805,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 attempt = held_attempt
         attempts = server.review_attempts
         if replay and attempt:
+            if self.repeat_response_delivery(server, attempt, fields["row"][0]):
+                return
             interrupted = attempts.interrupted(attempt)
             if isinstance(interrupted, InterruptedReviewSave) and self.review_save_logged(
                     server, fields['row'][0], fields['feedback'][0], interrupted.since):
@@ -4865,7 +4840,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.review_cache.invalidate()
                 resumed = self.retry_review_delivery(server, attempt, reserved.confirmed_save(),
                                                      reserved.response_delivery, reserved.delivery_id)
-                self.review_attempt_reply(resumed)
+                if isinstance(resumed, SavedReviewAttempt) and resumed.pending_response():
+                    self.json_response(202, {"pending": True, **resumed.reply_fields()})
+                else:
+                    self.review_attempt_reply(resumed)
                 return
             hold_id = server.review_attempts.start_save(attempt)
         except OSError as error:
@@ -4909,6 +4887,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.review_cache.invalidate()
             return
         except the_list.ParkingDeadlinePassed as error:
+            if fields["feedback"][0].strip():
+                self.keep_action(fields, str(error), attempt, hold_id)
+                return
             self.json_response(400, {"reason": str(error), "refusal": "parking-deadline-passed"})
             return
         except ValueError as error:
@@ -4991,8 +4972,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 result.update(receipt.reply_fields())
             try:
-                self.json_response(200, result)
+                if receipt.pending_response():
+                    result.update(receipt.reply_fields())
+                    _ = result.pop("send_failure", None)
+                    if replay:
+                        self.json_response(202, {"pending": True, **result})
+                    else:
+                        self.json_response(200, result)
+                else:
+                    self.json_response(200, result)
             finally:
+                if receipt.pending_response() and self.direct_save is not None:
+                    self.direct_save.result = send_hold.HoldState.PENDING
                 if isinstance(failure := receipt.delivery_outcome, ReviewDeliveryFailure):
                     self.report_review_failure(failure.message, fields, failure.failure_attempt)
                 elif not pending or isinstance(outcome, change_page.DeliveryConfirmed):
@@ -5784,6 +5775,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         except conf.Unusable:
             self.json_response(503, {"pending": True})
+            return
+        except the_list.ParkingDeadlinePassed as error:
+            if fields.get("words", [""])[0].strip():
+                self.keep_action(fields, str(error), attempt, hold_id)
+            else:
+                server.review_attempts.finish(attempt, RefusedReviewSave(400, str(error), attempt))
+                self.browser_failure(400, str(error), error)
             return
         except the_list.RepairCheckRefused as error:
             if fields.get("action") == [list_records.ReportVerdict.NOT_FIXED]:
@@ -6819,6 +6817,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = server.send_holds.result(hold_id, wait=wait)
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}
+            if preview and not saved:
+                try:
+                    saved = server.review_attempts.pending_response_fields(hold_id)
+                except (OSError, ValueError) as error:
+                    print(f"review-links Review hold {hold_id}: {error}", file=sys.stderr)
             if preview and (progress := server.pause_actions.status(hold_id)):
                 saved = dict(progress)
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)

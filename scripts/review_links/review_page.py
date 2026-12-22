@@ -52,7 +52,6 @@ PAGE_PATH = REVIEW_PATH
 DELIVERY_RESULT_HEADER = send_hold.REVIEW_DELIVERY_RESULT_HEADER
 STUDIO_ANSWER_RECEIPT = 'studio-answer'
 SAVE_FAILURE_PATH = '/console/review-save-failure'
-DELIVERY_RETRY_PATH = '/console/review-delivery-retry'
 SAVE_ATTEMPT_HEADER = 'X-Review-Save-Attempt'
 NEW_ITEM_PATH = new_item_dialog.STUDIO_NEW_ITEM_PATH
 ATTACHMENT_PATH = '/console/review/attachment'
@@ -3556,7 +3555,7 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +'<ul data-for-you-notices hidden>'
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
         +'<script type="application/json" data-review-index>'+index+'</script><script>'+CARD_REQUEST_SCRIPT+'</script>'
-        +SHELL_TABLE+record_table.render_inline_detail()+DRAFT_CONTROLS+'<script>'+SCRIPT+'</script>')
+        +SHELL_TABLE+record_table.render_inline_detail()+page_frame.LIST_ITEM_DIALOG+'<script>'+SCRIPT+'</script>')
     return page_frame.rendered(change_page.document(content, 'Review'), started, read_at, sequence=snapshot.sequence)
 
 
@@ -3745,6 +3744,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                                             completed_action=item)
         raise review_items.ReviewRecordMissing('This item is no longer on the list.')
 
+    # A page from before the removal of the unsent words list can still send this field.
     checked_recipients = fields.get('retry_recipients')
     retry_recipients = cast(object, json.loads(checked_recipients[0])) if checked_recipients is not None else None
     assignee = fields.get('assignee', [''])[0]
@@ -4092,27 +4092,9 @@ background:var(--card);border:1px solid var(--line);border-radius:999px;color:va
 .review-log-column>.list-log-panel:not(:last-child){min-height:8rem}
 .review-panel [data-review-form]{grid-column:1/-1;border-top:1px solid var(--line);padding-top:12px;margin-top:10px}
 [data-review-form] label{display:block;font-weight:600;margin-bottom:6px}
-[data-review-form] textarea,[data-review-draft],.review-drafts textarea{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);
+[data-review-form] textarea,[data-review-draft]{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);
 color:var(--ink);border:1px solid var(--line);border-radius:8px;resize:vertical}
-.review-drafts{--draft-gutter:24px;--draft-bottom:max(24px,calc(var(--send-undo-space,0px) + 8px));
-position:fixed;z-index:6;right:var(--draft-gutter);bottom:var(--draft-bottom);
-display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 2 * var(--draft-gutter));
-max-height:max(0px,calc(100dvh - var(--draft-bottom) - 8px));overflow:hidden}
-@media(max-width:560px){.review-drafts{--draft-gutter:16px}}
-.review-drafts [hidden],.review-drafts[hidden]{display:none}
-.review-drafts button,.review-drafts ul{background:var(--card);color:var(--ink);border:1px solid var(--line);
-border-radius:8px;font:inherit}
-.review-drafts button{flex:none;min-height:36px;margin:0;padding:5px 12px;font-weight:600}
 .question-choices label:has(input:disabled){opacity:.45;cursor:default}
-.review-drafts button:not(:disabled):hover,.review-drafts [aria-expanded=true]{border-color:var(--accent)}
-.review-drafts ul{box-sizing:border-box;min-height:0;width:min(26rem,calc(100vw - 2 * var(--draft-gutter)));overflow:auto;overscroll-behavior:contain;
-list-style:none;padding:0;margin:0}
-.review-drafts li{padding:12px 16px;overflow-wrap:anywhere}
-.review-drafts li+li{border-top:1px solid var(--line)}
-.review-drafts p{margin:4px 0 10px}
-.review-drafts p a{color:inherit;white-space:nowrap}
-.review-drafts label{display:block;font-weight:600}
-.review-drafts textarea{margin:4px 0 8px;resize:none;font-weight:400}
 .review-actions{margin-top:12px}
 .review-later{margin-left:auto}
 .list-table small[data-new-answer]{color:var(--accent)}
@@ -4186,18 +4168,12 @@ column-gap:24px;row-gap:0;border:0;padding:0}
 
 REVIEW_SAVE_REPORTS_SCRIPT = r'''
 const reviewSaveFailurePath=''' + json.dumps(SAVE_FAILURE_PATH) + r''';
-const reviewDeliveryRetryPath=''' + json.dumps(DELIVERY_RETRY_PATH) + r''';
 const reviewWordsUnsent='Saved. Your words are still unsent.';
 const reviewReplyDeliveryFailure=result=>typeof result?.send_failure==='string' ? result.send_failure : '';
 const reviewReceiptSavedWords=result=>result.outcome==='saved' && result.words_saved===true && !reviewReplyDeliveryFailure(result);
 const reviewUnreadableSave='The server response is unreadable.';
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
-function rememberReviewDeliveryRetry(draft,body){
- const attempt=body.get('failure_attempt');
- if(draft.deliveryRetry?.get('failure_attempt')===attempt) return;
- draft.deliveryRetry=new URLSearchParams({row:body.get('row'),token:body.get('token'),failure_attempt:attempt});
-}
 function createReviewSaveReports(drafts,requestSignal,changed){
  const pending=drafts.pendingSaveReports ??= new Map();
  function removeReport(attempt){
@@ -4220,32 +4196,6 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   }
   changed(key,draft,result);
  }
- async function retryDelivery(key,draft){
-  const body=draft.deliveryRetry,edit=draft.edit,attempt=body.get('failure_attempt');
-  removeReport(attempt);
-  let result;
-  try{
-   const response=await heldFetch(reviewDeliveryRetryPath,{method:'POST',body,allowUndo:false,
-    itemName:draft.title || key,buttonName:'Got it',requestTimeoutSeconds:reviewRequestSeconds()});
-   result=await response.json();
-   if(!response.ok || (result?.outcome!=='pending' && (result?.outcome!=='saved' || typeof result.words_saved!=='boolean')))
-    throw new Error(result?.reason || 'The saved delivery could not retry.');
-  }catch(error){result={send_failure:error.message};}
-  if(drafts.get(key)!==draft || draft.edit!==edit || draft.deliveryRetry!==body) return;
-  const failure=reviewReplyDeliveryFailure(result);
-  if(failure){
-   draft.message=failure;
-   delete draft.saveFault;
-  }
-  presentOutcome(key,draft,result);
-  if(result.outcome==='pending' || failure){
-   const report=new URLSearchParams(body);
-   report.set('feedback',edit.draft.feedback);
-   report.set('reason',failure || 'The sender has not confirmed delivery.');
-   draft.failureAttempt=attempt;
-   add(attempt,{body:report,edit});
-  }
- }
  async function checkReport(attempt,report){
   if(report.checking || pending.get(attempt)!==report) return;
   clearTimeout(report.retryTimer);
@@ -4255,7 +4205,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    try{
     const key=report.body.get('row');
     response=await heldFetch(reviewSaveFailurePath,{method:'POST',body:report.body,signal:requestSignal(),
-     allowUndo:false,itemName:drafts.get(key)?.title || key,buttonName:drafts.get(key)?.retry?.label || report.body.get('outcome') || 'Retry'});
+     allowUndo:false,itemName:drafts.get(key)?.title || key,buttonName:report.body.get('outcome') || 'Retry'});
    }
    catch{return;}
    if(pending.get(attempt)!==report) return;
@@ -4282,8 +4232,6 @@ function createReviewSaveReports(drafts,requestSignal,changed){
     if(result.outcome==='saved'){
      const failure=reviewReplyDeliveryFailure(result);
      draft.message=failure || reviewWordsUnsent;
-     if(!failure) delete draft.retry;
-     if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
      if(!alertPending) delete draft.failureAttempt;
     }
    }
@@ -4297,7 +4245,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   }
  }
  const flush=()=>Promise.all([...pending].map(([attempt,report])=>checkReport(attempt,report)));
- return {flush,retryDelivery,add,get active(){return [...pending.values()].some(report=>report.checking);}};
+ return {flush,add,get active(){return [...pending.values()].some(report=>report.checking);}};
 }
 '''
 
@@ -4504,8 +4452,6 @@ function rememberReviewDraft(form,edited=false){
  const record=stored ?? {cardId:cardId || key,title:row?.querySelector('.review-title')?.title,message:'',notice:null};
  if(previous?.draft.feedback!==draft.feedback){
   record.message='';
-  delete record.retry;
-  delete record.deliveryRetry;
   delete record.failureAttempt;
   delete record.saveFault;
  }
@@ -4683,13 +4629,12 @@ async function saveReviewAction(data,{
  const attempt=newSaveAttempt();
  const seconds=reviewRequestSeconds();
  let conflict=false,confirmed=false,response,result;
- const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt,retryDelivery=false)=>{
+ const noteFailure=(reason,outcomeUnknown,failedAttempt=attempt)=>{
   const body=new URLSearchParams({row:key,token:data.get('token'),feedback:data.get('feedback'),
    reason,failure_attempt:failedAttempt});
   if(draft && reviewDrafts.get(key)===draft && draft.edit===edit){
    draft.failureAttempt=failedAttempt;
    delete draft.saveFault;
-   if(retryDelivery) rememberReviewDeliveryRetry(draft,body);
    reviewDraftsChanged();
   }
   reviewSaveReports.add(failedAttempt,{body,edit,outcomeUnknown,confirmItemWords});
@@ -4702,7 +4647,15 @@ async function saveReviewAction(data,{
   const options={onStored:sending,method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt},allowUndo:!retrying,
    itemName:draft?.title || recordFromDetail(form)?.querySelector('.review-title')?.title || key,
    buttonName:retrying ? 'Retry' : button ? reviewActionLabel(button) : action,undoText,requestTimeoutSeconds:seconds};
-  response=await hold.post(url,options,saveAction ? null : shownReceiver ?? receiver);
+  const pending=new Promise(resolve=>{
+   if(form.dataset.reviewType==='response') options.onPending=reply=>{
+    if(!reply.words_saved || !reply.detail_closed) return false;
+    resolve(Response.json(reply));
+    // Keep the outbox active until it receives the final reply.
+    return false;
+   };
+  });
+  response=await Promise.race([hold.post(url,options,saveAction ? null : shownReceiver ?? receiver),pending]);
   void flushReviewSaveReports();
   conflict=response.status===409;
   result=await response.json().catch(()=>null);
@@ -4718,7 +4671,7 @@ async function saveReviewAction(data,{
     if(confirmItemWords) confirmItemWords();
     else confirmReviewDraft(key,edit,confirmedReviewWords(data,result),form);
    }
-   kept?.();
+   kept?.(result);
    return;
   }
   const sendFailure=reviewReplyDeliveryFailure(result);
@@ -4727,7 +4680,7 @@ async function saveReviewAction(data,{
     if(result.action_feedback===true) offerFeedbackRetry();
    deliveryFailed(sendFailure);
     if(result.action_feedback!==true || typeof result.words_saved==='boolean')
-     noteFailure(sendFailure,false,attempt,result.retry_delivery===true);
+     noteFailure(sendFailure,false);
    return;
   }
    if(result?.action_feedback===true && typeof result.words_saved!=='boolean') result.words_saved=true;
@@ -4761,7 +4714,7 @@ async function saveReviewAction(data,{
     response.status===503;
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(lostReply && !refusedAttempt){
-    if(carriesOptionalWords && !draft?.deliveryRetry) offerFeedbackRetry();
+    if(carriesOptionalWords) offerFeedbackRetry();
     unconfirmed('');
     noteFailure(error.message,true);
     return;
@@ -5011,6 +4964,7 @@ function bindCard(row,zone,settings){
    receiver:sendActionReceiver(form,data,button),button,
    sending:stored=>{if(stored) hideForSend();},
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
+   kept:result=>{if(result.words_saved) finishSave();},
    saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:report,
    unconfirmed:report,
@@ -5047,7 +5001,7 @@ if(boxFrame){
   const form=card.querySelector('[data-review-form]');
   const revision=form?.elements.revision?.value;
   const current=()=>form.isConnected && !cardSubmitBlocked(form) && showUpdates.hidden && !pickerBlocksRefresh();
-  if(reading || !revision || !current()) return;
+  if(reading || !revision || !current() || boxFrame?.reviewDraft?.hasDraft()) return;
   reading=true;
   try{
    const beforeRead=typingPause(current);
@@ -5150,6 +5104,17 @@ SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + record_tab
 let content=document.querySelector('[data-review]');
 const saved=new Map(),bodies=new Map(),bodyRequests=new Map();
 const pendingSaves=new Map(),recovering=new Map();
+const retainedDrafts=new Set(),draftKey='review-drafts:'+location.pathname;
+try{
+ for(const [key,edit,entry,text] of JSON.parse(sessionStorage.getItem(draftKey) || '[]')){
+  reviewDrafts.set(key,{edit,title:entry.title,cardId:entry.id,message:''});
+  if(!index.has(key) && text){
+   index.set(key,entry);
+   bodies.set(key,{text,version:content.dataset.version});
+   retainedDrafts.add(key);
+  }
+ }
+}catch{}
 const currentReviewSnapshot=snapshotOrder();
 const scrollDepartures=new Set();
 const savedVerdictsKey='review-saved-verdicts:'+location.pathname;
@@ -5158,6 +5123,11 @@ let deferredLink=null,revealCreated=null,newItemRefresh;
 let failedDelivery=null;
 presentReviewSaveOutcome=(key,draft,result)=>{
  const retained=failedDelivery,row=view.openItem;
+ if(reviewReceiptSavedWords(result) && result.detail_closed && row?.dataset.key===key){
+  view.closeCard(key);
+  void pageRefresh.refresh(true);
+  return;
+ }
  if(retained?.entry?.key!==key || retained.edit!==draft.edit) return;
  if(reviewReplyDeliveryFailure(result)){
   if(retained.session===view.openSession && row?.dataset.key===key)
@@ -5218,6 +5188,7 @@ function isListed(entry,filters){
  const {owner,show,type,sourceOwner}=filters;
  const key=entry.key,departure=saved.get(key);
  const pending=pendingSaves.get(key);
+ if(reviewDraftWords(key) && !pending) return true;
  if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key) ||
     entry.actionStatus==='done' || entry.actionStatus==='withdrawn') return false;
  return (!departure || entry.type==='for-you' || departure.readAnswer && entry.state!=='Done' ||
@@ -5524,6 +5495,14 @@ function loadBodies(refreshKey=''){
      return;
     }
     if(response.status===404){
+     const previous=reviewDrafts.get(key)?.previousBody;
+     if(previous && reviewDraftWords(key)){
+      retainedDrafts.add(key);
+      const body={...previous,version:pageVersion};
+      bodies.set(key,body);
+      install(body);
+      return;
+     }
      missingCard=true;view.closeCard(key);view.applyAction();
      if(bodyVersion && bodyVersion!==pageVersion) void pageRefresh.refresh(true);
      return;
@@ -5570,34 +5549,13 @@ function drawSaveState(key,form=recordDetails(reviewRow(key))?.querySelector('[d
  drawSaveControls(form);
  showActionFailure(form.querySelector('[data-send-status]'),pendingSaves.get(key)?.notice || view.actionNotice(recordFromDetail(form)));
 }
-const reviewFormSubmissions=new WeakMap();
-const reviewDraftChoiceChanged=''' + json.dumps(REVIEW_DRAFT_CHOICE_CHANGED) + r''';
-function reviewActionIntent(form,data){
- const outcome=data.get('outcome'),until=outcome==='later' ? data.get('later') : '';
- const assignee=data.get('assignee') || '';
- let recipients;
- if(assignee){
-  const selected=form.elements.assignee?.selectedOptions[0];
-  if(selected?.value===assignee && selected.hasAttribute('data-send-receiver')) recipients=[assignee];
- }else{
-  const routes=JSON.parse(form.dataset.reviewRecipients || '{}'),withWords=outcome+'-with-words';
-  const route=!blankReviewWords.test(data.get('feedback') ?? '') && Object.hasOwn(routes,withWords) ? withWords : outcome;
-  recipients=routes[route];
- }
- return {outcome,until,assignee,recipients};
-}
-function sameReviewAction(chosen,current){
- return chosen.outcome===current.outcome && chosen.until===current.until && chosen.assignee===current.assignee &&
-  Array.isArray(chosen.recipients) && Array.isArray(current.recipients) && chosen.recipients.length===current.recipients.length &&
-  chosen.recipients.every((recipient,at)=>recipient===current.recipients[at]);
-}
 function bindForm(row){
  const form=recordDetails(row).querySelector('[data-review-form]');if(!form || form.dataset.bound) return;
  form.dataset.bound='true';
  const key=row.dataset.key;
  drawSaveState(key,form);
  if(!form.elements.feedback) return;
- const send=async(outcome,data,label,button)=>{
+ const send=async(outcome,data,_label,button)=>{
    const retrying=data.has('feedback_retry');
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
@@ -5607,10 +5565,6 @@ function bindForm(row){
    recovering.delete(key);
    failedDelivery=null;
    const draftAtSubmit=rememberReviewDraft(form,true);
-   const draft=reviewDrafts.get(key);
-   const {reviewType:cardType,reviewState:cardState}=form.dataset;
-   const retry={cardType,cardState,label,action:reviewActionIntent(form,data),refusedRevision:''};
-   if(draftAtSubmit && draft) draft.retry=retry;
    const notice=reviewNotice();
    showActionFailure(notice);
    const validationQuestion=row.dataset.state==='Validating' && outcome==='question';
@@ -5681,7 +5635,8 @@ function bindForm(row){
      ? recordDetails(view.openItem).querySelector('[data-review-form]') : form;
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
-   kept:()=>{
+   kept:result=>{
+    if(result.words_saved && !reviewDraftWords(key) && view.openItem?.dataset.key===key) view.closeCard(key);
     bodies.delete(key);
     pending.departing=false;
     pendingSaves.delete(key);
@@ -5772,15 +5727,11 @@ function bindForm(row){
     });
    },
    recover:async reason=>{
-    bodies.delete(key);
-    if(reason===reviewDraftChoiceChanged){
-     if(draft?.retry===retry) delete draft.retry;
-     showFailure(reason);
-     await settle();
-     if(!pendingSaves.size) void pageRefresh.refresh(true);
-     return;
+    if(!retainedDrafts.has(key)){
+     const record=reviewDrafts.get(key);
+     if(record && bodies.has(key)) record.previousBody=bodies.get(key);
+     bodies.delete(key);
     }
-    if(draft?.retry===retry) retry.refusedRevision=data.get('revision');
     if(!view.currentItemRequest(request)){
      setReviewDraftMessage(key,reason);
      showReviewDraftNotice(key,notice);
@@ -5824,8 +5775,7 @@ function bindForm(row){
     if(!pendingSaves.size) void pageRefresh.refresh(true);
    }});
   };
- const submit=bindReviewForm(form,{zone:()=>content.dataset.zone,settings:()=>JSON.parse(content.dataset.later),send});
- reviewFormSubmissions.set(form,submit);
+ bindReviewForm(form,{zone:()=>content.dataset.zone,settings:()=>JSON.parse(content.dataset.later),send});
 }
 function bind(){view.replace(false);}
 content.addEventListener('click',event=>{
@@ -5878,7 +5828,7 @@ async function refreshReview(current,pauseForTyping){
  const pause=pauseForTyping();
  if(pause) await pause;
  if(!current()) return;
- const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0);
+ const newer=reloadForNewScript(version.script,()=>pendingSaves.size>0 || [...reviewDrafts.keys()].some(reviewDraftWords));
  if(newer) return newer;
  const sameVersion=version.version===content.dataset.version;
  if((version.facts || !sameVersion) && !currentReviewSnapshot(version.facts)) return;
@@ -5911,7 +5861,16 @@ async function refreshReview(current,pauseForTyping){
 function applyReviewIndex(payload){
  focusAfterLoad=rememberFocus();
  if(view.openItem) rememberItem(view.openItem);
+ const previous=index;
  index=readIndex(payload.index);content.dataset.version=payload.version;
+ retainedDrafts.clear();
+ for(const [key,entry] of previous){
+  if(index.has(key) || !reviewDraftWords(key)) continue;
+  index.set(key,entry);
+  retainedDrafts.add(key);
+  const body=bodies.get(key) ?? reviewDrafts.get(key)?.previousBody;
+  if(body) bodies.set(key,{...body,version:payload.version});
+ }
  if(payload.presentation){
   content.dataset.zone=payload.presentation.zone;
   content.dataset.later=JSON.stringify(payload.presentation.later);
@@ -5988,147 +5947,28 @@ function applyReviewIndex(payload){
 }
 bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
-const draftArea=document.querySelector('.review-drafts');
-const draftList=draftArea.querySelector('ul'),draftToggle=draftArea.querySelector('button');
-const draftRows=new Map();
 ''' + page_frame.LIST_ITEM_DIALOG_SCRIPT + r'''
-let openingDraftKey='';
-function setDraftListOpen(open){
- draftList.hidden=!open;
- draftToggle.setAttribute('aria-expanded',String(open));
-}
-function createDraftRow(key){
- const row=document.createElement('li'),title=document.createElement('strong'),message=document.createElement('p');
- message.className='action-failure';message.setAttribute('role','status');
- const choice=document.createElement('p');
- choice.dataset.reviewChoiceNotice='';
- choice.setAttribute('role','status');
- choice.hidden=true;
- const label=document.createElement('label'),words=document.createElement('textarea');
- label.textContent='Your words';
- words.readOnly=true;words.rows=3;
- label.append(words);
- const action=document.createElement('button');
- action.type='button';
- action.addEventListener('click',()=>void sendReviewDraft(key));
- row.dataset.draftListKey=key;
- row.append(title,message,choice,label,action);draftList.append(row);
- return {row,title,message,choice,words,action};
-}
-function renderReviewDrafts(){
- const drafts=[...reviewDrafts].filter(([,record])=>record.edit.draft.feedback);
- draftArea.hidden=!drafts.length;
- if(!drafts.length) setDraftListOpen(false);
- const count='Your words: '+drafts.length;
- if(draftToggle.textContent!==count) draftToggle.textContent=count;
- for(const [key,entry] of draftRows){
-  if(reviewDraftWords(key)) continue;
-  entry.row.remove();draftRows.delete(key);
+reviewDraftsChanged=()=>queueMicrotask(()=>{
+ let changed=false;
+ for(const key of retainedDrafts){
+  if(reviewDraftWords(key) || pendingSaves.has(key)) continue;
+  retainedDrafts.delete(key);
+  if(view.openItem?.dataset.key===key) view.closeCard(key);
+  index.delete(key);
+  bodies.delete(key);
+  changed=true;
  }
- for(const [key,record] of drafts){
-  const entry=draftRows.get(key) ?? createDraftRow(key);
-  draftRows.set(key,entry);
-  const title=record.title ? record.cardId+' · '+record.title : record.cardId;
-  if(entry.title.textContent!==title) entry.title.textContent=title;
-  const choice=record.message===reviewDraftChoiceChanged ? record.message : '';
-  if(entry.choice.textContent!==choice) entry.choice.textContent=choice;
-  entry.choice.hidden=!choice;
-  const delivering=openingDraftKey===key && Boolean(record.deliveryRetry);
-  entry.message.hidden=delivering || !(record.saveFault || record.deliveryRetry && record.message);
-  if(delivering) entry.row.setAttribute('aria-busy','true');
-  else entry.row.removeAttribute('aria-busy');
-  const failure=record.saveFault || (record.deliveryRetry && record.message) || '';
-  if(entry.message.textContent!==failure) entry.message.textContent=failure;
-  const words=record.edit.draft.feedback;
-  if(entry.words.value!==words) entry.words.value=words;
-  const action=record.deliveryRetry ? 'Got it' : record.retry?.label || 'Open the card';
-  if(entry.action.textContent!==action) entry.action.textContent=action;
-  entry.action.disabled=(!record.deliveryRetry && !index.has(key)) || Boolean(openingDraftKey) ||
-   pendingSaves.has(key) || recovering.has(key);
- }
-}
-function requireReviewDraftChoice(key,record){
- delete record.retry;
- setReviewDraftMessage(key,reviewDraftChoiceChanged);
-}
-async function sendReviewDraft(key){
- const record=reviewDrafts.get(key),retry=record?.retry;
- if(!record?.edit.draft.feedback || (!record.deliveryRetry && !index.has(key)) || openingDraftKey ||
-  pendingSaves.has(key) || recovering.has(key)) return;
- openingDraftKey=key;
- renderReviewDrafts();
+ if(changed){bind();view.apply(false);}
  try{
-  if(record.deliveryRetry){await reviewSaveReports.retryDelivery(key,record);return;}
-  const session=view.openSession;
-  await afterRowAnimations(()=>{
-   if(view.openItem?.dataset.key!==key){view.openCard(key);view.apply();}
-  },()=>view.openSession===session);
-  const openedSession=view.openSession;
-  const current=()=>view.openSession===openedSession && view.openItem?.dataset.key===key &&
-   reviewDrafts.get(key)===record && record.retry===retry;
-  const openForm=()=>recordDetails(view.openItem)?.querySelector('[data-review-form]');
-  const needsRevision=()=>retry?.refusedRevision && openForm()?.elements.revision?.value===retry.refusedRevision;
-  while(current() && bodyRequests.has(key)) await bodyRequests.get(key);
-  if(current() && needsRevision()){
-   loadBodies(key);
-   while(current() && bodyRequests.has(key)) await bodyRequests.get(key);
+  const rows=[];
+  for(const [key,record] of reviewDrafts){
+   if(!record.edit.draft.feedback || !index.has(key)) continue;
+   rows.push([key,record.edit,index.get(key),(bodies.get(key) ?? record.previousBody)?.text]);
   }
-  await afterRowAnimations(()=>{
-   const form=openForm();
-   if(!retry){
-    setDraftListOpen(false);
-    const words=form?.querySelector('textarea[name="feedback"]');
-    (words ?? view.openItem.querySelector('.list-toggle'))?.focus();
-    return;
-   }
-   if(view.openItem.dataset.bodyLoaded!=='true'){
-    setReviewDraftMessage(key,'The card is unavailable.');
-    return;
-   }
-   const {outcome,until}=retry.action;
-   const button=form?.querySelector('button[name="outcome"][value="'+CSS.escape(outcome)+'"]');
-   if(!button || !retry.cardType || !retry.cardState ||
-    form.dataset.reviewType!==retry.cardType || form.dataset.reviewState!==retry.cardState ||
-    form.elements.feedback?.type!=='textarea'){
-    requireReviewDraftChoice(key,record);
-    return;
-   }
-   const data=reviewActionData(form,outcome,until);
-   data.set('feedback',record.edit.draft.feedback);
-   if(!sameReviewAction(retry.action,reviewActionIntent(form,data))){
-    requireReviewDraftChoice(key,record);
-    return;
-   }
-   if(needsRevision()) return;
-   const submit=reviewFormSubmissions.get(form);
-   if(!submit || !view.canSubmit(form,key)){
-    setReviewDraftMessage(key,'The card is unavailable.');
-    return;
-   }
-   if(outcome!=='later' && button.disabled) return;
-   data.set('retry_recipients',JSON.stringify(retry.action.recipients));
-   form.elements.feedback.value=data.get('feedback');
-   void submit(outcome,data,retry.label,button);
-  },current);
- }finally{
-  openingDraftKey='';
-  renderReviewDrafts();
- }
-}
-reviewDraftsChanged=renderReviewDrafts;
-draftToggle.addEventListener('click',()=>{
- const open=draftList.hidden;
- setDraftListOpen(open);
- renderReviewDrafts();
- if(open) draftList.focus({preventScroll:true});
+  if(rows.length) sessionStorage.setItem(draftKey,JSON.stringify(rows));
+  else sessionStorage.removeItem(draftKey);
+ }catch{}
 });
-document.addEventListener('keydown',event=>{
- if(event.key!=='Escape' || event.defaultPrevented || event.isComposing || bugDialog.open || draftList.hidden) return;
- event.preventDefault();
- setDraftListOpen(false);
- draftToggle.focus({preventScroll:true});
-});
-renderReviewDrafts();
 setInterval(updateHandoffAges,5000);
 document.addEventListener('review-item-saved',()=>{
  const notice=content.querySelector('[data-review-notice]');
@@ -6237,11 +6077,7 @@ SHELL_TABLE = (
               + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS))
     + '</tr></thead><tbody data-window-before></tbody><tbody data-window-after></tbody>'
     + '</table><p data-empty hidden>No items in this view.</p></div></div></div>')
-DRAFT_CONTROLS = (
-    '<div class="review-drafts" hidden><ul id="review-draft-list" aria-label="Unsaved Review words" tabindex="0" hidden></ul>'
-    + '<button type="button" data-review-draft-toggle aria-controls="review-draft-list" aria-expanded="false"></button></div>'
-    + page_frame.LIST_ITEM_DIALOG)
-SHELL_PARTS = (SHELL_SEARCH, SHELL_FILTERS, SHELL_NOTICES, SHELL_TABLE, record_table.render_inline_detail(), DRAFT_CONTROLS)
+SHELL_PARTS = (SHELL_SEARCH, SHELL_FILTERS, SHELL_NOTICES, SHELL_TABLE, record_table.render_inline_detail(), page_frame.LIST_ITEM_DIALOG)
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, record_table.STYLE, record_table.DATE_TIME_STYLE,
                  STYLE, CARD_REQUEST_SCRIPT, *SHELL_PARTS, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

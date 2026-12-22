@@ -662,7 +662,8 @@ class Holds:
         self._active[hold_id] = saved
         if hold_id not in self._targets:
             self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
-        item = self._targets[hold_id].item
+        # A status request can read the saved words while the owner message waits.
+        item = "" if urlsplit(saved["path"]).path == "/console/review-save-failure" else self._targets[hold_id].item
         self._order[hold_id] = self.shared_values(saved) | (frozenset((item,)) if item else frozenset())
         if saved["state"] == "applying":
             self._recovering.add(hold_id)
