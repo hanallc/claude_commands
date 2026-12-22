@@ -84,10 +84,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             reads.append("read")
             return members
 
-        def counted_save(root: Path, ledger: Path, body: str, client: str, *,
+        def counted_save(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "",
                          review_records: list_page.ImmediateReviewRecords
                          ) -> tuple[str, list_page.SavedActionState | None]:
-            saved = save(root, ledger, body, client, review_records=review_records)
+            saved = save(root, ledger, body, client, go_id=go_id, review_records=review_records)
             at_reply.append(len(reads))
             return saved
 

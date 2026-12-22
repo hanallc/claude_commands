@@ -6,40 +6,22 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from urllib.parse import parse_qsl, urlsplit
 
-from scripts.build_queue import admission_state, admission_wire, limits_view
+from scripts.build_queue import admission_state, admission_wire, kill_action, limits_view
 from scripts.buildlog import store
 from scripts.for_you.action import ActionNotFound, ActionStore
 from scripts.lib import conf
-from scripts.production import list_exchange, list_records, staff, the_list, update_registration
+from scripts.production import change_review, list_exchange, list_records, staff, the_list, update_registration
 from scripts.review_links import (
-    answer_sources, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
+    answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
     list_page, list_question_delivery, new_item, org_chart, question_record, review_events, review_items, review_link, review_page,
-    review_submissions, serve, studio_page,
+    review_submissions, send_hold, serve, studio_page,
 )
-
-
-@dataclass(frozen=True)
-class Done:
-    response: dict[str, object]
-    status: int = 200
-
-
-@dataclass(frozen=True)
-class NotDone:
-    """No record confirms this save."""
-
-
-@dataclass(frozen=True)
-class Partly:
-    missing: Literal["feedback", "owner-message", "words", "priority", "filing-receipt", "assignee-message"]
-
-
-type Receipt = Done | NotDone | Partly
+from scripts.review_links.send_hold import Done as Done, NotDone as NotDone, Partly as Partly, Receipt as Receipt
 
 
 def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -> Receipt:
@@ -48,17 +30,30 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     root = review_link.review_root().resolve()
     if route.path in serve.NEW_ITEM_PATHS or route.path == serve.QUEUE_MOVE_PATH:
         payload = cast(dict[str, object], json.loads(body))
-        request = str(payload.get("request_id", request_id))
+        request = str(payload.get("request_id", send_hold.action_id(request_id)))
         return _build_move(request) if route.path == serve.QUEUE_MOVE_PATH else _filing(root, request)
     if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:
         keys = cast(dict[str, list[str]], json.loads(body))["keys"]
         missing = console.item_news(root, list_page.DELIVERED_NEWS_SCOPE, frozenset(keys))
         return NotDone() if missing else Done({})
     fields = dict(parse_qsl(body.decode(), keep_blank_values=True))
+    if route.path == kill_action.PATH:
+        result = kill_action.KillActions(root).receipt(fields["reference"], int(fields["kill_number"]))
+        return NotDone() if isinstance(result, kill_action.NoStopRoute) else Done({"result": result})
+    if re.fullmatch(change_browser.FOLDER + r"/changes\.html", route.path):
+        due = 0.0
+        if send_hold.valid_hold_id(request_id):
+            hold_path = root / send_hold.HOLD_FOLDER / f"{request_id}.json"
+            try:
+                pending = cast(send_hold.PendingFile, json.loads(hold_path.read_text()))
+            except FileNotFoundError:
+                return NotDone()
+            due = pending["due"]
+        return _browser(root, fields, due)
     if route.path in serve.LIST_ACTION_PATHS:
-        return _list_action(root, fields, request_id)
+        return _list_action(root, fields, send_hold.action_id(request_id))
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
-        return _go(root, fields, route.path == go_ledger.GO_NO_PATH)
+        return _go(root, fields, route.path == go_ledger.GO_NO_PATH, request_id)
     if route.path == for_you_page.CLEAR_PATH:
         return _clear(fields["card"])
     if route.path == console_tune.PAGE_PATH:
@@ -67,14 +62,21 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
         return _picture(root, fields)
     if route.path in serve.CARD_SAVE_PATHS:
         header = review_page.SAVE_ATTEMPT_HEADER.lower()
-        attempt = next((value for key, value in headers.items() if key.lower() == header), request_id)
+        attempt = next((value for key, value in headers.items() if key.lower() == header), send_hold.action_id(request_id))
         attempt = fields.get("failure_attempt", attempt)
+
+        def page_reply(receipt: Receipt) -> Receipt:
+            # An attempt query needs only the status. A held POST replaces the page reply.
+            if isinstance(receipt, Done) and send_hold.valid_hold_id(request_id):
+                return Done({"answer": "", "delivery_pending": False, "detail_unavailable": True, **receipt.response})
+            return receipt
+
         if fields.get("outcome") == "done":
             try:
                 action = ActionStore().get(fields["row"])
             except ActionNotFound:
                 return NotDone()
-            return Done({"outcome": "saved", "words_saved": False}) if action.status == "done" else NotDone()
+            return page_reply(Done({"outcome": "saved", "words_saved": False})) if action.status == "done" else NotDone()
         if fields.get("outcome") == "later" and fields.get("studio_item") and fields.get("request"):
             keeper, identity = fields["studio_item"].split("/")
             item = list_records.load(staff.StaffId(keeper), identity)
@@ -85,8 +87,69 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
         if fields.get("row", "").startswith("question/") and fields.get("outcome") in ("question", "answer"):
             notice = _conversation(root, fields["row"], attempt)
             if isinstance(notice, Partly) or isinstance(outcome, NotDone):
-                return notice
-        return outcome
+                return page_reply(notice)
+        return page_reply(outcome)
+    return NotDone()
+
+
+def _browser(root: Path, fields: dict[str, str], due: float) -> Receipt:
+    """Delivery recovery owns a pending message after the browser saves the action."""
+    key, outcome, words = fields["row"], fields["outcome"], fields["feedback"]
+    status = change_page.DeliveryStatus(root)
+    if key.startswith(("question/", "submission/")):
+        try:
+            card = review_items.read_reply_target(root, key, staff.snapshot())
+        except review_items.ReviewRecordMissing:
+            return NotDone()
+        if not isinstance(card.source, review_items.QuestionSource):
+            return NotDone()
+        path = card.source.record.path
+        page = status.metadata_page(change_page.ReviewPage(path, path.parent, (path.stem,), ""))
+        if not isinstance(page, change_page.UserQuestionPage):
+            return NotDone()
+        saved = page.saved
+        if saved.get("saved_at", 0.0) < due:
+            return NotDone()
+        slots = status.slots(page, path.stem)
+        if not (saved["saved"] or status.has_review_save_receipt(page, path.stem, slots.verdict)):
+            return NotDone()
+        if saved.get("kind", "answer") != outcome:
+            return NotDone()
+        if outcome == "answer" and saved["answer"] != words:
+            return NotDone()
+        if outcome == "question" and saved.get("question_text") != words:
+            return NotDone()
+        if outcome in ("feedback", "followup") and ("\n" + words.strip()) not in saved["message"]:
+            return NotDone()
+        return Done({"answer": saved["answer"]})
+    source, _, row = key.partition("/")
+    if Path(source).name != source or not re.fullmatch(r"C[0-9]+", row):
+        return NotDone()
+    path = change_review.lists_directory() / f"{change_review.PREFIX}{source}.md"
+    page = change_page.ReviewPage(path, path.parent, (row,), "")
+    slots = status.slots(page, row)
+    text = "\n".join(words.splitlines())
+    if due and outcome in ("validate", "question", "feedback"):
+        # Answers and delivery updates preserve the original handoff time.
+        handed = change_page.read_handed_at(status.path(page, row))
+        if not handed or datetime.fromisoformat(handed).timestamp() < due:
+            return NotDone()
+    if outcome == "validate":
+        validation = slots.validation
+        if isinstance(validation, (change_page.DeliveryIntent, change_page.ValidationRequested)) and validation.feedback == text:
+            return Done({"answer": ""})
+    elif outcome in ("question", "feedback"):
+        question = slots.question
+        if (isinstance(question, (change_page.OpenQuestion, change_page.AnsweredQuestion))
+                and question.text == text and isinstance(question, (change_page.OpenFeedback, change_page.CompletedFeedback)) == (outcome == "feedback")):
+            return Done({"answer": ""})
+    elif outcome in ("works", "not works"):
+        if path.stat().st_mtime < due:
+            return NotDone()
+        verdict = next((entry.get("Verdict", "") for entry in change_review.review_rows(path) if entry["#"] == row), "")
+        summary = " ".join(line.strip() for line in text.splitlines() if line.strip())
+        if verdict == (f"{outcome}: {summary}" if summary else outcome):
+            return Done({"answer": verdict})
     return NotDone()
 
 
@@ -278,7 +341,7 @@ def _accepted(root: Path, saved: change_page.SavedQuestionDelivery) -> bool:
     return isinstance(view, change_page.QuestionDeliveryAccepted)
 
 
-def _go(root: Path, fields: dict[str, str], no: bool) -> Receipt:
+def _go(root: Path, fields: dict[str, str], no: bool, request_id: str) -> Receipt:
     keeper = staff.StaffId(fields["keeper"])
     item = list_records.load(keeper, fields["id"])
     ask = next((row for row in item.asks if row.ask_id == fields["ask"]), None)
@@ -291,6 +354,9 @@ def _go(root: Path, fields: dict[str, str], no: bool) -> Receipt:
         source = list_records.folder(keeper) / f"{item.id}.md"
         key = change_page.review_delivery_key(source, item.id, ask.ask_id + "-no")
         return Done({"state": "closed"}) if staff.delivery_recorded(team, key) else Partly("owner-message")
+    if (send_hold.valid_hold_id(request_id) and not fields.get("delivery-mode") and not fields.get("words", "").strip()
+            and ask.go_id != send_hold.action_id(request_id)):
+        return NotDone()
     if not ask.go_id:
         return NotDone()
     entry = go_ledger.read(root, ask.go_id)

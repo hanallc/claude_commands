@@ -17,7 +17,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from scripts.build_queue import admission_client, admission_protocol as wire
+from scripts.build_queue import admission_client, admission_protocol as wire, kill_action
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB
 from scripts.build_queue.test_queue_order import ids, move_line
 from scripts.for_you.action import ActionStore
@@ -31,7 +31,7 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.rebuild import need
 from scripts.review_links import (
     change_page, console_tune, for_you, for_you_page, go_ledger, image_store, images, list_page,
-    new_item_dialog, review_page, save_receipts, serve, studio_page,
+    new_item, new_item_dialog, review_page, save_receipts, send_hold, serve, studio_page,
 )
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER, DWIGHT
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
@@ -98,7 +98,12 @@ def repeat(test: TestCase, server: serve.ReviewLinksServer, path: str, body: str
           patch.object(change_page, "send_question", side_effect=ask) as questions):
         test.assertEqual(receipt(), prior)
         prepare()
+        if path == go_ledger.GO_NO_PATH and isinstance(prior, Partly):
+            headers[send_hold.REPLAY_HEADER] = "1"
+            headers[send_hold.REQUEST_HEADER] = send_hold.new_hold_id()
         live = post(200)
+        _ = headers.pop(send_hold.REPLAY_HEADER, None)
+        _ = headers.pop(send_hold.REQUEST_HEADER, None)
         completed = receipt()
         first = record()
         before = len(recipients) + questions.call_count
@@ -189,8 +194,9 @@ class ReceiptTests(ListPageFixture):
 
     def test_go_and_no(self) -> None:
         _ = write_config_fixture(conf.path("staff"), "delivery_receipt_days=7\n")
-        for path, words in ((go_ledger.GO_PATH, ""), (go_ledger.GO_PATH, "Check it."), (go_ledger.GO_NO_PATH, "")):
-            with self.subTest(path=path, words=words):
+        for path, words, interrupted in ((go_ledger.GO_PATH, "", False), (go_ledger.GO_PATH, "Check it.", False),
+                                         (go_ledger.GO_NO_PATH, "", False), (go_ledger.GO_NO_PATH, "", True)):
+            with self.subTest(path=path, words=words, interrupted=interrupted):
                 item = self.add("Check the change")
                 ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
                                        what="Merge", why="The change needs Go.", config=False,
@@ -207,14 +213,45 @@ class ReceiptTests(ListPageFixture):
                     return current, go_ledger.read(self.server.root, closed.go_id) if closed.go_id else None
 
                 go = path == go_ledger.GO_PATH
+                if interrupted:
+                    _ = list_page.save_go_no(self.server.root, body)
                 _ = repeat(self, self.server, path, body, saved, messages=2 if go else 1,
-                           refusal=200 if words else 400, pending=True)
+                           refusal=200 if words else 400, pending=True,
+                           prior=Partly("owner-message") if interrupted else BEFORE_SAVE)
                 other = go_ledger.GO_NO_PATH if go else go_ledger.GO_PATH
                 self.assertEqual(save_receipts.check(other, {}, body.encode(), ""), NotDone())
                 if words:
+                    key = send_hold.new_hold_id()
+                    self.assertIsInstance(save_receipts.check(path, {}, body.encode(), key), Done)
+                    with self.assertRaises(ValueError):
+                        _ = list_page.save_go(self.server.root, self.server.root, body + "More", "localhost",
+                                              go_id=send_hold.action_id(key))
                     for mode in ("status", "retry"):
                         _ = repeat(self, self.server, path, body + "&delivery-mode=" + mode, saved,
                                    prior=Done({"words_receipt": True, "words_delivery": "delivered"}))
+
+    def test_held_go_recovers_only_its_own_messages(self) -> None:
+        item = self.add("Give Go once")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                               what="Merge", why="The change needs Go.", config=False,
+                               requester=MORTY.id, source="morty")
+        root = self.server.root
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, item.id, go_ledger.token_prefix(ask.ask_id))
+        body = urlencode(dict(id=item.id, keeper=str(MORTY.id), ask=ask.ask_id, token=token, page=list_page.PAGE_PATH))
+        key = send_hold.new_hold_id()
+        go_id, _ = list_page.save_go(root, root, body, "localhost", go_id=send_hold.action_id(key))
+        self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), key), Partly("owner-message"))
+        self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), send_hold.new_hold_id()), NotDone())
+        with self.assertRaises(ValueError):
+            _ = list_page.save_go(root, root, body, "localhost", go_id=uuid4().hex)
+        with (patch.object(change_page, "send_message") as send,
+              patch.object(the_list, "give_go", wraps=the_list.give_go) as answer):
+            again, _ = list_page.save_go(root, root, body, "localhost", go_id=go_id)
+            self.assertEqual(again, go_id)
+            _ = list_page.deliver_go(root, again)
+            answer.assert_not_called()
+            self.assertEqual(send.call_count, 2)
+        self.assertIsInstance(save_receipts.check(go_ledger.GO_PATH, {}, body.encode(), key), Done)
 
     def test_work_item_conversions(self) -> None:
         for kind in the_list.WorkItemKind:
@@ -305,6 +342,61 @@ class ReceiptTests(ListPageFixture):
 
 
 class ServerReceiptTests(ReviewLinksServerFixture):
+    def test_recovery_reads_build_and_change_receipts(self) -> None:
+        root = self.server.root
+        run = kill_action.OutsideKillCandidate(17, "123", "test.py")
+        target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
+                                               "test, worker", "test", "worker")
+        actions = kill_action.KillActions(root, lambda _: {run.reference: target})
+        with (patch.object(kill_action, "live_targets", return_value={}),
+              patch.object(kill_action, "live_gate_targets", return_value={}),
+              patch.object(kill_action, "stop_outside_tree", return_value=kill_action.OutsideProcessSurvived(17))):
+            offers, _ = actions.options(15)
+            offer = offers[run.reference]
+            result = actions.stop(run.reference, offer["handle"], "", offer["kill_number"])
+        self.assertNotIsInstance(result, kill_action.NoStopRoute)
+        form = urlencode({"reference": run.reference, "kill_number": offer["kill_number"]}).encode()
+        self.assertEqual(save_receipts.check(kill_action.PATH, {}, form, ""), Done({"result": result}))
+        self.assertIsInstance(save_receipts.check(kill_action.PATH, {}, form + b"1", ""), NotDone)
+        case = self.review_fixture(changes=1)
+        path = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        body = case.body("page-owner/C1", "question", "Which layout?").encode()
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(case.root)):
+            self.assertIsInstance(save_receipts.check(path, {}, body, ""), NotDone)
+            page = change_page.ReviewPage(case.fixture.review_list, case.fixture.production, ("C1",), "")
+            first = case.status.ask(page, "C1", "Which layout?")
+            assert isinstance(first, change_page.QuestionDelivery)
+            self.assertTrue(case.status.answer_question(page, "C1", first.question_id, "Desktop."))
+            self.assertEqual(save_receipts.check(path, {}, body, ""), Done({"answer": ""}))
+            self.assertIsInstance(save_receipts.check(path, {}, body + b"More", ""), NotDone)
+            key = send_hold.new_hold_id()
+            holds = send_hold.Holds(case.root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 0))
+            with holds.direct(path, {}, body, key) as direct:
+                assert isinstance(direct, send_hold.DirectSave)
+                self.assertIsInstance(save_receipts.check(path, {}, body, key), NotDone)
+                _ = case.status.ask(page, "C1", "Which layout?")
+                self.assertEqual(save_receipts.check(path, {}, body, key), Done({"answer": ""}))
+                direct.result = send_hold.HeldResponse(200, "application/json", b'{"answer":""}')
+
+    def test_zero_undo_stores_the_request_before_the_action(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Save immediately", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        key = send_hold.new_hold_id()
+        request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
+        fields = dict(keeper=keeper.id, id=item.id, request=request, token=token, action="add-tag", words="work", until="")
+        body = urlencode(fields).encode()
+        headers = {send_hold.REQUEST_HEADER: key, send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+        self.server.verified_tailscale_address = self.server.bound_address
+        with patch.object(self.server.send_holds, "_write", side_effect=OSError("Full disk")):
+            status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
+            self.assertEqual((status, reply["code"]), (503, "console_down"))
+        self.assertEqual(list_records.load(keeper.id, item.id), item)
+        status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
+        self.assertEqual(status, 200, reply)
+        self.assertIn(list_records.Tag("work"), list_records.load(keeper.id, item.id).tags)
+        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
+
     def test_review_attempts(self) -> None:
         case = self.review_fixture(changes=1)
         proposal, efficiency = case.decisions()
@@ -334,6 +426,16 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                                     lambda: (cache.get().records.get(key), store.get(action.key)), messages=count,
                                     pending=outcome in ("read", "approve", "decline", "question"))
                     self.assertEqual(result.response["outcome"], "saved")
+
+            hold = send_hold.new_hold_id()
+            attempt = send_hold.action_id(hold)
+            self.server.review_attempts.finish(attempt, serve.SavedReviewAttempt(True))
+            recovered = save_receipts.check(review_page.PAGE_PATH, {}, b"outcome=question&row=page-owner/C1", hold)
+            assert isinstance(recovered, Done)
+            self.assertIsInstance(recovered.response["answer"], str)
+            self.assertIs(recovered.response["words_saved"], True)
+            self.assertIs(recovered.response["delivery_pending"], False)
+            self.assertIs(recovered.response["detail_unavailable"], True)
 
     def test_review_validate(self) -> None:
         for outcome in ("validate", "feedback", "works", "not works"):
@@ -388,6 +490,18 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             _ = repeat(self, self.server, review_page.NEW_ITEM_PATH, body.decode(), receipt.read_bytes,
                        messages=1, finish=self.finish_new_item_posts)
             self.assertEqual(notices.call_count, 2)
+
+    def test_scheduled_item_recovers_the_missing_messages(self) -> None:
+        body, _, _, receipt = self.scheduled_notice_fixture()
+        request = new_item_dialog.read_scheduled_request(cast(dict[str, object], json.loads(body)))
+        filed = new_item.submit_scheduled(request, live_words_limit=new_item_dialog.read_new_item_limits().words_chars)
+        path = review_page.NEW_ITEM_PATH
+        with patch.object(unrouted_alert, "message_outcome", return_value=question_outcome()) as notices:
+            result = repeat(self, self.server, path, body.decode(), receipt.read_bytes, messages=1,
+                            prior=Partly("owner-message"), finish=self.finish_new_item_posts)
+            self.assertEqual(result.response["id"], filed.id)
+            self.assertEqual(notices.call_count, 2)
+        self.assertEqual([item.id for item in the_list.records(filed.claim.keeper)], [filed.id])
 
     def test_builds_move_and_undo(self) -> None:
         with (AdmissionFixture() as fixture, patch.dict(os.environ, BUILDLOG_DIR=str(fixture.state_dir.parent)),
