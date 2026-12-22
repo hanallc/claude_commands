@@ -4810,6 +4810,28 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertNotIn(">37.7%</td>", markup)
         self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
 
+    def test_unread_weekly_usage_explains_the_red_dot_across_four_cells(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "login_renewal_interval_minutes=60\n")
+        read = AT.replace(hour=11, minute=6)
+        reset = AT.replace(hour=12)
+        now = reset + timedelta(minutes=5)
+        row = replace(status_row("claude1"), roles=("units", "workers"), read_at=read,
+                      weekly_left_percent=accounts.WeeklyNotReadSince(read, agent_accounts.StaleTokenSkip()),
+                      stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
+                      read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
+            markup = accounts_page.board(reading)
+        first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]
+        message = "not read since 11:06: login failed, next try 13:01"
+        self.assertIn(f'title="{message}" aria-label="{message}"><span class="error">●</span>', first)
+        self.assertIn(f'<span class="weekly-unread">{message}</span></td>' + '<td class="right"></td>' * 3, first)
+        self.assertNotIn(message, second)
+        for line in (first, second):
+            self.assertEqual(line.count("<td"), 15)
+            self.assertNotIn("colspan", line)
+
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
         self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
@@ -5310,7 +5332,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         reader = accounts.SessionModelReader()
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
-        with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
+        with (patch.object(reader, "_footer", side_effect=[(f"{model} high | fixture",), ()]),
               patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")

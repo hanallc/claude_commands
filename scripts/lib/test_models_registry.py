@@ -1554,6 +1554,24 @@ class LaunchSettingsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, rf"invalid role key '{re.escape(key)}\.model'"):
                     _ = models_registry.preview_snapshot()
 
+    def test_recorded_role_names_keep_settings_names_and_unknown_tasks(self) -> None:
+        for expected, names in (
+            ("worker.implement", ("impl", "implement", "worker.impl", "direct.impl", "direct.implement",
+                                  "delegate.impl", "delegate.implement")),
+            ("worker.test", ("test", "direct.test", "delegate.test")),
+            ("worker.fix", ("fix", "direct.fix", "delegate.fix")),
+            ("worker.review", ("review", "direct.review", "delegate.review")),
+            ("designer", ("worker.astra-designer", "direct.astra-designer", "design_roles.designer")),
+            ("design_reviewer", ("worker.astra-reviewer", "direct.astra-reviewer", "design_roles.reviewer")),
+            ("unit", ("production.director",)),
+            ("showrunner", ("production.showrunner",)),
+            ("producer", ("producer_defaults.model",)),
+            ("worker", ()), ("direct.simplify", ()), ("", ()),
+        ):
+            for name in (*names, expected):
+                with self.subTest(name=name):
+                    self.assertEqual(models_registry.recorded_role_name(name), expected)
+
     def test_role_keys_round_trip_canonical_addresses(self) -> None:
         cases: tuple[tuple[str, registry_rows.RoleKind, tuple[str, ...], registry_rows.RoleSettingName], ...] = (
             ("producer.model", "producer", (), "model"),

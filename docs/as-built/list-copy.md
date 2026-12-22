@@ -8,9 +8,16 @@ The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`
 
 `box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
 The folder has two parts. `root` holds each store at its real path. `work` holds the outbox and the results.
-A store with no `store.<name>` row is missing in the box, so a program that needs it fails there.
+Each `store.<name>` row selects a file or folder.
+The copy reads its private staff file once. It includes each local showrunner's live document at its real path.
+Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
+It skips documents that another store holds. A missing document or a nested store stops the copy.
+The proof checks the real document paths for the marker of the run.
 The copy leaves out each credential and the reply key. The server of the copy makes its own key.
-The production documents must be in a Git checkout, so the box makes empty checkouts from the `checkout.<name>` rows.
+Each `checkout.<name>` row names one main Git checkout.
+Before the box starts, `production_merge_git` reads the **Merge checkout** field and the real Git branch.
+The box creates each empty main checkout and adds each distinct merge worktree once on its branch.
+The copy stops if a worktree has no row for its main checkout.
 
 ## The box
 
@@ -37,7 +44,17 @@ An import of `send.py` or `pushover.py` gets the real module. A send from that m
 
 ## Roles, server and browser
 
-`inside.ScriptedRole.named(<staff name>)` runs an agent tool with the session of that staff member and with no model.
+`inside.proof_roles()` returns two `ScriptedRole` objects from the copied staff file.
+The first role is the active List producer that `page.list.owner` names. The producer needs a session.
+The second role is the active unit with the lowest staff ID that meets all these conditions.
+
+- The unit has a session.
+- The unit has no pause or exit request.
+- The copy contains the production document of the parent showrunner.
+
+The proof stops before the first operation if either role is unavailable.
+Each role runs the agent tools with its own session and no model.
+
 `inside.PageServer` runs the real page server. It can stop and start again.
 The page server sends a pending message again only when it starts. A proof of a retry stops and starts the server.
 `inside.box_browser` opens a headless browser that reaches only the box.

@@ -56,6 +56,7 @@ printf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"
 '''
 
 FIXED_FOLDER_HOLDER = '''
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -64,7 +65,8 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker
 
-_, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
+*settings, _, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
+os.environ.update(setting.split("=", 1) for setting in settings)
 with patch.object(remote, "this_machine", return_value="mac"):
     sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, Path(record)))
 '''

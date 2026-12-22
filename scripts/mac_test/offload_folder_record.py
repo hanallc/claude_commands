@@ -22,6 +22,11 @@ from scripts.mac_test.mac_transport import CommandOutput
 from scripts.mac_test.mirror_root import MacMirrorRoot
 
 HOST_PLATFORM = sys.platform
+# The caller names the seconds without a sign of life that end the folder holder.
+CALLER_WAIT_ENVIRONMENT = "MAC_HOLD_CALLER_WAIT_SECONDS"
+CALLER_ALIVE = b"."
+FOLDER_CONFIRMED = b"build_folder_confirmed\n"
+FOLDER_CONFIRMED_WITH_CALLER_WAIT = b"build_folder_confirmed caller_wait\n"
 
 
 def extended_regex_literal(text: str) -> str:

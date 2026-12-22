@@ -241,7 +241,8 @@ window.fetch = async (url, options) => {
   const failures = [], check = (passed, label) => { if (!passed) failures.push(label); };
   const showReport = async name => { reportName = name; await pageRefresh.refresh(true); };
   const state = () => document.querySelector("#drives > .card:first-child .root-state")?.textContent;
-  const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells].map(cell => cell.textContent.trim());
+  const cells = path => [...document.querySelector(`td[title="${path}"]`).parentElement.cells]
+    .map(cell => (cell.querySelector(".mobile-age") ? cell.firstChild : cell).textContent.trim());
   try {
     await showReport("first-walk");
     check(state() === "Folder sizes are being measured now." && cells("/build").slice(1, 3).join("|") === "not measured yet|",
@@ -302,6 +303,72 @@ window.fetch = async (url, options) => {
     check(cells("/build/cargo/target")[0] === "target", "A tracked child remains under its tracked parent.");
     await showReport("additive-fields");
     check(state() === undefined && cells("/build")[1] === "600 GiB", "Additive fields leave the reported root size intact.");
+    const long = "/build/cargo-liner/tonnage/berth-answer";
+    const sample = {bytes: 28 * GIB, measured_at: reports.completed.updated_at};
+    const children = ["nested-folder-with-a-long-name", "leaf", "three", "four", "five", "six", "seven", "eight  spaces"];
+    const folders = {
+      "/build": {...sample, bytes: 60 * GIB}, "/build/a": sample, "/build/a/sub": sample,
+      [long]: sample,
+    };
+    const parents = [];
+    let path = long;
+    for (const child of children) {
+      parents.push(path);
+      path += "/" + child;
+      folders[path] = sample;
+    }
+    const tree = sampleTree({path: "/build", folders});
+    driveViews.get("/build")({...data.drives.find(drive => drive.mount === "/build"), tree});
+    for (const path of parents) document.querySelector(`tr[data-path="${path}"]`).click();
+    document.getElementById("sessions").hidden = false;
+    updateSessions({root: "/session", sessions: [
+      {name: "cargo-liner-tonnage-berth-answer", state: "running", size: sample.bytes,
+       measured_at: sample.measured_at, held: [{name: "scratch/phase-review/long-folder-name"}, {name: "run"}]},
+    ]});
+    for (const [width, font] of [[390, 16], [390, 32], [500, 16], [700, 16], [1400, 16]]) {
+      document.documentElement.style.fontSize = font + "px";
+      frameElement.style.width = width + "px";
+      const page = document.documentElement;
+      const table = document.querySelector("#drives .tree");
+      const names = [...table.querySelectorAll(".folder-name")];
+      const expected = ["/build", "/build/a", long, ...children];
+      if (width <= 560) {
+        names.push(...document.querySelectorAll(".sessions td.path, .sessions .names"));
+        expected.push("cargo-liner-tonnage-berth-answer", "scratch/phase-review/long-folder-name, run");
+        check(table.rows[1].cells[0].clientWidth > table.rows[1].cells[1].clientWidth,
+              "The name has more room than the size and age.");
+        const deep = table.querySelector(`td[title="${path}"] .folder-name`);
+        check(getComputedStyle(deep).whiteSpace === "pre-wrap", "The deep name keeps both spaces.");
+      }
+      for (const value of expected) {
+        check(names.some(name => name.textContent === value && name.clientWidth > 0 && name.clientHeight > 0),
+              width + "/" + font + " shows " + value);
+      }
+      for (const row of [table.rows[1], document.querySelector(".sessions tbody tr")]) {
+        const mobile = row.querySelector(".mobile-age");
+        const age = row.querySelector(".sample-age");
+        check(mobile.textContent === "1 minute ago" && mobile.textContent === age.textContent &&
+              (width <= 560 ? mobile.clientHeight > 0 && !age.clientHeight : !mobile.clientHeight && age.clientHeight > 0),
+              width + "/" + font + " shows one age for " + row.cells[0].textContent);
+      }
+      for (const name of names) {
+        const label = width + " " + name.textContent;
+        check(name.scrollWidth <= name.clientWidth && name.scrollHeight <= name.clientHeight, label + " fits.");
+        const arrow = name.querySelector(".twist svg");
+        if (!arrow) continue;
+        const text = document.createRange();
+        text.selectNodeContents(name.lastChild);
+        const lines = [...text.getClientRects()].filter(rect => rect.width > 0)
+          .filter((rect, i, parts) => !i || rect.top !== parts[i - 1].top);
+        const icon = arrow.getBoundingClientRect();
+        check(icon.top >= lines[0].top - 1 && icon.bottom <= lines[0].bottom + 1, label + " starts beside the arrow.");
+        check(lines.every(line => Math.abs(line.left - lines[0].left) < 1), label + " keeps the same indent.");
+      }
+      for (const cell of document.querySelectorAll(".tree td.n, .tree td.sample-age, .sessions td.n, .sessions .count")) {
+        check(cell.scrollWidth <= cell.clientWidth, width + " fits " + cell.textContent);
+      }
+      check(innerWidth === width && page.scrollWidth === page.clientWidth, width + "/" + font + " has no horizontal scroll.");
+    }
   } catch (error) {
     failures.push(String(error));
   }

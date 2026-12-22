@@ -314,6 +314,7 @@ class SettingControlsTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("memory_feed"), f"output_folder={builds_folder}\n")
         _ = write_config_fixture(conf.path("disks"), f"output_folder={disks_folder}\n")
         _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={root / 'rebuilds'}\n")
+        _ = write_config_fixture(conf.path("workflow"))
         _ = shutil.copyfile(testdata / "aws-machines.html", aws_folder / aws_machines_page.PAGE_NAME)
 
         def render_switches(render: Callable[[], bytes]) -> tuple[bytes, int]:
