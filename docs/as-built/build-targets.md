@@ -91,9 +91,10 @@ A producer can pin the next run of one staff member to one machine: `admission_c
 `--until` is `HH:MM` today or `YYYY-MM-DD HH:MM`, in the user's zone. A past time is refused. The reply prints the date.
 The service keeps the permission in its state. A unit or showrunner holds its own permission; a worker's permission is held by its unit.
 A permission that names a worker covers only that worker. A permission that names a unit or showrunner also covers its workers (L3152).
-A holder keeps one permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
+A holder keeps one unused permission for each machine, so a unit can hold a Mac permission and a natedev permission at one time.
 A second permission for the same holder and machine is refused while a live run holds the first.
-A second permission keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
+A second permission for the same name keeps the pin of a run that the first one pinned and that still waits, so that run takes the new permission (L3116).
+A second permission for another name in the unit, for example for one worker, takes no pin. The run that waits keeps its own permission, and the new permission is for the next run of the named worker (List 6007).
 While a pinned run lives and waits, the permission belongs to that run only, before and after the end time. No other run of the unit gets it. When the pinned run ends without a place before the end time, the next run gets the permission.
 A run holds one permission. A new run takes the waiting permissions in grant order.
 The assignment of the next request of that holder that the rule lets through takes the permission. A refused request does not take it.

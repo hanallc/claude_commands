@@ -3270,9 +3270,10 @@ def peer_uid(connection: Connection | NoConnection) -> int:
     return connection.credentials.uid
 
 
-def permission_key(member_id: str, machine: str) -> str:
-    """The key of a machine permission: one unit holds one permission for each machine (L2602 part b)."""
-    return f"{member_id}\t{machine}"
+def permission_key(member_id: str, machine: str, named_id: str = "") -> str:
+    """The key of a machine permission: the unit and the machine (L2602 part b), then the worker that it names (List 6007)."""
+    key = f"{member_id}\t{machine}"
+    return key if named_id in ("", member_id) else f"{key}\t{named_id}"
 
 
 def permission_covers(permission: wire.MachinePermission, member_id: str, staff_id: str) -> bool:
@@ -3622,11 +3623,12 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
-            # A unit holds one permission for each machine (L2602 part b); an older state keyed it by the unit alone.
-            self.machine_permissions = {permission_key(permission.member_id, permission.machine): permission
-                                        for permission in state.machine_permissions.values()
+            # An older state keyed a permission by the unit alone (L2602 part b), or left out the worker that it names.
+            keys = {saved: permission_key(permission.member_id, permission.machine, permission.named_id)
+                    for saved, permission in state.machine_permissions.items()}
+            self.machine_permissions = {keys[saved]: permission for saved, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
-            self.pinned_episodes = {episode: member for episode, member in state.pinned_episodes.items()
+            self.pinned_episodes = {episode: keys.get(saved, saved) for episode, saved in state.pinned_episodes.items()
                                     if episode in state.placement_requests}
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
@@ -11384,7 +11386,9 @@ done
                         else now < permission.until and (not older or older not in permission.older))]
         if not waiting:
             return wire.MachinePin("")
-        return wire.MachinePin(waiting[0].machine, waiting[0].producer, waiting[0].words)
+        # A run that a permission pinned keeps that one; it does not read an older unused permission.
+        pin = next((permission for permission in waiting if permission.pinned == run), waiting[0])
+        return wire.MachinePin(pin.machine, pin.producer, pin.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
                                   connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
@@ -11418,13 +11422,18 @@ done
         if row.kind == "producer":
             return wire.Refused(f"{row.name} is a producer and needs no permission")
         holder = named_machines.permission_holder(row)
-        key = permission_key(holder, machine)
-        held = self.machine_permissions.get(key)
-        if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
-            return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
-        # A run that the old permission pinned and that waits keeps the pin under the new permission (L3116).
-        pinned = (held.pinned if held is not None and isinstance(held.pinned, wire.RunIdentity)
-                  and self._run_alive(held.pinned) else wire.NO_RUN)
+        key = permission_key(holder, machine, str(row.id))
+        earlier = {saved: permission for saved, permission in self.machine_permissions.items()
+                   if permission.member_id == holder and permission.machine == machine}
+        for permission in earlier.values():
+            if isinstance(permission.run, wire.RunIdentity) and self._run_alive(permission.run):
+                return wire.Refused(f"a live run of {permission.member} holds a permission for {machine} until the run ends")
+        # A run that the old permission pinned and that waits keeps the pin under a new permission of the same name (L3116).
+        # A permission of another name keeps its waiting run, because the new one does not name that run (List 6007).
+        pinned = self._permission_run(earlier[key], wire.NO_RUN) if key in earlier else wire.NO_RUN
+        for saved, permission in earlier.items():
+            if isinstance(self._permission_run(permission, wire.NO_RUN), wire.NoRun):
+                del self.machine_permissions[saved]
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
         self.machine_permissions[key] = wire.MachinePermission(
             holder, row.name, role.name, machine, words, request.until, older=self._in_line(), pinned=pinned, named_id=str(row.id))

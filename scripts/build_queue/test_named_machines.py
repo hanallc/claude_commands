@@ -1199,7 +1199,7 @@ class MachinePermissionTests(unittest.TestCase):
                         for name, number in (("trace473", 22), ("impl8", 23)))
         self.case.fixture.member_row = lambda reference: named if reference == "trace473" else None
         _ = self.allow("trace473")
-        key = service.permission_key(str(unit.id), "mac")
+        key = service.permission_key(str(unit.id), "mac", str(named.id))
         self.assertEqual(self.case.fixture.server.machine_permissions[key].named_id, str(named.id),
                          "the unit holds the permission for its named worker")
         self.case.role_for(named_machines.NotProducer("the worker impl8", str(unit.id), staff_id=str(other.id)))
@@ -1213,6 +1213,69 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual(self.pin(run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
         named_request, _ = self.step(run)
         self.assertEqual(self.case.fixture.server.pinned_episodes.get(named_request.episode), key, "the named worker's run")
+
+    def test_a_worker_permission_leaves_the_waiting_run_of_another_worker_its_own_permission(self) -> None:
+        # List 6007 (dwight, Dec 22): the new permission of test3 took the pin of a waiting run of the worker pin.
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        older, newer = (replace(staff_row("worker", name, str(uuid.UUID(int=number))), parent=staff.ReportsTo(unit.id))
+                        for name, number in (("pin", 32), ("test3", 33)))
+        self.case.fixture.member_row = {"errors": unit, "test3": newer}.get
+        as_older, as_newer = (named_machines.NotProducer(f"the worker {row.name}", str(unit.id), staff_id=str(row.id))
+                              for row in (older, newer))
+        _ = self.allow("errors", words="Mac probe")
+        self.case.role_for(as_older)
+        first, _ = self.step()
+        assert isinstance(first.run, wire.RunIdentity)
+        granted, = self.allow("test3", words="Mac test")
+        self.assertIsInstance(granted, wire.MachinePermissionGranted)
+        server = self.case.fixture.server
+        unit_key = service.permission_key(str(unit.id), "mac")
+        worker_key = service.permission_key(str(unit.id), "mac", str(newer.id))
+        self.assertEqual(server.machine_permissions[unit_key].pinned, first.run, "the waiting run keeps its permission")
+        self.assertEqual(server.machine_permissions[worker_key].pinned, wire.NO_RUN)
+        self.case.role_for(as_newer)
+        second = wire.RunIdentity(first.run.pid + 1, first.run.start_time)
+        self.assertEqual(self.pin(second), [wire.MachinePin("mac", "bob", "Mac test")])
+        request, _ = self.step(second)
+        self.assertEqual(server.pinned_episodes[request.episode], worker_key)
+        self.assertEqual(server.machine_permissions[worker_key].pinned, second)
+        self.case.role_for(as_older)
+        self.assertEqual(self.pin(first.run), [wire.MachinePin("mac", "bob", "Mac probe")])
+        # A busy Mac closes the attempt, and the waiting run sends its step again.
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of errors to mac: Mac probe", written)
+        self.assertEqual(server.machine_permissions[unit_key].run, first.run)
+        self.assertEqual(server.machine_permissions[worker_key].run, wire.NO_RUN, "the permission of test3 stays free for its run")
+
+    def test_a_worker_permission_replaces_an_unused_permission_of_its_unit(self) -> None:
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        worker = replace(staff_row("worker", "test3", str(uuid.UUID(int=33))), parent=staff.ReportsTo(unit.id))
+        self.case.fixture.member_row = {"errors": unit, "test3": worker}.get
+        _ = self.allow("errors")
+        _ = self.allow("test3")
+        self.assertEqual(list(self.case.fixture.server.machine_permissions),
+                         [service.permission_key(str(unit.id), "mac", str(worker.id))])
+
+    def test_a_saved_worker_permission_without_the_worker_in_its_key_keeps_its_waiting_run(self) -> None:
+        # List 6007: a reload finds the key of the unit and the machine for a permission that names a worker.
+        unit = staff_row("unit", "errors", str(uuid.UUID(int=31)))
+        worker = replace(staff_row("worker", "test3", str(uuid.UUID(int=33))), parent=staff.ReportsTo(unit.id))
+        self.case.fixture.member_row = {"test3": worker}.get
+        _ = self.allow("test3")
+        self.case.role_for(named_machines.NotProducer("the worker test3", str(unit.id), staff_id=str(worker.id)))
+        request, _ = self.step()
+        server = self.case.fixture.server
+        old, key = service.permission_key(str(unit.id), "mac"), service.permission_key(str(unit.id), "mac", str(worker.id))
+        server.machine_permissions = {old: server.machine_permissions[key]}
+        server.pinned_episodes = {request.episode: old}
+        server.persist()
+        self.case.fixture.restart()
+        server = self.case.fixture.server
+        self.assertEqual(server.machine_permissions[key].pinned, request.run)
+        self.assertEqual(server.pinned_episodes, {request.episode: key})
 
     def test_a_run_in_line_at_the_grant_gets_no_pin_at_a_later_verify_call(self) -> None:
         # L3152: verify.sh asks at each verify call, so a run that started before the grant asks after it.
