@@ -7,7 +7,7 @@
 
 2026-12-22 16:47 +07
 
-Read /home/natepiano/rust/hanadocs/showrunners/workqueue/sleepy.md and do its steps in order.
+Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-sleepy.md and do its steps in order.
 
 ## Delegation Context
 
@@ -144,7 +144,7 @@ Take the rest of commit `a897fe2e50`: `plan_tool.py`, its tests, the Work Order 
 3. In "Sequenced plan" of `docs/direct_plan_format.md`, add `**Owner:**` to the form of a result and to its rules. A result with no owner is valid. Its item then has no owner, and the page shows "No owner".
 4. Leave out the text about the `found-work` command, because main does not have it. This is the "Found work" section, and each sentence in `phase_review.md`, `add_ons.md` and `direct.md` that names it. Phase 6 adds that text.
 5. `scripts/berth/work_order.py` accepts `### Item <number>` as it accepts `### Phase <number>`.
-6. `save` refuses no text. It saves in each case, and it prints one line for the producer for each of these: a repeated number, a number that was never reserved or has no item, a line before the work that it waits for, an After title that names no single line, and a line that does not follow the form. The text of such a line stays as it is. The text for a number with no item says that this is normal before the approval. If the save cannot keep a line, send workqueue the cause and one real example.
+6. `save` refuses no text. It saves in each case, and it prints one line for the producer for each of these: a repeated number, a number that was never reserved or has no item, a line before the work that it waits for, an After title that names no single line, and a line that does not follow the form. The command keeps each such line. It changes only a missing number and an After title that names one line; an After title that names no single line stays as it is. The text for a number with no item says that this is normal before the approval. If the save cannot keep a line, send workqueue the cause and one real example.
 7. In `docs/direct_plan_format.md`, say when to link a new document to its item: after the command. A line with no number is case 9 of rule 12 until the command runs.
 
 **Files:**
