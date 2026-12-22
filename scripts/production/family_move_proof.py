@@ -8,6 +8,7 @@ Exit 0 only when each check passes.
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import re
@@ -16,8 +17,8 @@ import signal
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Generator, Mapping
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
 from http.client import HTTPConnection
 from threading import Event, Thread
@@ -27,6 +28,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.for_you.action import ActionListItem
+from scripts.lib.atomic_file import temporary_target
 from scripts.lib.showrunner_state import state_root
 from scripts.list_copy import manifest
 from scripts.list_copy.box import BOX_ADDRESS, SEALED
@@ -75,47 +77,91 @@ def snapshot(cache: Checksums) -> Snapshot:
     return files
 
 
+@dataclass(frozen=True)
+class Permitted:
+    items: set[Path]
+    files: set[Path]
+    locks: set[Path]
+
+
+def permitted(plan: family_move.Plan, writes: dict[str, family_move.ItemWrite], point: str) -> Permitted:
+    """Use the approved items and the actual order of the planned writes."""
+    family = plan.family
+    store = list_records.item_store(plan.keeper)
+    locks = {state_root() / admission.GATE_LOCK, state_root() / admission.ADMISSION_LOCK}
+    if point == "inventory-temp":
+        return Permitted(set(), set(), locks)
+    locks.add(store.lock_path())
+    files = {family_move.inventory_path(family), family_move.plan_path(family)}
+    if point not in ("item-temp", "first", "last"):
+        files.add(family_move.report_path(family))
+    if point in ("route", "release"):
+        files.add(store.folder() / list_settings.ROUTES_FILE)
+    identities = plan.writes
+    if point in ("first", "item-temp"):
+        identities = (next(iter(writes)),)
+    for identity in identities:
+        for path in writes[identity].paths:
+            if path.name.endswith(".lock"):
+                locks.add(path)
+            elif point != "item-temp":
+                files.add(path)
+    items = set[Path]() if point == "item-temp" else {store.path(identity) for identity in identities}
+    for path in items | files | locks:
+        for parent in path.parents:
+            if parent.exists():
+                break
+            files.add(parent)
+    return Permitted(items, files, locks)
+
+
 def compare(proof: Proof, family: Family, step: str, before: Snapshot, current: Snapshot, restored: Snapshot,
-            covered: set[Path], *, recovery: bool = False) -> None:
-    folder = list_stop.read_settings().backup_folder
+            covered: set[Path], allowed: Permitted, temporary: Collection[Path] = (), *, recovery: bool = False) -> None:
+    record = admission.read()
+    assert record is not None
     named = family_move.backup_files(family)
-    working = (
-        "*.lock",  # The stop and the writers create locks.
-        "stop record",  # Admission keeps the last state.
-        "stop backup",  # The next stop removes the backup.
-        "family-moves",  # The plan, inventory and report share this folder.
-    )
+    items = set[Path]() if recovery else allowed.items
+    files = set[Path]() if recovery else allowed.files
+    changed: set[Path] = set()
+    unexpected: set[Path] = set()
+    print(f"PERMITTED {step}: {len(items)} items, {len(files)} other files, {len(allowed.locks)} locks, "
+          + f"{len(temporary)} temporary files, stop record, backup {record.backup}, family-moves folder")
     groups: dict[tuple[str, str, bool, bool], list[Path]] = {}
     passed = True
     for path in before.keys() | current.keys():
         if before.get(path) == current.get(path):
             continue
         action = "added" if path not in before else "removed" if path not in current else "changed"
-        if path.is_relative_to(folder):
+        changed.add(path)
+        work = True
+        if path == record.backup.parent or path.is_relative_to(record.backup):
             kind = "stop backup"
         elif path == state_root() / admission.STATE_FILE:
             kind = "stop record"
         elif path == named[0].parent:
             kind = "family-moves"
-        elif path.name.endswith(".lock") and action == "added" and current[path]["kind"] == "file":
+        elif path in allowed.locks and action == "added" and current[path]["kind"] == "file":
             kind = "*.lock"
-        elif path.match("list/L*.md"):
-            kind = "list/L*.md"
-        elif path.match(".found-work-L*-W*"):
-            kind = ".found-work-L*-W*"
-        elif path.match(".list-exchanges/*.saved"):
-            kind = ".list-exchanges/*.saved"
-        elif path.parent.parent.name == "list-question-links":
-            kind = "list-question-links/*/Q*"
+        elif path in temporary:
+            kind = "temporary file"
         else:
-            kind = str(path)
+            work = False
+            if path not in items and path not in files:
+                unexpected.add(path)
+            kind = next((pattern for pattern in ("list/L*.md", ".list-exchanges/*.saved", "list-question-links/*/Q*")
+                         if path.match(pattern)), str(path))
         held = path in covered or path in named
         back = before.get(path) == restored.get(path)
         groups.setdefault((kind, action, held, back), []).append(path)
-        if kind not in working and (recovery or not held or not back):
+        if not work and (recovery or not held or not back):
             passed = False
     for (kind, action, held, back), paths in sorted(groups.items()):
         print("FILES", step, kind, action, len(paths), min(paths), "yes" if held else "no", "yes" if back else "no", sep=" | ")
+    for path in sorted(unexpected):
+        print(f"Unexpected change: {path}")
+    for path in sorted(items - changed):
+        print(f"Missing item write: {path}")
+    proof.check(f"{step} changes only permitted paths", not unexpected and items <= changed, 0)
     proof.check(f"{step} preserves all files outside the backup", passed, 0)
 
 
@@ -193,10 +239,23 @@ def content(family: Family) -> dict[str, backup.Entries]:
     return saved
 
 
-def die(family: Family, approved: Path, point: str) -> None:
+def die(family: Family, approved: Path, point: str, target: str = "") -> None:
     """End the process at one write boundary in the sealed copy."""
     def end() -> None:
         os.kill(os.getpid(), signal.SIGKILL)
+
+    if target:
+        publish = os.replace
+
+        def interrupt_replace(src: Path, dst: Path) -> None:
+            if Path(dst) == Path(target):
+                end()
+            publish(src, dst)
+
+        with patch.object(os, "replace", interrupt_replace):
+            if family_move.move(family, approved) and point == "route-temp":
+                _ = family_move.release(family)
+        return
 
     write = list_settings.write_routes
 
@@ -580,7 +639,7 @@ def main() -> int:
     if sys.argv[1] == "recover":
         return list_stop.main(["recover"])
     if sys.argv[1] == "die":
-        die(family, APPROVED, sys.argv[2])
+        die(family, APPROVED, sys.argv[2], sys.argv[3])
         return 1
     proof = Proof()
     first = ""
@@ -606,27 +665,54 @@ def main() -> int:
     cache: Checksums = {}
     baseline = snapshot(cache)
     print("FILES | step | kind | action | count | example | backup holds it | the restore brings it back")
-    for point in ("first", "last", "switch", "route", "release"):
-        process = subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, family],
-                                 cwd=CODE, check=False)
+    writes = family_move.missing_words(plan)
+    assert set(writes) == set(plan.writes)
+    store = list_records.item_store(plan.keeper)
+    targets = {"inventory-temp": family_move.inventory_path(family), "item-temp": store.path(next(iter(writes))),
+               "route-temp": store.folder() / list_settings.ROUTES_FILE}
+    leftovers: set[Path] = set()
+    for point in ("inventory-temp", "item-temp", "first", "last", "switch", "route-temp", "route", "release"):
+        allowed = permitted(plan, writes, point)
+        target = str(targets[point]) if point in targets else ""
+        with subprocess.Popen([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, target, family],
+                              cwd=CODE) as process:
+            _ = process.communicate()
         record = admission.read()
         late = point in ("route", "release")
-        expected = StopState.SWITCHED if late else StopState.CHECKING if point == "switch" else StopState.CHANGING
+        expected = (StopState.SWITCHED if late or point == "route-temp" else
+                    StopState.CHECKING if point == "switch" else StopState.CHANGING)
         proof.check(f"SIGKILL at {point} leaves the expected stop and route",
                     process.returncode == -signal.SIGKILL and record is not None and record.state is expected
                     and list_settings.is_moved(family) == late, 0)
         stopped = snapshot(cache)
+        temporary = frozenset(path for path in stopped.keys() - baseline.keys()
+                              if target and path.parent == targets[point].parent
+                              and path.name.startswith(f".{targets[point].name}.{process.pid}.")
+                              and temporary_target(path.name) == targets[point].name)
+        proof.check(f"{point} leaves the expected temporary file and clears the previous one",
+                    len(temporary) == int(bool(target)) and leftovers.isdisjoint(stopped), 0)
+        leftovers.update(temporary)
         held = covered | coverage()
         proof.check(f"the answer stays open with its claim at {point}", claim.intact(plan.keeper), 0)
-        proof.timed(f"recovery at {point}", lambda: list_stop.main(["recover"]) == 0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            proof.timed(f"recovery at {point}", lambda: list_stop.main(["recover"]) == 0)
+        print(output.getvalue(), end="")
         restored = snapshot(cache)
-        compare(proof, family, point, baseline, stopped, restored, held)
-        compare(proof, family, f"recover {point}", baseline, restored, restored, held, recovery=True)
+        notices = [line for line in output.getvalue().splitlines() if line.startswith(backup.TEMPORARY_NOTICE)]
+        proof.check(f"recovery at {point} names exactly the remaining temporary files",
+                    sorted(notices) == sorted(f"{backup.TEMPORARY_NOTICE}{path}" for path in temporary)
+                    and all(restored.get(path) == stopped[path] for path in temporary), 0)
+        compare(proof, family, point, baseline, stopped, restored, held, allowed, temporary)
+        compare(proof, family, f"recover {point}", baseline, restored, restored, held, allowed, temporary, recovery=True)
         proof.check(f"the restore at {point} keeps the stopped answer", claim.intact(plan.keeper), 0)
         proof.timed(f"the data and route after {point} match the backup",
                     lambda: content(family) == before and not list_settings.is_moved(family))
         if not proof.passed:
             return 1
+
+    full = permitted(plan, writes, "switch")
+    released = permitted(plan, writes, "release")
 
     def fail_route(current: family_move.Plan) -> bool:
         proof.check("the inline failure follows the route write", list_settings.is_moved(current.family), 0)
@@ -640,8 +726,8 @@ def main() -> int:
     held = covered | coverage()
     proof.timed("recover after the failed check", lambda: list_stop.main(["recover"]) == 0)
     restored = snapshot(cache)
-    compare(proof, family, "failed check", baseline, stopped, restored, held)
-    compare(proof, family, "recover check", baseline, restored, restored, held, recovery=True)
+    compare(proof, family, "failed check", baseline, stopped, restored, held, released)
+    compare(proof, family, "recover check", baseline, restored, restored, held, released, recovery=True)
     proof.check("the restore after the failed check keeps the stopped answer", claim.intact(plan.keeper), 0)
     proof.timed("recovery restores and releases the List",
                 lambda: not admission.is_stopped() and not list_settings.is_moved(family) and content(family) == before)
@@ -655,11 +741,12 @@ def main() -> int:
     with admission.operation(wait=False) as entered:
         proof.check("the stop blocks server recovery", entered is admission.Admission.STOPPED, 0)
     proof.check("the move keeps the stopped answer", claim.intact(plan.keeper), 0)
-    compare(proof, family, "move and check", baseline, snapshot(cache), restored, covered | coverage())
+    compare(proof, family, "move and check", baseline, snapshot(cache), restored, covered | coverage(), full)
     if not proof.passed:
         return 1
     proof.timed("release", lambda: family_move.release(family))
-    compare(proof, family, "released", baseline, snapshot(cache), restored, covered | coverage())
+    compare(proof, family, "released", baseline, snapshot(cache), restored, covered | coverage(), released)
+    proof.check("the full move and release clear all three temporary files", all(not path.exists() for path in leftovers), 0)
     proof.check("release keeps the claim for server recovery", claim.intact(plan.keeper), 0)
     if not proof.passed:
         return 1

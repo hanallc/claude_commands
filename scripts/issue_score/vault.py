@@ -250,11 +250,15 @@ def _documents(issues_dir: Path) -> list[VaultDocument]:
     return sorted(documents, key=lambda document: document.path)
 
 
+def _open_documents(issues_dir: Path) -> list[VaultDocument]:
+    return [document for document in _documents(issues_dir)
+            if plain(document.value("status")).casefold() == "open" and document.value("record_type") != "question"]
+
+
 def load_open_issues(issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, *, scoring_config: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[Issue]:
     scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
     issues_dir = issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
-    return [document.issue() for document in _documents(issues_dir)
-            if plain(document.value("status")).casefold() == "open" and not document.is_style]
+    return [document.issue() for document in _open_documents(issues_dir) if not document.is_style]
 
 
 def _finding_count(document: VaultDocument) -> int:
@@ -328,7 +332,7 @@ def load_scoring_issues(issues_dir: Path | UseConfiguredValue = UseConfiguredVal
     issues_dir = issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
     rules_dirs = style_rules_dirs(scoring_config=scoring_config) if isinstance(rules_dirs, UseConfiguredValue) else rules_dirs
     return [scoring_issue(document, rules_dirs=rules_dirs, scoring_config=scoring_config)
-            for document in _documents(issues_dir) if plain(document.value("status")).casefold() == "open"]
+            for document in _open_documents(issues_dir)]
 
 
 def _style_formula(document: VaultDocument, project_goals: dict[str, str]) -> dict[str, str]:

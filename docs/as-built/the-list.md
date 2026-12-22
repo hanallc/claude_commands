@@ -859,7 +859,7 @@ Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts 
 
 - `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
 - `map questions --out FILE` writes the map for approval. Each source key occurs once.
-- `move questions --map FILE` compares the approved map with a fresh map under the stop. Each difference prevents the move.
+- `move questions --map FILE` compares the approved map with a fresh map before the stop, and again under the stop. A difference before the stop starts no stop. Each difference prevents the move.
 - `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
 - `release questions` repeats the check, sets the route to `moved`, reads it back and releases the stop.
 

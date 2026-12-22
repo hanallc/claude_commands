@@ -151,6 +151,7 @@ class ItemWrite:
     """Keep the family history and its writer together until the backup completes."""
     save: Callable[[], None]
     summary: str
+    paths: tuple[Path, ...] = ()
 
 
 @final
@@ -170,6 +171,7 @@ class FamilyMove:
         old_links: Callable[[obsolete_records.OldRecords], dict[str, str]] | None = None,
         checksums: Callable[[], dict[str, str]] = dict,
         verify: Callable[[MoveContext, list_records.ListItem], HistoryCheck] | None = None,
+        paths: Callable[[History], tuple[Path, ...]] = lambda _: (),
     ) -> None:
         self.moved_fields = moved_fields
         self.records = records
@@ -206,7 +208,7 @@ class FamilyMove:
                 missing = difference(plan, planned, item, members, item).missing
                 if not isinstance(missing, HistoryComplete):
                     found[item.id] = join(found[item.id], missing) if item.id in found else missing
-            return {identity: ItemWrite(partial(save, plan.keeper, identity, words), describe(words))
+            return {identity: ItemWrite(partial(save, plan.keeper, identity, words), describe(words), paths(words))
                     for identity, words in found.items()}
 
         self.inspect = inspect
@@ -544,6 +546,17 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
     store.write(identity, {**fields, "filed_exchanges": "[]"}, body)
 
 
+def _question_paths(history: the_list.MovedQuestion) -> tuple[Path, ...]:
+    receipts = {state_root() / ".list-exchanges" / (sha256(row.source_key.encode()).hexdigest() + ".saved")
+                for row in history.exchanges}
+    paths = [path for path in receipts if path.is_file()]
+    if history.registration:
+        record = history.registration.record
+        paths.append(update_registration.question_link(record))
+        paths.append(update_registration.outstanding_path_for_owner(record.owner).with_suffix(".lock"))
+    return tuple(paths)
+
+
 FAMILY_MOVES = {
     Family.EFFICIENCY: FamilyMove(
         moved_fields=efficiency_move.MOVED_FIELDS, ledger_groups=efficiency_move.group, sends=efficiency_move.saved_sends,
@@ -565,7 +578,7 @@ FAMILY_MOVES = {
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
         records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
-        join=_join_questions, save=the_list.save_moved_history, describe=_describe_question,
+        join=_join_questions, save=the_list.save_moved_history, describe=_describe_question, paths=_question_paths,
         change_source=_change_question_source, change_history=_change_question_history),
 }
 
