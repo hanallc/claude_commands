@@ -108,8 +108,8 @@ class ProbeReason(StrEnum):
 
 _SUCCESS_DETAILS = {
     ProbeReason.OK: 'OK',
-    ProbeReason.DRY_RUN: 'DryRunOperation',
-    ProbeReason.IAM_SIMULATION: 'IAM simulation',
+    ProbeReason.DRY_RUN: 'test request, no box ended',
+    ProbeReason.IAM_SIMULATION: 'permission test, no box ended',
 }
 _REASONS = {
     ProbeVerdict.PASS: frozenset(_SUCCESS_DETAILS),
@@ -130,6 +130,8 @@ def format_verdict(operation: str, verdict: ProbeVerdict, reason: ProbeReason, *
     code = failure_code
     if verdict is ProbeVerdict.PASS and show_success_code:
         code = _SUCCESS_DETAILS[reason]
+        if reason is ProbeReason.DRY_RUN and operation.startswith('run-instances '):
+            code = 'test request, no box started'
     return f'{operation}: {verdict}' + (f' ({code})' if code else '')
 
 

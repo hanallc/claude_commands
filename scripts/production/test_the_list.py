@@ -589,6 +589,28 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
 
+    def test_server_start_sends_a_saved_follower_notice_once_after_a_stop(self) -> None:
+        first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
+        follower = self.add("Waits", changes={
+            "marks": frozenset({list_records.ItemMark.BLOCKED}),
+            "blocked_by": (list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        self.send_patch.stop()
+        with patch.object(change_page, "send_to_staff", side_effect=SystemExit) as stopped, self.assertRaises(SystemExit):
+            _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+        saved = list_records.load(MORTY.id, follower.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertNotIn(list_records.ItemMark.BLOCKED, saved.marks)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for _ in range(2):
+                list_page.recover_pending(self.root / "reviews")
+                sent.assert_called_once()
+            self.assertEqual(sent.call_args, stopped.call_args)
+            self.assertTrue(sent.call_args.kwargs["key"])
+            self.assertEqual(sent.call_args.args[0], RUNNER.id)
+            self.assertEqual(sent.call_args.args[2], f"Item {follower.number} can start: Waits\n"
+                             + f"The items before it are done: item {first.number} (First item). The item is Working now.")
+        self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, follower.id)))
+
     def test_a_start_delay_schedules_the_follower_and_a_new_wait_moves_its_start(self) -> None:
         """List 1126: the clock starts when the items before are complete; the item starts the wait later."""
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})

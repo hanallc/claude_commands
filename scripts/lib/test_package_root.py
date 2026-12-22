@@ -1,7 +1,7 @@
 """Check entry scripts without a package environment or a checkout working directory."""
 from __future__ import annotations
 
-from scripts.lib.python_startup.sitecustomize import STARTUP_FILES
+from scripts.lib.python_startup.sitecustomize import TEST_STARTUP_FILES
 
 import os
 from pathlib import Path
@@ -67,7 +67,7 @@ class PackageRootTests(unittest.TestCase):
             selected_checkout = folder / "selected"
             for relative_path in (
                 "scripts/prioritize/runner_lock.py", "scripts/prioritize/writer_lock.py",
-                *STARTUP_FILES,
+                *TEST_STARTUP_FILES,
             ):
                 destination = selected_checkout / relative_path
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -149,10 +149,11 @@ runpy.run_path(bootstrap)
 assert foreign not in sys.path, sys.path
 os.environ['PYTHONPATH'] = foreign
 runpy.run_path(bootstrap)
-assert 'PYTHONPATH' not in os.environ, os.environ.get('PYTHONPATH')
+guard_path = sys.modules['_devtools_python_startup'].startup_pythonpath('')
+assert os.environ['PYTHONPATH'] == guard_path, os.environ.get('PYTHONPATH')
 os.environ['PYTHONPATH'] = ''
 runpy.run_path(bootstrap)
-assert 'PYTHONPATH' not in os.environ
+assert os.environ['PYTHONPATH'] == guard_path
 sys.path.insert(1, '.')
 runpy.run_path(bootstrap)
 assert '.' in sys.path, sys.path

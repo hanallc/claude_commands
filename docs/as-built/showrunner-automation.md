@@ -195,6 +195,11 @@ Main synchronization, local promotion, the Mac pull and the registry fast-forwar
 The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
 It keeps the journal lock first and checks the move before it takes the write lock.
 Recovery also takes the write lock.
+The move holds Git's `index.lock` from before Git writes the files until HEAD moves (List 5889).
+Git writes the new index to the private `waiting-rows.index`, which replaces the index after `update-ref` moves HEAD.
+So another process never reads a new index with an old HEAD, and a Git command or a lock-aware hook waits for the move.
+After a stop, recovery puts the private index in place when HEAD moved, or drops it, then removes the move's own lock.
+The showrunner fast-forward in `merge_checkpoint.py` and the gate rollback in `gate.py` use the same move, `scripts/lib/index_move.py`.
 Outside a merge, publication requests a Mac pull or queues it.
 A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
@@ -235,7 +240,7 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 
 - The `unit` row in `[roles]` sets the unit director default. Unit directors launch on Claude.
 - `director_agent` resolves the unit profile and adds the model and effort to the launch. `--check` also validates the profile.
-- `/default_models production.director <model>:<effort>` updates the unit director default.
+- `/default_models unit <model>:<effort>` updates the unit director default.
 
 - **Resume** in `<LaunchUnits/>` uses `add_unit.py` and checks the live session and pane launch.
   It uses the model and effort from the latest real assistant turn.
@@ -377,9 +382,18 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The full gate includes the role terms audit and the model name scan.
      Main changes do not affect gate selection.
      When tests run, the merge selects every changed path from before the checkpoint merge through the prepared tip.
-     Packages that can use the same Cargo workspace root share one Verify step list and one queue place.
-     For example, the gate runs `verify.sh test alpha + test beta` from their workspace root.
-     Verify logs each package's exit status. The gate uses that status to name the failed package.
+     The gate runs `verify.sh test alpha,beta` from the shared Cargo workspace root.
+     Both packages use one queue step and one nextest call. A land group keeps different known List items separate.
+     The gate uses nextest binary IDs to assign failures and retries to each package.
+     Only exit status zero proves a pass. A signal counts as a failure.
+     The gate tests packages separately for exit status 77, negative statuses, and statuses of 125 or more.
+     The gate ignores unfinished rows, including `SLOW`.
+     After a failure, the gate runs packages without a final failure row together again.
+     If no failure row identifies a selected package, the gate tests each package separately.
+     A land group joins only consecutive packages in the authorized order that share a folder.
+     It records each retry with its package. The first package receives retries without a matching package.
+     The checkpoint retries individual tests if it finds names in `FAIL` rows and all those names are known flakes.
+     Otherwise, it retries the whole failed package.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
      A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
@@ -390,7 +404,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
      The copy uses the local commit before the push.
-     AWS receives the commit in a Git bundle.
+     AWS receives the commit in a source pack, or in a Git bundle when the gate deployment record has no `source_tool_paths`.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
      Before publication, check that the detached gate still points to the tested tip.
      A moved gate tip cancels publication with status 77 and keeps the local changes.
@@ -410,7 +424,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
-     Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
+     Use `verify.sh test [<package>[,<package>...]] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
@@ -453,6 +467,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
+     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884).
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
      A `mac` entry in the Promote line is read and ignored.
@@ -625,7 +640,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   The gate uses the shared runner with affected-module selection.
 - **The `~/.claude` repo's own gate.** `scripts/production/gate.py` checks ancestry and checkout changes before it merges a checkpoint with `--no-ff`.
   The gate runs all test modules under a memory governor.
-  Basedpyright runs only with `--nightly`.
+  The daily service runs basedpyright with `--types-only`.
   Recursive discovery sorts module paths and uses the first folder under `scripts/` as the suite.
   Test modules use `builds.slice` scopes when available.
   After the parallel pass, up to eight failed test modules run once more, alone.

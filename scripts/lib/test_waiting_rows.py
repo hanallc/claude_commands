@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_target
-from scripts.lib import conf, conf_reads, live_settings, main_publish, main_sync, waiting_rows
+from scripts.lib import conf, conf_reads, index_move, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -754,7 +754,8 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
         self.assertEqual((self.checkout / relative).read_text(), first)
-        self.assertIn(waiting_rows.ORDER_PATH, self.output("diff", "--cached", "--name-only"))
+        self.assertTrue((self.checkout / ".git/index.lock").exists())
+        self.assertEqual(self.output("diff", "--cached", "--name-only"), "")
         self.peer_order("example", key, 2)
         second = SETTINGS.replace("amount=2", "amount=4")
         newest = self.peer_change(relative, first, second)
@@ -774,7 +775,7 @@ write = waiting_rows.write_text_atomic
 step = sys.argv[2]
 marker_writes = 0
 def stop_at_git(checkout, *args, **kwargs):
-    if args[:3] == ("read-tree", "-m", "-u") and not kwargs.get("environment") and step == "give":
+    if args[:3] == ("read-tree", "-m", "-u") and step == "give":
         os.kill(os.getpid(), signal.SIGKILL)
     if args[0] == "update-ref" and step == "read-tree":
         os.kill(os.getpid(), signal.SIGKILL)
@@ -921,7 +922,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(file.read_text(), before)
         self.assertEqual(self.output("show", f":{relative}"), staged)
 
-    def test_recovery_keeps_a_nonoverlapping_staged_edit_after_git_changes_the_index(self) -> None:
+    def test_a_stop_after_git_writes_the_files_keeps_git_out_of_the_index_until_recovery(self) -> None:
         relative = "config/example.conf"
         file = self.checkout / relative
         head = self.output("rev-parse", "HEAD").strip()
@@ -930,47 +931,44 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         _ = file.write_text(before)
         stopped = self.stop_move(target, "read-tree")
         self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
-        self.assertEqual(self.output("show", f":{relative}"), SETTINGS.replace("amount=2", "amount=3"))
-        staged = SETTINGS.replace("limit=5", "limit=8")
-        _ = file.write_text(staged)
-        self.run_git(self.checkout, "add", "--", relative)
-        _ = file.write_text(before)
+        self.assertEqual(self.output("show", f":{relative}"), SETTINGS)
+        added = subprocess.run(["git", "-C", str(self.checkout), "add", "--", relative], capture_output=True,
+                               text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertNotEqual(added.returncode, 0)
+        self.assertIn("index.lock", added.stderr)
 
         waiting_rows.restore_live(self.checkout)
 
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
         self.assertFalse(waiting_rows.move_marker(self.checkout).exists())
+        self.assertFalse((self.checkout / ".git/index.lock").exists())
+        self.assertFalse(index_move.private_index(self.checkout).exists())
         self.assertEqual(file.read_text(), before)
-        self.assertEqual(self.output("show", f":{relative}"), staged)
+        self.assertEqual(self.output("diff", "--cached", "--name-only"), "")
 
-    def test_recovery_reports_an_overlapping_staged_edit_and_keeps_both_texts(self) -> None:
+    def test_another_process_never_sees_the_new_index_while_head_is_old(self) -> None:
         relative = "config/example.conf"
-        file = self.checkout / relative
         head = self.output("rev-parse", "HEAD").strip()
         target = self.peer_change(relative, "amount=2", "amount=3")
-        before = SETTINGS.replace("limit=5", "limit=6")
-        _ = file.write_text(before)
-        stopped = self.stop_move(target, "read-tree")
-        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
-        marker = waiting_rows.move_marker(self.checkout)
-        plan = marker.read_bytes()
-        staged = before.replace("amount=2", "amount=8")
-        _ = file.write_text(staged)
-        self.run_git(self.checkout, "add", "--", relative)
-        _ = file.write_text(before)
-        errors = io.StringIO()
+        git = waiting_rows.git
+        seen: list[tuple[str, str, bool]] = []
 
-        with chdir(self.checkout), redirect_stderr(errors):
-            self.assertEqual(waiting_rows.main(["fast-forward", target]), 1)
+        def read_before_head_moves(checkout: Path, *arguments: str, input_text: str | None = None,
+                                   environment: dict[str, str] | None = None) -> str:
+            if arguments[0] == "update-ref":
+                # The files are new here; HEAD and the live index are still old, and the index lock is held.
+                seen.append((self.output("rev-parse", "HEAD").strip(), self.output("diff", "--cached", "--name-only"),
+                             (self.checkout / ".git/index.lock").exists()))
+            return git(checkout, *arguments, input_text=input_text, environment=environment)
 
-        self.assertEqual(errors.getvalue().splitlines(), [
-            f"waiting_rows: {relative}: staged edit overlaps the interrupted move. "
-            + f"Inspect it with git diff --cached -- {relative}",
-        ])
-        self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
-        self.assertEqual(marker.read_bytes(), plan)
-        self.assertEqual(file.read_text(), before)
-        self.assertEqual(self.output("show", f":{relative}"), staged)
+        with mock.patch.object(waiting_rows, "git", read_before_head_moves):
+            waiting_rows.move_to(self.checkout, target, fast_forward=True)
+
+        self.assertEqual(seen, [(head, "", True)])
+        self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
+        self.assertEqual(self.output("status", "--porcelain"), "")
+        self.assertFalse((self.checkout / ".git/index.lock").exists())
+        self.assertFalse(index_move.private_index(self.checkout).exists())
 
     def test_recovery_keeps_a_matching_index_entry_without_a_recorded_write(self) -> None:
         relative = "config/example.conf"
@@ -1001,7 +999,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(self.output("show", f":{relative}"), staged)
         self.assertEqual(path.read_text(), before)
 
-    def test_recovery_reverses_only_the_recorded_hunk_in_a_staged_file(self) -> None:
+    def test_recovery_after_a_stop_before_git_drops_the_given_index(self) -> None:
         relative = "config/example.conf"
         path = self.checkout / relative
         head = self.output("rev-parse", "HEAD")
@@ -1010,17 +1008,16 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         _ = path.write_text(before)
         stopped = self.stop_move(target, "give")
         self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
-        given = SETTINGS.replace("amount=2", "amount=3")
-        self.assertEqual(self.output("show", f":{relative}"), given)
-        _ = path.write_text(given.replace("limit=5", "limit=8"))
-        self.run_git(self.checkout, "add", "--", relative)
-        _ = path.write_text(before)
+        self.assertEqual(self.output("show", f":{relative}"), SETTINGS)
+        self.assertTrue(index_move.private_index(self.checkout).exists())
 
         waiting_rows.restore_live(self.checkout)
 
         self.assertEqual(self.output("rev-parse", "HEAD"), head)
-        self.assertEqual(self.output("show", f":{relative}"), SETTINGS.replace("limit=5", "limit=8"))
+        self.assertEqual(self.output("show", f":{relative}"), SETTINGS)
         self.assertEqual(path.read_text(), before)
+        self.assertFalse(index_move.private_index(self.checkout).exists())
+        self.assertFalse((self.checkout / ".git/index.lock").exists())
         self.assertFalse(waiting_rows.move_marker(self.checkout).exists())
 
     def test_recovery_keeps_an_unstaged_edit_that_matches_the_planned_file(self) -> None:
@@ -1049,34 +1046,6 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD"), head)
         self.assertEqual(marker.read_bytes(), plan)
         self.assertEqual(self.output("show", f":{relative}"), staged)
-        self.assertEqual(path.read_text(), edited)
-
-    def test_recovery_reports_the_command_when_an_overlap_is_also_in_the_worktree(self) -> None:
-        relative = "config/example.conf"
-        path = self.checkout / relative
-        head = self.output("rev-parse", "HEAD")
-        target = self.peer_change(relative, "amount=2", "amount=3")
-        before = SETTINGS.replace("limit=5", "limit=6")
-        _ = path.write_text(before)
-        stopped = self.stop_move(target, "read-tree")
-        self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
-        marker = waiting_rows.move_marker(self.checkout)
-        plan = marker.read_bytes()
-        edited = before.replace("amount=2", "amount=8")
-        _ = path.write_text(edited)
-        self.run_git(self.checkout, "add", "--", relative)
-        errors = io.StringIO()
-
-        with chdir(self.checkout), redirect_stderr(errors):
-            self.assertEqual(waiting_rows.main(["fast-forward", target]), 1)
-
-        self.assertEqual(errors.getvalue().splitlines(), [
-            f"waiting_rows: {relative}: staged edit overlaps the interrupted move. "
-            + f"Inspect it with git diff --cached -- {relative}",
-        ])
-        self.assertEqual(self.output("rev-parse", "HEAD"), head)
-        self.assertEqual(marker.read_bytes(), plan)
-        self.assertEqual(self.output("show", f":{relative}"), edited)
         self.assertEqual(path.read_text(), edited)
 
     def test_a_retry_reaches_the_target_with_the_separate_edit_still_staged(self) -> None:

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.lib import conf
 from scripts.production import investigation, producer_map, queue_order, record_store, staff, the_list
@@ -318,6 +319,7 @@ class Arguments(argparse.Namespace):
     backup: Path | None = None
 
 
+@admitted
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="List 1103 owner move: write the lists, or apply corrected lists.")
     mode = parser.add_mutually_exclusive_group(required=True)

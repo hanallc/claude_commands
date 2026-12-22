@@ -17,6 +17,7 @@ from importlib import import_module
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.lib.user_zone import user_zone
@@ -2806,6 +2807,7 @@ class MigrationArguments(argparse.Namespace):
     apply: bool = False
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=("count", "migrate", "move-open"))

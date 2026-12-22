@@ -21,7 +21,7 @@ from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_wait import public_queue_text
 from scripts.build_targets import target_config, targets
-from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.build_targets.execution_transport import BoxTransport, HanaGpuNextestTransport
 from scripts.buildlog import machine_facts, repository, store
 from scripts.lib import conf, git_files
 from scripts.lint.memory_admit import gpu_test_repository, gpu_test_reservation, repository_run_owner, reserved_repository_runs
@@ -569,8 +569,9 @@ def aws_routes() -> AwsRoutes | ReadingState:
             continue
         try:
             transport = target_config.read_execution_transport(target)
-            if isinstance(transport, HanaGpuNextestTransport):
+            if isinstance(transport, BoxTransport):
                 aws.add(target.name)
+            if isinstance(transport, HanaGpuNextestTransport):
                 total = target_config.enabled_lane_limit(settings, target.name, "hana")
                 parent_lane_closed = isinstance(total, target_config.ClosedLane)
                 limit = (total if parent_lane_closed else

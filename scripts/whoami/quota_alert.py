@@ -1593,7 +1593,7 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
     profiles = _worker_default_profiles()
     if profiles and all(profile.family != family for profile in profiles):
-        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for worker.implement")
     return None
 
 

@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text import check as console_text
@@ -113,7 +114,9 @@ def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.
         if "author" in filing:
             requested_by = the_list.filing_requester(filing["author"], members)
     report = list_records.ListReport(decision.report, item.key, decision.words(item), submission_scope)
-    destination = the_list.file_report(route.keeper, report, " ".join(item.title.split()),
+    # A sent Proposal gets its title from the description. The file name omits punctuation and case.
+    title = review_submissions.submission_title(report.words) if filing is not None else " ".join(item.title.split())
+    destination = the_list.file_report(route.keeper, report, title,
                                        owner=owner, producer=route.producer, unit=unit,
                                        source=source, reservation=reservation, requested_by=requested_by)
     the_list.verify_report_destination(destination, report)
@@ -347,6 +350,7 @@ def close_ledger_line(ledger: Path, index: int, save: Callable[[], tuple[bool, s
     return changed, line
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     match arguments:
         case ["move", kind] if kind in DECISIONS:

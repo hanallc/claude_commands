@@ -45,6 +45,7 @@ if __name__ == "__main__":
 
 FEED_IMPORT_STARTED_AT_NS = time.time_ns()
 
+from scripts.build_targets.execution_transport import is_box_target
 from scripts.aws_target import config as aws_config
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code
@@ -130,7 +131,8 @@ def feed_code_paths() -> tuple[str, ...]:
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
     # Keep the offload sources in the version check without loading the Mac runner.
-    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/fix_return.py",
+    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/offload_folder_record.py",
+                  "scripts/mac_test/fix_return.py",
                   "scripts/buildlog/transfer_bytes.py", "scripts/mac_test/abandoned_sessions.py",
                   "scripts/lib/berth_board.py", "scripts/mac_test/nextest_log.py",
                   "scripts/mac_test/leftover_alert.py", "scripts/lib/mac_process_executable.py",
@@ -781,7 +783,6 @@ class PageOwnerLabels(TypedDict):
 # The target names that the page shows.
 LOCAL_TARGET = "natedev"
 MAC_TARGET = "mac"
-AWS_MACHINE_TARGETS = {"aws", "claude-aws", "hana-gpu"}
 EC2_INSTANCE_TYPE = re.compile(r"[a-z0-9-]+\.(?:nano|micro|small|medium|large|[0-9]*xlarge|metal(?:-[0-9]+xl)?)")
 
 
@@ -876,7 +877,7 @@ class RunningAwsPrices:
             request = state.placement_requests.get(assignment.episode)
             return (saved, request) if request is not None else None
         claim = step.remote_claim
-        if target == "hana-gpu" and isinstance(claim, placement.ProviderClaimReference):
+        if is_box_target(target) and isinstance(claim, placement.ProviderClaimReference):
             key = state.current_assignments.get(claim.episode, "")
             saved = state.assignments.get(key)
             request = state.placement_requests.get(claim.episode)
@@ -886,7 +887,7 @@ class RunningAwsPrices:
             return None
         if isinstance(run, LiveBuildRun):
             owner = wire.RunIdentity(run.pid, run.start_time)
-        elif target == "hana-gpu":
+        elif is_box_target(target):
             owner = wire.NO_RUN
         else:
             return None
@@ -904,7 +905,7 @@ class RunningAwsPrices:
                     and (isinstance(owner, wire.RunIdentity) or request.identity.verify == step.verify)
                     and (isinstance(saved.permission, placement.PermissionConsumed)
                          and saved.permission.consumed_at == step.started_at
-                         or target == "hana-gpu" and isinstance(saved.permission, placement.PermissionAvailable)
+                         or is_box_target(target) and isinstance(saved.permission, placement.PermissionAvailable)
                          and step.started_at == 0)):
                 matches.append((saved, request))
         return matches[0] if len(matches) == 1 else None
@@ -1354,7 +1355,8 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
-            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
+            if suffix := hold_words.saved_words(state.words, prefix=" | "):
+                parts.extend(staff_names.text_parts(suffix))
             notes["because_parts"] = parts
     return notes
 
@@ -3444,7 +3446,7 @@ def local_memory_wait_text(need: float, free: float) -> str:
 
 
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
-    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+    return admission_records.held_text(wait) + hold_words.saved_words(wait.words, prefix=" | ")
 
 
 AWS_SLOT_WAIT = "Waits for an AWS slot."
@@ -5701,7 +5703,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             unconfirmed = guest is None and assigned_guest and step.started_at > 0
             guest_gate = guest is not None or unconfirmed
             scaler = None if guest_gate else assigned_scaler_run(step)
-            hana_gpu = (step.assignment_target or step.assignment_host) == "hana-gpu"
+            hana_gpu = is_box_target(step.assignment_target or step.assignment_host)
             key = f"{placement.GUEST_GATE_REASON_LABEL}:{guest.attempt}" if guest else admission_records.execution_group(step, entry.owner)
             if key in remote_groups:
                 continue
@@ -6223,13 +6225,18 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         break
     for wait_row in waiting_rows:
         wait_row["key"] = step_key(wait_row)
+    registry = target_config.read_registry(repository_if_fixture_missing=True)
+    providers = gate_targets.caller_gate_registry(registry)
+    scalers = {target.name for target in providers if isinstance(target, target_config.ScalerTarget)}
+    scalers.add(placement.SCALER_GATE_REASON_LABEL)
     for running_row in work_rows:
         if "key" not in running_row:
             running_row["key"] = step_key(running_row)
         if shown_in_running_table(running_row):
             host_label = running_row.get("machine") or LOCAL_TARGET
             if (running_row.get("kind") == "cloud" or running_row.get("scaler_run")
-                    or host_label in AWS_MACHINE_TARGETS or running_row.get("assignment_target") in AWS_MACHINE_TARGETS):
+                    or any(name in scalers or is_box_target(name)
+                           for name in (host_label, running_row.get("assignment_target") or ""))):
                 name = running_row.get("machine_name", "")
                 if name == host_label or not EC2_INSTANCE_TYPE.fullmatch(name):
                     running_row["machine_name"] = "—"
@@ -6255,7 +6262,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         pressure_label = admission_records.pressure_text(pressure)
     elif isinstance(pressure, admission_records.PressureUnavailable):
         pressure_label = "unavailable: " + pressure.reason
-    registry = target_config.read_registry(repository_if_fixture_missing=True)
     page: MemoryPage = {
         "colors": configuration.colors,
         "staff_names": staff_display.registry(), "unit_open": staff_display.unit_open(),
@@ -6292,7 +6298,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             *guest_cleanup,
             *(f"Mac unplaced run: pid {run.pid}; {run.command}" for run in mac_reading.unplaced_runs)) if text),
         "targets": target_availability.availability_rows(snapshots, labels, zone),
-        "local_targets": [target.name for target in gate_targets.caller_gate_registry(registry)
+        "local_targets": [target.name for target in providers
                           if isinstance(target, target_config.LocalTarget)],
         "cloud_slots_used": cloud_slots_used, "cloud_slots": cloud_slots,
         "tokens": tokens,

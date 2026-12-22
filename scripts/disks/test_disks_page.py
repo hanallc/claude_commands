@@ -326,6 +326,20 @@ window.fetch = async (url, options) => {
                                   "1 minute ago", "2 hours ago", "Cleanup starts below 300 GiB free (20%).",
                                   "The cleanup floor is unknown."])
 
+    def test_the_drive_bar_leaves_only_free_space_empty_and_meets_the_cleanup_mark(self) -> None:
+        rendered = cast(list[str], self.run_drive("""
+            result = [300, 200].map(free => headHtml({
+                mount: "/", total: 1000 * GIB, used: (950 - free) * GIB, free: free * GIB, floor: 200 * GIB
+            }));
+        """))
+        for markup, expected in zip(rendered, (70, 80), strict=True):
+            card = ElementTree.fromstring(f"<section>{markup}</section>")
+            fill = card.findall(".//div[@class='used']")[0].attrib["style"]
+            mark = card.findall(".//div[@class='floor']")[0].attrib["style"]
+            self.assertEqual(fill, f"width:{expected}.00%")
+            if expected == 80:
+                self.assertEqual(fill.removeprefix("width:"), mark.removeprefix("left:"))
+
     def test_the_slider_runs_on_a_log_scale_from_the_least_value_to_the_largest_top_folder(self) -> None:
         result = self.run_page("""(() => {
             const range = sliderRange(data.tree, data.settings);
@@ -364,25 +378,56 @@ window.fetch = async (url, options) => {
 
     def test_the_fault_shows_immediately_and_only_configured_hosts_keep_sizes(self) -> None:
         self.assert_status_scenario(r"""
-let fault=true, available=false, free=41;
+let state='fault', available=false, free=41;
 const saved={version:2,updated_at:now/1000,roots:[{path:'/',folders:{'/':{bytes:20,measured_at:1}}}]};
 function render(){}
 const fetch=async(url)=>url===DATA_FILE ? jsonReply({drives:[{mount:'/',free}]})
- : available ? jsonReply(saved) : jsonReply({size_report_fault:fault,last_report:saved},404);
+ : available ? jsonReply(saved) : jsonReply({size_report_state:state,last_report:saved},404);
 START
 (async()=>{
  await pageRefresh.refresh();
  if(parts.word.textContent!=='Live') throw new Error(`Expected Live, got ${parts.word.textContent}.`);
  if(repair.hidden || data.drives[0].tree.size!==20 || data.drives[0].free!==41)
   throw new Error('The fault shows with the last sizes and the current capacity.');
+ if(!notice.hidden) throw new Error('The fault hides the service notice.');
  available=true;
  await pageRefresh.refresh();
  if(!repair.hidden) throw new Error('The fault clears when the report arrives.');
  available=false;
- fault=false;
+ state='no_setting';
  await pageRefresh.refresh();
  if(!repair.hidden || !measureButton.hidden || data.drives[0].tree || data.drives[0].free!==41)
   throw new Error('A host without a report path shows only capacity.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_the_service_notice_replaces_a_walk_with_the_last_complete_sizes(self) -> None:
+        self.assert_status_scenario(r"""
+const report=(state,bytes)=>({version:2,updated_at:now/1000,roots:[
+ {path:'/',state,folders:{'/':{bytes,measured_at:1}}}
+]});
+const saved=report('ready',20);
+let live=report('walking',7), posts=0;
+function render(){}
+const fetch=async(url)=>{
+ if(url===MEASURE) posts++;
+ if(url===DATA_FILE) return jsonReply({drives:[{mount:'/',free:41}]});
+ return live ? jsonReply(live) : jsonReply({size_report_state:'not_on_yet',last_report:saved},404);
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ if(data.drives[0].state!=='walking') throw new Error('The page shows the active walk.');
+ live=null;
+ setMeasuring({});
+ await pageRefresh.refresh();
+ if(notice.hidden || !repair.hidden || !measureButton.hidden || measuring || posts || data.drives[0].tree.size!==20)
+  throw new Error('The service notice keeps the sizes and stops the measure.');
+ if(data.drives[0].state!=='ready') throw new Error('The saved sizes replace the active walk.');
+ live=saved;
+ await pageRefresh.refresh();
+ if(!notice.hidden || measureButton.hidden) throw new Error('A report restores the button and hides the notice.');
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
@@ -692,7 +737,8 @@ const measureButton={disabled:false,setAttribute(key,value){this[key]=value;},qu
 }};
 const measureIssue={hidden:true,textContent:''};
 const repair={hidden:true};
-const elements={'measure-now':measureButton,'measure-failure':measureIssue,'disks-repair':repair};
+const notice={hidden:true};
+const elements={'measure-now':measureButton,'measure-failure':measureIssue,'disks-repair':repair,'disks-not-on':notice};
 document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
 const jsonReply=(value,status=200)=>new Response(JSON.stringify(value),{status});

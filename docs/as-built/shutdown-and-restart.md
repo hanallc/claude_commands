@@ -29,14 +29,25 @@ The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
 A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
-The read window ends `stop_grace_seconds` + `kill_grace_seconds` after the first signal or at the operation deadline, whichever comes first.
-The stop always checks the conversation once, even if the window has closed.
-The stop accepts a `StoppedConversation` result even if the read ends after the window closes.
-If the daemon still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
+At the end of the scan, Codex excludes unknown processes only when the system confirms their exit.
+Linux checks the process's own `stat` file. macOS checks the process identity.
+A missing session leader or an unreadable process keeps the conversation unknown.
+A process with `--no-daemon` gets one read without a wait.
+A daemon client gets a read window from the first signal.
+The window includes `stop_grace_seconds`, `kill_grace_seconds` and the 60 s Codex default for `thread_unload_delay_secs`.
+An earlier operation deadline limits the window.
+The stop checks the conversation at least once and repeats the check every 0.1 s.
+The first read that proves the thread absent ends the wait, even if that read finishes after the deadline.
+The stop prints this line once when it starts to wait for the daemon.
 
-> The Codex daemon still lists the thread after the process ended. Run agents resume NAME
+> Codex keeps the conversation for about 60 s after its session ends.
 
-Use the session ID for NAME if the session has no staff row.
+These rules apply to staff and hand sessions for stop, stop --all, restart, restart-one, reboot and cast.
+`restart-one` reserves the extra 60 s until it identifies the process.
+It keeps the extra time only for a daemon client.
+If Codex still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
+
+> Codex still holds the conversation: another Codex session has it open, or a message started a turn. Close the other session if there is one, then run the command again.
 
 SESSION is a staff id, a session id, a unique name, or a staff path.
 A staff path is the full path, such as `hana/assembly/fix2`, or a path under a showrunner, such as `assembly/fix2`.
@@ -320,6 +331,15 @@ It can retire a prompt observed before the stop and preserves a prompt first obs
 Stall-watch retries a failed retirement.
 A move reuses the prepared launch and pane when they identify the same live unit.
 Before launch, Herdr checks that the selected pane contains its empty shell.
+Herdr resets the keyboard mode on the shell terminal before each Ctrl-G.
+It writes the reset and a random title together.
+It waits for the pane to report that title, then restores the printable characters of the previous title.
+If the terminal lookup or write fails, Herdr prints a warning and sends Ctrl-G.
+Ctrl-G clears unfinished shell input.
+If the last line ends in `3;5u`, Herdr repeats the reset and Ctrl-G.
+For a continuation prompt, Herdr reads the screen again without another Ctrl-G.
+If the title or a clean prompt does not appear before the deadline, Herdr sends no command.
+The error names the missing step.
 A selected caller hands off the batch before any signal.
 Linux uses a user systemd service.
 macOS uses a detached process.
@@ -378,7 +398,10 @@ The unit starts its opening prompt after the move deadline scope ends.
 The native identity check and the first submission share `opening_prompt_seconds`.
 An earlier deadline in the member thread shortens this window.
 If Herdr reports `not_sent` or `unknown`, the move sends the message once through `_deliver_move_prompt`.
-The move does not read the transcript again.
+After submission, the move allows up to `opening_prompt_seconds` for a real answer or the start of compaction.
+The move deadline can shorten this wait.
+The move checks the destination session's compaction marker and transcript immediately and then once each second.
+Compaction that starts after launch counts immediately, even if submission has not yet returned.
 The row records whether the relay sent or queued the message or could not confirm delivery.
 If delivery remains unconfirmed, the move prints the manual `send.py` command to stderr.
 The row keeps the manual `send.py` command in `resume_command` while delivery is pending or unconfirmed.
@@ -622,6 +645,17 @@ Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
 
+Retirement removes build folders only for a test unit with a recorded output assignment.
+The journal saves the verified output path before checkout removal.
+If retirement cannot verify the assignment, it reports the reason and keeps the output.
+Retirement keeps any folder that another unit uses.
+If retirement keeps no work, it checks the path again and removes the empty output folder, then the empty unit folder.
+Retirement reports a nonempty folder and keeps it and its parent.
+Retirement clears the staff receipt before it removes the build folders.
+If folder removal fails, the journal stays.
+Run `agents retire STAFF_ID` again to finish the removal.
+A live unit keeps its build output.
+
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
@@ -823,19 +857,27 @@ The command reports the staff id, account and tab.
 
 `agents rename OLD NEW` renames the staff row and retains the staff id.
 It updates the session label and tab title.
-The staff document path still names the original folder.
+When the document folder has the old name, the command moves it to the new name and updates the staff document path.
 Rename and retire refuse while the producer has a pending admission.
 
-`agents retire NAME [--to PRODUCER]` requires a handoff file and no open questions.
-Without `handoff.md`, it asks the producer for the file and returns.
+`agents retire NAME [--to PRODUCER]` requires no open questions.
+If a real producer without a clone source lacks `handoff.md`, the command requests the file and returns.
 The command stops the conversation and closes its tab before it reads the open List items.
 It moves those items with log source `agents retire` and tells each item's showrunner.
 The retirement receipt keeps the session id and notices.
 The command records notice delivery after the send succeeds.
 A retry refuses if the producer has a different session id.
 The command removes the staff record after a final read confirms that no open List items remain assigned to the producer.
-It keeps the conversation files and document folder.
-A producer clone skips the handoff.
+It keeps the conversation files.
+A real producer keeps its document folder.
+The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
+It keeps unsafe or shared folders and prints the path and the reason.
+The command checks only the recorded local folder directly under `producer_folder_root`.
+It holds the start lock for the folder name and checks all staff rows, clones, pending starts, and the folder mount.
+It prints the path before removal.
+If a system error interrupts removal, the command keeps the receipt. Run `agents retire NAME` again to finish.
+Producer clones and test producers skip the handoff request.
+The command can retire a test producer in one run without `handoff.md`.
 When staff removes a test producer, it records the model keys for the producer's current and former names.
 `agents prune-test-state` removes those model overrides after the test producer is absent.
 After the registry save succeeds, prune clears the keys for the overrides it removed.
@@ -870,6 +912,7 @@ An empty labeled shell does not count as a live session.
 Adoption by name checks the launch arguments for a bound profile. Only cast checks the live conversation during adoption.
 It records that session as `current_session` and preserves its account and working folder.
 It records the configured producer folder as the document location.
+It saves the proved account home in the staff row before it publishes the pane binding.
 It publishes a retained binding when the live session has a proved pane.
 Two live sessions cause refusal before any staff write or launch.
 An unproved live session also causes refusal.
@@ -1345,6 +1388,8 @@ The record holds only rows that a restart starts:
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
 - An id stays only after a failure that a retry can fix, such as an unreadable dispatch record.
 `shutdown_record.update` holds the record lock for each change.
+If the command time limit ends first, the error names that limit.
+If the lock wait ends first, the error says "the record is busy".
 Unscoped `held-sessions` prunes confirmed live entries after a complete liveness read.
 It checks current liveness again under each row lock.
 It saves the live tab positions and preserves recorded stopped rows.
@@ -1395,7 +1440,11 @@ The worker check uses the same function as the Codex row check.
 `agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its current Herdr pane.
 The command reads the active staff row by ID and requires a restart reason.
 It checks that the pane's foreground process belongs to the row's current conversation.
-It checks that the agent is idle before it stops the process.
+The command shares pane replies until it sends the stop signal.
+A full shell scan uses the Herdr socket and reads each missing reply through the command line.
+The command reads the source pane again for each idle check.
+It checks the process, conversation, idle state, and empty composer again before the signal.
+After the signal, it reads fresh pane data.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.

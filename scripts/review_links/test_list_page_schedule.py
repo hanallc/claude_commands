@@ -1085,6 +1085,19 @@ document.body.append(result);
             _ = self.render_card_fixture(root)
         self.assertEqual([path for path in stamps if path.name == console.SEEN_NAME], [])
 
+    def test_a_decoded_list_row_opens_no_file_and_stays_a_studio_source(self) -> None:
+        item = self.add("Read this row once")
+        _ = the_list.refresh_list_projections()
+        first = the_list.list_folder_projections(MORTY.id)
+        entry = list_records.list_folder_identity(MORTY.id).with_name(".list-projection") / f"{item.id}.json.z"
+        with (studio_cache.recorded_reads() as stamps,
+              patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened):
+            second = the_list.list_folder_projections(MORTY.id)
+        self.assertEqual(second.rows, first.rows)
+        self.assertEqual([row.summary.number for row in second.rows], [item.number])
+        self.assertIn(entry, stamps)
+        self.assertNotIn(entry, [cast(Path, call.args[0]) for call in opened.call_args_list])
+
     def test_nav_marks_new_update_times_and_keeps_read_operations_out_of_the_page(self) -> None:
         pages = tuple(page for page in console.read_pages() if page.identity == "studio")
         root = self.root / "reviews"
@@ -1507,8 +1520,8 @@ const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])'
  .map(row=>Number(row.dataset.number)).sort((a,b)=>a-b);
 check(count(chips[0])===chips.slice(1).reduce((sum,button)=>sum+count(button),0),
  'The status counts sum to All.');
-check(total.textContent.endsWith(' · '+(count(chip('needs-me'))+count(chip('answered')))+' need you'),
- 'The total adds the Needs me and Answered counts and has no unread count.');
+check(total.textContent.endsWith(' · '+count(chip('needs-me'))+' need you'),
+ 'The total excludes answers that only need reading.');
 entries.forEach(([name,shown,counted],index)=>{
  const button=chips[index];
  button.click();
@@ -5178,6 +5191,30 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             self.assertEqual(place.call_count, 3)
             place.assert_called_with(moved.current_session)
 
+    def test_a_slow_producer_check_does_not_hold_the_list_page(self) -> None:
+        root = self.root / "reviews"
+        item = self.add("Check a producer's work")
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+        release, checked = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_place(_session: staff.StaffId) -> HerdrPlace:
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            checked.set()
+            raise OSError("Producer offline")
+
+        with (patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", 0.01),
+              patch.object(session_pane, "session_place", side_effect=slow_place) as place):
+            for _ in range(2):
+                self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
+            self.assertFalse(checked.is_set(), "the page waited for the producer check")
+            place.assert_called_once_with(DWIGHT.current_session)
+            release.set()
+            self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
+            with patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS):
+                self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
+            place.assert_called_once_with(DWIGHT.current_session)
+
     def test_question_start_error_records_a_failure_and_logs_one_line(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
@@ -5437,7 +5474,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
         markup = without_scripts(list_page.render(root, include_counts=False, status=status,
                                                   query='type=question&show=answering').decode())
         self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="0"')
-        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
+        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
         self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
         assert row is not None
@@ -5525,8 +5562,8 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  document.querySelector('[data-list]').dataset.undoSeconds='0';
  const item=row(1),chip=name=>document.querySelector('#filter-show-'+name);
  const answer=()=>item.querySelector('.list-row [data-new-answer]');
- check(chip('answered').dataset.filterCount==='1' && chip('needs-me').dataset.filterCount==='0',
-  'Only Answered counts the item with an open approval and an unread reply.');
+ check(chip('answered').dataset.filterCount==='1' && chip('needs-me').dataset.filterCount==='1',
+  'Answered counts the reply. Needs me counts the open approval.');
  check(item.dataset.replyPill==='needs-me' && answer()?.textContent==='New answer',
   'The New answer mark shows beside the Needs me pill.');
  chip('answered').click();await paint();
@@ -5552,7 +5589,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
                              what="Use the layout.", why="Check the layout.", config=False,
                              requester=MORTY.id, source="morty")
         body = without_scripts(list_page.render(self.root / "reviews", include_counts=False).decode())
-        for chip, count in (("question", 1), ("answered", 0), ("needs-me", 0)):
+        for chip, count in (("question", 1), ("answered", 0), ("needs-me", 1)):
             self.assertRegex(body, rf'data-filter-value="{chip}"[^>]*data-filter-count="{count}"')
         with self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin)
@@ -5591,7 +5628,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
   check(!row(1).hidden,'The item shows in '+name+'.');
   check(['all','needs-me','question'].every(name=>chip(name).dataset.filterCount==='1'),
    'Each chip counts the item once.');
-  check(document.querySelector('[data-list-count]').textContent.endsWith(' · 1 need you'),
+  check(document.querySelector('[data-list-count]').textContent.endsWith(name==='needs-me' ? '1 thing needs you' : ' · 1 need you'),
    'The total counts the item once.');
  }
 """)
@@ -5610,10 +5647,10 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
                 r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
                 + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]}
 
-        self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "late": "0", "needs-me": "0", "question": "1",
+        self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "late": "0", "needs-me": "1", "question": "1",
                                      "answered": "0", "blocked": "0", "paused": "0", "delivered": "0", "closed": "0",
                                      "parked": "0", "scheduled": "0"})
-        self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
+        self.assertEqual(shown("type=question"), {"all": "1", "needs-me": "1", "question": "1", "answering": "0", "answered": "0",
                                                   "closed": "0", "parked": "0"})
 
     def test_a_scheduled_item_shows_under_the_last_show_chip(self) -> None:
@@ -5705,7 +5742,7 @@ const pills=Array.from(document.querySelectorAll('[data-list-item][data-number="
  pill=>pill.textContent);
 if(pills.join()!=='Question') failures.push('The question row shows one Question pill.');
 document.querySelector('#filter-type-question').click();
-if(shown()!=='all,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
+if(shown()!=='all,needs-me,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
 document.querySelector('#filter-type-all').click();
 if(shown()!==all) failures.push('All types again: '+shown());
 const result=document.createElement('p');
@@ -5733,14 +5770,14 @@ document.body.append(result);
             self.studio_review_check(r"""
  const show=name=>document.querySelector('#filter-show-'+name);
  const visible=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>row.dataset.number).join();
- check(show('question').dataset.filterCount==='1' && show('needs-me').dataset.filterCount==='1',
-  'Question and Needs me each count one item.');
+ check(show('question').dataset.filterCount==='1' && show('needs-me').dataset.filterCount==='2',
+  'Needs me counts the question and the marked item.');
  show('question').click();await paint();
  check(visible()==='1','Question shows only the open question.');
  const question=await openRow(row(1));
  check(!question.querySelector('[data-needs-me]'),'The question has no Needs me box.');
  show('needs-me').click();await paint();
- check(visible()==='2','Needs me shows only the marked work item.');
+ check(visible()==='2,1','Needs me shows the marked item and the question in order: '+visible());
  const task=await openRow(row(2));
  check(task.querySelector('[data-needs-me]')?.textContent==='You: Name the cable.','The work item shows its sentence.');
  show('all').click();await paint();
@@ -5787,6 +5824,8 @@ document.body.append(result);
                     row = replace(row, unread_since=NOW, log=(*row.log, reply))
                 rows.append(list_page.ListRecord(MORTY.id, row))
                 expected[list_page.ListChip.ALL].append(number)
+                if state is list_records.ItemState.NEW:
+                    expected[list_page.ListChip.NEEDS_ME].append(number)
                 if chip is not list_page.ListChip.ALL:
                     expected[chip].append(number)
         closed = replace(base, number=len(rows) + 1, state=list_records.ItemState.CLOSED, closed=NOW,
@@ -5883,7 +5922,9 @@ document.body.append(result);
  show('needs-me');
  input.value='Only this row';input.dispatchEvent(new Event('input'));
  await new Promise(resolve=>setTimeout(resolve,150));
- check(!row.hidden && count.textContent.startsWith('1 of 2'),'Search finds the waiting row in Needs me.');
+ const searchRows=document.querySelectorAll('[data-list-item]');
+ check(searchRows.length===2 && [...searchRows].filter(item=>!item.hidden).length===1 && !row.hidden &&
+  count.textContent==='1 thing needs you','Search finds the waiting row in Needs me.');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -5900,6 +5941,18 @@ document.body.append(result);
  finishPost({reason:'Fixture refuses Unpark.'});await flush();
  check(!row.hidden && row.dataset.replyChip==='parked' && count('parked')==='1' && count('answering')==='0',
   'A refusal restores the Parked chip and its count.');
+""", reduced_motion=True, add_item=False)
+
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Use this layout.", why="Check the layout.", config=False, requester=MORTY.id, source="morty")
+        self.browser_action_sequence(r"""
+ show('parked');
+ const count=()=>document.getElementById('filter-show-needs-me').dataset.filterCount;
+ check(count()==='0','The parked approval does not count.');
+ submit('unpark');
+ check(count()==='1','The preview counts the approval immediately.');
+ finishPost({reason:'Fixture refuses Unpark.'});await flush();
+ check(count()==='0','The refusal restores the parked count.');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

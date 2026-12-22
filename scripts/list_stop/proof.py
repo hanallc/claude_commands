@@ -160,6 +160,7 @@ def main() -> int:
         return 2
     if sys.argv[1:2] == ["die"]:
         die(StopState(sys.argv[2]))
+    admission.prepare()
     proof = Proof()
     before = content()
     print(f"{sum(len(entries) for entries in before.values())} paths in the backup, {len(records())} List records")
