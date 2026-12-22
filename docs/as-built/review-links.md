@@ -256,12 +256,28 @@ Run the command again to finish an interrupted move.
 
 Select **Scheduled** to create a List item directly.
 Select the owner in **To**.
-Enter the instruction, a `Start` time, and an optional `Repeat` in the words box.
-The dialog shows an example for the start and repeat.
+Enter only the instruction in the words box.
+Select the start date and time below the instruction.
+The first start uses tomorrow morning at `later_morning` in your time zone.
+The label beside the time shows the UTC offset for the start.
+The start uses the present user time zone.
+If the zone changes while the dialog is open, the server refuses the Send and names the new zone.
+The dialog keeps the date and time, shows the new offset, and waits for another **Send**.
+Select a time from the list or type a 24-hour time.
+The list uses `park_time_step_minutes`.
+Select **Repeat** for a series.
+The date controls the weekly, monthly, and annual choices.
+Use **Custom…** to select the interval, days, and end.
+**Send** needs a future start that matches the rule.
+The message below the start gives the reason for a disabled **Send**.
+If a time occurs twice on the selected date, the label beside it says that the first one is used.
+If the server cannot read the time zone, the page keeps the owner name and **New item**, and the log names the error.
+The browser keeps the instruction, start, time zone, and rule together.
+During recovery, the dialog locks these fields and retries the same request.
 The dialog hides page details and attachment controls for Scheduled.
 **Send** closes the dialog immediately.
 The server checks the start and repeat before the Undo time starts.
-An invalid schedule reopens the dialog with the original words and the reason.
+If the server refuses the schedule, the dialog shows the original values and the reason.
 After the save, the toast shows the Scheduled receipt as plain text.
 The first line names the recipient, the producer when different, and the List item number.
 The receipt omits the source when it repeats the producer.
@@ -345,12 +361,12 @@ The server reads Git once at startup and again after each restart.
   - Its modification time is at or after process start, even before the server records its first stamp.
   - Its size or modification time differs from the recorded stamp.
 
-The navigation shows Accounts, AWS, AWS Machines, Builds, Disks, Mockups, Studio, Review, Placement disk POC, and Jack panel.
+The navigation shows Accounts, Alerts, AWS, AWS Machines, Builds, Disks, Jack panel, Mockups, Placement disk POC, Review, Studio, and Workflows.
 The desktop has no top bar: each page shows its title once, as its own heading.
 The two POC pages use their own layouts and styles. Each has a title and owner control.
 The other pages use `page_frame.STYLE`.
 Each page centers its main column in the console frame, with a maximum width of 1124px.
-A page whose `main` has the `page-wide` class uses the full pane width instead; the Builds page is the only one.
+Builds and Workflows use the `page-wide` class on `main` to use the full pane width.
 The title starts 32px from the top and left edges of that column.
 Each navigation page places `page_frame.title()` directly above its content.
 The title, status line and content use the same centered column on all console pages.
@@ -489,7 +505,7 @@ The refresh waits before the request and before the page update.
 The latest refresh continues when the quiet time ends.
 A page passes `page_version.script_version(*VERSION_PARTS)` to `title`, which puts it on the status line as `data-script-version`.
 `VERSION_PARTS` holds the page's static script, style and markup.
-The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` and the New item dialog script and style.
+The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` , the New item dialog script and style, and the shared date, time and schedule controls.
 A page in `change_page.document` adds `change_page.DOCUMENT_ASSETS`, the style and script around each page.
 `reloadForNewScript(page, held)` is the first step of each refresh after the loader's stale-request check.
 It runs before any page early return and before the page swaps content.
@@ -1631,7 +1647,8 @@ The month header has previous and next buttons.
 The grid starts on Sunday, marks today with a ring, and fills the selected day with the accent color.
 Past days are dimmed and disabled.
 A summary shows the resolved time beside **Save**.
-A skipped wall time advances by the daylight saving gap.
+In this calendar, a skipped wall time advances by the daylight saving gap.
+The compact schedule controls refuse a skipped time.
 A repeated wall time uses the earlier instant.
 The presets use the same conversion.
 **Save** is disabled unless that time is in the future.
@@ -1648,6 +1665,7 @@ Use Up and Down to move through the suggestions.
 While the list is open, Escape closes it. Enter accepts the highlighted suggestion; with none highlighted, Enter closes the list.
 With the list closed, Enter saves the time and Escape closes the picker.
 An invalid time uses the error color and disables **Save**.
+The summary beside a disabled **Save** gives the reason.
 Select **Save** to submit the chosen time.
 Escape closes the menu from a preset or the calendar.
 The hidden `later` field keeps the wall time for the draft.
@@ -3101,6 +3119,14 @@ Leave **At that time, do this** empty to park the item.
 Enter an instruction and choose a future start to schedule the item.
 The picker names the owner who receives the instruction and the producer who receives a copy.
 **Edit schedule** opens the picker for a Scheduled item.
+When the instruction has words, the picker uses the compact date, time, time zone, and repeat controls of **New item**.
+Without an instruction, the picker shows the open calendar and the **Time** field.
+The compact controls refuse a time that does not exist on the selected date.
+The picker then shows the reason and disables **Save**.
+When a time occurs twice on the selected date, the time zone label says that the first one is used.
+In the compact controls, select the date to open the calendar and select it again to close it.
+Use the arrow keys to move between days.
+Press Enter to select a day or Escape to close the calendar.
 **Start now** moves the pending run to the current time.
 The start message adds the words from the main box after the saved instruction.
 Each press replaces the box words for that run.
@@ -3112,6 +3138,7 @@ Clear the instruction to replace the schedule with a parking time or **Until del
 The **Repeat** menu appears when the picker has an instruction and a start.
 The menu offers **Does not repeat**, **Daily**, weekly, monthly, and annual presets, **Every weekday**, and **Custom…**.
 The date-based presets follow the selected start date.
+**Edit custom repeat** opens a selected custom rule again.
 **Custom recurrence** sets an interval in days, weeks, months, or years.
 For a weekly rule, select the weekdays.
 For a monthly rule, select a calendar day or a weekday pattern.
@@ -4194,6 +4221,19 @@ If **Your words** is blank, **Answer** sends the selected choice.
 The Undo toast shows **Saving.** while the Question card waits for the save.
 If the server refuses the save, the card shows **Not saved: <reason>**.
 The card keeps the notice, the words, and the selected choice when it reloads in the same Studio view.
+
+### Workflow page
+
+Select Workflows after Studio in the console menu to open `/console/workflow.html`.
+The shared heading shows the page owner and the New item button.
+The workflow examples make no changes to the List.
+Each request reads `config/workflow.conf` for the tabs, item types, steps, words and mark icons.
+The examples in `scripts/review_links/workflow_page.py` use fixed names for these words.
+
+Select a workflow and an example in the Show row.
+Use Play, the arrow buttons or the arrow keys to follow the item.
+The address ends in `#<workflow>/<scenario>/<step>`. The first step is zero.
+For example, `/console/workflow.html#code/normal/1` shows the second event.
 
 ### Mockups page
 
@@ -5386,8 +5426,10 @@ The sweep removes unconfirmed results, confirmation marks and Undo marks after `
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
-The server keeps one note per item in `<root>/.review-link-unapplied/`.
-The next answer removes the note. The words stay in the item.
+The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
+The next answer to the changed ask removes its note. The words stay in the item.
+A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
+The List shows no log entry for it. The server start sends it again with its own words.
 
 The log states are `stored`, `applied`, `refused`, `kept by rule 3` and `undone`.
 A 4xx response records `refused`. The log excludes the words and the page token.

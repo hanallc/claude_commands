@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import IO, cast, override
 from unittest.mock import patch
 
-from scripts.lib import conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import manifest
 from scripts.list_stop import admission, backup, list_stop
@@ -241,6 +241,55 @@ class ListStopTest(unittest.TestCase):
                 raise RuntimeError("the change failed")
         self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
         self.assertFalse(admission.is_stopped())
+
+    def check_recovery(self) -> None:
+        self.assertEqual(self.item.read_text(encoding="utf-8"), "old")
+        self.assertFalse(self.item.with_name("L2.md").exists())
+        saved = admission.read()
+        self.assertIs(saved.state if saved else None, StopState.RELEASED)
+        self.assertFalse(admission.is_stopped())
+
+    @contextmanager
+    def fail_folder_sync(self, state: StopState) -> Generator[None]:
+        sync = atomic_file.sync_folder
+
+        def fail_sync(folder: Path) -> None:
+            saved = admission.read()
+            if folder == self.root and saved and saved.state is state:
+                raise OSError(f"folder sync failed for {state}")
+            sync(folder)
+
+        with patch.object(atomic_file, "sync_folder", fail_sync):
+            yield
+
+    @contextmanager
+    def failed_switch(self, error: type[OSError]) -> Generator[list_stop.ListStop]:
+        with self.assertRaises(error):
+            with list_stop.list_stop("test") as stop:
+                stop.back_up()
+                stop.start_change()
+                _ = self.item.write_text("new", encoding="utf-8")
+                _ = self.item.with_name("L2.md").write_text("added", encoding="utf-8")
+                stop.start_check()
+                yield stop
+        self.check_recovery()
+
+    def test_switch_recovers_when_replace_fails(self) -> None:
+        with self.failed_switch(atomic_file.AtomicPublicationFailed) as stop:
+            with patch.object(os, "replace", side_effect=OSError("replace failed")):
+                stop.switch()
+
+    def test_switch_recovers_when_folder_sync_fails_after_replace(self) -> None:
+        with self.failed_switch(atomic_file.AtomicDurabilityUnconfirmed) as stop:
+            with self.fail_folder_sync(StopState.SWITCHED):
+                stop.switch()
+
+    def test_first_write_recovers_when_folder_sync_fails_after_replace(self) -> None:
+        with self.fail_folder_sync(StopState.STOPPED):
+            with self.assertRaises(atomic_file.AtomicDurabilityUnconfirmed):
+                with list_stop.list_stop("test"):
+                    self.fail("The change started after the first write failed.")
+        self.check_recovery()
 
     def test_a_release_before_the_switch_is_refused(self) -> None:
         process = self.start(KILLED, "changing", str(self.item))

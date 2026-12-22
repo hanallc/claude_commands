@@ -193,7 +193,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
         notice, = [entry.what for entry in item.log if isinstance(entry.what, list_records.PageFeedback)]
         self.assertEqual(notice.state, "sent")
 
-    def test_closed_record_files_one_task(self) -> None:
+    def test_closed_record_files_one_working_question(self) -> None:
         case, _, row = self.filed_studio_team_question()
         key = case.question("Choose the other layout.")
         path = case.question_path(key)
@@ -212,13 +212,18 @@ class MovedSaveTests(ReviewLinksServerFixture):
             assert isinstance(receipt, save_receipts.Done)
             self.assertEqual(receipt.response["studio_url"], cast(dict[str, str], json.loads(body))["studio_url"])
             sent.assert_called_once()
-            self.assertEqual(sent.call_args.args[0], row.keeper)
+            self.assertEqual(sent.call_args.args[0], record.owner)
+            self.assertIn("Use green.", cast(str, sent.call_args.args[2]))
         item, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
         self.assertIn(f"L{item.number}", cast(dict[str, str], json.loads(body))["studio_url"])
-        assert isinstance(item.report, list_records.ListReport)
-        self.assertEqual(item.report.words.count("Use green."), 1)
-        self.assertIn("Answer", item.report.words)
-        self.assertIn(review_page.card_url(key), item.report.words)
+        self.assertEqual(item.item_type, list_records.ItemType.QUESTION)
+        self.assertEqual(item.state, list_records.ItemState.WORKING)
+        self.assertEqual(item.owner, record.owner)
+        assert item.conversation is not None
+        opening, = item.conversation.messages
+        self.assertEqual(opening.words.count("Use green."), 1)
+        self.assertIn("Answer", opening.words)
+        self.assertIn(review_page.card_url(key), opening.words)
         self.assertEqual(path.read_bytes(), original)
 
     def test_failed_message_enters_the_server_retry(self) -> None:
@@ -405,5 +410,5 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertIn(history.words, messages[history.request_id].words)
         picture = messages["screenshot/" + history.request_id].words.splitlines()[-1]
         self.assertEqual(Path(picture).read_bytes(), base64.b64decode(PNG))
-        tasks = [entry.report for entry in the_list.records(row.keeper) if isinstance(entry.report, list_records.ListReport)]
-        self.assertEqual(sum(picture in report.words for report in tasks), 1)
+        questions = [entry.conversation for entry in the_list.records(row.keeper) if entry.conversation is not None]
+        self.assertEqual(sum(picture in message.words for question in questions for message in question.messages), 1)

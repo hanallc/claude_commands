@@ -1,7 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
 from scripts.build_queue import kill_action
-from scripts.review_links import go_ledger, review_save_bug
+from scripts.review_links import go_ledger, review_link, review_save_bug, unapplied_saves
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
@@ -1326,7 +1326,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         try:
                             result = results.get(timeout=TEST_HANG_GUARD_SECS)
                         except queue.Empty:
-                            self.fail(f"The console probe stopped at this step. {step}")
+                            self.fail(browser.probe_failure(f"The console probe stopped at this step. {step}"))
                         if isinstance(result, FirefoxExited):
                             with browser.log.open("rb") as stream:
                                 _ = stream.seek(log_start)
@@ -2364,9 +2364,9 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             with self.subTest(finding='F015'):
                 before_decline = next(item for item in review_items.read(case.root) if item.key == proposal)
                 with patch.object(cache, 'get', return_value=before):
-                    status, reply = self.post(review_page.PAGE_PATH, case.card_body(before, proposal, 'decline'))
-                self.assertEqual(status, 409, reply)
-                self.assertEqual(next(item for item in review_items.read(case.root) if item.key == proposal), before_decline)
+                    _ = self.post_kept(review_page.PAGE_PATH, case.card_body(before, proposal, 'decline'), "Decline", "")
+                after_decline = next(item for item in review_items.read(case.root) if item.key == proposal)
+                self.assertEqual((after_decline.state, after_decline.owner), (before_decline.state, before_decline.owner))
 
     def test_review_saves_unchanged_questions_with_a_prerequisite(self) -> None:
         case = self.review_fixture()
@@ -2437,13 +2437,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
 
         with patch.object(self.server, 'review_cache', cache), patch.object(self.server, 'delivery_status', case.status), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'), patch.object(change_page, 'deliver', side_effect=deliver):
-            status, body = self.post(review_page.PAGE_PATH, form)
-            self.assertEqual(status, 409, body)
+            _ = self.post_kept(review_page.PAGE_PATH, form, "Approve", "")
             self.assertEqual(deliveries, [])
-            fresh = cache.get()
+            fresh, _ = cache.publish_record(cache.get(), proposal)
             self.assertEqual(fresh.records[proposal].owner, runner.id)
             status, body = self.post(review_page.PAGE_PATH, case.card_body(fresh, proposal, 'approve'))
             self.assertEqual(status, 200, body)
+            self.assertNotIn(b'"applied": false', body)
             self.assertTrue(complete.wait(TEST_HANG_GUARD_SECS))
         delivery, = deliveries
         self.assertEqual(delivery.recipients, (runner.id,))
@@ -2724,17 +2724,23 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                                      (list_page.STUDIO_CARD_PATH, studio_page.PAGE_PATH, 'Studio')):
             with self.subTest(page=page):
                 attempt = secrets.token_hex(16)
-                reason = review_page.REVIEW_REVISION_CHANGED
-                status, body = self.post(path, re.sub(r'revision=[^&]+', 'revision=stale', form),
+                changed = re.sub(r'revision=[^&]+', 'revision=stale', form)
+                _ = self.post_kept(path, changed, "Works", words, attempt=attempt)
+                self.assertEqual(self.review_save_report(form, attempt, "lost", referral=referral),
+                                 (200, {"outcome": "saved", "words_saved": True}))
+                # A retry without a first save is still an invalid request.
+                attempt = secrets.token_hex(16)
+                reason = "No saved Review words were found."
+                status, body = self.post(path, form + "&feedback_retry=1",
                                          headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-                self.assertEqual((status, json.loads(body)), (409, {'reason': reason, 'failure_attempt': attempt}))
+                self.assertEqual((status, json.loads(body)), (400, {'reason': reason, 'failure_attempt': attempt}))
                 status, result = self.review_save_report(form, attempt, reason, referral=referral)
                 self.assertEqual((status, result), (200, {'outcome': 'refused', 'reason': reason,
                     'save_fault': 'Save failed at 7:30 AM; sent to save-holder', 'alert_pending': False}))
                 self.assert_save_fault(result)
                 self.assertIn(f'Page: {page}.', self.save_alerts[-1])
                 self.assertIn(key, self.save_alerts[-1])
-                self.assertIn(reason, self.save_alerts[-1])
+                self.assertIn("Check the failed operation on the page.", self.save_alerts[-1])
                 self.assertNotIn(words, self.save_alerts[-1])
         self.assertEqual(len(self.save_alerts), 2)
         self.assertEqual(investigation.records(holder.id), [])
@@ -2764,9 +2770,9 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         lock = record_store.state_root() / ".review-save-faults" / "state.lock"
         lock.parent.mkdir(exist_ok=True)
         with file_lock.exclusive(lock):
-            status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=old', form),
+            status, body = self.post(review_page.PAGE_PATH, form + "&feedback_retry=1",
                                      headers={review_page.SAVE_ATTEMPT_HEADER: attempt}, wait_for_delivery=False)
-            self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+            self.assertEqual((status, json.loads(body)), (400, {"reason": "No saved Review words were found.",
                                                                  "failure_attempt": attempt}))
             self.assertEqual(self.save_alerts, [])
         self.assertTrue(self.review_posts.wait_until_none_run())
@@ -2777,26 +2783,26 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
         attempt = secrets.token_hex(16)
         with patch.object(review_save_bug, "_write", side_effect=OSError("disk full")):
-            status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=old', form),
+            status, body = self.post(review_page.PAGE_PATH, form + "&feedback_retry=1",
                                      headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-            self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+            self.assertEqual((status, json.loads(body)), (400, {"reason": "No saved Review words were found.",
                                                                  "failure_attempt": attempt}))
             self.assertEqual(self.review_save_report(form, attempt, "lost", retry_alert=False), (200, {
-                "outcome": "refused", "reason": review_page.REVIEW_REVISION_CHANGED, "alert_pending": True}))
+                "outcome": "refused", "reason": "No saved Review words were found.", "alert_pending": True}))
         self.assertEqual(self.save_alerts, [])
         self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
 
     def test_repeated_review_save_refusals_count_each_attempt_once(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
-        stale = re.sub(r'revision=[^&]+', 'revision=old', form)
+        invalid = form + "&feedback_retry=1"
         _ = write_config_fixture(conf.path("review_links"), "save_fault.repeat_minutes=2\n")
         with patch.object(review_save_bug, "datetime", wraps=datetime) as clock:
             for minute in (0, 1, 2):
                 clock.now = Mock(return_value=datetime(2026, 6, 3, 12, tzinfo=timezone.utc) + timedelta(minutes=minute))
                 attempt = secrets.token_hex(16)
-                status, body = self.post(review_page.PAGE_PATH, stale, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-                self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                status, body = self.post(review_page.PAGE_PATH, invalid, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                self.assertEqual((status, json.loads(body)), (400, {"reason": "No saved Review words were found.",
                                                                      "failure_attempt": attempt}))
                 self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
         self.assertEqual(len(self.save_alerts), 2)
@@ -2830,12 +2836,19 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         attempt = secrets.token_hex(16)
         marked = {send_hold.HOLD_HEADER: '1', 'Content-Type': 'application/x-www-form-urlencoded',
                   review_page.SAVE_ATTEMPT_HEADER: attempt}
-        with patch.object(send_hold, 'RELEASE_GRACE_SECONDS', 0.0):
+        with (patch.object(send_hold, 'RELEASE_GRACE_SECONDS', 0.0),
+              patch.object(self.server, "store_folder", case.root),
+              patch.object(review_link, "review_root", return_value=case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
             status, hold, fields = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, 'held'))
             status, hold, reply = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
-        self.assertEqual((status, hold), (409, ''))
-        self.assertEqual(reply, {'reason': review_page.REVIEW_REVISION_CHANGED, 'failure_attempt': attempt})
+            self.assertEqual((status, hold, reply.get("applied")), (200, '', False), reply)
+            note = unapplied_saves.find(case.root, str(fields["hold"]))
+            assert isinstance(note, unapplied_saves.Note)
+            self.assertEqual(note.words, words)
+            sent.assert_called_once()
+            self.assertIn(words, str(sent.call_args))
         self.assertTrue(self.review_posts.wait_until_none_run())
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
             status, hold, expired = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
@@ -2843,7 +2856,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             'reason': 'This send was undone or its result expired.', 'hold_state': 'missing'}))
         status, report = self.review_save_report(form, attempt, cast(str, expired['reason']))
         self.assertEqual(status, 200)
-        self.assert_save_fault(report)
+        self.assertEqual(report, {"outcome": "saved", "words_saved": True, "hold": fields["hold"]})
+        self.assertEqual(self.save_alerts, [])
 
     def test_lost_review_replies_wait_for_their_own_outcomes(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
@@ -3317,7 +3331,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         restarted = serve.StudioSendHolds(folder, send_hold.replay_to("127.0.0.1", self.port),
-                                          record_replay=reopened.record_hold_replay)
+                                          attempts=reopened)
         self.addCleanup(restarted.stop_if_idle)
         with (patch.object(self.server, "send_holds", restarted), patch.object(self.server, "review_attempts", reopened),
               patch.object(change_page, "send_to_staff"), patch.object(cache, "save", wraps=cache.save) as save):
@@ -3452,7 +3466,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         attempts_folder = self.server.review_attempts.folder
         recovered_attempts = serve.ReviewSaveAttempts(attempts_folder)
         replay = Mock()
-        restarted = serve.StudioSendHolds(folder, replay, record_replay=recovered_attempts.record_hold_replay)
+        restarted = serve.StudioSendHolds(folder, replay, attempts=recovered_attempts)
         self.addCleanup(restarted.stop_if_idle)
         restarted.recover()
         self.assertFalse(restarted.send_now(hold_id))
@@ -4018,7 +4032,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertEqual(command[command.index('--item')+1], reply_key)
             token = command[command.index('--question')+1]
             self.assertNotEqual(token, initial.reply_token)
-            self.assertEqual(self.post(review_page.PAGE_PATH, post)[0], 409)
+            _ = self.post_kept(review_page.PAGE_PATH, post, "Ask question", followup)
             send.assert_called_once()
             with self.assertRaises(question_record.AnswerRefused):
                 _ = change_page.answer_item(reply_key, 'Old reply.', initial.reply_token, case.status)
@@ -4026,13 +4040,14 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertTrue(change_page.answer_item(reply_key, 'Yes, use the narrow layout.', token, case.status))
             self.assertFalse(change_page.answer_item(reply_key, 'Yes, use the narrow layout.', token, case.status))
             returned, _ = cache.publish_record(cache.get(), key)
-            self.assertEqual(self.post(review_page.PAGE_PATH, post)[0], 409)
+            _ = self.post_kept(review_page.PAGE_PATH, post, "Ask question", followup)
             self.assertEqual(returned.records[key].type, review_items.ReviewType.RESPONSE)
             self.assertEqual(review_items.source_path(returned.records[key]), path)
             self.assertIn(b'Yes, use the narrow layout.', self.request(card_url).body)
             self.assertEqual([record.path for record in update_registration.question_records_for_owner(owner.id)], [path])
 
-            status, body = self.post(review_page.PAGE_PATH, case.card_body(returned, key, 'read'))
+            current, _ = cache.publish_record(cache.get(), key)
+            status, body = self.post(review_page.PAGE_PATH, case.card_body(current, key, 'read'))
             self.assertEqual(status, 200, body)
             result = cast(dict[str, object], json.loads(body))
             self.assertEqual(result['state'], 'Done')
@@ -4582,10 +4597,11 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     with self.subTest(path=path, action=action):
                         body = case.body(key, action, "Check the desktop layout.") + "&" + urlencode({
                             "revision": shown[1].decode(), "later": until.isoformat()})
-                        status, reply = self.post(path, body, headers={send_hold.REPLAY_HEADER: "1"})
-                        self.assertEqual(status, 409, reply)
+                        label = {"later": "Later", "answer": "Answer", "question": "Ask question"}[action]
+                        _ = self.post_kept(path, body, label, "Check the desktop layout.")
         send.assert_not_called()
-        self.assertEqual(list_records.load(row.keeper, row.item.id), reassigned)
+        current = list_records.load(row.keeper, row.item.id)
+        self.assertEqual(replace(current, log=reassigned.log, updated=reassigned.updated), reassigned)
 
     def test_studio_question_rechecks_owner_when_saving_after_validation(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -4606,8 +4622,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 with self.subTest(outcome=outcome):
                     _ = the_list.update(row.keeper, row.item.id, {"owner": row.item.owner}, source="nate")
                     body = case.body(key, outcome, "Check the mobile layout.") + "&" + urlencode({"revision": shown[1].decode()})
-                    status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
-                    self.assertEqual(status, 409, reply)
+                    label = "Answer" if outcome == "answer" else "Ask question"
+                    _ = self.post_kept(review_page.PAGE_PATH, body, label, "Check the mobile layout.")
             self.assertEqual(save.call_count, 2)
         send.assert_not_called()
         self.assertEqual(list_records.load(row.keeper, row.item.id).filed_exchanges, row.item.filed_exchanges)

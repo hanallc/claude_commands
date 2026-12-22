@@ -351,10 +351,12 @@ def old_forms(proof: Proof) -> None:
     status = change_page.DeliveryStatus(root)
     cache = review_page.ReviewSnapshotCache(root, start_worker=False)
     sent: list[staff.StaffId] = []
+    messages: list[str] = []
 
     def accept(recipient: staff.StaffId, sender: str, message: str, *, key: str) -> change_page.DeliveryConfirmed:
         assert sender and message and key
         sent.append(recipient)
+        messages.append(message)
         return change_page.DeliveryConfirmed()
 
     def submit(row: family_move.PlannedRecord, request: str) -> str:
@@ -370,13 +372,24 @@ def old_forms(proof: Proof) -> None:
             proof.check("the old form saves on its item", len(notices) == 1 and notices[0].state == "sent"
                         and "Keep the wide layout." in notices[0].words and sent == [owner]
                         and page_frame.list_item_fragment(plan.keeper, item.number) in url, 0)
+            original = update_registration.read_question_record(Path(stored["path"]))
+            recipient = original.owner if staff.snapshot().by_id(original.owner) is not None else plan.keeper
+            before = {entry.id for entry in the_list.records(plan.keeper)}
             new_url = submit(stored, "proof-stored")
-            proof.check("a closed question without an item makes a New item",
+            question, = [entry for entry in the_list.records(plan.keeper) if entry.id not in before]
+            expected = f"nate: Answer\n{review_page.card_url(stored['key'])}\nKeep the wide layout."
+            proof.check("a closed question without an item makes one Working Question",
                         new_url != url and new_url.startswith(page_frame.STUDIO_PAGE_PATH + "#item=")
-                        and sent == [owner, plan.keeper], 0)
+                        and page_frame.list_item_fragment(plan.keeper, question.number) in new_url
+                        and question.item_type is list_records.ItemType.QUESTION
+                        and question.state is list_records.ItemState.WORKING and question.owner == recipient
+                        and question.conversation is not None
+                        and [entry.words for entry in question.conversation.messages] == [expected]
+                        and sent == [owner, recipient] and "Keep the wide layout." in messages[-1], 0)
             proof.check("a second send saves and sends nothing twice",
                         submit(linked, "proof-linked") == url and submit(stored, "proof-stored") == new_url
-                        and list_records.load(plan.keeper, item.id) == item and sent == [owner, plan.keeper], 0)
+                        and list_records.load(plan.keeper, item.id) == item and sent == [owner, recipient]
+                        and [entry for entry in the_list.records(plan.keeper) if entry.id not in before] == [question], 0)
     finally:
         cache.close()
 

@@ -31,22 +31,23 @@ from scripts.review_links import change_browser, change_page, new_item_dialog, r
 
 
 class MovedSubmissionTests(ReviewLinksServerFixture):
-    def test_task_keeps_the_form_at_the_dialog_limit(self) -> None:
+    def test_question_keeps_the_form_at_the_dialog_limit(self) -> None:
         case, key, row = self.filed_studio_team_question()
         words = "a" * new_item_dialog.read_new_item_limits().words_chars
         message = f"nate: Answer\n{review_page.card_url(key)}\n{words}"
-        request = new_item_dialog.NewItemRequest(f"r6-{uuid4().hex}", "task", row.keeper, message,
+        request = new_item_dialog.NewItemRequest(f"r6-{uuid4().hex}", new_item_dialog.SubmissionKind.QUESTION, row.keeper, message,
                                                 new_item_dialog.NoEvidence(), page="studio",
                                                 page_recipient=new_item_dialog.PageRecipient.LIST_OWNER)
         with self.assertRaisesRegex(review_submissions.SubmissionError, "Your words"):
             _ = review_submissions.submit(request)
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
-            url = moved_saves.file_task(case.status, uuid4().hex, message)
+            url = moved_saves.file_question(case.status, key, uuid4().hex, message)
             sent.assert_called_once()
-        task, = [item for item in the_list.records(row.keeper) if isinstance(item.report, list_records.ListReport)]
-        self.assertIn(task.id, url)
-        assert isinstance(task.report, list_records.ListReport)
-        self.assertEqual(task.report.words, message)
+        question, = [item for item in the_list.records(row.keeper) if item.id != row.item.id]
+        self.assertIn(question.id, url)
+        self.assertEqual(question.item_type, list_records.ItemType.QUESTION)
+        assert question.conversation is not None
+        self.assertEqual(question.conversation.messages[0].words, message)
 
     def test_replay_and_one_failed_question_keep_first_messages(self) -> None:
         case, _, row = self.filed_studio_team_question()

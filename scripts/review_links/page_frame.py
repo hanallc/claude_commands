@@ -126,7 +126,7 @@ def snapshot_generation() -> str:
 
 
 OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "jack_panel", "list", "aws_machines",
-                         "placement_disk", "rebuilds", "review", "settings", "studio"))
+                         "placement_disk", "rebuilds", "review", "settings", "studio", "workflow"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
 PAGE_TOP = '<div class="page-top">'
@@ -235,6 +235,9 @@ def with_owner(content: bytes, page: str, owner: staff.StaffRow | NoShownOwner, 
     content = content.replace(b'</head>', style + b'</head>', 1)
     if recipient is not OwnerNewItem.UNAVAILABLE:
         markup = dialog()
+        for asset in re.finditer(r'<(script|style|template) data-shared[^>]*>(.*?)</\1>', markup, re.S):
+            if asset[2].encode() in content:
+                markup = markup.replace(asset[0], '', 1)
         if CONSOLE_DIALOG_ASSETS.encode() in content:
             markup = markup.replace(CONSOLE_DIALOG_ASSETS, '', 1)
         content = content.replace(b'</body>', markup.encode() + b'</body>', 1)
@@ -1824,6 +1827,7 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 const SEND_MESSAGE_MS=3000;
+let undoSeconds=0;
 function showMovedItem(result){
  if(!result?.studio_url) return;
  const address=new URL(result.studio_url,location.href);
@@ -1831,10 +1835,10 @@ function showMovedItem(result){
  const {host,toast,text}=createSendToast();
  const link=host.createElement('a');
  link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
- link.textContent='List item '+key.split('/').pop().slice(1);
- text.append(link);
+ link.textContent=key.split('/').pop().slice(1);
+ text.append('Saved on List item ',link,'.');
  toast.dataset.reportReceipt='';
- fadeSendToast(toast,SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+ fadeSendToast(toast,undoSeconds*1000 || SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
 }
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
@@ -1988,11 +1992,13 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
  });
  const holdStatus=first.headers.get('X-Send-Hold');
  if(holdStatus!=='held'){
+  undoSeconds=0;
   if(first.status<500 || holdStatus==='refused') request.finish();
   if(filedReceipt) await showImmediateReceipt(first,filedReceipt,()=>!request.closed);
   return first;
  }
  const {hold,seconds}=await first.json();
+ undoSeconds=seconds;
  const resumable=Boolean(holdId);
  if(resumable && hold!==holdId && !joinHold) throw new Error('The send hold does not match this request.');
  request.releaseDueAt=releaseGraceEndsAt()+seconds*1000;

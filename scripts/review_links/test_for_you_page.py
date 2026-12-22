@@ -339,7 +339,7 @@ class ForYouStudioTests(ListPageFixture):
             self.assertTrue(updated.endswith(controls + '<dl class="stop-facts">' + facts))
             self.assertNotEqual(re.findall('data-card-revision="([^"]+)"', updated),
                                 re.findall('data-card-revision="([^"]+)"', card))
-            unapplied_saves.clear(root, MORTY.id, item.id)
+            unapplied_saves.clear(root, MORTY.id, item.id, "A1")
             self.assertEqual(go_card(), card)
         with self.subTest(kind="no item"):
             service = replace(action, item=NoActionListItem.ABSENT, card_kind=AWS_PRICE_CARD, requested_by="price-service")
@@ -769,8 +769,7 @@ check();
                     "disabled": True, "count": "1",
                 })
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                   {"args": [False], "script": probe}))
@@ -841,8 +840,7 @@ return {
                 question = update_registration.file_refusal_question(unit, NOW, draft)
                 self.assertNotIn("studio_filing_error", question.item)
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask a question", page_frame.STUDIO_PAGE_PATH],
@@ -891,7 +889,7 @@ window.fetch=(url,options)=>options?.method==='POST' ? Promise.resolve(Response.
 section.querySelector('[data-go-box-form="go"] button').click();
 """}))
                         self.assertEqual(result["value"], [True, True, "1"])
-                        unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id)
+                        unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id, "A1")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
