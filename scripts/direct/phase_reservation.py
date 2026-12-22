@@ -136,6 +136,8 @@ LEDGER_UNREADABLE = "ledger_unreadable"
 # Answers that let an edit through unchecked, as the engine's own edit hook does: an unenrolled
 # repository, and a ledger it cannot read (a scratch clone has none), since ledger loss fails open.
 FAILS_OPEN = frozenset({UNCONFIGURED, LEDGER_UNREADABLE})
+# A claim overlaps other holders, and the caller lets it record no order with them.
+ORDER_NEEDED = "order_needed"
 SESSION_ENVIRONMENT = BERTH_SESSION_ENV
 PHASE_BINDINGS = "berth-owner-bindings"
 INSTANCE_NAMES_DIR = "berth_instances"
@@ -3202,7 +3204,7 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
                 may_order: bool = True) -> CheckAnswer:
     """Claim the scopes. When other holders overlap, record this work after each holder that `order` does not name.
 
-    Without `may_order`, an overlap records nothing and is refused.
+    Without `may_order`, an overlap records no claim and no order, and the answer is ORDER_NEEDED with the holders.
     """
     root = phase.worktree.root
     run = run_directory(phase.directory)
@@ -3238,8 +3240,7 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
     except StateRefused as error:
         return CheckAnswer("malformed", str(error), None)
     if not may_order:
-        return CheckAnswer("blocked_by_overlap", f"Overlapping holders are {', '.join(holders)}. "
-                           + "A shell command that changed no file records no order.", None)
+        return CheckAnswer(ORDER_NEEDED, f"Overlapping holders are {', '.join(holders)}.", None)
     requested: ClaimOrder = order or {}
     if missing := set(requested).difference(holders):
         return CheckAnswer("claim_refused", f"The order names nonholders {', '.join(sorted(missing))}. "
@@ -3386,13 +3387,19 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
                 raise
             _write_state(phase.directory, {"kind": AWAITING_FIRST_TOUCH, "phase": phase.phase})
         _ = _start_work_name(phase, owner=owner, session_id=session_id)
+        # Name the files before the claim. If the caller ends after the claim, the release still knows them.
+        earlier = _read_phase_files(phase.directory)
+        files = dict.fromkeys([*earlier, *scopes])
+        write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
         answer = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
         if answer.status == CLEAR:
             answer = phase_check(root, scopes, session_id, phase, exact=True)
         if answer.status == CLEAR:
             _ = _record_own_acquisition_locked(answer, root, [phase], session_id, phase)
-            files = dict.fromkeys([*_read_phase_files(phase.directory), *scopes])
-            write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
+        elif earlier:
+            write_text_atomic(phase.directory / FILES_FILE, "\n".join(earlier) + "\n")
+        else:
+            (phase.directory / FILES_FILE).unlink()
         return answer
 
 

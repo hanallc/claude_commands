@@ -428,7 +428,7 @@ class WorktreeAttributionTests(unittest.TestCase):
         with mock.patch.object(phase_reservation, "_claim_work", claim):
             code, error, _ = self.claim_after_default_answer([holder], {}, exit_code=1, refuse=True)
         self.assertEqual(code, 1)
-        self.assertIn(f"blocked_by_overlap: Overlapping holders are {holder}.", error)
+        self.assertIn(f"order_needed: Overlapping holders are {holder}.", error)
 
     def test_active_phase_refuses_an_order(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")

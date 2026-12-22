@@ -35,7 +35,7 @@ The second kind is a path that this worktree released and then wrote again; the 
 A plain, a kept (`--keep-work`) and an abandoned release all count.
 The hook records the content of a released path, so a `touch` or a `chmod` that Git does not record makes no claim.
 The first check of a Codex session has no recorded content, so there the change time decides.
-A check after a silent answer records no order with another holder; it refuses.
+When a claim after a silent answer needs an order with another holder, the hook records nothing and does not stop the worker. It names the paths and the holders.
 The hook ends its steps after 25 seconds, before Codex ends it, and the next command does the check again.
 When the board is not readable, each new changed path goes to `cargo-berth check`.
 When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.

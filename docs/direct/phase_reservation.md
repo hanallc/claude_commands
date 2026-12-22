@@ -205,12 +205,18 @@ Do not dispatch until this contract reaches one of its four persisted states.
    A write between that claim and the release then also goes to the check.
    The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
    The first check of a Codex session has no recorded content, so there the change time decides.
-   A check after a silent answer records no order with another holder. It refuses, and the director decides.
+   When a claim after a silent answer needs an order with another holder, the hook records no claim and no order.
+   It does not stop the worker. It names the paths and the holders, and the director decides.
+   The next shell command checks these paths again.
+   A path whose change time is not readable also gets a check at the next shell command.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
    A refusal of that check stops the turn.
    Codex ends the hook after 30 seconds. The hook ends its steps after 25 seconds and tells the worker.
    The next shell command does the check again.
+   At this limit, cargo-berth can hold a claim that the run state does not record.
+   That claim is valid. The next check that asks cargo-berth finds it under the work name, records it and makes no second claim.
+   When no check asks, the checkpoint finds and records it the same way.
    The shell hook needs separate registration.
 5. Use the checkpoint commands for full drift and release.
    These commands select the work name and the recorded reservation.

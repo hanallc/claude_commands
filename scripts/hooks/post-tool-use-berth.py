@@ -21,7 +21,9 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    The release can be a plain, a kept (`--keep-work`) or an abandoned one. For the last two, a cargo-berth that
    does not state the release time states the last claim, so a write between that claim and the release also counts.
    With no readable board, the hook gives all new changed paths to the earlier check, as in step 5.
-   No check of this step records an order with the reservation of another worktree. The check refuses, and the director decides.
+   When a claim of this step needs an order with another holder, the hook records no claim and no order. It does not stop
+   the worker. It gives a notice that names the paths and the holders, and the director decides. The next shell command
+   checks these paths again.
 5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
    readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
@@ -30,6 +32,7 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    not record, or a change of another file in the folder of a deleted path does not.
 6. The hook has one time limit for all its steps, a little shorter than the limit of Codex. At this limit it stops its
    steps and tells the worker. It records no path, so the next shell command does the check again.
+   cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
 """
@@ -51,8 +54,12 @@ if TYPE_CHECKING:
     from pathlib import Path
     from subprocess import CompletedProcess
 
+    from scripts.hooks.berth_edit_check import Overlap
+
     # The recorded change time and content key of a released path.
     type Released = tuple[int, str]
+    # The asked, the released and the unknown paths of a check after a silent answer.
+    type BoardPaths = tuple[list[str], dict[str, Released], set[str]]
     type Answer = dict[str, object]
 
 # The record of a path that needs no second check in this Codex session.
@@ -141,10 +148,10 @@ def read_checked(record: Path) -> dict[str, int | Released]:
     return checked
 
 
-def change_time(root: str, path: str) -> int:
+def change_time(root: str, path: str) -> int | None:
     """The time in ns of the last change of the path; for a deleted path, of the nearest folder that exists.
 
-    0 when the system does not let this process read the time.
+    None when the system does not let this process read the time.
     """
     place = os.path.join(root, path)
     while True:
@@ -153,7 +160,7 @@ def change_time(root: str, path: str) -> int:
         except (FileNotFoundError, NotADirectoryError):
             place = os.path.dirname(place)
         except OSError:
-            return 0
+            return None
 
 
 def content_key(root: str, path: str) -> str:
@@ -177,9 +184,14 @@ def content_key(root: str, path: str) -> str:
     return ("program:" if mode & stat.S_IXUSR else "file:") + digest
 
 
-def released_state(root: str, path: str) -> Released:
-    """Read the change time and the content key. A change during the read gives no key, so the next check sees it."""
+def released_state(root: str, path: str) -> Released | None:
+    """Read the change time and the content key; None without a readable time.
+
+    A change during the read gives no key, so the next check sees it.
+    """
     changed = change_time(root, path)
+    if changed is None:
+        return None
     content = content_key(root, path)
     return changed, content if change_time(root, path) == changed else ""
 
@@ -189,7 +201,8 @@ def _is_unchanged(root: str, path: str, state: int | Released) -> bool:
     if isinstance(state, int):
         return True
     changed, content = state
-    return change_time(root, path) == changed or bool(content) and content_key(root, path) == content
+    now = change_time(root, path)
+    return now is not None and (now == changed or bool(content) and content_key(root, path) == content)
 
 
 def _stop_answer(text: str) -> Answer:
@@ -200,19 +213,28 @@ def _notice(summary: str, text: str) -> Answer:
     return {"systemMessage": summary, "hookSpecificOutput": {"hookEventName": EVENT, "additionalContext": text}}
 
 
+def _overlap_notice(overlaps: tuple[Overlap, ...]) -> Answer:
+    """Name the paths and the holders. The worker continues, and the director decides."""
+    found = " ".join(f"{', '.join(overlap.paths)}: {overlap.holders}" for overlap in overlaps)
+    text = (f"Another reservation overlaps files that this worktree changed. {found} No claim and no order was recorded. "
+            + "Tell your unit director, who decides the order. The next shell command checks these files again.")
+    return _notice(text, text)
+
+
 def _legacy_stop(reason: str) -> Answer:
     text = (f"cargo-berth refused the files that this shell command changed: {reason} Do not retry around it; "
             + "tell your unit director, who answers berth overlaps.")
     return _stop_answer(text)
 
 
-def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> tuple[list[str], dict[str, Released]] | None:
+def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPaths | None:
     """Read the board, which claims no path, and find the paths that cargo-berth must check.
 
-    These are the paths that a reservation of another worktree blocks, and the paths that this worktree
+    `asked` has the paths that a reservation of another worktree blocks, and the paths that this worktree
     released and then wrote again. `rewritten` has the paths whose content changed after this hook recorded them
     as released. For any other path, a change time after the release shows the write.
-    The second value has the state of each released path with no known later write. None without a board.
+    `released` has the state of each released path with no known later write. `unknown` has each released path
+    whose change time is not readable. None without a board.
     """
     from pathlib import Path
 
@@ -228,6 +250,7 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> tuple[l
         (own if entry.holder_worktree_root.resolve() == home else foreign).append(entry)
     asked: list[str] = []
     released: dict[str, Released] = {}
+    unknown: set[str] = set()
     for path in paths:
         if any(entry.blocks_foreign(path) for entry in foreign):
             asked.append(path)
@@ -236,20 +259,23 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> tuple[l
         if not holders or any(entry.lifecycle == "active" for entry in holders):
             continue
         state = released_state(root, path)
+        if state is None:
+            unknown.add(path)
+            continue
         releases = [entry.last_activity_ns for entry in holders if entry.last_activity_ns is not None]
         if path in rewritten or releases and state[0] > max(releases):
             asked.append(path)
         else:
             released[path] = state
-    return asked, released
+    return asked, released, unknown
 
 
 def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) -> Answer | None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
     `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
-    `_paths_to_check` go to cargo-berth, and every path gets the other refusals. With `silent`, no check records an
-    order with the reservation of another worktree.
+    `_paths_to_check` go to cargo-berth, and every path gets the other refusals. With `silent`, a claim that
+    needs an order with another holder records nothing and gives a notice.
     """
     import json
     from pathlib import Path
@@ -275,18 +301,23 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) 
         return [str(Path(root) / path) for path in paths]
 
     found = _paths_to_check(root, new, recorded.keys() - checked.keys()) if silent else None
-    asked, released = found or (None, dict[str, "Released"]())
+    asked, released, unknown = found or (None, dict[str, "Released"](), set[str]())
     answer = berth_edit_check.check_edit(fields, root, absolute(new),
                                          asked=None if asked is None else absolute(asked), may_order=not silent)
     if answer.reason:
         return _legacy_stop(answer.reason)
+    notice = _overlap_notice(answer.overlaps) if answer.overlaps else None
     if answer.ledger_unread:
-        return None
+        return notice
+    # The next command checks these paths again. An earlier record stays, because it shows the later write.
+    again = {path for overlap in answer.overlaps for path in overlap.paths} | unknown
+    kept = {path: state for path, state in recorded.items() if path in again}
+    done = dict.fromkeys((path for path in new if path not in again), CHECKED)
     try:
-        write_text_atomic(record, json.dumps({**checked, **dict.fromkeys(new, CHECKED), **released}, sort_keys=True))
+        write_text_atomic(record, json.dumps({**checked, **kept, **done, **released}, sort_keys=True))
     except OSError:
         pass
-    return None
+    return notice
 
 
 def _run_berth_hook(payload: dict[str, object], cwd: str) -> CompletedProcess[str] | None:
