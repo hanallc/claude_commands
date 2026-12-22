@@ -143,7 +143,9 @@ Recovery leaves the files if the clone is already absent when recovery starts.
 The borrow check keeps sources with recorded borrowers or unreadable copy records.
 It checks the copy folders in the registry and the adopted copies in the holds file.
 It also checks numbered copy source records before it removes a Git source.
-It skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
+If a repository or unit folder disappears, the scan skips it only if a second check confirms its absence.
+A lease beside a missing numbered folder still protects its Git source.
+The borrow check skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
 This exception applies only if the folder contains none of `.git`, `HEAD`, `objects`, or `commondir`.
 The check inspects these entries without following symbolic links.
 An object store anywhere inside the source keeps the source, even if the store is absent.
