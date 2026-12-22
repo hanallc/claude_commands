@@ -2245,11 +2245,11 @@ def producer_message_is_saved(key: BatchRecipientKey, message: ReviewMessage) ->
 
 
 def overdue_messages(key: BatchRecipientKey, at: float
-                     ) -> tuple[StaffId | NoDirectorBatchOwner, tuple[ReviewMessage, ...]]:
+                     ) -> tuple[RecipientBatchState, tuple[ReviewMessage, ...]]:
     """Read the atomic snapshot without waiting for the conversation lock."""
     state = _read_state(key.state_path)
     groups = (state.messages, *(batch.messages for batch in state.reservations))
-    return state.director_owner, tuple(item for group in groups for item in group if 0 < item.notice_at <= at)
+    return state, tuple(item for group in groups for item in group if 0 < item.notice_at <= at)
 
 
 def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime | NoReservedMessageBatch:

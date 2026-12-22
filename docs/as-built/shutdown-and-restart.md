@@ -29,6 +29,9 @@ The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
 A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
+At the end of the scan, Codex excludes unknown processes only when the system confirms their exit.
+Linux checks the process's own `stat` file. macOS checks the process identity.
+A missing session leader or an unreadable process keeps the conversation unknown.
 A process with `--no-daemon` gets one read without a wait.
 A daemon client gets a read window from the first signal.
 The window includes `stop_grace_seconds`, `kill_grace_seconds` and the 60 s Codex default for `thread_unload_delay_secs`.
@@ -641,6 +644,17 @@ If a new terminal uses the saved pane ID, cleanup keeps the new terminal and its
 Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
+
+Retirement removes build folders only for a test unit with a recorded output assignment.
+The journal saves the verified output path before checkout removal.
+If retirement cannot verify the assignment, it reports the reason and keeps the output.
+Retirement keeps any folder that another unit uses.
+If retirement keeps no work, it checks the path again and removes the empty output folder, then the empty unit folder.
+Retirement reports a nonempty folder and keeps it and its parent.
+Retirement clears the staff receipt before it removes the build folders.
+If folder removal fails, the journal stays.
+Run `agents retire STAFF_ID` again to finish the removal.
+A live unit keeps its build output.
 
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
@@ -1374,6 +1388,8 @@ The record holds only rows that a restart starts:
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
 - An id stays only after a failure that a retry can fix, such as an unreadable dispatch record.
 `shutdown_record.update` holds the record lock for each change.
+If the command time limit ends first, the error names that limit.
+If the lock wait ends first, the error says "the record is busy".
 Unscoped `held-sessions` prunes confirmed live entries after a complete liveness read.
 It checks current liveness again under each row lock.
 It saves the live tab positions and preserves recorded stopped rows.
@@ -1424,7 +1440,11 @@ The worker check uses the same function as the Codex row check.
 `agents restart-one STAFF_ID --why REASON` restarts one idle local agent in its current Herdr pane.
 The command reads the active staff row by ID and requires a restart reason.
 It checks that the pane's foreground process belongs to the row's current conversation.
-It checks that the agent is idle before it stops the process.
+The command shares pane replies until it sends the stop signal.
+A full shell scan uses the Herdr socket and reads each missing reply through the command line.
+The command reads the source pane again for each idle check.
+It checks the process, conversation, idle state, and empty composer again before the signal.
+After the signal, it reads fresh pane data.
 It resumes the same conversation in the same pane.
 For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.
