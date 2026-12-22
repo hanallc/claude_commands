@@ -1,6 +1,6 @@
 # sleepy: plans and agent commands
 
-> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** List 1103: steps 22A (the List functions), 26A, 26B, 32, 33, 34A and 34B of the work queue.
+> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** List 1103: steps 22A (the List functions), 26A, 26B, 27A, 27B, 32, 33, 34A and 34B of the work queue.
 > **As-built disposition: amend** — `docs/as-built/the-list.md`, `docs/as-built/showrunner-automation.md`
 
 ## Source
@@ -35,9 +35,11 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-sleepy.md and do 
   - Lock order: the unit queue lock, List admission, the queue order lock, the List lock. Source: `docs/as-built/list-stop.md` and `queue_item`.
   - A new record field or log form needs a format release. Report it to workqueue. Do not add it. Source: `split.md`, section 4.
   - A change of a work folder or its name changes the cleanup of ended work in the same commit. Source: plan version 7, "Rules for each step".
-- **Fresh facts:** Phases 5 to 12 use code that other units have not written. Before the dispatch of each of these phases, merge main and run `/plan:to_phased_plan` on this file. That run corrects the file facts of the phase.
+- **Fresh facts:** Phases 5 to 14 use code that other units have not written. Before the dispatch of each of these phases, merge main and run `/plan:to_phased_plan` on this file. That run corrects the file facts of the phase.
 
 ## Phases
+
+The owner move of steps 27A and 27B came to this unit on Dec 23. It has Phases 9 and 10. The old Phases 9, 10, 11 and 12 are now Phases 11, 12, 13 and 14.
 
 ### Phase 1 — The four List functions (step 22A)  · status: done
 
@@ -214,7 +216,7 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 - `scripts/production/test_the_list.py`, `scripts/production/test_unit_queue_list.py`, `scripts/production/test_list_workflows.py` — their tests
 - `docs/as-built/the-list.md` — the queue entry and the Task
 
-**Binds later work:** Phase 11 removes the "before the move" text from the eight documents. The answer of nate to picture 58b70436ccc2 changes only `wait_for_words`.
+**Binds later work:** Phase 13 removes the "before the move" text from the eight documents. The answer of nate to picture 58b70436ccc2 changes only `wait_for_words`.
 
 **Gotchas:** A satisfied After link on a queued Task starts the Task at the next write of the done item. The end of a linked item clears a Blocked mark that words set. A repeat of the same words does not set the mark again.
 
@@ -230,7 +232,7 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 1. In `commands/showrunner/produce.md`, the rule "New work goes to whichever unit can start it soonest" stops for a moved owner. The owner takes its top ready item.
 2. The showrunner runs independent ready items in parallel.
 3. The showrunner adds no found work by itself. It asks the found-work question.
-4. An owner that did not move keeps the present rule until Phase 11.
+4. An owner that did not move keeps the present rule until Phase 13.
 5. The "Designs and add-ons" rule of `produce.md` lets the showrunner settle an add-on. For a moved owner this stops: nate answers the found-work question. A late answer to an old add-on goes to the director, who records it by the section "Found work" of `docs/direct_plan_format.md`.
 
 **Files:**
@@ -282,16 +284,97 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 
 **Acceptance gate:** `style/test_style_item.py` passes, and the affected gate of the Delegation Context passes. On a sealed copy, a ticket is selected, restarted after a stop of the session and merged; the count follows, and no List item exists for the ticket.
 
-### Phase 9 — The first owner move (step 32)  · status: todo
+### Phase 9 — The mapping of an owner move (step 27A)  · status: todo
 
-**Depends on:** Phase 5, Phase 6, Phase 7, Phase 8. Outside this plan: step 31, and the check of the owner mapping by nate.
+**Depends on:** Phase 5, Phase 6, Phase 7, Phase 8, and step 26 (the plan document link). Outside this plan: steps 22B and 25.
+
+#### Work Order
+
+**Goal:** a command writes the mapping file of one owner. It shows each old entry with its result, and it changes no List record and no old source.
+
+**Spec:**
+1. `owner_mapping.py read <owner>` reads the old sources of the owner:
+   - the unit queue file (`unit_queue.read_items`)
+   - the plans: the live document of the staff row, and each plan that a run of this owner names, when it has a phase that is not done
+   - the "-next" file beside each of these plans
+   - the add-on list `next_items_pending.md` in the work folder of the open run
+   - the open List items whose Unit value names this owner while another role owns them (`owner_report.owner_report`)
+
+   `--plan <path>` and `--add-ons <path>` add a source that the staff record does not name. The mapping lists a recorded source file that does not exist as "not found".
+2. Each entry has a review. `NOT_REVIEWED` is a value of its own. The owner marks an entry with `owner_mapping.py mark <owner> <entry> keep|drop`. A drop has a reason (nate, decision 2).
+3. A keep can also give facts that the words do not hold. For a queue entry: the List item that holds the work, "proof is not finished", and the sentence for nate when the entry waits for his approval. For an add-on: its action (add or remove), its answer, its target, the entry or item with the same work, and the recommendation for the question. For a plan: the item that holds the sequence, and the item of a phase.
+4. `classify` is one pure function. It gives the result of an entry from the entry, its review and the List. The tables "The queue entries of step 4" and "The add-on entries of step 4" of plan version 7 (/home/natepiano/rust/hanadocs/morty/work-queue-complete-plan-v7.md) are the rule. A drop is always "not moved". For an add-on entry, the first row that matches gives the result. For a queue entry, the item comes from the first row or from the row "valid work with no item"; the proof, approval and After rows add to that item.
+5. A "-next" line that is kept becomes a Proposal, New.
+6. A plan becomes a Plan item, or the item that holds the sequence is converted with `the_list.make_plan`. Each phase that is not done is one result line. It uses its List item when one exists. A done phase gets no item. The standing plan of a style team gives the one style item of the team, and no Plan and no line.
+7. The mapping stores for each entry: the source, the order, the words, the After words, the review and the result. The key of an entry comes from its source, its words, its After words and its place among equal entries. Thus a changed or new entry has a key that the mapping does not hold.
+8. A second `read` keeps the review of each unchanged entry. It reports each entry that is new, changed or gone.
+9. `owner_mapping.py show <owner>` prints the mapping for its reader: counts first, then each entry with its mark and its result in one line.
+10. Prove that each writer of a unit queue follows the work source: add, done, clear and the rename of the After links. Correct `unit_queue.py` if one does not.
+
+**Files:**
+- `scripts/production/owner_mapping.py` — new module and command
+- `scripts/production/test_owner_mapping.py` — each row of both tables, a style team, an entry with no mark, a changed entry
+- `docs/as-built/the-list.md` — the mapping
+- `docs/as-built/staff-accessors.md` — the row of the new module
+
+**Workers:** 1 writer + 1 tester — split by file.
+- `impl` — `scripts/production/owner_mapping.py`, the documents
+- `test` — `scripts/production/test_owner_mapping.py`
+
+**State:** the mapping file `<owner staff ID>.json` in `~/.local/state/owner-move`. `OWNER_MOVE_STATE_DIR` names another folder. It is outside the List and outside the stores of the List stop, so a restore keeps it.
+
+**Constraints from prior phases:** `owner_move.py` is an older tool with a different job. Do not change it and do not use its name. `unit_queue_list.ListQueue` has the rules that find the item of an entry and the work of an After reference (`_named_item`, `after_work`). Use these rules; make no second copy.
+
+**Acceptance gate:** `production/test_owner_mapping.py` passes, and the affected gate of the Delegation Context passes. On a sealed copy, the mapping of item 1103 and of one owner lists each source entry one time, and no store of the copy is different after the run.
+
+### Phase 10 — The owner move and its recovery (step 27B)  · status: todo
+
+**Depends on:** Phase 9
+
+#### Work Order
+
+**Goal:** the tool moves the work of one owner to the List in one List stop, with one way back before the release.
+
+**Spec:**
+1. Follow the six rows of the table "The owner move" of plan version 7 (/home/natepiano/rust/hanadocs/morty/work-queue-complete-plan-v7.md). Where the table names morty, read simone. `owner_transfer.py run <owner>` takes the lock of the unit queue file of the owner, then the List stop and its backup.
+2. In the stop, the tool reads the old sources again. If a queue entry or an add-on entry is new or changed since the review, or has no mark, it writes nothing and releases. It prints these entries, and the owner reviews them.
+3. It makes the items, the After links, the Blocked and Needs me marks, the questions and the Plan items. It uses the result that `owner_mapping.classify` gives for the entries as it reads them now.
+4. For each Plan, it writes a new sequenced document beside the old plan, with the name `<plan stem>-list.md`. The head of the old plan and the text of each phase that is not done go into it. Each line has its item number, its Owner and its After line. `plan_document` links it to the Plan item. The old plan does not change. The backup names the new file, so a restore removes it.
+5. It writes the first queue map with `unit_queue_map.save(owner, rows)` as its last write: one row for each entry of the queue file, in the old order. `made` is true only when that entry made the item, because `clear` acts on it. An item that existed keeps its place, and the new Queued items follow in the old order. The map file is the work source, so the setting and the map cannot disagree.
+6. It changes no old source.
+7. The report is a file and a print: the result of each entry, each difference from the mapping, the new items, and the dropped entries with their reasons. No item is made twice, and the work read of the owner runs. The stop is then "switched", and the List waits.
+8. `owner_transfer.py release <owner>` and `owner_transfer.py restore <owner>` end the stop after simone reads the report. The tool holds the lock of the queue file from the stop to its end. After a tool that died, `list_stop.py recover` acts by the state.
+9. `owner_transfer.py answer <owner> <entry> --text "<answer>"` records a late answer of a showrunner. With an open question, the answer goes on that question as a note, and the answer of nate decides. With no question, it goes into the mapping, and into the log of the item that holds the work. It makes no item and starts no work.
+10. A style team gets its one style item from `scripts/style/style_item.py`, and no item for a ticket.
+
+**Files:**
+- `scripts/production/owner_transfer.py` — new module and command
+- `scripts/production/test_owner_transfer.py` — a failure at each row, a changed entry, a second run, a late answer, a style team, and each case of the table "Queue operations that wait during an owner move"
+- `scripts/list_stop/list_stop.py`, `scripts/list_stop/test_list_stop.py` — only if the stop needs a change
+- `scripts/style/style_item.py` — a call that makes the style item inside the stop
+- `docs/as-built/the-list.md` — the move and its recovery
+- `docs/as-built/staff-accessors.md` — the row of the new module
+
+**Workers:** 1 writer + 1 tester — split by file.
+- `impl` — `scripts/production/owner_transfer.py`, `scripts/list_stop/list_stop.py`, `scripts/style/style_item.py`, the documents
+- `test` — the two test files
+
+**State:** List records, queue order files, the queue map, the new plan documents, the List stop state and its backup.
+
+**Constraints from prior phases:** Phase 9 gives the mapping and `classify`. This phase calculates no class of its own.
+
+**Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy, with item 1103 and one owner: a failure at each row and then a recovery gives the old data; and each case of the table "Queue operations that wait during an owner move" ends as the table says after a release and after a restore.
+
+### Phase 11 — The first owner move (step 32)  · status: todo
+
+**Depends on:** Phase 5, Phase 6, Phase 7, Phase 8, Phase 10. Outside this plan: step 31, and the check of the owner mapping by nate.
 
 #### Work Order
 
 **Goal:** item 1103 and one representative owner work from the List.
 
 **Spec:**
-1. Use the owner move tool of step 27. Do each row of the table "The owner move" of plan version 7. Where the table names morty, read simone.
+1. Use `owner_mapping.py` and `owner_transfer.py` of Phases 9 and 10. Do each row of the table "The owner move" of plan version 7. Where the table names morty, read simone.
 2. Each owner first reads its queue entries and add-on entries, and marks each one "keep" or "drop" with a reason.
 3. nate checks one or two plans in the mapping before the write.
 4. A List stop starts only when nate is here and workqueue says so.
@@ -310,16 +393,16 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 
 **Acceptance gate:** the report gives each entry its result, and no item is made twice. The representative owner takes its next work from the List and brings one full item from start to Delivered.
 
-### Phase 10 — The other owner moves (step 33)  · status: todo
+### Phase 12 — The other owner moves (step 33)  · status: todo
 
-**Depends on:** Phase 9
+**Depends on:** Phase 11
 
 #### Work Order
 
 **Goal:** each other owner works from the List.
 
 **Spec:**
-1. Move one owner at a time, with the procedure of Phase 9.
+1. Move one owner at a time, with the procedure of Phase 11.
 2. A style team gets its one style item. Its tickets stay in its style list.
 3. Keep one list of the owners: moved, next, and not moved.
 
@@ -329,15 +412,15 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 **Workers:** 1 writer — the moves are operations; the director runs them.
 - `impl` — the document, and each repair that a move needs
 
-**State:** as in Phase 9, for each owner.
+**State:** as in Phase 11, for each owner.
 
-**Constraints from prior phases:** Phase 9 proves the procedure on one owner.
+**Constraints from prior phases:** Phase 11 proves the procedure on one owner.
 
 **Acceptance gate:** each owner that is not a style team completes one full item after its move. The item of a style team stays Working until the team is retired. Each style team selects and merges one ticket, its count follows, and no item exists for the ticket.
 
-### Phase 11 — The old work sources stop (step 34A)  · status: todo
+### Phase 13 — The old work sources stop (step 34A)  · status: todo
 
-**Depends on:** Phase 10
+**Depends on:** Phase 12
 
 #### Work Order
 
@@ -375,9 +458,9 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 
 **Acceptance gate:** the affected gate of the Delegation Context passes. A search finds no supported writer of a retired source. A style team selects a ticket, restarts it and merges it. The Work Order reader accepts a sequenced plan and a ticket plan.
 
-### Phase 12 — The old model stops (step 34B)  · status: todo
+### Phase 14 — The old model stops (step 34B)  · status: todo
 
-**Depends on:** Phase 11
+**Depends on:** Phase 13
 
 #### Work Order
 
@@ -402,6 +485,6 @@ A moved owner asks nate about found work with `the_list.py found-work`. An owner
 
 **State:** List records: the Unit field goes.
 
-**Constraints from prior phases:** Phase 11 leaves no writer of an old source.
+**Constraints from prior phases:** Phase 13 leaves no writer of an old source.
 
 **Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy, a style team selects a ticket, restarts it after a stop of the session and merges it; the count follows; its ended folder is removed by its `end` time; and no List item exists for the ticket.
