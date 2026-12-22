@@ -28,7 +28,7 @@ class GateProbeTests(unittest.TestCase):
         _ = (directory / 'gate-deployment.json').write_text(json.dumps({
             'deployment_id': identity,
             'regions': [{'region': 'us-east-2'}],
-            'gpu_instance_types': ['g6.2xlarge', 'g4dn.2xlarge'],
+            'gpu_instance_types': ['g6.2xlarge', 'g4dn.2xlarge', 'g5.2xlarge'],
         }))
 
     def status(self, directory: Path) -> str:
@@ -44,14 +44,28 @@ class GateProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             self.write_deployment(directory, self.RECORD.deployment_id)
-            gate_probe.save_record(directory, self.RECORD)
-            self.assertEqual(gate_probe.read_record(directory), self.RECORD)
+            passed = gate_probe.ProbeVerdict.PASS
+            dry = gate_probe.ProbeReason.DRY_RUN
+            region = 'us-east-2'
+            check = gate_probe.RegionalCheckName
+            record = gate_probe.GateProbeRecord(self.RECORD.deployment_id, self.RECORD.ended_at, (
+                *self.RECORD.checks,
+                gate_probe.ProbeCheck(gate_probe.GpuLaunchCheck(region, 'g5.2xlarge'), passed, dry),
+                gate_probe.ProbeCheck(gate_probe.RegionalCheck(check.TERMINATE, region), passed, dry),
+                gate_probe.ProbeCheck(gate_probe.RegionalCheck(check.TERMINATION_SIMULATION, region),
+                                      passed, gate_probe.ProbeReason.IAM_SIMULATION),
+            ))
+            gate_probe.save_record(directory, record)
+            self.assertEqual(gate_probe.read_record(directory), record)
             lines = self.status(directory).splitlines()
         self.assertRegex(lines[0], r'^probe-status: record age \d+ s$')
         self.assertEqual(lines[1:], [
             'gate-setup probe: get-object: pass (OK)',
             'gate-setup probe: run-instances g6.2xlarge: fail (check-failed)',
             'gate-setup probe: run-instances g4dn.2xlarge unverified. No saved subnet offers this type.',
+            'gate-setup probe: run-instances g5.2xlarge: pass (test request, no box started)',
+            'gate-setup probe: terminate-instances: pass (test request, no box ended)',
+            'gate-setup probe: termination us-east-2: pass (permission test, no box ended)',
         ])
 
     def test_reader_reports_each_unavailable_state_without_verdicts(self) -> None:

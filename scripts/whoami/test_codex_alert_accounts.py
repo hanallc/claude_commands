@@ -458,7 +458,7 @@ always=quota-notices
         with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
             quota_alert.move_workers_now("claude", "nate")
         route.assert_not_called()
-        self.assertIn("# kept [roles] worker on codex: no claude pair for direct.impl", output.getvalue())
+        self.assertIn("# kept [roles] worker on codex: no claude pair for worker.implement", output.getvalue())
         self.assertEqual(registry_view(), before)
         self.assertEqual(role_map.read_role_map(), before_route)
         self.assertEqual(moves.read_moves(), [])
@@ -473,7 +473,7 @@ always=quota-notices
         with (redirect_stdout(output), patch.object(role_map, "write_role_map", wraps=role_map.write_role_map) as route):
             quota_alert.move_workers_now("codex2", "nate")
         route.assert_not_called()
-        self.assertIn("# kept [roles] worker on claude: no codex pair for direct.impl", output.getvalue())
+        self.assertIn("# kept [roles] worker on claude: no codex pair for worker.implement", output.getvalue())
         self.assertEqual(registry_view(), before)
         self.assertEqual(role_map.read_role_map(), before_route)
         self.assertEqual(moves.read_moves(), [])
