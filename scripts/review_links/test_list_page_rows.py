@@ -1383,7 +1383,7 @@ class ListPageTests(ListPageFixture):
  input.value='Which check passed?';input.dispatchEvent(new Event('input'));
  ask.focus();
  submit('question');
- check(!row.getClientRects().length && ask.disabled,'Ask hides the row before the reply.');
+ check(row.getClientRects().length && ask.disabled,'The row stays in its place before the reply.');
  ask.blur();
  check(document.activeElement===document.body,'The browser has no focused control while Ask is disabled');
  losePost();await flush();
@@ -1465,7 +1465,7 @@ class ListPageTests(ListPageFixture):
  ask.focus();
  check(document.hasFocus() && document.activeElement===ask,'Ask starts with focus in the List frame');
  submit('question');
- check(!row.getClientRects().length,'Ask hides the item before the reply.');
+ check(row.getClientRects().length,'The item stays in its place before the reply.');
  nav.focus();
  check(!document.hasFocus() && parent.document.activeElement===nav,'The user focuses the console during the request');
  finishPost({unread:'false',waiting_for_answer:'true',open_question:'true'});await flush();
