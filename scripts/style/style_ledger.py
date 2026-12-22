@@ -5247,7 +5247,8 @@ class Ledger:
         yield changes nothing. The git reads run before the write lock; if the ticket, its findings or the commit they
         read change before the lock, the yield starts again.
         """
-        path = self._path(path)
+        if self._ticket_writer is None:
+            path = self._path(path)
 
         def recorded(ticket: TicketRecord) -> bool:
             """Whether the ticket already yielded path; refuses a ticket that cannot yield."""
@@ -5258,24 +5259,29 @@ class Ledger:
             return any(yielded["path"] == path for yielded in ticket["yielded"])
 
         def attempt() -> tuple[str, ...]:
+            if self._ticket_writer is not None:
+                words = self._reader_word_class.value if self._maintaining_findings else "ascii"
+                plan = self._ticket_read("yield_path", id=id, path=path, reservation=words)
+                if plan["status"] == "matching":
+                    return ()
+                with self._connection:
+                    _ = self._connection.execute("BEGIN IMMEDIATE")
+                    if self.revision() != plan["revision"]:
+                        raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
+                    ticket = self._ticket(id)
+                    updated = self._reservation_reply(ticket, self.revision(), json_object(plan["reservation"]))
+                    if isinstance(updated, RefusedReservation):
+                        raise LedgerError(updated.reason)
+                    self._rust_ticket_edit(ticket, "yield-path", _now(), {"path": plan["path"]},
+                                           self.open_ticket_reservation(ticket))
+                    self._save_reservation(id, updated)
+                return tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"])))
             ticket = self._ticket(id)
             self._check_publication_mutation(id)
             if recorded(ticket):
                 return ()
             findings = tuple(self._held(finding_id) for finding_id in ticket["finding_ids"])
-            revision = self.revision() if self._ticket_writer is not None else None
-            needs = tuple(self.finding_needs(item.finding_id) for item in findings) if revision is not None else ()
-            reservation: dict[str, object] | None = None
-            if self._ticket_writer is None:
-                read = self._yielded_findings(ticket, findings, path)
-            else:
-                words = self._reader_word_class.value if self._maintaining_findings else "ascii"
-                plan = self._ticket_read("yield_path", id=id, path=path, reservation=words)
-                if plan.get("revision") != revision:
-                    raise ChangedBeforeLock(f"{id}: the ticket changed during yield; rerun")
-                reservation = json_object(plan["reservation"])
-                read = (FindingYield(tuple(map(style_reader.json_text, style_reader.json_list(plan["freed"]))),
-                                     style_reader.json_text(plan["commit"])) if "commit" in plan else FileYield())
+            read = self._yielded_findings(ticket, findings, path)
             freed = read.freed if isinstance(read, FindingYield) else ()
             with self._connection:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -5283,32 +5289,19 @@ class Ledger:
                 self._check_publication_mutation(id)
                 if recorded(current):
                     return ()
-                if (current != ticket or tuple(self._held(finding_id) for finding_id in current["finding_ids"]) != findings
-                        or (self._ticket_writer is not None and (self.revision() != revision
-                            or tuple(self.finding_needs(item.finding_id) for item in findings) != needs))):
+                if current != ticket or tuple(self._held(finding_id) for finding_id in current["finding_ids"]) != findings:
                     raise ChangedBeforeLock(f"{id}: the ticket changed while it yielded {path}; rerun")
                 if isinstance(read, FindingYield) and (current["base"] or self.synced_commit()) != read.read_commit:
                     raise ChangedBeforeLock(f"{id}: the synced tip moved while it yielded {path}; rerun")
                 now = _now()
-                updated = None
-                if reservation is not None:
-                    result = self._reservation_reply(ticket, revision, reservation)
-                    if isinstance(result, RefusedReservation):
-                        raise LedgerError(result.reason)
-                    updated = result
-                    self._rust_ticket_edit(ticket, "yield-path", now, {"path": path}, self.open_ticket_reservation(ticket))
-                else:
-                    _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
-                    _ = self._connection.execute(
-                        "DELETE FROM held_findings WHERE ticket=? AND path=? AND state='unfiled'", (id, path),
-                    )
-                    if freed:
-                        self._release_yielded_findings(ticket, frozenset(freed), now)
-                    _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
-                if updated is None:
-                    self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
-                else:
-                    self._save_reservation(id, updated)
+                _ = self._connection.execute("DELETE FROM judgments WHERE ticket=? AND path=?", (id, path))
+                _ = self._connection.execute(
+                    "DELETE FROM held_findings WHERE ticket=? AND path=? AND state='unfiled'", (id, path),
+                )
+                if freed:
+                    self._release_yielded_findings(ticket, frozenset(freed), now)
+                _ = self._connection.execute("INSERT INTO ticket_yields VALUES (?,?,?)", (id, path, now))
+                self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), release=True)
             return freed
 
         return retry_on_change(attempt)

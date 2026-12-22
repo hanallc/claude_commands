@@ -3875,11 +3875,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             with copy._finding_observation() if files else nullcontext():
                 if files:
                     self.assertNotIn(self.sources[3], copy.files_naming(copy.synced_commit(), "path", ("*.rs", "*.md")))
+                with self.assertRaisesRegex(style_ledger.LedgerError, "path must be relative"):
+                    _ = copy.ticket_yield("7001", "../outside")
                 self.assertEqual(copy.ticket_yield("7001", self.sources[2]), (named,))
                 if files:
                     self.assertNotIn(self.sources[3], copy.open_ticket_reservation(copy.ticket_get("7001")).paths, copy.database)
             self.assertIn(copy.ticket_get("7001"), copy.proposal_tickets())
             self.assertEqual(copy.ticket_yield("7001", self.sources[2]), ())
+            self.assertEqual(copy.ticket_yield("7001", "./" + self.sources[2]), ())
 
         def yield_named(copy: style_ledger.Ledger) -> None:
             self.assertEqual(copy.ticket_yield_findings("7001", (named,)), (style_ledger.YieldedFinding(named, "named"),))
