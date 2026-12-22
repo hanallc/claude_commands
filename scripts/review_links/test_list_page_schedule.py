@@ -2765,8 +2765,25 @@ window.fetch=async(_path,options={})=>{
 })();
 """)
                 evaluate(r"""
-(async () => {
+(() => {
  const form=openItem(1);
+ form.querySelector('[data-later-toggle]').click();
+ window.date=form.querySelector('[data-schedule-date]');
+ window.calendarOpen=()=>form.querySelector('[data-calendar]').matches(':popover-open');
+ date.scrollIntoView({block:'center',behavior:'instant'});
+})();
+""")
+                answer = browser.command("Runtime.evaluate", {"returnByValue": True, "expression": """
+(() => {const box=date.getBoundingClientRect();return [box.x+box.width/2,box.y+box.height/2];})()"""}, session)
+                point = cast(list[float], cast(dict[str, object], answer["result"])["value"])
+                for open_calendar in ("true", "false", "true", "false"):
+                    self.title_mouse(browser, "mousePressed", point)
+                    self.title_mouse(browser, "mouseReleased", point)
+                    evaluate(f"check(calendarOpen()==={open_calendar},'A click on the date switches the calendar.');")
+                evaluate(r"""
+(async () => {
+ const form=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ form.querySelector('[data-later-toggle]').click();
  recordDetails(row(1)).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
  const overlay=document.querySelector('[data-list-linked-overlay]');
  const card=overlay.closest('dialog');
@@ -3067,8 +3084,23 @@ window.scheduleChecks=(async function*(){
    check(form.querySelector('[value=park]').disabled &&
     form.querySelector('[data-schedule-status]').textContent==='This time does not exist on this date.',
     'The List editor must refuse the skipped hour.');
+   const zone=form.querySelector('[data-schedule-zone]'),summary=form.querySelector('[data-later-summary]');
    date.click();
-   for(let month=0;month<4;month++) move(-1);
+   for(let month=0;month<8;month++) move(1);
+   form.querySelector('[data-date="2027-11-07"]').click();
+   time.value='01:30';edit(time);
+   check(!form.querySelector('[value=park]').disabled &&
+    zone.textContent==='GMT-04 (this time occurs twice; the first is used)','A repeated time names the instant that it uses.');
+   date.click();
+   for(let month=0;month<12;month++) move(-1);
+   form.querySelector('[data-date="2026-11-16"]').click();
+   time.value='09:00';edit(time);
+   check(form.querySelector('[value=park]').disabled && summary.textContent==='Select a time in the future.' &&
+    zone.textContent==='GMT-05','The List editor gives the reason for a past time.');
+   time.value='1';edit(time);
+   check(form.querySelector('[value=park]').disabled && summary.textContent==='Type a 24-hour time, for example 09:00.',
+    'The List editor gives the reason for an incomplete time.');
+   date.click();
    form.querySelector('[data-date="2026-11-30"]').click();
    time.value='09:00';edit(time);
   }

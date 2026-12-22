@@ -1,8 +1,10 @@
 """The shared page status keeps state, age and request timing together."""
 from __future__ import annotations
 
+import contextlib
 import gzip
 import html
+import io
 import json
 import os
 import re
@@ -22,7 +24,7 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
+from scripts.review_links import accounts_page, change_page, list_page, new_item_dialog, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
 from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
                                                        firefox_until_complete, status_configuration)
 
@@ -105,8 +107,8 @@ class PageStatusTests(unittest.TestCase):
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
     def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
-        from scripts.review_links import (accounts_page, alerts_page, change_browser, images,
-                                          list_page, new_item_dialog, page_version, review_page)
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images, list_page,
+                                          page_version, review_page, schedule_controls)
         pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
             ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
             ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
@@ -120,7 +122,9 @@ class PageStatusTests(unittest.TestCase):
                   "New item PAGE_STATE_STYLE": new_item_dialog.PAGE_STATE_STYLE, "STYLE": page_frame.STYLE,
                   "REFRESH_SCRIPT": page_frame.REFRESH_SCRIPT, "HEADING_STYLE": page_frame.HEADING_STYLE,
                   "OWNER_STYLE": page_frame.OWNER_STYLE, "PAGE_SCRIPT_ERRORS": page_frame.PAGE_SCRIPT_ERRORS,
-                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS}
+                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS,
+                  "date and time SCRIPT": record_table.DATE_TIME_FIELDS_SCRIPT,
+                  "schedule ASSETS": schedule_controls.ASSETS}
         for name, part in shared.items():
             index = page_version.SHARED_PARTS.index(part)
             changed = (*page_version.SHARED_PARTS[:index], part + "//", *page_version.SHARED_PARTS[index + 1:])
@@ -907,6 +911,14 @@ class PageStatusTests(unittest.TestCase):
             page = serve.owned_document(content, "accounts")
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
+
+        with (patch.object(staff, "local_snapshot", return_value=rows),
+              patch.object(new_item_dialog, "user_zone", side_effect=FileNotFoundError("user_zone.conf is missing")),
+              patch.dict(os.environ, {"CONF_DIR": str(root)}), contextlib.redirect_stderr(io.StringIO()) as log):
+            page = serve.owned_document(content, "accounts")
+        self.assertIn(b'>accounts</span></span>', page)
+        self.assertIn(b'data-owner-new', page)
+        self.assertIn("user_zone.conf is missing", log.getvalue())
 
     def test_accounts_moves_and_faults_actions_sit_between_the_owner_and_new_item(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -268,6 +268,9 @@ Select **Repeat** for a series.
 The date controls the weekly, monthly, and annual choices.
 Use **Custom…** to select the interval, days, and end.
 **Send** needs a future start that matches the rule.
+The message below the start gives the reason for a disabled **Send**.
+If a time occurs twice on the selected date, the label beside it says that the first one is used.
+If the server cannot read the time zone, the page keeps the owner name and **New item**, and the log names the error.
 The browser keeps the instruction, start, time zone, and rule together.
 During recovery, the dialog locks these fields and retries the same request.
 The dialog hides page details and attachment controls for Scheduled.
@@ -490,7 +493,7 @@ The refresh waits before the request and before the page update.
 The latest refresh continues when the quiet time ends.
 A page passes `page_version.script_version(*VERSION_PARTS)` to `title`, which puts it on the status line as `data-script-version`.
 `VERSION_PARTS` holds the page's static script, style and markup.
-The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` and the New item dialog script and style.
+The hash also covers `page_version.SHARED_PARTS`, the parts that each page shares: the frame style and refresh script, the owner heading assets (`PAGE_SCRIPT_ERRORS`, `HEADING_STYLE`, `OWNER_STYLE`), `CONSOLE_DIALOG_ASSETS` , the New item dialog script and style, and the shared date, time and schedule controls.
 A page in `change_page.document` adds `change_page.DOCUMENT_ASSETS`, the style and script around each page.
 `reloadForNewScript(page, held)` is the first step of each refresh after the loader's stale-request check.
 It runs before any page early return and before the page swaps content.
@@ -1650,6 +1653,7 @@ Use Up and Down to move through the suggestions.
 While the list is open, Escape closes it. Enter accepts the highlighted suggestion; with none highlighted, Enter closes the list.
 With the list closed, Enter saves the time and Escape closes the picker.
 An invalid time uses the error color and disables **Save**.
+The summary beside a disabled **Save** gives the reason.
 Select **Save** to submit the chosen time.
 Escape closes the menu from a preset or the calendar.
 The hidden `later` field keeps the wall time for the draft.
@@ -3068,7 +3072,8 @@ When the instruction has words, the picker uses the compact date, time, time zon
 Without an instruction, the picker shows the open calendar and the **Time** field.
 The compact controls refuse a time that does not exist on the selected date.
 The picker then shows the reason and disables **Save**.
-In the compact controls, select the date to open the calendar.
+When a time occurs twice on the selected date, the time zone label says that the first one is used.
+In the compact controls, select the date to open the calendar and select it again to close it.
 Use the arrow keys to move between days.
 Press Enter to select a day or Escape to close the calendar.
 **Start now** moves the pending run to the current time.

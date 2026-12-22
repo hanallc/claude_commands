@@ -1352,8 +1352,14 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
         + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
         + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>'
         for kind, label, icon in KINDS)
+    try:
+        zone = {"zone": user_zone().key}
+    except (OSError, ValueError) as error:
+        # Keep the owner name and the button. The dialog reads the time zone again with its recipients.
+        print(f"review-links New item time zone: {error}", file=sys.stderr)
+        zone = {}
     clock = record_table.park_settings(conf.read_or_repository("review_links", missing_keys_from_repository=True))
-    limits = json.dumps({"schedule": {"zone": user_zone().key, "morning": clock["morning"], "step": clock["step"]},
+    limits = json.dumps({"schedule": {**zone, "morning": clock["morning"], "step": clock["step"]},
                          "types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
                          "captureDocumentBytes": settings.capture.document_bytes,

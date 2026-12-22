@@ -423,6 +423,7 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 [data-later-menu] hr{border:0;border-top:1px solid var(--line);margin:5px 4px}
 [data-later-menu][data-choosing]>:is([role=menuitem],hr){display:none}
 .later-save [data-later-summary]{font-size:11px;white-space:nowrap;color:var(--ink-3)}
+.later-save [data-later-summary][data-problem]{white-space:normal}
 [data-later-menu] .later-save button{min-height:32px;padding:4px 10px;font-size:12px;flex-shrink:0}
 [data-later-menu] .later-save button:disabled{opacity:.4}
 </style>'''
@@ -1902,13 +1903,18 @@ function zoneParts(zone,epoch){
   .formatToParts(epoch).map(part=>[part.type,Number(part.value)]));
  return parts;
 }
-function zoneEpoch(zone,year,month,day,minutes,requireExact=false){
- // Use both offsets near the wall time. Choose the earlier repeat or advance through a skipped hour.
+function zoneEpochs(zone,year,month,day,minutes){
+ // Use both offsets near the wall time. A repeated time has two exact epochs and a skipped time has none.
  const wall=Date.UTC(year,month-1,day,0,minutes);
  const shownWall=epoch=>{const shown=zoneParts(zone,epoch);
   return Date.UTC(shown.year,shown.month-1,shown.day,shown.hour,shown.minute,shown.second);};
  const offsets=new Set([-86400000,0,86400000].map(delta=>shownWall(wall+delta)-(wall+delta)));
- const candidates=[...offsets].map(offset=>wall-offset),exact=candidates.filter(epoch=>shownWall(epoch)===wall);
+ const candidates=[...offsets].map(offset=>wall-offset);
+ return {candidates,exact:candidates.filter(epoch=>shownWall(epoch)===wall)};
+}
+function zoneEpoch(zone,year,month,day,minutes,requireExact=false){
+ // Choose the earlier repeat or advance through a skipped hour.
+ const {candidates,exact}=zoneEpochs(zone,year,month,day,minutes);
  return exact.length ? Math.min(...exact) : requireExact ? NaN : Math.max(...candidates);
 }
 function parseDateTimeDraft(wall){
@@ -1922,6 +1928,9 @@ function parseDateTimeDraft(wall){
 }
 function dateTimeEpoch(zone,date,minutes,requireExact=false){
  return zoneEpoch(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes,requireExact);
+}
+function dateTimeOccursTwice(zone,date,minutes){
+ return zoneEpochs(zone,date.getUTCFullYear(),date.getUTCMonth()+1,date.getUTCDate(),minutes).exact.length>1;
 }
 function dateTimeMinutes(value){
  const text=value.trim(),match=/^(\d{1,2}):(\d{2})$/.exec(text) || /^(\d{2})(\d{2})$/.exec(text);
@@ -1954,6 +1963,14 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
  const dayLabel=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',dateStyle:'full'});
  let selected=new Date(),display=new Date();
  const today=zone=>{const now=zoneParts(zone,Date.now());return new Date(Date.UTC(now.year,now.month-1,now.day));};
+ const problem=()=>{
+  if(!selected) return 'Select a date and a time.';
+  const minutes=dateTimeMinutes(time.value);
+  if(!Number.isFinite(minutes)) return 'Type a 24-hour time, for example 09:00.';
+  const epoch=dateTimeEpoch(currentZone(),selected,minutes,compact());
+  if(!Number.isFinite(epoch)) return 'This time does not exist on this date.';
+  return epoch>Date.now() ? '' : 'Select a time in the future.';
+ };
  const update=(normalize=false,edited=false)=>{
   const zone=currentZone();
   const minutes=dateTimeMinutes(time.value),valid=Number.isFinite(minutes);
@@ -1968,13 +1985,18 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   dateBox.textContent=selected ? dateLabel.format(selected) : '';
   const offset=new Intl.DateTimeFormat('en-US',{timeZone:zone,timeZoneName:'longOffset'})
    .formatToParts(Number.isFinite(epoch) ? epoch : Date.now()).find(part=>part.type==='timeZoneName').value;
-  zoneLabel.textContent=missing ? '' : offset==='GMT' ? 'GMT+00' : offset.replace(/:00$/,'');
+  const twice=compact() && Number.isFinite(epoch) && dateTimeOccursTwice(zone,selected,minutes);
+  zoneLabel.textContent=missing ? '' : (offset==='GMT' ? 'GMT+00' : offset.replace(/:00$/,''))
+   +(twice ? ' (this time occurs twice; the first is used)' : '');
   if(!save) return;
   const retry=retryTime();
-  const at=Number.isFinite(retry) ? retry : epoch;
-  custom.querySelector('[data-later-summary]').textContent=Number.isFinite(at)
-   ? summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at)) : 'Choose a time';
-  save.disabled=!Number.isFinite(retry) && !(at>Date.now());
+  const at=Number.isFinite(retry) ? retry : epoch,reason=Number.isFinite(retry) ? '' : problem();
+  const summary=custom.querySelector('[data-later-summary]');
+  // The schedule status gives the reason for a missing time.
+  summary.textContent=missing && reason ? 'Choose a time'
+   : reason || summaryPrefix+(formatSummary ? formatSummary(at) : pickerSummary(zone,at));
+  summary.toggleAttribute('data-problem',Boolean(reason));
+  save.disabled=Boolean(reason);
  };
  const place=(box,popup)=>{
   const rect=box.getBoundingClientRect();
@@ -1994,7 +2016,13 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   dateBox.setAttribute('aria-expanded','true');
   focusCalendar();
  };
- dateBox.onclick=()=>calendar.matches(':popover-open') ? closeCalendar() : openCalendar();
+ // The date button controls the popover, so a press on it does not dismiss the calendar before the click.
+ dateBox.popoverTargetElement=calendar;
+ dateBox.onclick=event=>{
+  event.preventDefault();
+  if(calendar.matches(':popover-open')) closeCalendar();
+  else openCalendar();
+ };
  calendar.addEventListener('toggle',()=>dateBox.setAttribute('aria-expanded',String(calendar.matches(':popover-open'))));
  calendar.addEventListener('keydown',event=>{
   if(!compact()) return;
@@ -2171,7 +2199,7 @@ function bindDateTimeFields(custom,field,{zone,settings,summaryPrefix,formatSumm
   if(time.value && field.value) reset();
  }
  const unfinished=()=>field.value ? undefined : {day:selected ? dayText(selected) : '',time:time.value};
- return {reset,unfinished,setCompact,openCalendar,refresh:()=>draw(),focus:()=>compact() ? dateBox.focus() : focusCalendar(),
+ return {reset,unfinished,problem,setCompact,openCalendar,refresh:()=>draw(),focus:()=>compact() ? dateBox.focus() : focusCalendar(),
   close:()=>{closeCalendar();showTimes(false);},normalize:()=>update(true)};
 }
 '''

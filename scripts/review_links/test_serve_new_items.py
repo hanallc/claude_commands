@@ -6473,6 +6473,10 @@ addEventListener('DOMContentLoaded', async () => {
  check(send.disabled && find('[data-schedule-status]').textContent==='Select a time in the future.',
        'The form must refuse a past time.');
  day(24);
+ time.value='1';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
+ check(send.disabled && find('[data-schedule-status]').textContent==='Type a 24-hour time, for example 09:00.',
+       'An incomplete time must say which time to type.');
+ time.value='09:00';time.dispatchEvent(new InputEvent('input',{bubbles:true}));
  check(!send.disabled,'The new start must enable Send.');
  const done=async()=>{
   const editor=find('[data-custom-repeat]');

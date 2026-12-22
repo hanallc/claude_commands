@@ -402,7 +402,7 @@ function bindNew(panel,settings,edit){
  start.addEventListener('input',event=>{if(event.detail?.edited) edit();});
  function valid(){
   repeat.update();
-  if(!start.hasAttribute('data-missing-time') && !(dateTimeDraftEpoch(zone,start.value)>Date.now())) status.textContent='Select a time in the future.';
+  status.textContent=picker.problem() || status.textContent;
   return !status.textContent;
  }
  const payload=()=>({start:start.value,zone,repeat:repeat.change() ?? ''});
