@@ -6420,13 +6420,13 @@ class CostLedger:
         return GateReserved(state.gate_reservations[-1])
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation, *,
-                             record_notice: bool = True) -> str:
-        """Project the booking and report a limit refusal."""
+                             record_notice: bool = True, daemon: bool = True) -> str:
+        """Project the booking and report a limit refusal; a process that ends soon sends the notice with daemon=False."""
         settings = read_settings(settings_path)
         _ = self.reconcile_gpu_closure_copies(snapshot, request.at)
         breach = _book_gate(self, snapshot, settings, request)
         if record_notice and isinstance(breach, LimitBreach) and self.save_limit_breach(snapshot, settings, request.at, breach):
-            self.start_limit_notice_delivery(settings_path, request.at)
+            self.start_limit_notice_delivery(settings_path, request.at, daemon=daemon)
         return breach_reason(breach)
 
     def recheck_gate_booking(self, settings_path: Path, attempt: str, now: int) -> str:

@@ -2418,6 +2418,8 @@ The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` fo
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
 The Hana GPU worker selects a box from the configured types and regions for the step.
+The worker checks the daily and monthly limits before it creates an input bucket or uploads files.
+It checks these limits and the trial limit when it books the box with the transfer and archive costs.
 The Builds page can read `--box-type` and `--region` from older `run-hana-gpu` commands.
 `run-hana-gpu` ignores both options when it runs the assignment.
 `gpu_size_trial.py archive-run` uses the region in the archive receipt.

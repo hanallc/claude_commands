@@ -5580,6 +5580,49 @@ print('\n200', end='')
                 script = trial.gpu_user_data(links, system, toolchain, start + 3600, start + 3300)
                 self.assertLessEqual(len(script.encode()), min(old_size, 16384))
 
+    def test_hana_daily_limit_before_upload_and_at_booking(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+
+        def fill_limit(_key: str) -> None:
+            self.fake.on_put = None
+            self.costs({'daily_limit_usd': '0.01'})
+
+        for case in ('full before upload', 'full during upload', 'outside daily limit'):
+            with self.subTest(case=case):
+                during = case == 'full during upload'
+                outside = case == 'outside daily limit'
+                scope = OutsideDailyLimit('nate allows this Hana GPU run') if outside else COUNTED_IN_DAILY_LIMIT
+                self.costs({'daily_limit_usd': '20' if during else '0.01'})
+                start = len(self.fake.events)
+                self.fake.on_put = fill_limit if during else None
+                with mock.patch.object(self.worker, 'prepare_input_bucket', wraps=self.worker.prepare_input_bucket) as bucket:
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'), daily_limit=scope)
+                events = [event.partition(':')[0] for event in self.fake.events[start:]]
+                folder = aws_config.gpu_trial_root() / str(self.fake.manifest['trial'])
+                bookings = self.book.read_snapshot().gate_reservations
+                if outside:
+                    self.assertEqual(code, 0, errors)
+                    self.assertIn('put-object', events)
+                    self.assertIn('run-instances', events)
+                    booking, = bookings
+                    self.assertEqual(booking.daily_limit, scope)
+                    continue
+                self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT, errors)
+                self.assertIn('Hana GPU infrastructure failure: daily_limit', errors)
+                self.assertEqual(bookings, [])
+                self.assertNotIn('run-instances', events)
+                self.assertTrue((folder / 'inputs-removed.json').is_file())
+                self.assertFalse(any((folder / name).exists() for name in trial.RUN_INPUT_NAMES))
+                if during:
+                    self.assertIn('put-object', events)
+                else:
+                    bucket.assert_not_called()
+                    self.assertNotIn('bucket', gpu_trial_records.read_json(folder / 'online.json'))
+                    self.assertEqual(self.fake.put_keys, [])
+                    self.assertFalse(any('bucket' in event or 'upload' in event or 'copy' in event
+                                         or event in ('put-object', 'cp') for event in events), events)
+
     def test_hana_region_pin_and_daily_limit_words_reach_the_booking(self) -> None:
         size = 'g6.2xlarge'
         first, second, _third = conf.read('cloud_gate').words('spot_candidate_regions')
