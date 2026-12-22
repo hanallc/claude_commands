@@ -3294,9 +3294,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     raise OSError("The List has stopped.")
                 with server.list_store_access(), server.staff_read_scope():
                     result = picture_saves.receive(
-                        server.root, server.send_holds, fields["hold"][0], fields["id"][0], fields["name"][0],
+                        server.root, server.send_holds, fields["hold"][0], fields.get("number", [""])[0], fields["name"][0],
                         self.headers.get_content_type(), data,
                         too_large=too_large or self.headers.get("X-Picture-Too-Large") == "1")
+        except picture_saves.InvalidPicture as error:
+            self.json_response(400, {"error": str(error)})
+            return
         except (*change_page.SEND_ERRORS, ValueError, KeyError, TypeError, AttributeError, conf.Unusable) as error:
             print(f"review-links picture: {error}", file=sys.stderr)
             self.json_response(503, {"result": "retry"})
@@ -6128,12 +6131,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                        for identity, wait in delivery.waits]
             self.json_response(202 if delivery.pending else 200, result)
             return
+        result = {"state": "done"}
+        if self.headers.get(send_hold.PICTURES_HEADER) and isinstance(delivery, change_page.PageQuestionSend):
+            result["picture_question"] = delivery.row.rsplit("/", 1)[-1]
         if self.headers.get(send_hold.REPLAY_HEADER) == "1" and isinstance(delivery, change_page.MessageDelivery):
             outcome = self.deliver_review(server, delivery, report_outcome=True)
-            self.json_response(200, {"state": "done", **held_delivery_result(outcome)})
+            self.json_response(200, {**result, **held_delivery_result(outcome)})
             return
         try:
-            self.json_response(200, {"state": "done"})
+            self.json_response(200, result)
         finally:
             change_page.deliver(delivery, server.delivery_status)
 
@@ -6426,6 +6432,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(body) != size:
                 apply()
                 return
+            if route.path in NEW_ITEM_PATHS and self.capture_operation(body):
+                apply()
+                return
             token = self.json_token(body)
             if route.path in SETTING_PATHS:
                 fields = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
@@ -6548,6 +6557,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 raise ValueError("The send is incomplete.")
+            if route.path in NEW_ITEM_PATHS and self.capture_operation(body):
+                self.apply_capture(body)
+                return
             token = self.json_token(body)
             if token is not None and not self.valid_request_token(token):
                 if route.path in NEW_ITEM_PATHS:
@@ -6597,6 +6609,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(202, change_page.document(f"<p>{LIST_STOP_WAIT}</p>"))
         else:
             self.json_response(202, {**held, "reason": LIST_STOP_WAIT}, hold=send_hold.HoldHeader.HELD)
+
+    def apply_capture(self, body: bytes) -> None:
+        original = self.rfile
+        try:
+            self.rfile = BytesIO(body)
+            self._write_post(self.new_item_post)
+        finally:
+            self.rfile = original
+
+    @staticmethod
+    def capture_operation(body: bytes) -> bool:
+        try:
+            fields = cast(object, json.loads(body))
+        except (ValueError, RecursionError):
+            return False
+        return isinstance(fields, dict) and ("page_capture" in fields or "discard_capture" in fields)
 
     def json_token(self, body: bytes) -> object:
         """Read the console token of a JSON send. A send of another form has none."""
@@ -6648,6 +6676,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except ValueError as error:
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
+        if route.path in NEW_ITEM_PATHS and self.capture_operation(body):
+            self.apply_capture(body)
+            return
         token = self.json_token(body)
         if route.path == kill_action.PATH:
             token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
@@ -6945,7 +6976,7 @@ class StudioSendHolds(send_hold.Holds):
             return receipt
 
         super().__init__(folder, replay, record_replay=records.record_hold_replay, tracked_paths=tracked_paths,
-                         other_paths=OUTSIDE_LIST, check=check, picture_receipt=picture_saves.batch)
+                         other_paths=OUTSIDE_LIST, check=check, picture_receipt=partial(picture_saves.batch, folder.parent))
         self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
         self.admission_lock: threading.Lock = threading.Lock()
 

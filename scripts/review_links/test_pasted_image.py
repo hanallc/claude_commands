@@ -74,11 +74,13 @@ class PastedImageTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the paste behavior")
     def test_a_paste_shows_a_preview_and_keeps_the_image_line_out_of_the_words(self) -> None:
         path = "/srv/attachments/pasted/" + "a" * 20 + ".png"
-        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];let reply,started;"
-                 + "window.fetch=(url,options)=>{if(url!=='" + pasted_image.PATH + "') return realFetch(url,options);"
-                 + "posts.push(JSON.parse(options.body));"
-                 + "started();return new Promise(resolve=>{reply=resolve;});};</script>")
-        probe = r"""<form id="form"><textarea id="words" name="words" data-paste-image>Look at this.</textarea></form>
+        setup = """<script>const realFetch=window.fetch.bind(window), posts=[];
+window.fetch=(url,options)=>{
+ if(url!=='/console/pasted-image') return realFetch(url,options);
+ posts.push(options.body);
+ return Response.json({}, {status:400});
+};</script>"""
+        probe = r"""<form id="form"><textarea id="words" name="words" data-paste-image>Look at this.</textarea><textarea data-paste-image id="schedule">Later</textarea></form>
 <textarea id="title"></textarea><textarea id="drawn" data-paste-image>Seen
 Image: __PATH__
 </textarea>
@@ -94,25 +96,28 @@ Image: __PATH__
  const words = document.getElementById('words'), title = document.getElementById('title');
  const png = new File([Uint8Array.from(atob('__PNG__'), c => c.charCodeAt(0))], 'shot.png', {type: 'image/png'});
  let inputs = 0; words.addEventListener('input', () => inputs++);
- const upload = async () => {
-  const request = new Promise(resolve => { started = resolve; });
+ const upload = () => {
   paste(words, png);
   const local = words.nextElementSibling.querySelector('[data-upload="pending"] img');
   check(local?.src.startsWith('blob:') && local.getClientRects().length, 'the local image appears at the paste');
-  await request;
  };
- await upload();
- const sends=[],pictures=[];
+ const reads=[], read=File.prototype.arrayBuffer;
+ File.prototype.arrayBuffer=function(){reads.push(this.name);return read.call(this);};
+ upload();
+ const sends=[],pictures=[], failuresReported=[];
+ addEventListener('console-save-failed',event=>failuresReported.push(event.detail));
  const uploadFetch=window.fetch;
  window.fetch=async(url,options)=>{
   if(url==='/answer'){
-   const rows=JSON.parse(decodeURIComponent(options.headers.get('X-Save-Pictures')));
-   sends.push({rows,words:new URLSearchParams(options.body).get('words')});
+   const headers=new Headers(options.headers);
+   sends.push({count:headers.get('X-Save-Pictures'),id:headers.get('X-Undo-Request'),words:new URLSearchParams(options.body).get('words')});
    return Response.json({saved:true});
   }
   if(url.endsWith('/confirm')) return Response.json({});
   if(url.startsWith('/console/save-picture?')){
-   pictures.push({id:new URL(url,location.href).searchParams.get('id'),bytes:new Uint8Array(options.body)});
+   const query=new URL(url,location.href).searchParams;
+   pictures.push({hold:query.get('hold'),number:query.get('number'),name:query.get('name'),bytes:new Uint8Array(options.body)});
+   if(query.get('name')==='a.bmp') return new Response('Forbidden',{status:403});
    return Response.json({result:'stored'});
   }
   return uploadFetch(url,options);
@@ -122,32 +127,30 @@ Image: __PATH__
   await sent;
   while(saveOutbox.active.size) await new Promise(requestAnimationFrame);
  };
+ const submit=(value,selection)=>heldFetch('/answer',{method:'POST',body:new URLSearchParams({words:value}),
+  onRequestId:id=>stagePastedPictures(id,selection),onStored:stored=>{words.form.hidden=stored;}});
  words.form.addEventListener('submit',event=>{
   event.preventDefault();
-  sent=heldFetch('/answer',{method:'POST',body:new URLSearchParams(new FormData(words.form))});
+  sent=submit(words.value,selectPastedPictures(words));
  });
- words.form.requestSubmit();
- check(sends.length===1 && sends[0].words==='Look at this.','Send starts while the upload is pending.');
- await finish();
- check(sends[0].rows.length===1 && pictures.length===1 && pictures[0].id===sends[0].rows[0].id &&
-       btoa(String.fromCharCode(...pictures[0].bytes))==='__PNG__','The outbox sends the picture with its original bytes.');
- reply(Response.json({path:'__PATH__'}));
- words.value='';
- words.value='Look at this.';
- await upload();
- const saved = new Promise(resolve => words.addEventListener('input', resolve, {once:true}));
- reply(Response.json({path:'__PATH__'}));
- await saved;
  await new Promise(requestAnimationFrame);
- check(sends.length===1 && pictures.length===1,'The old upload did not send the words or picture twice.');
+ check(!posts.length && !reads.length && !pictures.length,'Paste leaves the file in the box.');
+ words.form.requestSubmit();
+ check(sends.length===1 && sends[0].words==='Look at this.' && !words.form.getClientRects().length &&
+       !reads.length && !pictures.length,'The form leaves before a picture read.');
+ await finish();
+ check(sends[0].count==='1' && pictures.length===1 && pictures[0].hold===sends[0].id && pictures[0].number==='1' &&
+       btoa(String.fromCharCode(...pictures[0].bytes))==='__PNG__','The outbox sends the picture with its original bytes.');
+ words.form.hidden=false;
+ check(!document.hasUnresolvedImagePaste(words) && !posts.length,'The box releases the sent picture.');
+ words.value='Look at this.\nImage: __PATH__\n';
  check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
  check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
  check(new FormData(document.getElementById('form')).get('words') === words.value, 'a form send takes the image line');
  const drawn = document.getElementById('drawn');
  check(drawn.textLength === 'Seen'.length && drawn.value === 'Seen\nImage: __PATH__\n' &&
        !drawn.nextElementSibling.hidden, 'a box drawn with an image line shows its words and a preview');
- check(posts.length === 2 && posts[0].media_type === 'image/png' && posts[0].base64_data === '__PNG__',
-       'the image goes to the server once');
+ check(!posts.length && pictures.length===1,'The image goes to the server once.');
  check(inputs >= 1, 'the box sends an input event');
  const previews = words.nextElementSibling;
  check(previews?.matches('[data-paste-image-previews]') && !previews.hidden, 'the preview row shows');
@@ -169,7 +172,7 @@ Image: __PATH__
  check(!zoom?.open && document.activeElement === link, 'Escape closes the zoom and returns focus to the preview');
  paste(title, png);
  await new Promise(r => setTimeout(r, 50));
- check(title.value === '' && posts.length === 2, 'a box without the mark takes no image');
+ check(title.value === '' && !posts.length && pictures.length===1, 'a box without the mark takes no image');
  paste(words, new File(['x'], 'a.bmp', {type: 'image/bmp'}));
  await new Promise(r => setTimeout(r, 50));
  check(previews.nextElementSibling.textContent === 'Paste PNG, JPEG, GIF or WebP images.', 'a BMP is refused');
@@ -179,26 +182,35 @@ Image: __PATH__
  deleter?.click();
  check(words.value === 'Look at this.', 'delete removes the image line: ' + JSON.stringify(words.value));
  check(inputs > before && previews.hidden && !previews.children.length, 'delete hides the preview');
- await upload();
- const failed = new Promise(resolve => {
-  const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
-  observer.observe(previews, {attributes:true, subtree:true, attributeFilter:['data-upload']});
- });
- reply(Response.json({error:'Upload refused.'}, {status:400}));
- await failed;
- check(previews.querySelector('[data-upload="failed"]')?.textContent.includes('Upload refused.') &&
-       words.value === 'Look at this.', 'a failed preview keeps the words and shows the reason');
+ upload();
+ const schedule=document.querySelector('#schedule');
+ paste(schedule,new File(['later'],'s'.repeat(250),{type:'image/png'}));
+ const choice=selectPastedPictures(schedule);
+ await new Promise(requestAnimationFrame);
+ sent=submit(schedule.value,choice);
+ await finish();
+ check(sends[1].count==='1' && pictures.length===2 && pictures[1].name==='s'.repeat(200) &&
+       pictures[1].hold===sends[1].id && document.hasUnresolvedImagePaste(words),'The scope choice keeps only the schedule picture.');
+ words.form.hidden=false;
  words.form.requestSubmit();
  await finish();
- check(sends.length===2 && sends[1].words==='Look at this.' && sends[1].rows.length===2 &&
-       pictures.length===3,'The refused and failed pictures leave the words intact.');
+ check(sends.length===3 && sends[2].words==='Look at this.' && sends[2].count==='2' &&
+       pictures.length===4 && pictures.slice(2).every(row=>row.hold===sends[2].id) &&
+       pictures.slice(2).map(row=>row.number).sort().join()==='1,2' && failuresReported.length===1,
+       'A refused picture reports once and keeps the words.');
+ words.form.hidden=false;
+ words.form.requestSubmit();
+ await finish();
+ check(sends[3].count===null && pictures.length===4,'A second message has no old pictures.');
+ words.form.hidden=false;
+ upload();
  const revoked=[],revoke=URL.revokeObjectURL;
  URL.revokeObjectURL=url=>{revoked.push(url);revoke(url);};
  const blob=previews.querySelector('img').src;
  const failedTile=previews.querySelector('[data-upload]');
  failedTile.remove();
  await new Promise(requestAnimationFrame);
- check(revoked.includes(blob),'removing the failed preview releases the object URL');
+ check(revoked.includes(blob),'removing the local preview releases the object URL');
  URL.revokeObjectURL=revoke;
  words.value = 'Again\nImage: __PATH__\n';
  words.dispatchEvent(new Event('input', {bubbles: true}));

@@ -9039,6 +9039,7 @@ function bindLinkedChange(card,view){
   const showAll=()=>{for(const shown of changeCards(key)) showChangeVerdict(shown,action);};
   const undoAll=()=>{for(const shown of changeCards(key)) changeVerdictUndo.get(shown)?.();};
   const hold=holdCard(card,undefined,{hideDuringUndo:false,undoPressed(){undoAll();return showAll;}});
+  bindPictures(hold,window.selectPastedPictures?.(feedback ? feedback.elements.words : form.elements.feedback));
   const focus=control===document.activeElement ? control : null;
   const unchanged=[...card.querySelectorAll('.change-verdicts [aria-pressed=true]')].some(button=>changeVerdictAction(button)===action);
   let refresh=false,saved=false;
@@ -9084,8 +9085,6 @@ function bindLinkedChange(card,view){
  };
  const sendQuick=button=>{
   const action=button.dataset.changeVerdict,form=slot.querySelector('[data-review-form]') ?? quickForm;
-  const source=action==='not works' ? recordDetails(item).querySelector('[data-feedback-form]') : form;
-  if(source && window.deferPasteSend?.(source,()=>sendQuick(button))) return;
   const data=form===quickForm
    ? new URLSearchParams({...JSON.parse(quickForm.dataset.changeQuick),outcome:action,feedback:reviewDraftWords(card.dataset.studioChange)})
    : reviewActionData(form,action);
@@ -10048,6 +10047,14 @@ function customRepeat(parent,start,rule,zone){
   }
  });
 }
+function bindPictures(hold,selection){
+ if(!selection) return;
+ const post=hold.post;
+ hold.post=(url,options,...args)=>post(url,{...options,onRequestId(id){
+  options.onRequestId?.(id);
+  window.stagePastedPictures(id,selection);
+ }},...args);
+}
 function chooseScheduleScope(parent,{number,canEditFollowing,removing,parking,changingRule}){
  const dialog=listScheduleDialog('list-repeat-scope',parent);
  if(removing) dialog.querySelector('h3').textContent='Close the repeated item';
@@ -10732,6 +10739,7 @@ function bindFeedbackForm(form,view=tableView){
     scheduleEditor.showError('Clear the instruction to park until delivery.');return;
    }
    const schedule=scheduleEditor?.data(action);
+   const pictures=window.selectPastedPictures?.(action==='schedule' ? form.querySelector('[data-schedule-words]') : words);
    if(scheduleEditor?.repeating && (changesParking || action==='remove')){
     schedule.scope=action==='start-now' ? 'this' : await scheduleEditor.scope(action,schedule);
     if(!schedule.scope || closedKeys.has(key) || !view.canSubmit(form,formKey) || !form.isConnected) return;
@@ -10943,6 +10951,7 @@ function bindFeedbackForm(form,view=tableView){
      if(releasesLink) restoreLink=view.releaseLink(key);
     };
    }});
+   if(action==='schedule' || usesWords || carriesActionWords) bindPictures(hold,pictures);
    let questionIcon,hidUnread=false;
    const previewSave=stored=>{
     if(!stored) return;

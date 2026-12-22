@@ -599,8 +599,15 @@ class ReviewSubmissionTests(unittest.TestCase):
                 draft = replace(request(kind), request_id=f"r6-{index:032x}")
                 first = submissions.submit(draft)
                 scoped = new_item_dialog.read_submission_key(first.key)
+                folder = submissions.image_folder(first)
+                prefix = image_store.DRAFT_PREFIX + "000000000002"
+                for suffix in ("", "-0123456789abcdef"):
+                    draft_folder = folder / (prefix + suffix)
+                    draft_folder.mkdir(parents=True)
+                    _ = (draft_folder / "image.png").write_bytes(b"partial")
                 for number in (2, 1, 2):
                     submissions.attach_picture(scoped, number, source)
+                self.assertEqual(list(folder.glob(prefix + "*")), [])
                 again = submissions.submit(draft)
                 self.assertNotIsInstance(again, submissions.EditedSubmission)
                 self.assertEqual((again.key, again.payload_hash), (first.key, first.payload_hash))

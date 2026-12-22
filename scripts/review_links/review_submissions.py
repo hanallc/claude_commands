@@ -3128,6 +3128,11 @@ def attach_picture(scoped: ScopedSubmissionKey, number: int, source: Path) -> No
             if len(origin.images) >= limits.images or used + source.stat().st_size > limits.total_image_bytes:
                 raise SubmissionError("The pictures exceed the attachment limits.")
             if not path.is_file():
+                # The filing lock excludes another try for this picture.
+                prefix = image_store.DRAFT_PREFIX + reference.id
+                for draft in folder.glob(prefix + "*"):
+                    if draft.name == prefix or draft.name.startswith(prefix + "-"):
+                        shutil.rmtree(draft)
                 _ = image_store.register_file(source, folder, owner=target.owner, subject="Review request " + origin.request_id,
                                               identity=reference.id, private=True)
                 atomic_file.sync_folder(folder)

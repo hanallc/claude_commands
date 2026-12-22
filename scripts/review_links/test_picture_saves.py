@@ -3,26 +3,30 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import threading
+from dataclasses import replace
 from http.client import RemoteDisconnected
 from pathlib import Path
 from typing import cast, final
 from unittest.mock import patch
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 from uuid import uuid4
 
+from scripts.build_queue import admission_wire, kill_action
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import the_list
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_page, list_page, new_item_dialog, pasted_image, review_link, review_page, review_submissions, send_hold, serve,
+    change_page, image_store, images, list_page, new_item_dialog, pasted_image, review_link, review_page, review_submissions, send_hold, serve,
 )
 from scripts.review_links.review_links_test_support import (
-    ReviewLinksServerFixture, capture_sender, setUpModule as setUpModule,
+    ReviewLinksServerFixture, capture_fields, capture_sender, setUpModule as setUpModule,
 )
 from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.test_page_question import FakeQuestionTransport
 from scripts.review_links.test_review_submissions import PNG, identify_fixture_image
 
 
@@ -42,9 +46,7 @@ class PictureSaveTests(ReviewLinksServerFixture):
             page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ProducerAssigns())
         hold = send_hold.new_hold_id()
         names = ("gate №1.png", "empty.png", "large.png", "map.bmp", "absent.png")
-        rows = [{"id": send_hold.new_hold_id(), "name": name, "number": number, "count": len(names)}
-                for number, name in enumerate(names, 1)]
-        headers = {send_hold.REQUEST_HEADER: hold, send_hold.PICTURES_HEADER: quote(json.dumps(rows))}
+        headers = {send_hold.REQUEST_HEADER: hold, send_hold.PICTURES_HEADER: str(len(names))}
         with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", case.status),
               capture_sender("send_message") as sent):
             status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, self.new_item_body(request), headers=headers)
@@ -69,13 +71,16 @@ class PictureSaveTests(ReviewLinksServerFixture):
             thread = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01})
             thread.start()
             try:
+                for invalid in ("0", "-1", "6", "one"):
+                    route = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": invalid, "name": "a"})
+                    self.assertEqual(self.held_http("POST", route, b"")[0], 400)
+                self.assertEqual(notices.call_count, 0)
                 for index, (data, media, expected) in enumerate((
                         (base64.b64decode(PNG), "image/png", "stored"),
                         (b"", "image/png", "could not read"),
                         (b"", "image/png", "exceeds"),
                         (b"bmp", "image/bmp", "PNG, JPEG"))):
-                    row = rows[index]
-                    route = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "id": row["id"], "name": names[index]})
+                    route = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": index + 1, "name": names[index]})
                     options = {"Content-Type": media}
                     if index == 2:
                         options["X-Picture-Too-Large"] = "1"
@@ -108,3 +113,96 @@ class PictureSaveTests(ReviewLinksServerFixture):
             finally:
                 restarted.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
+
+    def test_preview_and_discard_leave_no_save_to_repeat(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        token = self.server.new_item_token
+        with patch.object(shutil, "which", return_value=None):
+            for fields, expected in (({"page_capture": capture_fields()}, 503), ({"discard_capture": uuid4().hex}, 200)):
+                body = json.dumps({"token": token, **fields}).encode()
+                status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
+                self.assertEqual(status, expected, reply)
+                self.assertEqual(self.hold_states(), [])
+
+    def test_numbered_pictures_reach_each_destination_once(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        keeper = self.configure_list_keeper()
+        item = the_list.add(keeper.id, "Move the gate", owner=keeper.id, source="nate", changes={"producer": keeper.id})
+        row = case.question()
+        filing = review_submissions.submit(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id))
+        data = base64.b64decode(PNG)
+        source = self.root / "gate.png"
+        _ = source.write_bytes(data)
+        directory = images.images_root(self.root)
+        question = image_store.register_file(source, directory, owner=owner.id, subject="Gate")["id"]
+        transport = FakeQuestionTransport()
+        with patch.object(change_page, "send_question", new=transport.send):
+            delivery = images.ask_question(self.root, question, "Move the gate?", self.server.delivery_status)
+            change_page.deliver(delivery, self.server.delivery_status)
+        self.assertEqual(len(transport.receipts), 1)
+        run = kill_action.OutsideKillCandidate(42, "fixture", "build")
+        result = kill_action.KillResult(reference=run.reference, kill_number=1, step=run.step, pid=42,
+                                        stop=kill_action.StopState.STOPPED, delivery=kill_action.DeliveryState.SENT,
+                                        time="10:00 EST", recipient_name=owner.name, recipient_role=owner.kind)
+        action = kill_action.SavedKillAction(uuid4().hex, run, result, owner.id, "Stop the build.",
+                                             kill_action.FinishedStop(), kill_action.OutsideCommandTree())
+        record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
+        _ = record.write_text(admission_wire.encode_record(action))
+        holds = self.server.send_holds
+        cases: tuple[tuple[str, str, dict[str, str], dict[str, object]], ...] = (
+                ("submission", review_page.NEW_ITEM_PATH, {}, {"picture_submission": filing.key}),
+                ("list", list_page.PAGE_PATH, {"keeper": keeper.id, "id": item.id}, {}),
+                ("review", review_page.PAGE_PATH, {"row": row}, {}),
+                ("question", images.PAGE_PATH, {"image": question, "action": "question", "feedback": "Move the gate?"}, {}),
+                ("kill", kill_action.PATH, {"reference": run.reference, "kill_number": "0"}, {"result": result}),
+                ("pending", images.PAGE_PATH, {}, {}),
+                ("delivered", images.PAGE_PATH, {}, {}))
+        for kind, path, fields, reply in cases:
+            with (self.subTest(destination=kind), capture_sender("send_message") as sent,
+                  patch.object(review_submissions, "_identify_image", side_effect=identify_fixture_image)):
+                answer: images.SavedImageAnswer | None = None
+                if kind in ("pending", "delivered"):
+                    image = image_store.register_file(source, directory, owner=owner.id, subject="Gate")["id"]
+                    current = images.ImageRecipientReading.CURRENT
+                    answer = images.save_answer(self.root, image, "feedback", "Move the gate.", None,
+                                                current, current, current, None)
+                    answer.release()
+                    answer = replace(answer, claim=None)
+                    fields = {"image": image, "action": "feedback"}
+                    reply = {"picture_answer": answer.key}
+                    if kind == "delivered":
+                        images.deliver_saved_answer(answer)
+                        self.assertEqual(sent.call_count, 1)
+                hold = send_hold.new_hold_id()
+                body = urlencode(fields).encode() or b"{}"
+                with holds.direct(path, {send_hold.PICTURES_HEADER: "2"}, body, hold) as save:
+                    assert isinstance(save, send_hold.DirectSave)
+                    save.result = send_hold.HeldResponse(200, "application/json", json.dumps(reply).encode())
+                holds.confirm(hold)
+                for number, content, expected in ((1, data, "stored"), (2, b"", "unreadable")):
+                    url = pasted_image.PICTURE_PATH + "?" + urlencode(
+                        {"hold": hold, "number": number, "name": f"gate{number}.png"})
+                    headers = {"Content-Type": "image/png"}
+                    with patch.object(holds, "record_picture", side_effect=OSError("stop before the result")):
+                        self.assertEqual(self.held_http("POST", url, content, headers=headers)[0], 503)
+                    status, _, response = self.held_http("POST", url, content, headers=headers)
+                    self.assertEqual((status, response.get("result")), (200, expected), response)
+                    self.assertEqual(self.held_http("POST", url + "x", b"", headers=headers)[2], response)
+                if kind == "pending":
+                    assert answer is not None
+                    self.assertEqual(sent.call_count, 0)
+                    images.deliver_saved_answer(answer)
+                self.assertEqual(sent.call_count, {"pending": 1, "delivered": 3}.get(kind, 2))
+                messages = "\n".join(cast(str, call.args[2]) for call in sent.call_args_list)
+                for name in ("gate1.png", "gate2.png"):
+                    self.assertEqual(messages.count(name), 1, messages)
+                if kind == "kill":
+                    self.assertEqual(sent.call_args.args[0], f"session:{owner.current_session}")
+                if kind == "question":
+                    view = images.image_review(self.server.delivery_status, image_store.read_record(directory / question))
+                    saved, = view.record.get("questions", [])
+                    self.assertIn("gate1.png", saved["words"])
+                    self.assertIn("gate2.png", saved["words"])
+                    self.assertIn("could not read", saved["words"])

@@ -92,9 +92,51 @@ class PendingFile(TypedDict):
     token_checked: NotRequired[Literal[True]]
 
 
+class FiledSubmission(TypedDict):
+    kind: Literal["submission"]
+    submission: str
+
+
+class ListPicture(TypedDict):
+    kind: Literal["list"]
+    keeper: str
+    item: str
+
+
+class ReviewPicture(TypedDict):
+    kind: Literal["review"]
+    row: str
+
+
+class AnswerPicture(TypedDict):
+    kind: Literal["answer"]
+    image: str
+    answer: str
+
+
+class QuestionPicture(TypedDict):
+    kind: Literal["question"]
+    image: str
+    question: str
+
+
+class KillPicture(TypedDict):
+    kind: Literal["kill"]
+    reference: str
+    recipient: str
+
+
+class UnknownDestination(TypedDict):
+    kind: Literal["unknown"]
+    path: str
+
+
+type PictureDestination = FiledSubmission | ListPicture | ReviewPicture | AnswerPicture | QuestionPicture | KillPicture | UnknownDestination
+
+
 class PictureBatch(TypedDict):
-    manifest: str
-    target: dict[str, str]
+    count: int
+    target: PictureDestination
     results: dict[str, dict[str, str]]
 
 
@@ -943,9 +985,9 @@ class Holds:
         target = self._targets[hold_id]
         released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]
-        manifest = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
-        if manifest and self._picture_receipt and 200 <= response.status < 300:
-            released["pictures"] = self._picture_receipt(manifest, saved, response)
+        count = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
+        if count and self._picture_receipt and 200 <= response.status < 300:
+            released["pictures"] = self._picture_receipt(count, saved, response)
         digest = saved.get("digest")
         if saved["path"] in self.new_item_paths:
             original = base64.b64decode(saved["body"])
