@@ -2933,7 +2933,6 @@ def resume_details(record: CommandRunRecord) -> str:
 
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
-    timeout: WorkerLockTimeout | None = None
     start = time.monotonic()
     while True:
         failure = ""
@@ -2949,15 +2948,12 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                             wake_after_unlock = True
                         else:
                             failure = reason
-                except WorkerLockTimeout as error:
-                    timeout = error
-                    failure = str(error)
+                except WorkerLockTimeout:
+                    raise
                 except (Exception, SystemExit) as error:
                     failure = f"cannot restore the parked worker: {error}"
         if wake_after_unlock or not retry_pane_change(failure, start):
             break
-    if timeout is not None:
-        raise timeout
     if failure:
         from scripts.message import send
 
@@ -3246,10 +3242,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
                 print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
                 return FINISH_RETRY
     # A previous finisher can exit after the queue and record writes but before the pane opens.
-    if not retry:
-        _send_result(path, record)
-    else:
-        _send_result(path, record, retry=True)
+    _send_result(path, record, retry=retry)
     return 0
 
 

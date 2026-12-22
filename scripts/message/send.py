@@ -13018,6 +13018,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                         director = entry.get("director_id")
                         if not director or not review_hold.request_kept_delivery(director):
                             return EXIT["failed"]
+                        director_requested = True
                         park = True
                 else:
                     if active_kept(entry) and not entry.get("after_stop"):
@@ -13196,7 +13197,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     else:
                         _ = row.message.pop("kept_receipt", None)
                     _ = row.message.pop("kept_notice_at", None)
-                    if needs_release(row.message):
+                    if row.message.get("duty_due") or (director_pending(row.message) and not director_requested):
                         pending_turns.add("turn:" + row.message["kept_id"])
                         pending_turns.add("retry:" + row.message["kept_id"])
                     remaining.append(_new_queue_row(row.message))
@@ -15089,7 +15090,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             # A new arrival can wake the mailbox before an older result is due.
             delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
             expiry = at + delay
-            schedule = ResultRetrySchedule(staff_queue_key(identity), expiry)
+            schedule = ResultRetrySchedule(identity if identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")) else staff_queue_key(identity), expiry)
             token = _result_retries.set(schedule)
             try:
                 delivery = deliver_kept(identity)
@@ -15877,7 +15878,7 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
                 return 0
 
 
-def check_reply_timers() -> None:
+def check_result_timers() -> None:
     """Wake each unfinished result mailbox without changing its retry deadline."""
     results: set[staff.StaffId] = set()
     _ = restore_kept_notices(result_mailboxes=results)
@@ -15887,6 +15888,9 @@ def check_reply_timers() -> None:
                 report_release_error(identity, f"{identity}: wake failed; result remains queued")
         except OSError as error:
             report_release_error(identity, f"{identity}: wake failed; result remains queued. {error}")
+
+
+def check_reply_timers() -> None:
     at = now()
     for folder in ("unresolved-replies", "socket-reply-queues"):
         for marker in (STATE / folder).glob("*.jsonl"):
@@ -15922,8 +15926,10 @@ def check_reply_timers() -> None:
 
 
 def release_entry(argv: list[str]) -> int:
-    if argv == ["check-reply-timers"]:
-        check_reply_timers()
+    if argv in (["check-reply-timers"], ["check-reply-timers", "--results-only"]):
+        check_result_timers()
+        if len(argv) == 1:
+            check_reply_timers()
         return 0
     if argv[:1] == ["release-worker"] or argv[:1] in (["deliver-kept"], ["release-producer-batch"]):
         folder = review_hold.release_inbox()
