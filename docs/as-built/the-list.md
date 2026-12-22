@@ -296,8 +296,10 @@ Studio actions can still save while a follow-up is pending.
 A command close saves the name of the registered caller. Use `--source` to give a staff name or ID.
 A reopen clears the closing words, time, and caller.
 A closed question to nate reopens as **Answered** if it has a saved answer.
-Without a saved answer, it reopens as **New**.
-Ask a follow-up on a reopened New question moves it to Working.
+With the new model, an open question to nate starts in **Working** with **Needs me** and no step.
+The old model starts it in **New**.
+Without a saved answer, the question reopens in the start state of its model.
+After nate asks a follow-up, the question is **Working** in both models.
 Filing the same closed source again keeps the item open.
 For both directions, Studio shows each question and answer once in the card or log.
 If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
