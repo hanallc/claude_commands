@@ -6248,7 +6248,10 @@ with open(sys.argv[1], "a") as log:
                 self.assertTrue(any(isinstance(w, roster.CodexClientWarning) for w in observed.warnings))
                 result = send.send(local_options(["--to", f"codex:{thread}", "--from", "fixture", "--text", "Report."]))
                 self.assertEqual(result.outcome, "sent", result.detail)
-                self.assertGreaterEqual(warnings.getvalue().count("timed out" if failure else "no thread claim"), 2)
+                reason = "timed out" if failure else "no thread claim"
+                self.assertIn(reason, warnings.getvalue())
+                self.assertIn(f"Arrival is not sure for codex:{thread}", result.detail)
+                self.assertIn(reason, result.detail)
 
     def test_kept_message_uses_the_peer_when_its_roster_recovers(self) -> None:
         peer = replace(self.claude_row("recipient", "Recipient"), machine="mac")
