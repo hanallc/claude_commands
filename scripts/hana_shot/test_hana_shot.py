@@ -190,6 +190,9 @@ class Fake:
 
     def __init__(self) -> None:
         self.calls: list[Call] = []
+        self.recording_path: Path = Path()
+        self.recording_feature: bool = True
+        self.stop_reason: str = "max_seconds"
         self.named_entities: list[SceneEntityFixture] = [
             {"entity": entity, "components": {NAME: name}, "has": {AABB: True}}
             for entity, name in NAMES
@@ -249,6 +252,15 @@ class Fake:
     def answer(self, method: str, params: dict[str, object]) -> dict[str, object]:
         with self.lock:
             self.calls.append({"method": method, "params": params})
+            if method == "brp_extras/start_recording":
+                if not self.recording_feature:
+                    return {"error": {"code": -32601, "message": "Method not found"}}
+                self.recording_path = Path(str(params["path"]))
+                return {"result": {"path": str(self.recording_path), "width": 1280, "height": 720}}
+            if method == "brp_extras/stop_recording":
+                size = self.recording_path.write_bytes(b"video")
+                return {"result": {"path": str(self.recording_path), "duration": 2.75, "frames": 165,
+                                   "repeated_frames": 21, "bytes": size, "stop_reason": self.stop_reason}}
             screenshots = sum(1 for call in self.calls if call["method"] == "brp_extras/screenshot")
             if self.fit_moves_camera and method == "world.trigger_event" and params.get("event") == ANIMATE_TO_FIT:
                 fit = cast(dict[str, object], params["value"])
@@ -567,6 +579,99 @@ class HanaShotTest(BuildLogIsolatedTest):
 
     def views(self, *args: str) -> subprocess.CompletedProcess[str]:
         return self.run_script("views", *args, "--views-file", str(self.scratch / "views.toml"))
+
+
+class RecordingTests(HanaShotTest):
+    def record(self, *args: str, interrupt: bool = False) -> tuple[int, str, str]:
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        def wait(seconds: float) -> None:
+            self.fake.calls.append({"method": "wait", "params": {"seconds": seconds}})
+            if interrupt:
+                raise KeyboardInterrupt
+
+        with redirect_stdout(output), redirect_stderr(errors), mock.patch.object(time, "sleep", side_effect=wait):
+            code = hana_shot.main(["record", "--port", str(self.port), "--seconds", "3", *args])
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_record_current_window(self) -> None:
+        code, output, errors = self.record()
+        self.assertEqual(code, 0, errors)
+        path = Path(output.strip())
+        self.assertEqual(path.parent, self.timings.parent / "recordings")
+        self.assertRegex(path.name, r"^recording-\d{8}T\d{12}\.mp4$")
+        self.assertEqual([call for call in self.fake.calls if call["method"] in (
+            "brp_extras/start_recording", "wait", "brp_extras/stop_recording",
+        )], [
+            {"method": "brp_extras/start_recording", "params": {"path": str(path), "max_seconds": 3}},
+            {"method": "wait", "params": {"seconds": 3}},
+            {"method": "brp_extras/stop_recording", "params": {}},
+        ])
+        self.assertFalse(any(item.get("component") == ORBIT_CAM for item in self.fake.methods("world.mutate_components")))
+        self.assertIn("1280x720 2.750 s 165 frames, 21 repeated frames, 5 bytes", errors)
+        self.assertFalse(self.timings.exists())
+
+    def test_record_view(self) -> None:
+        views = self.scratch / "views.toml"
+        _ = views.write_text('[views.panel]\nmode = "pose"\nfocus = [1,2,3]\nradius = 9\n')
+        with mock.patch.object(hana_shot, "default_views_file", return_value=views):
+            code, output, errors = self.record("--view", "panel", "--out", str(self.scratch / "clips"))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(Path(output.strip()), self.scratch / "clips/panel.mp4")
+        actions = [call["method"] for call in self.fake.calls if call["params"].get("component") == ORBIT_CAM
+                   or call["method"] == "brp_extras/start_recording"]
+        self.assertEqual(actions, ["world.mutate_components", "brp_extras/start_recording"])
+
+    def test_record_interrupt(self) -> None:
+        with self.assertRaises(KeyboardInterrupt):
+            _ = self.record(interrupt=True)
+        self.assertEqual(self.fake.methods("brp_extras/stop_recording"), [{}])
+
+    def test_record_early_stop(self) -> None:
+        self.fake.stop_reason = "window_resized"
+        code, output, errors = self.record()
+        self.assertEqual(code, 1)
+        self.assertIn("window_resized", errors)
+        self.assertEqual(Path(output.strip()).read_bytes(), b"video")
+
+    def test_record_missing_feature(self) -> None:
+        self.fake.recording_feature = False
+        code, output, errors = self.record()
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("no recording feature", errors)
+        self.assertIn("bevy_brp_extras", errors)
+        self.assertFalse(self.fake.methods("brp_extras/stop_recording"))
+
+    def test_record_webp(self) -> None:
+        fps = conf.read("hana_shot").whole("webp_frames_per_second")
+        program = self.scratch / "ffmpeg"
+        _ = program.write_text(
+            f"#!{sys.executable}\n"
+            + "import sys\n"
+            + "from pathlib import Path\n"
+            + "args = sys.argv\n"
+            + "source = Path(args[args.index('-i') + 1])\n"
+            + "Path(args[-1]).write_bytes(source.read_bytes() + b' copy')\n"
+            + "if source.stem == 'fail': sys.exit('conversion failed')\n"
+            + f"if args[args.index('-loop') + 1] != '0' or 'fps={fps}' not in args: sys.exit('wrong options')\n"
+        )
+        program.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(self.scratch) + os.pathsep + os.environ["PATH"]}):
+            for name, expected in (("clip", 0), ("fail", 1)):
+                with self.subTest(name=name):
+                    video = self.scratch / name / f"{name}.mp4"
+                    code, output, errors = self.record("--webp", "--out", str(video))
+                    self.assertEqual(code, expected, errors)
+                    self.assertEqual(video.read_bytes(), b"video")
+                    if expected:
+                        self.assertIn("conversion failed", errors)
+                        self.assertEqual(list(video.parent.iterdir()), [video])
+                    else:
+                        copy = video.with_suffix(".webp")
+                        self.assertEqual(output.splitlines(), [str(video), str(copy)])
+                        self.assertEqual(copy.read_bytes(), b"video copy")
+                        self.assertIn("WebP 10 bytes", errors)
 
 
 def face_transforms() -> dict[str, list[float]]:

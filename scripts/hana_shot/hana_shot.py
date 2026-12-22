@@ -2015,14 +2015,10 @@ def brightest(path: Path) -> float:
 
 def staging_path(final: Path) -> Path:
     """A unique sibling name: extras hangs on two back-to-back requests for one path."""
-    return final.with_name(f".{final.stem}-{os.getpid()}-{time.monotonic_ns()}.png")
+    return final.with_name(f".{final.stem}-{os.getpid()}-{time.monotonic_ns()}{final.suffix}")
 
 
-def take(session: Session, shot: Shot, final: Path) -> Result:
-    hana_shot_settings = session.settings
-    total_start = time.perf_counter()
-    phases: dict[str, float] = {}
-
+def frame_view(session: Session, shot: Shot, phases: dict[str, float]) -> tuple[Shot, Target | None, Settled]:
     start = time.perf_counter()
     if shot.window is not None:
         ensure_window(session, shot.window)
@@ -2053,6 +2049,15 @@ def take(session: Session, shot: Shot, final: Path) -> Result:
     session.last_move = move_key
     session.last_state = settled.state
 
+    return shot, target, settled
+
+
+def take(session: Session, shot: Shot, final: Path) -> Result:
+    hana_shot_settings = session.settings
+    total_start = time.perf_counter()
+    phases: dict[str, float] = {}
+
+    shot, target, settled = frame_view(session, shot, phases)
     hover_help = hover_for_shot(session, shot.hover, settled.state) if isinstance(shot.hover, HoverTarget) else shot.hover
     staging = staging_path(final)
     remote = remote_file(session)
@@ -2191,14 +2196,18 @@ def prune_shots(directory: Path, *,
     max_age = hana_shot_settings.whole("max_age_seconds")
     max_bytes = hana_shot_settings.whole("shot_directory_bytes")
     kept: list[tuple[float, int, Path]] = []
-    for path in directory.glob("*.png"):
+    recordings = directory.name == "recordings"
+    suffixes = (".mp4", ".webp") if recordings else (".png",)
+    for path in directory.iterdir():
+        if path.suffix not in suffixes or (recordings and not path.is_file()):
+            continue
         try:
             details = path.stat()
         except OSError:
             continue
         if now - details.st_mtime > max_age:
             path.unlink(missing_ok=True)
-        else:
+        elif not recordings:
             kept.append((details.st_mtime, details.st_size, path))
     kept.sort()
     total = sum(size for _, size, _ in kept)
@@ -2209,20 +2218,22 @@ def prune_shots(directory: Path, *,
         total -= size
 
 
-def output_paths(out: str | None, labels: list[str], *,
+def output_paths(out: str | None, labels: list[str], *, recording: bool = False,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> list[Path]:
-    if out is not None and out.endswith(".png"):
+    extension = ".mp4" if recording else ".png"
+    if out is not None and out.endswith(extension) and not (recording and Path(out).expanduser().is_dir()):
         if len(labels) != 1:
             raise Refused("--out names one .png file; give a directory for several shots")
         path = Path(out).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         return [path]
     if out is None:
-        directory = cache_directory() / "shots"
+        directory = cache_directory() / ("recordings" if recording else "shots")
         directory.mkdir(parents=True, exist_ok=True)
         prune_shots(directory, hana_shot_settings=hana_shot_settings)
-        stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+        # Two recordings on different ports can start in the same second.
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f" if recording else "%Y%m%dT%H%M%S")
         names = [f"{label}-{stamp}" for label in labels]
     else:
         directory = Path(out).expanduser().resolve()
@@ -2237,7 +2248,7 @@ def output_paths(out: str | None, labels: list[str], *,
             unique = f"{name}-{suffix}"
             suffix += 1
         seen.add(unique)
-        paths.append(directory / f"{unique}.png")
+        paths.append(directory / f"{unique}{extension}")
     return paths
 
 
@@ -2405,7 +2416,7 @@ def report(result: Result) -> None:
 def default_views_file(*, hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
     top = git_toplevel(hana_shot_settings=hana_shot_settings)
     if top is None:
-        raise Refused("not inside a git worktree; pass --views-file")
+        raise Refused("not inside a git worktree; run in a Hana worktree (shot and views also take --views-file)")
     return top / "crates" / "hana" / "brp_views.toml"
 
 
@@ -2467,7 +2478,7 @@ def load_views(path: Path, *,
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     if not path.exists():
-        raise Refused(f"no views file at {path}; pass --views-file")
+        raise Refused(f"no views file at {path}; run in a Hana worktree (shot and views also take --views-file)")
     try:
         document: dict[str, object] = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as exc:
@@ -3156,6 +3167,8 @@ def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str 
 
 class Arguments(argparse.Namespace):
     command: str = ""
+    seconds: int = 0
+    webp: bool = False
     action: str = ""
     port: int = 0
     view: list[str] | None = None
@@ -3317,6 +3330,109 @@ def command_shot(args: Arguments, invocation: InProgressCaptureInvocation, *,
         _ = run_shots(session, shots, args.out, report, invocation)
     invocation.failures.extend(refusals)
     return 2 if refusals else 0
+
+
+class RecordingStarted(TypedDict):
+    width: int
+    height: int
+
+
+class SavedRecording(TypedDict):
+    path: str
+    duration: float
+    frames: int
+    repeated_frames: int
+    bytes: int
+    stop_reason: str
+
+
+def record_window(brp: Brp, path: Path, seconds: int) -> tuple[RecordingStarted, SavedRecording]:
+    stop = partial(brp.call, "brp_extras/stop_recording", timeout=brp.settings.number("recording_finish_seconds"))
+    # Defer signals during both calls so we collect exactly the result we own.
+    with ExitStack() as cleanup:
+        if current_thread() is main_thread():
+            _ = cleanup.callback(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+            _ = signal.signal(signal.SIGINT, lambda signum, frame: cancellation.stop(KeyboardInterrupt()))
+        with cancellation.deferred_stops():
+            try:
+                started = cast(RecordingStarted, brp.call("brp_extras/start_recording", {
+                    "path": str(path), "max_seconds": seconds,
+                }))
+            except BrpCallError as exc:
+                if exc.code == -32601:
+                    raise Failure("This Hana has no recording feature. Enable the recording feature of bevy_brp_extras.") from exc
+                raise Failure(exc.message) from exc
+            try:
+                cancellation.interruptible(partial(time.sleep, seconds))
+            except BaseException:
+                try:
+                    _ = stop()
+                except Exception as exc:
+                    print(f"hana_shot: {exc}", file=sys.stderr)
+                raise
+            saved = cast(SavedRecording, stop())
+    return started, saved
+
+
+def make_webp(source: Path, fps: int) -> None:
+    final = source.with_suffix(".webp")
+    staging = staging_path(final)
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(source),
+             "-vf", f"fps={fps}", "-c:v", "libwebp_anim", "-loop", "0", str(staging)],
+            stderr=subprocess.PIPE, text=True, errors="replace",
+        )
+        if result.returncode:
+            raise Failure(f"ffmpeg failed: {result.stderr.strip()}")
+        _ = staging.replace(final)
+    except OSError as exc:
+        raise Failure(f"Cannot save {final}: {exc}") from exc
+    finally:
+        staging.unlink(missing_ok=True)
+    print(final)
+    print(f"hana_shot: WebP {final.stat().st_size} bytes", file=sys.stderr)
+
+
+def command_record(args: Arguments, *, settings: conf.ConfigRead) -> int:
+    check_port(args.port, hana_shot_settings=settings)
+    if args.seconds < 1:
+        raise Refused("--seconds must be a whole number of at least 1")
+    if args.webp and shutil.which("ffmpeg") is None:
+        raise Refused("Install ffmpeg to use --webp.")
+    shot = None
+    if args.view:
+        if len(args.view) != 1:
+            raise Refused("give one stored view for a recording")
+        name = args.view[0]
+        views = load_views(default_views_file(hana_shot_settings=settings), hana_shot_settings=settings)
+        shot = shot_from_view(name, views.named(name), hana_shot_settings=settings)
+    session = Session(Brp(args.port, settings=settings))
+    try:
+        session.wait_for_mac()
+        if shot is not None:
+            _ = session.start()
+            _ = frame_view(session, shot, {})
+        elif session.macos:
+            keep_visible(session)
+        label = shot.label if shot else "recording"
+        [path] = output_paths(args.out, [label], recording=True, hana_shot_settings=settings)
+        session.wait_for_mac()
+        started, saved = record_window(session.brp, path.absolute(), args.seconds)
+    finally:
+        session.close()
+    print(saved["path"])
+    print(
+        f"hana_shot: {started['width']}x{started['height']} {saved['duration']:.3f} s "
+        + f"{saved['frames']} frames, {saved['repeated_frames']} repeated frames, {saved['bytes']} bytes",
+        file=sys.stderr,
+    )
+    early = saved["stop_reason"] not in ("max_seconds", "requested")
+    if early:
+        print(f"hana_shot: recording stopped early: {saved['stop_reason']}", file=sys.stderr)
+    if args.webp:
+        make_webp(path, settings.whole("webp_frames_per_second"))
+    return int(early)
 
 
 def command_pose(args: Arguments, *,
@@ -3764,6 +3880,13 @@ def arguments(argv: list[str], *,
     _ = shot.add_argument("--hover", metavar="SELECTOR", help="show the target's hover help before capture")
     add_shot_flags(shot, hana_shot_settings=hana_shot_settings)
 
+    record = commands.add_parser("record", help="record the primary window")
+    _ = record.add_argument("--port", type=int, required=True)
+    _ = record.add_argument("--seconds", type=int, required=True)
+    _ = record.add_argument("--view", action="append", metavar="NAME")
+    _ = record.add_argument("--out", metavar="PATH")
+    _ = record.add_argument("--webp", action="store_true")
+
     pose = commands.add_parser("pose", help="read or set the orbit camera pose")
     _ = pose.add_argument("action", choices=("get", "set"))
     _ = pose.add_argument("--port", type=int, required=True)
@@ -3849,6 +3972,7 @@ def main(argv: list[str]) -> int:
             ), port, None, code)
         return code
     handlers: dict[str, Callable[[Arguments], int]] = {
+        "record": partial(command_record, settings=hana_shot_settings),
         "pose": partial(command_pose, hana_shot_settings=hana_shot_settings),
         "targets": partial(command_targets, hana_shot_settings=hana_shot_settings),
         "locate": partial(command_locate, hana_shot_settings=hana_shot_settings),
@@ -3863,7 +3987,7 @@ def main(argv: list[str]) -> int:
     previous_term_handler = None
     exit_code = 1
     try:
-        if invocation is not None and current_thread() is main_thread():
+        if (invocation is not None or args.command == "record") and current_thread() is main_thread():
             previous_term_handler = signal.getsignal(signal.SIGTERM)
             _ = signal.signal(signal.SIGTERM, terminate_capture)
         if args.command == "views" and args.action in ("check", "add") and args.from_current or (

@@ -34,3 +34,15 @@ description: Control Hana views and screenshots.
 9. To take a shot of Hana on the Mac, add `--remote natemccoy@mac` to `shot` or `views check`. Set `--port` to the local end of the SSH tunnel to its BRP port. The script uses `scp` to copy each shot. The macOS cleanup rules in item 8 also apply to a remote host. Use `--launch` and `--shutdown` only for local runs.
 New timing lines include `invocation_kind`: `shot` or `views_check`. A line without it has unknown kind. `views_check` stays outside screenshot episodes.
 Failure records include `view`, `target` and `mode` when the request parsed to a shot.
+
+## Record a video
+
+Record the full primary window of a running test Hana for one or more whole seconds.
+
+```bash
+~/.claude/scripts/lib/py ~/.claude/scripts/hana_shot/hana_shot.py record --port 15791 --seconds 5 --view home --out demo.mp4 --webp
+```
+
+Omit `--view` to keep the current view. A recording ignores the crop of a view.
+Use `--out` for an MP4 file or a folder. The default cache keeps recordings for seven days.
+Use `--webp` to add a looping WebP copy with ffmpeg.
