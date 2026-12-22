@@ -216,7 +216,22 @@ If the wait expires before acceptance, Send checks the key again and saves the u
 Send reports `KEPT` after the save. The group timer controls delivery.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
-If a record changes, Send replaces the key file atomically and preserves all other records.
+Send replaces a small `keys.json` atomically.
+For a large file, Send appends one line to `keys.changes` under the shared lock.
+The first line identifies the base by inode, size and modification time in nanoseconds.
+Each later line contains all changed records from one write. A null value removes a key.
+The last change for a key takes precedence over the base.
+A reader ignores an incomplete final line. The next writer removes that part.
+A strict reader reports damage to a complete line.
+If the base changes during a read, the reader tries again, up to three reads in total.
+At `LARGE_KEY_FILE`, Send combines the changes with the base and replaces the base before it removes the change file.
+The same rules apply in `notice-recovery`.
+
+An older program reads only the base. If it replaces the base, readers ignore changes for the previous base.
+This can lose claims, acceptance records, copy counts and retry times.
+A missing record can cause another delivery. A stale acceptance can suppress a retry.
+Stop old writers before the first new write. Keep the message queues and batches until delivery.
+A repeat is acceptable. A lost message is not.
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
