@@ -102,7 +102,10 @@ class ReviewPageTests(ReviewPageFixture):
                     if page == 'For you':
                         self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
                         self.assertNotIn("Producer ", card)
-                        self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
+                        self.assertIn(f'<p class="stop-chain">{expected}</p>', card)
+                        self.assertEqual(card.count('<dt>Item</dt>'), 1)
+                        self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
+                        self.assertEqual(card.casefold().count('no list item'), 1)
                         continue
                     self.assertEqual(card.count('<dt>Requester</dt>'), 1)
                     self.assertIn(f'<dt>Requester</dt><dd>{expected}</dd>', card)
@@ -130,8 +133,11 @@ class ReviewPageTests(ReviewPageFixture):
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(role=role, page=page):
                     if page == 'For you':
-                        self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name} · no List item</p>',
+                        self.assertIn(f'Unit {unit.name} · Showrunner {lead.name} · Producer {producer.name}</p>',
                                       re.sub('<(?!/p>)[^>]+>', '', card))
+                        self.assertEqual(card.count('<dt>Item</dt>'), 1)
+                        self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
+                        self.assertEqual(card.casefold().count('no list item'), 1)
                         continue
                     fields = re.finditer(r'<dt>(Unit|Showrunner|Producer|Worker|Requester)</dt><dd>(.*?)</dd>', card)
                     self.assertEqual([(field[1], re.sub('<[^>]+>', '', field[2])) for field in fields],

@@ -187,9 +187,10 @@ class ForYouRow:
             object.__setattr__(self, "item", ActionListItem(target.number))
         elif match := re.fullmatch(r"question/[^/]+/L([1-9][0-9]*)[.]md", self.key):
             object.__setattr__(self, "item", ActionListItem(int(match[1])))
-        references = {request.requester_reference or request.requested_by: request.requested_by for request in self.requests}
+        references = {request.requester_reference or request.requested_by: request.requested_by
+                      for request in self.requests if request.requested_by}
         if not references:
-            label = self.requested_by or ("Found by the system check" if self.kind == "rebuild" else "")
+            label = self.requested_by or ("Found by the system check" if self.kind == "rebuild" and not self.requests else "")
             references[self.requester_reference or self.requested_by] = label
         senders: list[ActionRequesterName | str] = []
         if requesters is not None:

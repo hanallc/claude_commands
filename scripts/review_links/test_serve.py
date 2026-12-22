@@ -296,8 +296,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
             self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
     def test_clear_records_each_command_and_rebuild_from_needs_me_once(self) -> None:
-        from scripts.for_you.action import ActionStore
+        from scripts.for_you.action import ActionStore, action_id
         from scripts.rebuild import need
         from scripts.review_links import for_you, for_you_page, save_receipts
 
@@ -307,6 +308,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                            requested_by="release", reason="Check the release before publication.", waits="Release",
                            concerns="tools", dedupe_key="release-check")
         need.add_need("mac", "a" * 40, "Install the new tools.", "tools", "release")
+        writes: list[Path] = []
+        write = atomic_file.write_text_atomic
+
+        def record_write(path: Path, text: str, *, new_file_mode: int | None = None,
+                         before_replace: Callable[[], None] | None = None) -> None:
+            write(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
+            writes.append(path)
+
+        _ = self.enterContext(patch.object(atomic_file, "write_text_atomic", record_write))
         evaluate = self.open_for_you_browser()
         for row, count, detail in ((for_you.action_row(action, "release"), 1, "Asked at"),
                                    (next(row for row in for_you.read().open_rows if row.kind == "rebuild"),
@@ -322,12 +332,29 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  const card=stops().querySelector(selector);
  check(card.innerText.includes('{detail}'),'The row shows the action details before Clear.');
  check(!card.innerText.includes('Completion'),'Only Then explains how the card closes.');
- card.querySelector('[data-for-you-clear]').click();
- await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+ const saved=[];
+ const record=event=>{{
+  if(event.key?.startsWith('console-save:') && event.oldValue===null && event.newValue){{
+   const entry=JSON.parse(event.newValue);
+   if(entry.path==='{path}') saved.push(new URLSearchParams(entry.body).get('card'));
+  }}
+ }};
+ window.addEventListener('storage',record);
+ try{{
+  const clear=card.querySelector('[data-for-you-clear]');
+  clear.click();
+  clear.click();
+  await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+  check(saved.length===1 && saved[0]===card.dataset.clearId,'Expected one stored Clear request. Got '+saved);
+ }}finally{{window.removeEventListener('storage',record);}}
  check(!stops().querySelector(selector),'The fresh read removes the cleared card.');
 }})();
 """)
                 self.assertEqual(save_receipts.check(path, {}, body, ""), save_receipts.Done({}))
+                completed = (store.folder / f"{action_id(action.key)}.json" if row.kind == "action"
+                             else for_you.rebuild_clear_path(row.clear_id))
+                assert completed is not None
+                self.assertEqual(writes.count(completed), 1)
         self.assertEqual(store.get(action.key).evidence, "Cleared in For you.")
         self.assertEqual(len(need.read_needs()), 1)
         self.assertEqual(for_you.read().open_rows, ())

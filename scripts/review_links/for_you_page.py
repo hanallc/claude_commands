@@ -49,6 +49,16 @@ def requester_fields(row: ForYouRow, names: staff_names.StaffNames,
     return fields
 
 
+def rebuild_time(created_at: str, zone: tzinfo) -> str:
+    """Keep the other requests visible when a time has no local date."""
+    try:
+        shown = need.request_time(created_at).astimezone(zone)
+    except (ValueError, OverflowError):
+        return 'Not recorded'
+    label = f'{shown:%b} {shown.day}, {shown:%H:%M %Z}'
+    return f'<time datetime="{shown.isoformat()}">{label}</time>'
+
+
 class ActionDetails(NamedTuple):
     facts: str
     rebuild: str
@@ -62,8 +72,10 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo,
     stamp = (f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
              if asked else 'Not recorded')
     fields = [('Asked at', stamp)]
-    if not needs_me or row.tab or row.card_kind.direction:
+    show_location = not needs_me or row.tab or row.card_kind.direction
+    if show_location:
         fields.append(('Machine', html.escape(row.machine)))
+    if show_location or not row.cwd:
         fields.append(('Working directory', html.escape(row.cwd or 'Not recorded')))
     if not needs_me:
         if rebuild:
@@ -83,11 +95,7 @@ def action_details(row: ForYouRow, names: staff_names.StaffNames, zone: tzinfo,
         why: list[str] = []
         for request in row.requests:
             name = names.html(request.requester_reference, request.requested_by or 'Not recorded')
-            when = 'Not recorded'
-            if request.created_at:
-                shown = datetime.fromisoformat(request.created_at).astimezone(zone)
-                label = f'{shown:%b} {shown.day}, {shown:%H:%M %Z}'
-                when = f'<time datetime="{shown.isoformat()}">{label}</time>'
+            when = rebuild_time(request.created_at, zone)
             text = ('<span>' + html.escape(request.reason) + '</span>' if request.reason
                     else f'<span class="rebuild-secondary">{need.NO_REASON}</span>')
             why.append(f'<li>{text}<small>{name} · {when}</small></li>')
@@ -263,13 +271,10 @@ class StopRequester(NamedTuple):
     fact: str
 
 
-def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames, *,
-                   no_item: bool) -> StopRequester:
-    """Show the owner and keep the full chain available to screen readers."""
+def stop_requester(chain: tuple[ActionRequesterName | str, ...], names: staff_names.StaffNames) -> StopRequester:
+    """Show the owner and the requester roles."""
     parts = [html.escape(member) if isinstance(member, str)
              else f'{html.escape(member.kind.capitalize())} {names.html(member.id, member.name)}' for member in chain]
-    if no_item:
-        parts.append('no List item')
     owner = next(iter(chain), "")
     name = owner if isinstance(owner, str) else owner.name
     shown = html.escape(owner) if isinstance(owner, str) else names.html(owner.id, owner.name)
@@ -351,7 +356,7 @@ def card(row: ForYouRow, *,
                                'Answer saved. Delivery failed.</p>')
         else:
             delivery_status = '<p data-refusal-status role="status">Sending answer.</p>'
-    requester = stop_requester(row.requester_chain, names, no_item=not isinstance(row.item, ActionListItem))
+    requester = stop_requester(row.requester_chain, names)
     kind = stop_kind(row)
     action_facts = ""
     outcome_label = "Then"
@@ -392,12 +397,16 @@ def card(row: ForYouRow, *,
             details = '<div class="for-you-facts">' + "".join(
                 f'<p><strong>{label}</strong> {html.escape(sentence)}</p>' for label, sentence in sentences) + '</div>'
         else:
-            details = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
+            details = change_browser.question_paragraphs(row.reason)
         where = (f"Type this in the {row.tab} tab." if row.tab else row.card_kind.direction
                  or ("Run " + machine_location(row.machine) + (f" in {row.cwd}." if row.cwd else ".")))
         reason = details + f'<p class="for-you-instruction">{html.escape(where)}</p>'
-        outcome = ("The row closes by itself" if kind == REBUILD_KIND and row.completion == "automatic"
-                   else row.card_kind.close_line(row.machine))
+        if kind == REBUILD_KIND and row.completion == "automatic":
+            outcome = "The row closes by itself"
+        elif row.completion == "automatic" and not row.card_kind.check:
+            outcome = "Automatic"
+        else:
+            outcome = row.card_kind.close_line(row.machine)
         controls = (page_frame.copy_code_block(row.command) + '<div class="stop-controls">'
                     + '<button type="button" class="button-outline" data-for-you-clear>Clear</button></div>')
         clear_attr = f' data-clear-id="{html.escape(row.clear_id, quote=True)}"'

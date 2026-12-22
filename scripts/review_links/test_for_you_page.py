@@ -184,7 +184,12 @@ class ForYouPageTests(unittest.TestCase):
                          dedupe_key="hana-word-release")
         legacy = for_you_page.card(for_you.action_row(word, "fixture"), zone=zone)
         manual = for_you_page.card(replace(row, title="Release waits for your Go", command="Go", tab="Release"))
-        for markup, message in ((auto, "Closes by itself when GitHub access works on the Mac."),
+        cleanup = for_you_page.card(replace(row, title="End the guest", completion="automatic",
+                                            command="end-guest", reason="See https://example.org/report\n\n```\ncheck-guest\n```"))
+        self.assertIn('<a href="https://example.org/report" target="_top">', cleanup)
+        self.assertIn(page_frame.copy_code_block("check-guest"), cleanup)
+        for markup, message in ((cleanup, "Automatic"),
+                                (auto, "Closes by itself when GitHub access works on the Mac."),
                                 (legacy, "You clear this card when it is done."),
                                 (manual, "You clear this card when it is done.")):
             self.assertIn(f"<dt>Then</dt><dd>{message}</dd>", markup)
@@ -355,7 +360,7 @@ class ForYouStudioTests(ListPageFixture):
             card = for_you_page.card(service, names=names)
             self.assertIn('<span class="stop-owner">price-service</span>', card)
             self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
-            self.assertIn("no List item", chain_of(card))
+            self.assertEqual(card.casefold().count("no list item"), 1)
         with self.subTest(kind="rebuild"):
             request = RebuildRequest("mac", "Install <tools>.", unit.name, "", "2026-11-19T01:00:00+00:00", "", unit.id)
             other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id,
@@ -366,6 +371,7 @@ class ForYouStudioTests(ListPageFixture):
             comparison = replace(rebuild, requests=(), reason="", running_revision="abc")
             self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
             system = for_you_page.card(comparison)
+            self.assertIn("<dt>Working directory</dt><dd>Not recorded</dd>", system)
             self.assertIn("Changes not read yet", system)
             self.assertNotIn("The running revision is unknown.", system)
             card = for_you_page.card(rebuild, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
@@ -389,6 +395,15 @@ class ForYouStudioTests(ListPageFixture):
             self.assertEqual(chain.count(MORTY.name), 2)
             self.assertIn("<dt>Then</dt><dd>The row closes by itself</dd>", card)
             self.assertIn('<span class="stop-pill stop-rebuild">Rebuild</span>', card)
+            for stamp in ("", "9999-12-31T23:59:59-23:59"):
+                with self.subTest(created_at=stamp):
+                    unnamed = replace(request, requested_by="", requester_reference="", created_at=stamp)
+                    mixed = replace(rebuild, requests=(unnamed, other), requested_by=MORTY.name)
+                    card = for_you_page.card(mixed, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
+                    self.assertIn(f'<span class="stop-owner">{names.html(MORTY.id, MORTY.name)}</span>', card)
+                    first, second = card.split("<li>")[1:]
+                    self.assertIn("Not recorded · Not recorded</small>", first)
+                    self.assertIn("Nov 18, 21:15 EST</time>", second)
 
     def test_filed_refusal_shows_plain_sentences_and_keeps_the_command_in_a_closed_detail(self) -> None:
         record = self.file_familyplan_refusal()

@@ -2597,7 +2597,7 @@ const until=async(test,message)=>{
  for(const [key,roles,linked] of expected){
   const row=findRow(key),chain=row.querySelector('.stop-chain');
   const words=roles.map(([label,name])=>label+' '+name);
-  if(!linked) words.push('no List item');
+  if(!linked) check(row.querySelector('.stop-number').innerText==='No List item','Missing Item text: '+key);
   check(chain.textContent===words.join(' · '),'The row has an incorrect sender chain: '+chain.textContent);
   const names=[...chain.querySelectorAll('.staff-name')];
   check(names.length===roles.length && roles.every(([,name,color],i)=>
@@ -2605,7 +2605,8 @@ const until=async(test,message)=>{
    'The row has incorrect staff names or colors: '+key);
   const owner=row.querySelector('.stop-owner .staff-name');
   check(owner.textContent===roles[0][1] && getComputedStyle(owner).color===roles[0][2] &&
-   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height<=1,
+   names.at(-1).textContent===roles.at(-1)[1] && chain.getBoundingClientRect().height>1 &&
+   chain.innerText===words.join(' · ') && getComputedStyle(chain).clipPath==='none',
    'The row has an incorrect owner or producer: '+key);
   const main=row.querySelector('.stop-main'),facts=row.querySelector('.stop-facts');
   check(main.getBoundingClientRect().right<=facts.getBoundingClientRect().left && row.scrollWidth<=row.clientWidth,
