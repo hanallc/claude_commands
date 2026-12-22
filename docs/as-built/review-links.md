@@ -5249,8 +5249,11 @@ If the server cannot write the result after a replay, the page reads that result
 After a restart, that page reads "may have left".
 If the server cannot write the undone mark, the Undo answers 503 and the send still leaves.
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
-A New item that waited through a restart gets the stale token answer. The Studio shows it.
-Other pages load a new token and send again, with a new Undo time.
+The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
+The token stays the same after a restart, so an open page can save and a held New item can leave.
+If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
+A page with an old token then gets the stale token answer. The Studio shows it.
+Other pages load the new token and send again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
