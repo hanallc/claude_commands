@@ -81,7 +81,8 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(review_hold, "request_kept_delivery"))
         _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state")})))
         # The test run source reads the machine's live queue; a test that needs it patches it again.
         _ = self.enterContext(patch.object(kill_action, "live_gate_targets", return_value={}))
 
@@ -1909,6 +1910,9 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         events = process_stop.CGROUP_ROOT / member_scope.parent.relative_to("/") / "cgroup.events"
         _ = events.write_text("populated 0\n")
         install_aws_fixture_settings(self.root)
+        config = self.root / ".claude/config"
+        config.mkdir(parents=True)
+        install_aws_fixture_settings(config)
         _ = write_config_fixture(self.root / "send.conf")
         _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
@@ -1932,7 +1936,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                   patch.object(process_stop, "read_user_unit", side_effect=AssertionError("The client died"))):
                 return int(not cloud_gate_run.submit_attempt_cleanup(folder, self.root, client))
 
-        environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
+        environment = {**os.environ, "HOME": str(self.root), "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
                        process_stop.DETACHED_SLICE_ENV: run_slice["unit"],
                        "AWS_TARGET_CONFIG": str(self.root / "aws_target.conf")}
         child = forked_main(abandoned_submission, (), environment, self.root, timeout=TEST_HANG_GUARD_SECS)

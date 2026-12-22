@@ -2997,7 +2997,7 @@ const until=async(test,message)=>{
         self.assertEqual(json.loads(body), {"available": True, "count": 2, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
         read.assert_called_once_with(conf.path("statusline"), rebuild=None, members=None,
-                                     include_running_revision=False, include_status_reasons=True, watch=None,
+                                     include_running_revision=False, include_status_reasons=True,
                                      read_only=False)
         partial = replace(snapshot, unavailable=(for_you.UnavailableSource("rebuild needs", "Bad record.", partial=True),))
         with patch.object(for_you, "read", return_value=partial):
@@ -3219,7 +3219,7 @@ const until=async(test,message)=>{
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0,
                                                "rebuild_machines": ["mac"], "rebuild_reasons": {"mac": expected}})
-            fields = assignment.read_actions(remote=True).value
+            fields = assignment.read_actions(remote=True)
         jq = Path(rebuild_row.__file__).with_name("statusline.jq")
         result = subprocess.run(["jq", "-r", "--arg", "pwd", str(self.root), "--arg", "for_you", fields.other_count,
                                  "--arg", "rebuild", fields.waiting_rebuilds, "-f", str(jq)],
