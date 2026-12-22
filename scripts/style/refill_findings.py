@@ -192,8 +192,10 @@ class FindingResults:
               approved: Callable[[Path], bool], result: str) -> StoredFindingProof | UnstoredFact:
         key = self.key(finding, view)
         fingerprint = input_identity((FINDING_RESULT_VERSION, identity))
-        if self.facts.rust and view.startswith("footprint:"):
-            row = cast(tuple[str, str, str] | None, self.facts.rust("lookup-footprint", key, fingerprint))
+        rust = self.facts.rust
+        if rust and (view.startswith("footprint:") or result != "r.result"):
+            action = "lookup-footprint" if view.startswith("footprint:") else "lookup-footprint-follow-outcome"
+            row = cast(tuple[str, str, str] | None, rust(action, key, fingerprint))
         else:
             row = cast(tuple[str, str, str] | None, self.facts.connection.execute(
                 f"SELECT {result},f.objects,f.approvals FROM refill_findings f "
@@ -204,7 +206,12 @@ class FindingResults:
             return UnstoredFact()
         objects = tuple(cast(list[str], json.loads(row[1])))
         approvals = tuple((path, answer) for path, answer in cast(list[tuple[str, bool]], json.loads(row[2])))
-        if not available(objects) or any(approved(Path(path)) != answer for path, answer in approvals):
+        if rust and view.startswith("footprint:"):
+            present = available(objects)
+            checks = [(answer, approved(Path(path))) for path, answer in approvals] if present else []
+            if not rust("lookup-footprint-valid", present, checks):
+                return UnstoredFact()
+        elif not available(objects) or any(approved(Path(path)) != answer for path, answer in approvals):
             return UnstoredFact()
         return StoredFindingProof(row[0], objects, approvals)
 
