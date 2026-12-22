@@ -10471,6 +10471,7 @@ class Ledger:
                 continue
             prior: set[Declaration] | None = None
             items = self._file_items(tip.commit, path)
+            choices: list[tuple[int, str]]
             if self._ticket_writer is not None:
                 choices = cast(list[tuple[int, str]], _decision(self._ticket_writer, "search-candidates",
                                asdict(target), asdict(old.declaration), [asdict(item.declaration) for item in items]))
