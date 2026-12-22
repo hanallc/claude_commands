@@ -47,11 +47,29 @@ The example scan refuses tests inside examples before a build starts.
 3. If `lint.conf` has `doc=off`, it prints one line that says it ignores the switch.
 4. It runs `LINT_CONFIG_FORCE=1 invoke_doc --workspace` against the staged snapshot.
    Local execution uses the Cargo token and memory gate.
+   The leased copy uses its own Cargo target.
    Remote execution sends the snapshot through `--source-root` with the original repository identity.
    A named package owns feature names without a slash.
    Without a package, feature names pass unchanged.
 5. On exit 0, `doc_record` computes the staged tree id again. If the staged tree changed during the run, it prints a notice and writes no record.
 6. Otherwise it writes `~/.local/state/verify/doc_pass/<tree_id>.json`.
+
+### Recovery after an incomplete documentation build
+
+After admission, the machine that runs Cargo starts `scripts/lint/doc_index.py`.
+This applies to both `verify.sh doc` and `lint doc`.
+The helper selects `--target-dir`, then `CARGO_TARGET_DIR`, then the target from `cargo metadata --no-deps`.
+It writes a run ID to `<target>/doc/.rustdoc-incomplete` before Cargo starts.
+Only a successful run removes its own mark.
+
+If a mark remains, the next run tries to remove only `doc/search.index`.
+The helper refuses links at the target, doc folder, and search index.
+It takes the existing Cargo locks and both forms of the rustdoc lock on `doc/.lock` without waiting.
+It releases the locks before Cargo starts.
+A busy lock or a repair error gives a diagnostic and lets Cargo run.
+A damaged index without a mark can cause one failure before the next run repairs it.
+
+### Development features
 
 At call start, `verify.sh` reads `[workspace.metadata.dev] features = [...]` once from the repository root `Cargo.toml`.
 It adds this list to check, test, final, doc, and build without `--release`.

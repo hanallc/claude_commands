@@ -3,13 +3,45 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import unittest
+from collections.abc import Callable
+
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.doc_index import MARK
 
 from scripts.direct.verify_doc_test_support import CARGO_STUB, PrivateVerifyDocFixture
 from scripts.lib import build_folders
 
 
 class VerifyDocRecoveryTests(PrivateVerifyDocFixture):
+    def check_search_recovery(self, launch: Callable[[], subprocess.CompletedProcess[str]]) -> None:
+        self.environment["TEST_DOC_SEARCH"] = "stop"
+        stopped = launch()
+        self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        doc = Path(self.cargo_calls()[-1]["target"]) / "doc"
+        self.assertEqual((doc / "search.index/broken").read_text(), "missing column")
+        self.assertTrue((doc / MARK).read_bytes())
+        self.environment["TEST_DOC_SEARCH"] = "resume"
+        result = launch()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("removed the search index of a documentation build that did not complete",
+                      result.stdout + result.stderr)
+        self.assertEqual((doc / "search.index/entry").read_text(), "new column")
+        self.assertEqual((doc / "other.html").read_text(), "other crate")
+        self.assertNotIn(MARK, {file.name for file in doc.iterdir()})
+
+    def test_verify_doc_repairs_the_search_index_after_a_signal(self) -> None:
+        self.check_search_recovery(self.verify)
+
+    def test_lint_doc_repairs_the_search_index_after_a_signal(self) -> None:
+        def launch() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", self.root / "home/.claude/scripts/lint/lint", "doc", "--workspace"],
+                                  cwd=self.repo, env=self.environment, capture_output=True, text=True,
+                                  check=False, timeout=TEST_HANG_GUARD_SECS)
+
+        self.check_search_recovery(launch)
+
     def test_doc_replaces_a_checkout_with_a_missing_or_damaged_private_index(self) -> None:
         probe = '''
     index = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-path", "index"],
