@@ -10723,12 +10723,8 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
 def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     """Keep the group and use a separate receipt for each late message."""
     try:
-        at = now().timestamp()
-        state = review_hold.reservation_snapshot(key)
+        state, messages = review_hold.overdue_messages(key, now().timestamp())
         owner = state.director_owner
-        groups = (state.messages, *(batch.messages for batch in state.reservations))
-        messages = [(item, index == 0) for index, group in enumerate(groups)
-                    for item in group if 0 < item.notice_at <= at]
         if not messages:
             return
         membership = staff.authority_snapshot()
@@ -10746,10 +10742,12 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
         receiver = row.name if row else key.value
     except (OSError, ValueError, staff.StaffRefused):
         return
-    for message, waiting in messages:
+    waiting = {id(item) for item in state.messages}
+    for message in messages:
+        operation_deadline.check()
         recipients, _ = director_notice_recipients((message,), membership)
         shown_sender = ""
-        if missing and waiting:
+        if missing and message.message_id and id(message) in waiting:
             shown_sender = message.sender or "unknown sender"
             if not recipients or membership.by_id(recipients[0]) is None:
                 try:
@@ -10757,7 +10755,6 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
                 except staff.StaffRefused:
                     continue
         for identity in recipients:
-            operation_deadline.check()
             receipt = message.message_id or hashlib.sha256(
                 f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
             with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):

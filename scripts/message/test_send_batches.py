@@ -1812,7 +1812,8 @@ class SendTests(SendFixture):
         owner = self.staff_rows["owner"]
         self.staff_rows["owner"] = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         producer = self.staff_rows.pop("recipient")
-        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused", "accepted", "incomplete"):
+        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused",
+                     "accepted", "incomplete", "shared receipt", "expired"):
             with self.subTest(case=case):
                 self.relayed.clear()
                 shown = "shutdown" if case == "shutdown" else "fixture · unit director"
@@ -1825,13 +1826,32 @@ class SendTests(SendFixture):
                 }
                 if case != "shutdown":
                     item["sender_staff_id"] = "removed" if case == "removed sender" else "fixture"
+                messages = [item]
+                if case in ("shared receipt", "expired"):
+                    del item["sender_staff_id"]
+                    item["native_id"] = "unavailable"
+                    if case == "shared receipt":
+                        del item["message_id"]
+                        messages.append(dict(item, key="producer-handoff:known", sender_staff_id="fixture"))
                 saved = json.dumps({
-                    "typed_at": None, "messages": [item], "releasing": None, "ready": False,
+                    "typed_at": None, "messages": messages, "releasing": None, "ready": False,
                     "timer": {"unit": timer.unit, "epoch": at.timestamp() + 60}, "paused": [],
                     "wait": "group", "missing_producer_reports": [case],
                 })
                 write_text_atomic(key.state_path, saved)
                 with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                    if case == "shared receipt":
+                        send.report_overdue_messages(key)
+                        known, = self.relayed
+                        self.assertEqual(known.to, f"uds:{self.root / 'fixture.sock'}")
+                        self.assertIn("missed the release time", known.text)
+                        continue
+                    if case == "expired":
+                        with (mock.patch.dict(self.staff_rows, owner=owner),
+                              mock.patch.object(time, "monotonic", return_value=2.0),
+                              operation_deadline.within(1.0), self.assertRaises(TimeoutError)):
+                            send.report_overdue_messages(key)
+                        continue
                     if case == "sender":
                         receipts = send.STATE / "keys.json"
                         original = receipts.read_text()
