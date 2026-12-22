@@ -1214,7 +1214,9 @@ class SendTests(SendFixture):
         self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
         receipts.append(codex_daemon.BatchReceipt.RECEIVED)
         with mock.patch.object(send, "now", return_value=at + timedelta(minutes=11)):
-            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+            arrival = codex_daemon.UnknownClient(
+                f"A Codex client in {self.daemon_owner().home} has no thread claim", "codex:recipient")
+            self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED, arrival=arrival))
         self.assertEqual(len(submitted), 1)
         self.assertFalse(review_hold.has_producer_batch(key))
 
@@ -1367,7 +1369,9 @@ class SendTests(SendFixture):
                 self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                 self.assertEqual(review_hold.reserved_batch(key), batch)
                 readable.set()
-                self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED))
+                arrival = codex_daemon.UnknownClient(
+                    f"A Codex client in {self.daemon_owner().home} has no thread claim", "codex:recipient")
+                self.assertEqual(send.release_producer_batch(key), send.Result("skipped", send.ONCE_ACCEPTED, arrival=arrival))
                 self.assertEqual(send.release_producer_batch(key).detail, "no message batch is due")
         copy, = accepted
         notice, = cast(list[dict[str, str]], copy["input"])

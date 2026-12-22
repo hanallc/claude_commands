@@ -4635,6 +4635,7 @@ class SendTests(SendFixture):
             return codex_daemon.Queued()
 
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=1\nsession_batch_minutes=15")
         entry = daemon_session_row(self.daemon_owner(), "recipient", "Recipient")
         (self.root / "sessions/recipient.json").unlink()
         self.staff_member(fixture_runtime_id("author"), "author")
