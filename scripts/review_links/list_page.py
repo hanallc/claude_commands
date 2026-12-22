@@ -2027,7 +2027,7 @@ def approval_form(entry: ListRecord, ask: list_records.Ask, secret: str, *, note
     token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
     hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
                      for name, value in (("keeper", entry.keeper), ("id", entry.item.id), ("ask", ask.ask_id), ("token", token)))
-    description = f' aria-describedby="{note_id}"' if note_id else ''
+    description = f' aria-describedby="{note_id}"' if note_id else ' class="primary"'
     help_text = f'<small id="{note_id}">{note}</small>' if note_id else ''
     return (f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
             + f'<button type="submit"{description}>{ASK_BUTTONS[ask.kind]}</button>' + help_text + '</form>')
@@ -3948,13 +3948,12 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
-    if open_ask or (item.needs_me_sentence and list_records.ItemMark.NEEDS_ME in item.marks):
+    if needs_me or attributes["unpark-needs-me"] == "true":
         start, waits = needs_me_items.render(entry.keeper, item, names, today,
             approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
             text=item_text_html)
-        if waits:
-            attributes["wait-start"] = start
-            extra = f'<td colspan="{len(HEADERS)}" data-wait-cell>{waits}</td>'
+        attributes["wait-start"] = start
+        extra = f'<td colspan="{len(HEADERS)}" data-wait-cell>{waits}</td>'
     return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra)
 
 
@@ -8426,9 +8425,12 @@ function installListDetail(item,view=tableView){
   }
   void restoreSavedWordsRetries(item,detail.querySelector('[data-saved-words-retries]'));
   if(form && !form.retainDraft) bindFeedbackForm(form,view);
-  if(form && item.hasAttribute('data-focus-answer')){
+  if(item.hasAttribute('data-focus-answer')){
+   const source=item.dataset.focusAnswer;
+   const target=source && detail.querySelector('[data-studio-question-card="'+CSS.escape(source)+'"]');
+   form?.querySelector('textarea[name=words]')?.focus();
+   if(target) focusQuestionAnswer(target);
    delete item.dataset.focusAnswer;
-   form.querySelector('textarea[name=words]')?.focus();
   }
   for(const card of detail.querySelectorAll('[data-studio-question-card]')) if(!card.dataset.loaded) void loadStudioQuestion(item,card,view);
   for(const card of detail.querySelectorAll('[data-studio-change]')) bindLinkedChange(card,view);
@@ -8841,6 +8843,13 @@ function releaseClosedQuestionUpdate(){
  if(focused) latest.querySelector('.list-toggle').focus({preventScroll:true});
  queueMicrotask(()=>{if(latest.isConnected) tableView.apply();});
 }
+function focusQuestionAnswer(card){
+ const field=card.querySelector('textarea[name=feedback],textarea');
+ if(field){
+  delete card.dataset.focusPending;
+  field.focus();
+ }else card.dataset.focusPending='';
+}
 async function loadStudioQuestion(item,card,view){
  if(card.dataset.loaded==='loading') return;
  const session=view.openSession;
@@ -8859,6 +8868,7 @@ async function loadStudioQuestion(item,card,view){
   card.dataset.loaded='ready';
   if(view!==tableView) nameOverlayFields(item);
   bindStudioQuestion(item,card,form,view);
+  if(card.hasAttribute('data-focus-pending')) focusQuestionAnswer(card);
  }catch(error){
   if(current()) showActionFailure(notice,tableView.actionNotice(item,card.dataset.studioQuestionCard) || error.message);
  }finally{
@@ -8991,7 +9001,16 @@ function presentListDetail(item,result,view=tableView){
  if(revision && typeof text==='string')
   view.presentItemRevision(item,revision,renderListDetail(revision,text,{retainLinks:true,view}));
 }
+// Keep the default order for the return from Needs me. A refresh can change the unread ranks.
+let beforeWaiting;
 function orderWaitingItems(items){
+ if(!beforeWaiting) beforeWaiting=new Map(items.map(item=>[item.dataset.key,item.dataset.order]));
+ else if(items.length===beforeWaiting.size && items.every(item=>beforeWaiting.has(item.dataset.key))){
+  for(const item of items){
+   const order=beforeWaiting.get(item.dataset.key);
+   if(item.dataset.order!==order) item.dataset.order=order;
+  }
+ }
  const table=studioTable(content),focus=document.activeElement;
  const waits=items.filter(item=>!item.hidden && item.dataset.waitStart &&
   (item.anchor ?? item).parentNode===table).sort((a,b)=>Number(a.dataset.waitStart)-Number(b.dataset.waitStart));
@@ -9002,6 +9021,7 @@ function orderWaitingItems(items){
   previous=node;
  }
  if(focus?.isConnected && table.contains(focus) && document.activeElement!==focus) focus.focus({preventScroll:true});
+ return waits.length;
 }
 const waitsHeading=()=>content.querySelector('[data-waits-heading]');
 const stops=createStopsNow({section:content.querySelector('[data-stops-now]'),
@@ -9117,7 +9137,8 @@ const tableView=createRecordTable({content:()=>content,
   }
   const needsMe=filterControl.buttons(showRow).find(button=>filterControl.value(button)==='needs-me');
   const waiting=active.show==='needs-me';
-  if(waiting) orderWaitingItems(items);
+  if(!waiting) beforeWaiting=undefined;
+  const wideCount=waiting ? orderWaitingItems(items) : 0;
   const byKey=stops.count() ? new Map(rows.map(row=>[row.dataset.key,row.dataset])) : new Map();
   const producerRow=filterControl.row(content,'producer'),typeRow=filterControl.row(content,'type');
   function addStop(row,value){
@@ -9135,7 +9156,7 @@ const tableView=createRecordTable({content:()=>content,
   });
   if(needsMe && visibleStops) filterControl.setCount(needsMe,Number(needsMe.dataset.filterCount)+visibleStops);
   waitsHeading().hidden=!waiting;
-  waitsHeading().querySelector('[data-waits-count]').textContent=String(count);
+  waitsHeading().querySelector('[data-waits-count]').textContent=String(wideCount);
   showQuestionChips(active.type);
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
@@ -10935,7 +10956,7 @@ document.addEventListener('keydown',event=>{
  if(link && event.key===' '){event.preventDefault();if(!event.repeat) link.click();}
 });
 document.addEventListener('click',event=>{
- const button=event.target.closest?.('[data-wait-title],[data-wait-answer]');
+ const button=event.target.closest?.('[data-wait-title],[data-wait-answer],[data-wait-open]');
  if(!button || event.defaultPrevented) return;
  const item=recordFromDetail(button),key=item.dataset.key;
  if(button.hasAttribute('data-wait-title')){
@@ -10943,7 +10964,7 @@ document.addEventListener('click',event=>{
   return;
  }
  void showListCard(key,'#'+item.dataset.number+' '+item.querySelector('[data-wait-title]').textContent,
-  {key,restore:()=>button.focus({preventScroll:true})},{answer:true});
+  {key,restore:()=>button.focus({preventScroll:true})},{answer:button.dataset.waitAnswer});
 });
 function goNotice(data,message){
  const line=document.createElement('p');
@@ -11834,7 +11855,7 @@ async function readListRow(key,signal=listRequestSignal()){
  return rowIn(list,key);
 }
 
-async function showListCard(key,label,returnFocus,{readMissing=false,answer=false}={}){
+async function showListCard(key,label,returnFocus,{readMissing=false,answer}={}){
  const previous=activeDialogCard,previousReview=activeReview();
  if(previousReview?.frame.hasAttribute('data-saving')) return;
  const removePreviousReview=()=>{
@@ -11895,7 +11916,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer=fals
   listOverlay.append(table);
   card.item=item;
   card.view=listOverlayView(item,source);
-  if(answer) item.dataset.focusAnswer="";
+  if(answer!==undefined) item.dataset.focusAnswer=answer;
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
   showDescriptionAvailability(item);

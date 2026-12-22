@@ -9,8 +9,8 @@ from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from scripts.production import list_records, the_list
-from scripts.review_links import go_ledger, list_page
+from scripts.production import list_destination, list_exchange, list_records, staff, the_list
+from scripts.review_links import go_ledger, list_page, needs_me_items, staff_names
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 
@@ -34,7 +34,7 @@ class NeedsMeItemsTests(ListPageFixture):
             _ = self.request(5)
         _ = self.add("Ordinary task")
         page = list_page.render(self.root / "reviews", rows_from=list_page.StudioRows.PUBLISHED).decode()
-        approval, sentence = (match.group() for match in re.finditer(r'<article class="wait-item".*?</article>', page, re.S))
+        approval, sentence = (match.group() for match in re.finditer(r'<article class="stop-row wait-item".*?</article>', page, re.S))
         for row, who, age, outcome in ((approval, OWNER.name, "3 h", "continues the work"),
                                        (sentence, OTHER.name, "17 days", "reads your answer")):
             words = " ".join(re.sub(r"<[^>]+>", " ", row).split())
@@ -44,9 +44,50 @@ class NeedsMeItemsTests(ListPageFixture):
         self.assertIn("Approved</button>", approval)
         self.assertIn("Check the totals.", sentence)
         self.assertIn("Answer</button>", sentence)
-        self.assertIn('class="old">17 days', sentence)
-        self.assertNotIn('class="old"', approval)
+        self.assertIn('class="stop-waits old-request">17 days', sentence)
+        self.assertNotIn('class="stop-waits old-request"', approval)
         self.assertEqual(page.count(' data-wait-cell>'), 1)
+
+    def test_published_question_and_unpark_preview(self) -> None:
+        item = self.add("Check the window", number=1, owner=OTHER.id)
+        prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f"question/{OWNER.id}/window.md",
+            "initial", list_exchange.Direction.QUESTION_TO_NATE, "Which width?", NOW-timedelta(hours=7),
+            OWNER.id, list_exchange.Nate.USER, list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(prompt.source_key) as source:
+            _ = the_list.file_exchanges(source, (prompt,), prompt.question,
+                linked=list_destination.ListDestination(MORTY.id, item.number), owner=OWNER.id, members=staff.snapshot())
+        with patch.object(the_list, "now", return_value=NOW-timedelta(days=2)):
+            marked = self.add("Check the edges", number=2, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        _ = the_list.park(MORTY.id, marked.id, NOW + timedelta(days=2), source="nate")
+        _ = self.add("Ordinary task", number=3)
+        for sentence, count in (("", 1), (prompt.question, 1), ("Check the button too.", 2)):
+            with self.subTest(sentence=sentence):
+                if sentence:
+                    _ = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+                                        "needs_me_sentence": sentence}, source=OTHER.name)
+                page = list_page.render(self.root / "reviews", rows_from=list_page.StudioRows.PUBLISHED).decode()
+                rows = {match[1]: match[2] for match in re.finditer(r'<tbody data-list-item[^>]*data-number="(\d+)"(.*?)</tbody>', page, re.S)}
+                self.assertEqual(rows["1"].count('class="stop-row wait-item"'), count)
+                question = rows["1"].split(' data-wait-cell>')[1].split('</article>')[0]
+                words = " ".join(re.sub(r"<[^>]+>", " ", question).split())
+                self.assertIn("Which width? Answer Ask a question", words)
+                self.assertIn(f"Asked by {OWNER.name} Waits 7 h Then {OWNER.name} reads your answer", words)
+                self.assertIn('data-needs-me="false" data-unpark-needs-me="true"', rows["2"])
+                preview = " ".join(re.sub(r"<[^>]+>", " ", rows["2"]).split())
+                self.assertIn("This item has no question text. Open it to read it. Open Ask a question", preview)
+                self.assertIn("Waits 2 days", preview)
+                self.assertNotIn("data-wait-cell", rows["3"])
+
+    def test_missing_record_keeps_the_open_control(self) -> None:
+        item = self.add("Read the request", marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        row, = the_list.list_projections().rows
+        (list_records.folder(MORTY.id) / f"{item.id}.md").unlink()
+        names = staff_names.StaffNames(staff.snapshot())
+        _, markup = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
+            owner_name=str, text=list_page.item_text_html)
+        words = " ".join(re.sub(r"<[^>]+>", " ", markup).split())
+        self.assertIn("This item has no question text. Open it to read it. Open Ask a question", words)
+        self.assertIn("Waits Not recorded", words)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox checks the List controls.")
     def test_filter_order_approval_retry_and_answer_focus(self) -> None:
@@ -134,3 +175,60 @@ class NeedsMeItemsTests(ListPageFixture):
         self.assertEqual(parse_qs(requests[-1].decode())["ask"], [ask.ask_id])
         saved, = list_records.load(MORTY.id, "L2").asks
         self.assertIs(saved.state, list_records.GoState.GIVEN)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks question controls and the refreshed List.")
+    def test_question_focus_and_refresh_under_needs_me(self) -> None:
+        _ = self.studio_team_question()
+        _ = self.add("Check totals", number=2)
+        with patch.object(the_list, "now", return_value=NOW-timedelta(days=4)):
+            self.mark(2)
+        _ = self.add("Read the notes", number=3, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
+        _ = self.add("Start the report", number=4)
+        _ = the_list.add_ask(MORTY.id, "L4", kind=list_records.AskKind.GO, target=OWNER.id,
+                             what="Start the report.", why="The meeting needs it.", config=False,
+                             requester=MORTY.id, source=MORTY.name)
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check(r"""
+ const deadline=message=>new Promise(resolve=>setTimeout(()=>resolve(message),5000));
+ const order=()=>[...document.querySelectorAll('.list-table tbody[data-list-item]:not([hidden])')].map(r=>r.dataset.number).join();
+ window.firstOrder=order();
+ document.querySelector('#filter-show-needs-me').click();
+ await paint();
+ check(order()!==window.firstOrder,'Needs me orders the waits separately.');
+ const stop=()=>document.querySelector('[data-stops-now] [data-go-box-form="go"]');
+ await until(stop, deadline('Missing Go request.'));
+ const waits=()=>document.querySelector('[data-waits-count]').textContent;
+ check(waits()==='3','The heading counts the three wide items once.');
+ const go=stop().closest('article'),item=row(1).querySelector('.wait-item');
+ const style=node=>{
+  const s=getComputedStyle(node);
+  return [s.fontSize,s.fontWeight,s.lineHeight,s.padding,node.getBoundingClientRect().height].join();
+ };
+ for(const selector of ['.stop-controls button.primary','.stop-controls a','.stop-number a']){
+  const expected=style(go.querySelector(selector)),actual=style(item.querySelector(selector));
+  check(expected===actual,'Different control sizes for '+selector+' '+expected+' vs '+actual);
+ }
+ row(3).querySelector('[data-wait-open]').click();
+ await until(()=>dialog.open,deadline('No dialog.'));
+ check(dialog.textContent.includes('Read the notes'),'Open shows the marked item.');
+ close();
+ item.querySelector('[data-wait-answer]').click();
+ await until(()=>dialog.querySelector('[data-studio-question-card] textarea'),deadline('No question field.'));
+ check(document.activeElement.matches('[data-studio-question-card] textarea'),'Answer focuses the question field.');
+ close();
+""")
+            _ = self.request(1)
+            self.studio_review_check(r"""
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await until(()=>row(1)?.querySelector('[data-wait-cell] [data-go-form]'),
+             new Promise(resolve=>setTimeout(()=>resolve('The refresh missed the approval.'),5000)));
+ const decisions=row(1).querySelectorAll('.wait-item');
+ check(decisions.length===2 && decisions[0].textContent.includes('Approved') &&
+  decisions[1].textContent.includes('Which layout should the Review page use?'),'Show the approval before the question.');
+ check(document.querySelector('[data-waits-count]').textContent==='3','Two decisions still count as one item.');
+ document.querySelector('#filter-show-all').click();
+ await paint();
+ const order=[...document.querySelectorAll('.list-table tbody[data-list-item]:not([hidden])')].map(r=>r.dataset.number).join();
+ check(order===window.firstOrder,'Restore All after the refresh. '+order+' vs '+window.firstOrder);
+""")
