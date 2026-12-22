@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, final
@@ -66,8 +67,11 @@ class ClaimComparisons(LedgerTestCase):
     def test_batch(self) -> None:
         seed = self.queued()
         owner = style_ledger.BatchOwner("intent")
+        seed.ticket_add("2", ticket_owner_id("modules"), "read", "names", "crates/beta",
+                        [self.sources[2]], [self.rule("queued")])
 
         def exercise(copy: Ledger) -> object:
+            copy.ticket_drop("2", queued_only=True)
             copy.ticket_drop_batch("999", owner)
             wrong = self.refused(lambda: copy.ticket_drop_batch("1", style_ledger.BatchOwner("other")))
             queued = self.refused(lambda: copy.ticket_base("1"))
@@ -81,7 +85,7 @@ class ClaimComparisons(LedgerTestCase):
             return wrong, queued, premature, assigned, base, saved, copy.ticket_get("1")
 
         queue = ("berth-drops-table", "berth-queue-drop")
-        actions = ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation", "recover")
+        actions = ("drop", "berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation", "recover")
         self.compare_ticket_writers(seed, actions + queue * 2 + ("berth-finish-drop",) + queue + ("berth-finish-drop",),
                                     exercise, proves=("decide-pipeline-batch", "decide-pipeline-drop",
                                                       "decide-pipeline-base", "decide-pipeline-cleanup",
@@ -113,6 +117,29 @@ class ClaimComparisons(LedgerTestCase):
         def exercise(copy: Ledger) -> object:
             copy.handoff_merged(tip)
             copy.handoff_merged(tip)
+            return copy.pending_handoffs()
+
+        self.compare_ticket_writers(seed, ("handoff",), exercise,
+                                    proves=("decide-handoff/merge", "decide-handoff/plan/first_merge"))
+
+    def test_first_merge(self) -> None:
+        seed = self.ledger()
+        _ = self.git("checkout", "-q", "-b", "feature")
+        self.write("README.md", "Feature")
+        feature = self.commit("Add the feature")
+        _ = self.git("checkout", "-q", "main")
+        _ = self.git("merge", "--no-ff", "-q", "feature", "-m", "Merge the feature")
+        first = self.git("rev-parse", "HEAD")
+        self.write("README.md", "Later")
+        tip = self.commit("Advance main")
+        seed.set_tip(tip, "main")
+        _ = seed.reconcile("main", "main")
+        seed.handoff_add(feature)
+
+        def exercise(copy: Ledger) -> object:
+            copy.handoff_merged(feature)
+            with closing(sqlite3.connect(copy.database)) as db:
+                self.assertEqual(db.execute("SELECT merge_commit FROM handoffs").fetchall(), [(first,)])
             return copy.pending_handoffs()
 
         self.compare_ticket_writers(seed, ("handoff",), exercise,
@@ -213,7 +240,8 @@ class ClaimComparisons(LedgerTestCase):
             _ = reference.write_text(target.read_text().replace('"9"', '"old-unit-1"'))
             changes = copy.migrate_staff_ids(references=(reference,))
             self.assertEqual(changes, (str(reference), str(copy.database)))
-            return owner, missing, remote, conflict, changed_owner, changed_ticket, target.read_text(), copy.ticket_get("9"), copy.migrate_staff_ids()
+            return (owner, missing, remote, conflict, changed_owner, changed_ticket,
+                    target.read_text(), copy.ticket_get("9"), copy.migrate_staff_ids())
 
         self.compare_ticket_writers(seed, ("migrate-staff",), exercise, proves=(
             "decide-staff-bulk", "decide-staff-owners", "decide-staff-sources", "decide-staff-kind",
@@ -255,7 +283,14 @@ class ClaimComparisons(LedgerTestCase):
                   mock.patch.object(style_ledger, "subprocess", SimpleNamespace(
                       run=mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "busy")),
                       TimeoutExpired=subprocess.TimeoutExpired, SubprocessError=subprocess.SubprocessError))):
-                return copy.release_merged_reservations("2"), copy.release_merged_reservations(), copy.release_merged_reservations()
+                empty = copy.release_merged_reservations("2")
+                with closing(sqlite3.connect(copy.database)) as db:
+                    with db:
+                        _ = db.execute("UPDATE ticket_berth_claims SET worktree='relative'")
+                    invalid = copy.release_merged_reservations()
+                    with db:
+                        _ = db.execute("UPDATE ticket_berth_claims SET worktree=?", (str(self.repo.resolve()),))
+                return empty, invalid, copy.release_merged_reservations(), copy.release_merged_reservations()
 
         self.compare_ticket_writers(seed, ("berth-release-claim", "berth-clear-phase"), exercise, proves=(
             "berth-release-claim", "berth-clear-phase", "decide-claim-merged", "decide-claim-sessions",
@@ -306,8 +341,10 @@ class ClaimComparisons(LedgerTestCase):
         journal = seed.git_common_directory(root) / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
         journal.parent.mkdir(exist_ok=True, parents=True)
         journal.touch()
-        board = berth_board.Board((berth_board.Reservation(CLAIM, "main", root, "main", (), "active", "blocking"),
-                                   berth_board.Reservation(OTHER, "main", root, "main", (), "outstanding", "blocking")))
+        active = berth_board.Reservation(CLAIM, "main", root, "main", (), "active", "blocking")
+        board = berth_board.Board((active, replace(active, reservation_id=OTHER, lifecycle="outstanding"),
+                                   replace(active, reservation_id=CLAIM[:-1] + "3", holder_worktree_root=self.root),
+                                   replace(active, reservation_id=CLAIM[:-1] + "4", lifecycle="released_without_checkpoint")))
 
         def exercise(copy: Ledger) -> object:
             with (mock.patch.object(berth_board, "read_board", return_value=board),
@@ -458,3 +495,49 @@ class ClaimComparisons(LedgerTestCase):
         self.compare_ticket_writers(seed, ("berth-finish-release",), exercise, proves=(
             "decide-claim-exact", "decide-claim-exclusions", "decide-claim-release-current",
             "decide-claim-release-exact", "decide-claim-release-reference", "decide-claim-release-ticket"))
+
+    def test_open_run(self) -> None:
+        seed = self.queued()
+        seed.ticket_assign("1", "main")
+        owner = ticket_owner_id("read")
+        record = staff.snapshot()
+        active = staff.StaffSnapshot(tuple(replace(row, run=staff.OpenRun(self.root)) if row.id == owner else row
+                                           for row in record.rows))
+        state = {"owner_staff_id": owner, "open_phases": [{"id": "7", "title": "1"}]}
+
+        def exercise(copy: Ledger) -> object:
+            recorder = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+            with (mock.patch.object(staff, "snapshot", return_value=active),
+                  mock.patch.object(recorder_state, "read_state", return_value=state),
+                  mock.patch.object(recorder_state, "read_open_phase_ids", return_value=[]),
+                  mock.patch.object(phase_reservation, "saved_ticket_claim", return_value=CLAIM),
+                  mock.patch.object(phase_reservation, "phase_worktree", return_value=phase_reservation.KnownPhaseWorktree(self.repo)),
+                  mock.patch.object(phase_reservation, "read_phase_work_name", return_value="seven"),
+                  mock.patch.object(phase_reservation, "clear", return_value=True),
+                  mock.patch.object(phase_reservation, "release_claim", return_value="released"),
+                  mock.patch.object(style_ledger, "subprocess", SimpleNamespace(run=recorder))):
+                copy.ticket_drop("1")
+                recorder.assert_called_once()
+                return copy.ticket_get("1")
+
+        actions = ("drop",) + ("berth-drops-table", "berth-queue-drop") * 2
+        actions += ("berth-claims-table", "berth-claims-index", "berth-save-claim", "berth-work-table",
+                    "berth-save-work", "berth-pending-phase", "berth-finish-phase", "berth-drop-claim", "berth-finish-drop")
+        self.compare_ticket_writers(seed, actions, exercise,
+                                    proves=("decide-claim-drop-runs", "decide-claim-drop-recover"))
+
+    def test_bulk_staff(self) -> None:
+        seed = self.queued()
+        with closing(sqlite3.connect(seed.database)) as db, db:
+            _ = db.execute("UPDATE tickets SET id='old-bulk',unit='legacy-bulk'")
+            _ = db.execute("UPDATE ticket_batch_owners SET ticket='old-bulk'")
+            _ = db.execute("UPDATE ticket_counter SET value=8")
+
+        def exercise(copy: Ledger) -> object:
+            changes = copy.migrate_staff_ids()
+            self.assertEqual(changes, (str(copy.database),))
+            self.assertEqual(copy.ticket_get("9")["unit"], str(copy.bulk_holder().id))
+            return copy.ticket_get("9"), copy.migrate_staff_ids()
+
+        self.compare_ticket_writers(seed, ("migrate-staff",), exercise,
+                                    proves=("decide-staff-bulk", "decide-staff-kind", "decide-staff-location"))
