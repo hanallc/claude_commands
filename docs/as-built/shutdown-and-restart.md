@@ -709,12 +709,14 @@ A completed recovery rerun restores the workers again.
 ### Pane closure after a stop
 
 Producer retirement, transfer, and family changes wait for the shell to take the foreground before Herdr checks the close target.
+`agents remove-stray` waits for the shell after it checks the saved tab ID.
 Promotion waits for the director's shell in the same way.
 The wait uses `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf`.
 An earlier operation deadline limits the wait.
 If the pane disappears, Herdr proceeds to the usual close checks.
 If the wait expires, Herdr names the pane and its foreground programs and leaves the pane open.
 Producer retirement keeps the staff row on failure.
+If the wait expires, `agents remove-stray` keeps the cleanup record and retries the pane step on the next run.
 Promotion reports the error on one anomaly line and continues.
 
 ## Producer launch and admission

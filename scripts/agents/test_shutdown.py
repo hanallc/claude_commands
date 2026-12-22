@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 
 
 NATIVE_PROCESS = pane_reader.native_process
+PANE_ACTIVITY = herdr.Herdr.pane_activity
 
 
 class DirectorGroupRecoveryShellTests(StaffTestCase):
@@ -1133,7 +1134,7 @@ class ProducerCommandsTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         return case
 
-    def register(self, case: test_stop_resume.StopResumeTests) -> str:
+    def register(self, case: test_stop_resume.StopResumeTests, *, wrapper_reads: int = 0) -> str:
         identity = case.entry["session_id"]
         directory = case.root / "sessions"
         directory.mkdir(exist_ok=True)
@@ -1158,12 +1159,17 @@ class ProducerCommandsTests(unittest.TestCase):
         original = case.client.result
 
         def process_info(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+            nonlocal wrapper_reads
             if arguments == ("pane", "process-info", "--pane", "w1:p9"):
                 return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 999,
                     "foreground_processes": [{"pid": 999, "name": "codex", "argv": ["codex"]}]}}
             if arguments == ("pane", "process-info", "--pane", "w1:p2") and (directory / "123.json").is_file():
                 return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 123,
                     "foreground_processes": [{"pid": 123, "name": "claude", "argv": ["claude"]}]}}
+            if arguments == ("pane", "process-info", "--pane", "w1:p2") and wrapper_reads:
+                wrapper_reads -= 1
+                return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 122,
+                    "foreground_processes": [{"pid": 122, "name": "python3", "argv": ["python3", "relaunch.py"]}]}}
             return original(*arguments, deadline=deadline)
 
         _ = case.enterContext(patch.object(case.client, "result", side_effect=process_info))
@@ -1310,14 +1316,19 @@ class ProducerCommandsTests(unittest.TestCase):
         self.assertEqual(client.closed, [])
 
     def test_remove_stray_preserves_the_real_producer_and_completes_a_rerun(self) -> None:
-        for target, failure_step in (("stray", ""), ("current", ""), ("split", ""), ("pane-admission", ""),
+        for target, failure_step in (("stray", ""), ("wrapper", ""), ("current", ""), ("split", ""), ("pane-admission", ""),
                 ("other-admission", ""), ("foreign-session-on-pane", ""), ("no-row", ""), ("unrelated-unproved", ""),
-                ("unretained-admission", ""),
+                ("unretained-admission", ""), ("wrapper-timeout", "shell"),
                 ("transcript-failure", "transcript"), ("pane-failure", "pane"),
                 ("stop-progress-failure", "stop-progress"), ("transcripts-only", "")):
             with self.subTest(target=target):
                 case = self.world()
-                identity = self.register(case)
+                identity = self.register(case, wrapper_reads=1 if target == "wrapper" else 0)
+                if target == "wrapper":
+                    _ = case.enterContext(patch.object(type(case.client), "pane_activity", PANE_ACTIVITY))
+                if target == "wrapper" or failure_step == "shell":
+                    clock = SimpleNamespace(monotonic=lambda: case.clock.elapsed, sleep=case.advance)
+                    _ = case.enterContext(patch.object(herdr, "time", clock))
                 current = identity if target == "current" else fixture_runtime_id("real-alpha")
                 expected = (() if target == "no-row" else
                             (fixture_member("producer", name="alpha", runtime_id=current),))
@@ -1373,6 +1384,9 @@ class ProducerCommandsTests(unittest.TestCase):
                         with ExitStack() as failure:
                             if failure_step == "transcript":
                                 _ = failure.enter_context(patch.object(Path, "unlink", new=fail_transcript))
+                            elif failure_step == "shell":
+                                _ = failure.enter_context(patch.object(case.client, "pane_activity",
+                                                                       return_value=herdr.PaneRunning(("python3",))))
                             elif failure_step == "stop-progress":
                                 _ = failure.enter_context(patch.object(shutdown, "write_text_atomic", new=fail_stop_progress))
                             else:
@@ -1381,12 +1395,20 @@ class ProducerCommandsTests(unittest.TestCase):
                         self.assertNotEqual(failed, 0)
                         pending = pane_reader.json_object(cast(object, json.loads(
                             (receipt.parent / f".producer-cleanup-alpha-{identity}").read_text())), "pending cleanup")
+                        if failure_step == "shell":
+                            self.assertEqual(pending["step"], "panes")
+                            self.assertEqual(case.client.closed, [])
+                            self.assertTrue(all(path.exists() for path in transcripts))
                         self.assertEqual(pending["session"], identity)
                         self.assertEqual(pending["processes"], [{"pid": 123, "started": "generation-1", "kind": "claude"}])
                         self.assertEqual(pending["panes"], [{"pane": "w1:p2", "tab": "w1:t9", "terminal": "w1:p2-terminal"}])
                         self.assertEqual(pending["admission"], saved)
                         self.assertTrue(pending["admission_matches"])
-                    status = shutdown.main(["remove-stray", "alpha", identity])
+                    with redirect_stderr(io.StringIO()) as errors:
+                        status = shutdown.main(["remove-stray", "alpha", identity])
+                    if target == "wrapper":
+                        self.assertEqual(status, 0, errors.getvalue())
+                        self.assertIn(f"{identity}: removed stray", output.getvalue())
                     if failure_step:
                         self.assertIn(f"{identity}: removed stray", output.getvalue())
                     if target != "current":
