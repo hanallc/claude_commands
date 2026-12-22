@@ -520,7 +520,11 @@ def _report_live_move(row: staff.StaffRow, source: Path, destination: Path) -> N
         f"The unit folder moved from {source} to {destination}. "
         "The old path is gone. Use the new path for each command and each file. "
         "Do not create the old folder again. "
-        "Do not restart this session yourself: the agent that ran the rename does the one restart.")
+        "Continue your work in the new folder. "
+        f"Only the director needs a restart, one time: agents restart --only {row.id}. "
+        "The agent that ran the rename runs it. No member restarts its own session. "
+        "If the director ran the rename, or has no restart when its current work ends, "
+        "the director asks its showrunner to run that command.")
     write_json(path, fields)
 
 

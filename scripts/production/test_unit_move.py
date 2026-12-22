@@ -2369,7 +2369,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                     self.assertEqual(len(attempts), 1)
                     self.assertIn(str(self.destination), attempts[0][2])
                     self.assertIn("Do not create the old folder again.", attempts[0][2])
-                    self.assertIn("the agent that ran the rename does the one restart.", attempts[0][2])
+                    self.assertIn("Continue your work in the new folder.", attempts[0][2])
+                    self.assertIn(f"Only the director needs a restart, one time: agents restart --only {self.owner.id}.", attempts[0][2])
+                    self.assertIn("the director asks its showrunner to run that command.", attempts[0][2])
                     return
                 if step == "notice write":
                     save = moving.write_json
