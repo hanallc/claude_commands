@@ -7709,10 +7709,8 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
             else:
                 self.assertEqual(booking.running_started_at, launch_at + self.fake.launch_seconds)
             self.assertEqual(booking.termination_observed_at, ended_at[instance])
-            # The hours use the start and end that price the box, not the later termination read.
-            self.assertEqual(booking.state.at, launch_at + 30)
-            self.assertLess(booking.state.at, ended_at[instance])
-            duration = booking.state.at - booking.at
+            # Both boxes count from the launch that starts their price. The guest boot only proves that the box ran.
+            duration = ended_at[instance] - (launch_at + self.fake.launch_seconds)
             self.assertGreater(duration, 0)
             self.assertEqual(hours[booking.instance_type, booking.region, day.date().isoformat()], Decimal(duration) / 3600)
 
