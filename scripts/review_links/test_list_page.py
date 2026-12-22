@@ -1972,6 +1972,19 @@ window.fetch=async(path,options)=>{
   check(order()==='L51,L52,L54,L53','Bottom of queue must keep the Plan last.');
 ''')
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check queue sections.")
+    def test_browser_queue_opens_before_scheduled(self) -> None:
+        _ = self.add("New task", list_records.ItemState.NEW)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = the_list.add(MORTY.id, "Check the page", owner=OWNER.id, source="nate", changes={
+            "item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+            "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        self.check_queue_moves(r'''
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  const parts=[...chart.querySelectorAll('[data-org-part]')].map(node=>node.dataset.orgPart);
+  check(parts.join(',')==='Queued,Scheduled,New','Queued must open before Scheduled.');
+''')
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"

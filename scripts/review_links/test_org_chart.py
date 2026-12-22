@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records
-from scripts.production import list_destination, list_exchange, list_settings, queue_order, staff, the_list, workflow
+from scripts.production import list_destination, list_exchange, list_settings, queue_order, repeat_rule, staff, the_list, workflow
 from scripts.review_links import (
     change_page, console, list_page, org_chart, pause_actions, review_actions, staff_names, serve, studio_cache,
 )
@@ -358,6 +358,52 @@ class OrgChartTests(ListPageFixture):
         markup = org_chart.fragment(root, ALPHA.id)
         self.assertIn('<span class="org-count">1</span>', markup)
         self.assertIn("<small>1 item</small>", markup)
+
+    def test_scheduled_part_and_count(self) -> None:
+        def check_unchanged_html() -> None:
+            parts = (list_records.ItemState.WORKING, list_records.ItemState.QUEUED, list_records.ItemState.NEW)
+            with patch.object(secrets, "token_hex", return_value="a" * 32):
+                with patch("scripts.review_links.org_chart._PARTS", parts):
+                    before = org_chart.fragment(self.root / "reviews", ALPHA.id)
+                after = org_chart.fragment(self.root / "reviews", ALPHA.id)
+            self.assertEqual(after, before)
+            self.assertNotIn('data-org-part="Scheduled"', after)
+
+        queued = self.add("Review the text", list_records.ItemState.QUEUED, owner=ALPHA.id)
+        new = self.add("Read the report", list_records.ItemState.NEW, owner=ALPHA.id)
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        check_unchanged_html()
+        scheduled = the_list.add(MORTY.id, "Check the page", owner=ALPHA.id, source="nate", changes={
+            "item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+            "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        self.assertEqual(self.rows(ALPHA), [(queued.id, "Queued", 1), (scheduled.id, "Scheduled", None),
+                                            (new.id, "New", None)])
+        markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
+        self.assertIn('<span class="org-count">3</span>', markup)
+        self.assertIn("<small>3 items</small>", markup)
+        run = list_records.ScheduledRun(NOW + timedelta(days=2), "Read the logs")
+        series = list_records.ScheduledSeries(run, repeat_rule.parse("FREQ=DAILY;COUNT=3"), 730)
+        repeated = the_list.add(MORTY.id, "Read the logs", owner=ALPHA.id, source="nate", changes={
+            "item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+            "schedule": series})
+        with patch.object(list_records, "load", wraps=list_records.load) as load:
+            _ = org_chart.fragment(self.root / "reviews", BETA.id)
+            load.assert_not_called()
+            markup = org_chart.fragment(self.root / "reviews", ALPHA.id)
+        for item, label in ((scheduled, "Starts Nov 17 13:00 EST"),
+                            (repeated, "Daily for 3 runs · next Nov 18 13:00 EST")):
+            row = markup.split(f'data-org-row="{item.id}"', 1)[1].split("</li>", 1)[0]
+            self.assertIn(f'>{label}</span>', row.split('class="org-end">', 1)[1])
+        self.assertCountEqual([call.args for call in load.call_args_list],
+                              [(MORTY.id, scheduled.id), (MORTY.id, repeated.id)])
+        with patch.object(list_records, "load", return_value=replace(scheduled, state=list_records.ItemState.CLOSED)):
+            stale = org_chart.fragment(self.root / "reviews", ALPHA.id)
+        row = stale.split(f'data-org-row="{scheduled.id}"', 1)[1].split("</li>", 1)[0]
+        self.assertNotIn('class="org-eta', row)
+        list_settings.write_model(folder, list_settings.Model.OLD)
+        check_unchanged_html()
+        self.assertEqual(self.rows(ALPHA), [(queued.id, "Queued", 1), (new.id, "New", None)])
 
     def test_open_queue_reports_an_unreadable_order(self) -> None:
         _ = self.add("Check the order", list_records.ItemState.QUEUED, owner=ALPHA.id)

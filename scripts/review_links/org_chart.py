@@ -27,6 +27,7 @@ _ITEM_ID = re.compile(r"L[1-9]\d*")
 _PARTS = (
     list_records.ItemState.WORKING,
     list_records.ItemState.QUEUED,
+    list_records.ItemState.SCHEDULED,
     list_records.ItemState.NEW,
 )
 _CHEVRON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor"'
@@ -268,6 +269,10 @@ def _row_html(row: QueueItem | WorkRow[list_records.ListSummary], context: Queue
     if state == "Working":
         eta = list_page.item_eta_text(item, context.today)
         end = f'<span class="org-eta">{html.escape(eta)}</span>'
+    elif state == "Scheduled":
+        schedule = list_page.schedule_display(list_records.load(item.keeper, item.id))
+        if label := list_page.schedule_label(schedule, context.today):
+            end = f'<span class="org-eta org-when">{html.escape(label)}</span>'
     elif state == "New":
         end = ''.join(f'<button type="button" data-org-action="{action}">{label}</button>' for action, label in (
             ("queue-bottom", "Bottom of queue"), ("queue-top", "Top of queue"), ("queue-start", "Start now")))
