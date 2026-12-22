@@ -14,6 +14,9 @@ from scripts.production import staff
 from scripts.production.development_roles import base_kind
 
 
+BOUND_LEDGER_UNREADABLE = "binding reservation ledger is unreadable"
+
+
 @dataclass(frozen=True)
 class EditCheck:
     """Return the refusal or the action for an allowed edit."""
@@ -97,9 +100,21 @@ def _edits(cwd: Path, paths: list[str], *, claude: bool) -> dict[Path, list[str]
     return edits
 
 
+def _verify_without_claim(root: Path, session_dir: Path, session_id: str, phase: phase_reservation.OpenPhase | None, *,
+                          unit_owner: bool, bound: bool) -> None:
+    """Raise the refusals of the edit check that need no call to `cargo-berth check` or `cargo-berth claim`."""
+    if phase is not None:
+        phase_reservation.verify_phase_edit(root, session_id, phase)
+        return
+    if bound or not unit_owner:
+        _ = phase_reservation.phase_berth_session(session_dir, session_id)
+    if unit_owner:
+        phase_reservation.verify_adhoc_edit(session_dir, root)
+
+
 def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id: str,
                     phases: list[phase_reservation.OpenPhase], owner: staff.StaffRow | None, *,
-                    claude: bool, bound: bool) -> EditCheck:
+                    claude: bool, bound: bool, asked: set[str] | None) -> EditCheck:
     enrolled = phase_reservation.enrolled_phases(phases, root, session_id)
     missing = phase_reservation.missing_record_phases(enrolled, scopes, root)
     if missing:
@@ -110,12 +125,18 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
         return EditCheck(phase_reservation.refusal_reason(enrolled, attribution.refused))
     groups = list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution) else [(None, scopes)]
     ledger_unread = False
+    unit_owner = owner is not None and base_kind(owner.kind) == "unit"
     for phase, phase_scopes in groups:
+        if asked is not None:
+            _verify_without_claim(root, session_dir, session_id, phase, unit_owner=unit_owner, bound=bound)
+            phase_scopes = [scope for scope in phase_scopes if scope in asked]
+            if not phase_scopes:
+                continue
         if phase is not None:
             exact = claude or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
             answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, enrolled,
                                                        exact=exact, owner=owner)
-        elif owner is not None and base_kind(owner.kind) == "unit":
+        elif unit_owner:
             if bound:
                 _ = phase_reservation.phase_berth_session(session_dir, session_id)
             answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id, owner=owner)
@@ -126,7 +147,7 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
             if bound:
-                return EditCheck("binding reservation ledger is unreadable")
+                return EditCheck(BOUND_LEDGER_UNREADABLE)
             ledger_unread |= answer.status == phase_reservation.LEDGER_UNREADABLE
             continue
         if answer.status != phase_reservation.CLEAR:
@@ -137,8 +158,12 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
 
 
 def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None = None, *,
-               claude: bool = False) -> EditCheck:
-    """Check paths from the hook payload or from the shell status scan."""
+               asked: list[str] | None = None, claude: bool = False) -> EditCheck:
+    """Check paths from the hook payload or from the shell status scan.
+
+    With `asked`, only those paths go to cargo-berth, which claims a path that it finds free. The other paths
+    get the refusals that need no claim.
+    """
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     director = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     payload_session = fields.get("session_id")
@@ -181,6 +206,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         edits = _edits(Path(cwd), paths, claude=exact_claude)
         if not edits:
             return EditCheck(native_claude=claude)
+        asked_edits = None if asked is None else _edits(Path(cwd), asked, claude=exact_claude)
         work_name.require_native_session(session_id)
         try:
             phases = phase_reservation.open_phases(session_dir)
@@ -189,7 +215,8 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         ledger_unread = False
         for root, scopes in edits.items():
             answer = _check_checkout(root, scopes, session_dir, session_id, phases, owner,
-                                     claude=exact_claude, bound=bound)
+                                     claude=exact_claude, bound=bound,
+                                     asked=None if asked_edits is None else set(asked_edits.get(root, [])))
             if answer.reason:
                 return answer
             ledger_unread |= answer.ledger_unread
