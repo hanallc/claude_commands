@@ -700,7 +700,8 @@ The group has four row kinds: Go request, refused action, command and rebuild.
 Each row shows the number, owner, producer, item, state and next step in the Studio columns.
 A pill names the kind. A refused action row shows who sent it, its item and what went wrong.
 The Studio reads the rows from `/console/for-you.html` and applies its `[data-for-you-cards]` block.
-An old `?page=for-you` link opens the Studio at `#show=needs-me`.
+A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
+An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
@@ -811,6 +812,10 @@ While the Rebuilds page is open, it posts an empty `open=`, which records no pag
 A window without focus also posts an empty `open=`.
 Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
 It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
+The answer also names the version of the menu, a hash of the console document without the owner names of unavailable pages.
+An open console with another version loads again at its address, so the open page and its place stay.
+It waits while a page in a frame, or a frame in that page, holds typed words, an open dialog or a send without a result.
+It loads one time for each new version.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -3678,7 +3683,10 @@ The Studio uses the List status age limit and has no `status.studio` key.
 
 #### Org chart view
 
-The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
+The **List** and **Org** buttons switch between the List and the org chart (Lists 1103 and 1239).
+The buttons have equal widths in a 32 px high switch.
+The switch sits at the right end of the Live status row.
+In a narrow window, the switch has its own row below the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
 The Org chart uses the same sticky header as the List. At phone widths, only the title stays in view.
@@ -4295,6 +4303,14 @@ The browser keeps editable drafts separate from saved answer attempts.
 The tab saves drafts with words or a pending action, including approval without words.
 An empty feedback or question field shows its error on the open card.
 The error alone does not create a draft when the picture disappears.
+The Feedback field uses the shared paste script in `pasted_image.py`.
+A paste shows a thumbnail at once. Each saved image adds an `Image: <path>` line to the draft and the message.
+A refresh keeps pending uploads and failed uploads with the editable draft.
+The paste status shows why the browser refused a file.
+Delete image removes one attachment. Retry starts the failed upload again.
+Approved, Send Feedback and Ask question hide the form at the press and wait for pending uploads.
+A failed upload restores the form and prevents the send.
+A read-only box keeps saved previews and drops failed and pending uploads.
 Before each submit, the browser saves the draft and the action and round for an unchanged answer.
 The Mockups snapshot omits pictures with active sends and pictures with a saved verdict.
 The snapshot confirms matching drafts from saved deliveries, even after the hold result expires.
@@ -5233,8 +5249,11 @@ If the server cannot write the result after a replay, the page reads that result
 After a restart, that page reads "may have left".
 If the server cannot write the undone mark, the Undo answers 503 and the send still leaves.
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
-A New item that waited through a restart gets the stale token answer. The Studio shows it.
-Other pages load a new token and send again, with a new Undo time.
+The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
+The token stays the same after a restart, so an open page can save and a held New item can leave.
+If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
+A page with an old token then gets the stale token answer. The Studio shows it.
+Other pages load the new token and send again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.

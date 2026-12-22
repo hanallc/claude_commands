@@ -718,13 +718,14 @@ def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue
     for path in paths:
         absolute = path.absolute()
         resolved = absolute.resolve()
+        inside_run = run if run is not None and path_within(absolute, run) else None
         for root in roots:
-            if run is not None and absolute.is_relative_to(run) and run.is_relative_to(root):
+            if inside_run is not None and path_within(inside_run, root):
                 # A live root above the test run is not a root of the test.
                 continue
-            if absolute.is_relative_to(root) and absolute != root:
+            if path_within(absolute, root) and absolute != root:
                 names[PublicationName(root, absolute)] = None
-            if resolved.is_relative_to(root) and resolved != root:
+            if path_within(resolved, root) and resolved != root:
                 names[PublicationName(root, resolved)] = None
     return tuple(names)
 
@@ -741,7 +742,7 @@ def checkout_publication_names(checkout: Path, *outputs: Path,
     if path != source:
         names.extend(protection.recorded_output_names(source, verify_assignments=verify_assignments))
     for location in dict.fromkeys((path, source)):
-        if location.is_relative_to(workspace) and location != workspace:
+        if path_within(location, workspace) and location != workspace:
             names.append(build / location.relative_to(workspace))
     return publication_names(names, build=build, workspace=workspace)
 

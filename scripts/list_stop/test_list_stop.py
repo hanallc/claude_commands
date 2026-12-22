@@ -9,10 +9,11 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO, cast, override
 from unittest.mock import patch
 
+from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import manifest
 from scripts.list_stop import admission, backup, list_stop
@@ -194,6 +195,16 @@ class ListStopTest(unittest.TestCase):
         self.assertEqual(self.item.read_text(encoding="utf-8"), old)
         self.assertFalse(added.exists())
         self.assertEqual(note.read_text(encoding="utf-8"), "two")
+
+    def test_the_list_store_holds_the_settings_of_each_keeper_and_leaves_out_the_handoff_caches(self) -> None:
+        settings = conf.read(Path(__file__).resolve().parents[2] / "config/list_stop.conf")
+        store = next(store for store in manifest.read_stores(settings) if store.name == "list")
+        for path in ("keeper/list/.routes.json", "keeper/list/.model.json", "keeper/list/.sources/owner.json"):
+            with self.subTest(path=path):
+                self.assertTrue(store.holds(PurePosixPath(path)))
+        for path in (".routes.json", ".model.json", ".list-handoffs.json", ".list-handoffs.stamps"):
+            with self.subTest(path=path):
+                self.assertFalse(store.holds(PurePosixPath(path)))
 
     def test_a_restore_of_a_shared_folder_changes_only_the_named_files(self) -> None:
         shared = self.root.parent / "shared"

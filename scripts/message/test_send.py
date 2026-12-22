@@ -61,7 +61,7 @@ from scripts.message import sessions
 from scripts.accounts import accounts, role_map
 from scripts.agents import remote, shutdown, worker_lifecycle
 from scripts.agents.test_support import ShutdownTestCase
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.whoami import usage_store
@@ -3931,6 +3931,49 @@ class SendTests(SendFixture):
             _ = postmaster.status(self.root)
         self.assertIn("today: via relay=1; postmaster stale=1", output.getvalue().splitlines())
 
+    def test_socket_recovery_reads_a_failed_result_after_a_short_write(self) -> None:
+        at = send.now()
+        write = os.write
+        expected: list[tuple[str | None, str, str]] = []
+        for order in ("after", "during"):
+            key = f"socket-recovery:{order}"
+            send.append_record(self.root / "socket-recovery-attempts.jsonl",
+                               send.SocketRecoveryAttempt(key=key, time=at.isoformat()), durable=True)
+            message = send.Message("recipient", "fixture", "Reply", "Try again.", key)
+            result = send.Result("failed", "Relay unavailable.")
+            first = True
+
+            def short_write(descriptor: int, data: bytes) -> int:
+                nonlocal first
+                if not first:
+                    return write(descriptor, data)
+                first = False
+                count = write(descriptor, data[:7])
+                if order == "during":
+                    send.log(message, result, at)
+                return count
+
+            with mock.patch.object(os, "write", new=short_write), redirect_stderr(io.StringIO()):
+                send.log_release_wait("recipient", None, "Request", None, inbox_ns=time.time_ns())
+            if order == "after":
+                send.log(message, result, at)
+            self.assertEqual(send.socket_reply_outcomes()[key], send.SocketReplyOutcome.FAILED)
+            expected.extend([(None, "Release inbox wait", "measured"), (key, message.text, "failed")])
+            rows: list[tuple[object, object, object]] = []
+            for line in (self.root / "log.jsonl").read_text().splitlines(keepends=True):
+                self.assertTrue(line.endswith("\n"))
+                try:
+                    value: object = json.loads(line)
+                except json.JSONDecodeError:
+                    # Only overlapping writes can leave fragments before the complete rows.
+                    self.assertEqual(order, "during")
+                    self.assertIsNone(send.loads(line))
+                    continue
+                self.assertIsInstance(value, dict)
+                row = send.as_dict(value)
+                rows.append((row["key"], row["summary"], row["outcome"]))
+            self.assertCountEqual(rows, expected)
+
     def test_an_interrupted_socket_drain_retries_without_duplicate_or_lost_messages(self) -> None:
         self.session("verify-session", "verify")
         at = send.now()
@@ -4925,11 +4968,43 @@ class SendTests(SendFixture):
             ("Batch timer failure", "pending"),
         ])
 
-    def test_release_wait_retries_a_busy_log_once(self) -> None:
-        with mock.patch.object(repeat_guard, "append_jsonl", side_effect=[BlockingIOError(), None]) as append:
-            send.log_release_wait("recipient", "producer-batch:example", "busy", send.now().timestamp())
-        self.assertEqual(append.call_count, 2)
-        self.assertEqual(append.call_args_list[0], append.call_args_list[1])
+    def test_busy_log_keeps_both_writers_rows(self) -> None:
+        writer = """
+import fcntl, json, sys
+if sys.argv[2] == "producer":
+    state = open(sys.argv[3], "a")
+    fcntl.flock(state, fcntl.LOCK_EX)
+with open(sys.argv[1], "a") as log:
+    fcntl.flock(log, fcntl.LOCK_EX)
+    print(json.dumps({"to": sys.argv[4]}), file=log, flush=True)
+    print("locked", flush=True)
+    sys.stdin.read()
+"""
+        path = self.root / "log.jsonl"
+        expected: list[str] = []
+        for recipient in ("message", "release", "producer"):
+            first = f"before {recipient}"
+            command = [sys.executable, "-I", "-S", "-c", writer, str(path), recipient, str(self.root / ".lock"), first]
+            with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child,
+                  ExitStack() as cleanup):
+                _ = cleanup.callback(child.kill)
+                assert child.stdout is not None
+                with LauncherHangGuard("message log writer handshake").protect():
+                    self.assertEqual(child.stdout.readline(), "locked\n")
+
+                if recipient == "release":
+                    send.log_release_wait(recipient, "producer-batch:example", "busy", send.now().timestamp())
+                elif recipient == "producer":
+                    message = send.Message(recipient, "send.py", "Producer group", "body", "producer-batch:example")
+                    with review_hold.producer_release(), review_hold.pause_lock(self.staff_rows["recipient"].id):
+                        send.log(message, send.Result("kept", "Delivery remains unconfirmed."), send.now())
+                else:
+                    message = send.Message(recipient, "fixture", "Preview", "body", None)
+                    send.log(message, send.Result("sent", "Delivered."), send.now())
+                _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(child.returncode, 0)
+            expected.extend((first, recipient))
+            self.assertEqual([row["to"] for row in self.log()], expected)
 
     def test_unreadable_request_has_one_log_row_and_one_reader_notice_across_workers(self) -> None:
         folder = review_hold.release_inbox()

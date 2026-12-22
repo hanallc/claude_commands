@@ -40,7 +40,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
-from scripts.hooks import staff_session_identity
+from scripts.hooks import compaction_marker, staff_session_identity
 from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
@@ -652,6 +652,8 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 worktree=staff.PresentWorktree(machine, folder),
                 doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
                 producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
+            if row.home != home:
+                row = staff.set_home(row.id, home)
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
@@ -669,11 +671,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                             or not publication.get("producer_binding", False)
                             or publication.get("profile_revision", "") != expectation.revision):
                         raise ValueError("producer adoption needs pane publication; retain its native conversation")
-                    if row.home != home:
-                        row = staff.set_home(row.id, home)
                 client.remember_row_tab(str(row.id), entry["pane_id"])
-            else:
-                row = staff.set_home(row.id, home)
             _producer_admission_path(request.name).unlink(missing_ok=True)
             label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
             return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
@@ -1264,7 +1262,9 @@ class MoveTurn:
     live: sessions.LiveSessionProcess
     submitted_at: float
 
-    def answered(self) -> bool:
+    def answered_or_compacting(self) -> bool:
+        if compaction_marker.claude_compaction_started_after(self.cursor.transcript.session_id, self.cursor.since):
+            return True
         for _, row in self.cursor.read_turns():
             if row.get("type") != "assistant" or row.get("isApiErrorMessage") is True:
                 continue
@@ -2516,7 +2516,7 @@ def _stop(session: str, kind: str = "", *,
           codex: herdr.CodexConversations | None = None, exact_native: bool = False,
           idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Signal only the process that proves the current conversation."""
-    from scripts.message import review_hold, send
+    from scripts.message import codex_daemon, review_hold, send
 
     identity = session
     last_signal = ""
@@ -2534,6 +2534,39 @@ def _stop(session: str, kind: str = "", *,
             attempt.step_times[moves.MoveStep.CONFIRMED_EXIT] = exited - first_signal
             if attempt.triggered_at is not None:
                 attempt.step_times[moves.MoveStep.TRIGGER_TO_EXIT] = exited - attempt.triggered_at
+
+    def after_exit(pid: int, deadline: float) -> Stopped | StopUnproved:
+        nonlocal release_after_stop
+        confirm_exit()
+        if kind == "codex":
+            listed = worker_lifecycle.CODEX_HELD
+            waiting = False
+            reason = listed
+            try:
+                while True:
+                    current = herdr.read_conversation(identity, "codex")
+                    if isinstance(current, herdr.StoppedConversation):
+                        release_after_stop = True
+                        return Stopped(identity, pid)
+                    reason = current.reason if isinstance(current, herdr.UnknownConversation) else listed
+                    remaining = deadline - monotonic()
+                    if not daemon_client or remaining <= 0:
+                        break
+                    if not waiting:
+                        delay = worker_lifecycle.CODEX_UNLOAD_SECONDS
+                        print(f"Codex keeps the conversation for about {delay} s after its session ends.",
+                              file=worker_lifecycle.stop_progress.get(), flush=True)
+                        waiting = True
+                    _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
+                    if monotonic() >= deadline:
+                        break
+            except TimeoutError:
+                pass
+            except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+                reason = str(error)
+            return StopUnproved(identity, reason)
+        release_after_stop = True
+        return Stopped(identity, pid)
 
     try:
         scheduled = attempt.scheduled if isinstance(attempt, MoveStopAttempt) else UnscheduledStop.NONE
@@ -2596,6 +2629,8 @@ def _stop(session: str, kind: str = "", *,
         if proved.current_identity != identity:
             return StopFailed(identity, "process runs another conversation; no signal sent")
         started = proved.started
+        daemon_client = isinstance(proved.identity, codex_daemon.DaemonThread)
+        budget = worker_lifecycle.stop_budget(stop_grace, kill_grace, daemon_client=daemon_client)
         if isinstance(idle_restart, herdr.IdleRestartSource) and (
                 identity != idle_restart.identity or (live.pid, started) != (idle_restart.pid, idle_restart.started)):
             return StopFailed(identity, "The source process changed before the stop")
@@ -2637,8 +2672,9 @@ def _stop(session: str, kind: str = "", *,
                     except herdr.IdleRestartBecameBusy as error:
                         return IdleRestartBusy(identity, str(error))
                 _signal_process(live.pid, signal.SIGTERM)
-                first_signal = monotonic() if stop_started is not None else None
-            if isinstance(attempt, MoveStopAttempt) and stop_started is not None and first_signal is not None:
+                first_signal = monotonic()
+                read_deadline = min(first_signal + budget, worker_lifecycle.effective_deadline())
+            if isinstance(attempt, MoveStopAttempt) and stop_started is not None:
                 attempt.step_times[moves.MoveStep.FIRST_SIGNAL] = first_signal - stop_started
                 if attempt.triggered_at is not None:
                     attempt.step_times[moves.MoveStep.TRIGGER_TO_SIGNAL] = first_signal - attempt.triggered_at
@@ -2653,9 +2689,7 @@ def _stop(session: str, kind: str = "", *,
                 break
             _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
         else:
-            confirm_exit()
-            release_after_stop = True
-            return Stopped(identity, live.pid)
+            return after_exit(live.pid, read_deadline)
         if _same_process(live.pid, started):
             limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
                                f"session {identity} (pid {live.pid}) still ran after SIGTERM")
@@ -2663,9 +2697,7 @@ def _stop(session: str, kind: str = "", *,
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
             except ProcessLookupError:
-                confirm_exit()
-                release_after_stop = True
-                return Stopped(identity, live.pid)
+                return after_exit(live.pid, read_deadline)
             except pane_reader.NativeRegistryUnavailable:
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -2681,9 +2713,7 @@ def _stop(session: str, kind: str = "", *,
                 if remaining <= 0:
                     return StopFailed(identity, f"pid {live.pid} is still running after {last_signal}")
                 _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
-        confirm_exit()
-        release_after_stop = True
-        return Stopped(identity, live.pid)
+        return after_exit(live.pid, read_deadline)
     except moves.GroupAdmissionClosed as error:
         if str(error) == moves.USER_STOP_REASON:
             return moves.MoveStoppedByUser(identity)
@@ -2828,7 +2858,7 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if kind == "codex":
-        command = member_launch.codex_command(arguments, trust_folder=entry["cwd"], environment=environment,
+        command = member_launch.codex_command(arguments, operation="interactive", trust_folder=entry["cwd"], environment=environment,
             codex_home=environment.get("CODEX_HOME") or _launch_home(entry).path)
         environment, arguments = command.environment, command.arguments
         binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
@@ -2871,7 +2901,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
-    command = (member_launch.codex_command(arguments, program=program, trust_folder=entry["cwd"]).argv
+    command = (member_launch.codex_command(arguments, operation="interactive", program=program, trust_folder=entry["cwd"]).argv
                if kind == "codex" else [program, *arguments])
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()
@@ -4333,7 +4363,7 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
             if remaining <= 0:
                 return _NO_MOVE_ANSWER
             if now >= next_check:
-                if turn.answered():
+                if turn.answered_or_compacting():
                     return "" if monotonic() < deadline else _NO_MOVE_ANSWER
                 next_check = now + 1.0
             remaining = min(remaining, next_check - now)
@@ -6027,6 +6057,7 @@ class MoveHolderWatch:
             self.checked.update(row.session for row in rows)
             checks = {row.session: self.recoveries[row.session] for row in rows}
         proved: dict[lock_holder.ProvedLockHolder, list[RowHeld]] = {}
+        protected: set[lock_holder.HolderRecord] = set()
 
         def still_waiting(row: RowHeld) -> bool:
             current = self.held.get(row.session)
@@ -6042,7 +6073,12 @@ class MoveHolderWatch:
                 try:
                     with accounts.group_member_admission(intent, self.batch.request_id) if isinstance(
                             intent, moves.SelectedGroupMove) else nullcontext():
-                        send()
+                        holder = proof.record
+                        if self.batch.user_command:
+                            send()
+                        elif not moves.signal_stalled_holder(moves.ClaimOwner(holder.pid, holder.start), stuck_seconds, send):
+                            protected.add(holder)
+                            return False
                 except (moves.GroupAdmissionClosed, OSError, subprocess.SubprocessError):
                     return False
                 self.signaled.update(row.session for other, matched in proved.items() if other.record == proof.record
@@ -6059,19 +6095,27 @@ class MoveHolderWatch:
             if proved:
                 stuck_seconds = self.account_config.number("move.stuck_seconds")
 
+                ended: set[moves.ClaimOwner] = set()
+
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
                     if outcome is lock_holder.HolderEnd.ENDED:
                         holder = proof.record
+                        ended.add(moves.ClaimOwner(holder.pid, holder.start))
                         operation = "restart" if holder.restart else _holder_operation(holder.command)
                         names = ", ".join(row.member.name or row.session for row in proved[proof])
                         limit_stops.record(limit_stops.ConfigLimit("accounts", "move.stuck_seconds"), stuck_seconds,
                                            f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
-                        checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
+                        if proof.record in protected:
+                            checks[row.session].set_result(NoProvedHolder())
+                        else:
+                            checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
 
                 proofs = {proof: partial(_hung_row_holder, matched[0]) for proof, matched in proved.items()}
                 lock_holder.end_all(proofs, float(self.settings.text("kill_grace_seconds")),
                                     send_if_waiting=send_if_waiting, publish=publish)
+                for owner in ended:
+                    moves.record_ended_moves(owner, _deliver_move_prompt)
         except BaseException as error:
             for check in checks.values():
                 if not check.done():

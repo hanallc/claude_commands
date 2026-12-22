@@ -2,7 +2,7 @@
 
 from collections.abc import Generator
 import atexit
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import threading
 from contextvars import ContextVar
 import json
@@ -17,8 +17,9 @@ _setup: ContextVar[subprocess.Popen[str] | None] = ContextVar("repository_setup"
 
 
 @contextmanager
-def _stream(*, shared: bool = False) -> Generator[subprocess.Popen[str]]:
-    with style_reader.TicketWriter.command_reader() as binary, subprocess.Popen([str(binary), "ticket-work"], stdin=subprocess.PIPE,
+def _stream(*, shared: Path | None = None) -> Generator[subprocess.Popen[str]]:
+    reader = style_reader.TicketWriter.command_reader() if shared is None else nullcontext(shared)
+    with reader as binary, subprocess.Popen([str(binary), "ticket-work"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as process:
         assert process.stdin is not None
         print('{"operation":"repository_setup"}', file=process.stdin, flush=True)
@@ -26,7 +27,7 @@ def _stream(*, shared: bool = False) -> Generator[subprocess.Popen[str]]:
             yield process
         finally:
             process.stdin.close()
-    if process.returncode and not shared:
+    if process.returncode and shared is None:
         raise OSError(f"ticket-work exited {process.returncode}")
 
 
@@ -52,6 +53,9 @@ _ = atexit.register(_history_lifetime.close)
 _history_reader: subprocess.Popen[str] | None = None
 
 
+_history_binary: tuple[Path, int, int, int] | None = None
+
+
 def in_setup() -> bool:
     return _setup.get() is not None
 
@@ -59,11 +63,18 @@ def in_setup() -> bool:
 def read(operation: str, **inputs: object) -> dict[str, object]:
     request = json.dumps({"operation": operation, **inputs})
     process = _setup.get()
-    if process is None and operation == "rule_evaluation" and inputs.get("evaluation") == "pins":
-        global _history_reader
+    if process is None and (operation == "ticket_snapshot"
+                            or (operation == "rule_catalog" and "names" in inputs)
+                            or (operation == "rule_evaluation" and inputs.get("evaluation") == "pins")):
+        global _history_reader, _history_binary
         with _history_lock:
-            if _history_reader is None or _history_reader.poll() is not None:
-                _history_reader = _history_lifetime.enter_context(_stream(shared=True))
+            binary = style_reader.reader_binary(use="ticket")
+            state = binary.stat()
+            identity = (binary, state.st_dev, state.st_ino, state.st_mtime_ns)
+            if _history_reader is None or _history_reader.poll() is not None or _history_binary != identity:
+                _history_lifetime.close()
+                _history_reader = _history_lifetime.enter_context(_stream(shared=binary))
+                _history_binary = identity
             output = _exchange(_history_reader, request)
     elif process is None:
         result = subprocess.run([str(style_reader.reader_binary(use="ticket")), "ticket-work"], input=request,

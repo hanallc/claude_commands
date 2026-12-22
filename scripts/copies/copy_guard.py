@@ -23,6 +23,7 @@ from typing import Protocol, cast, override
 # Reuse the existing scratch policy behind this combined front.
 
 from scripts.copies import shell_syntax as syntax
+from scripts.lib.ast_walk import child_nodes, walk_nodes
 from scripts.lib.file_module import load_file_module
 
 
@@ -973,7 +974,7 @@ def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
         part = pending.pop()
         yield part
         if part is node or not isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            pending.extend(reversed(list(ast.iter_child_nodes(part))))
+            pending.extend(reversed(child_nodes(part)))
 
 
 def _git_forwarder(node: ast.FunctionDef | ast.AsyncFunctionDef) -> GitForwarder | None:
@@ -1136,7 +1137,7 @@ class PythonPolicy:
                 _ = self.inspection.record(outcome)
             if not isinstance(outcome, NoForbiddenOperation):
                 self.found.append(TreeCreation(self.path, node.lineno, _description(outcome)))
-        for child in ast.iter_child_nodes(node):
+        for child in child_nodes(node):
             if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 self.expression(child, bindings, helpers)
 
@@ -1269,7 +1270,7 @@ class PythonPolicy:
         if statement.args.vararg is not None:
             local[statement.args.vararg.arg] = ArgumentVector((ForwardedArguments(statement.args.vararg.arg),))
         for parameter in (*statement.args.posonlyargs, *statement.args.args, *statement.args.kwonlyargs):
-            if parameter.annotation is not None and any(isinstance(part, ast.Name) and part.id in {"list", "tuple", "Sequence", "Iterable"} for part in ast.walk(parameter.annotation)):
+            if parameter.annotation is not None and any(isinstance(part, ast.Name) and part.id in {"list", "tuple", "Sequence", "Iterable"} for part in walk_nodes(parameter.annotation)):
                 local[parameter.arg] = ArgumentVector((ForwardedArguments(parameter.arg),))
         self.body(statement.body, statement, local, local_helpers)
 

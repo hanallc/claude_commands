@@ -32,10 +32,13 @@ from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.message import review_hold, send
-from scripts.production import session_staff
+from scripts.production import session_staff, staff
 from scripts.lib.atomic_file import write_text_atomic
 
-def deliver(identity, run_id, text, *, after_stop):
+def deliver(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
+            result_details: str = "",
+            result_pass: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS) -> None:
+    del run_id, result_details, result_pass
     if after_stop:
         raise AssertionError("This run started before cancellation.")
     path = session_staff.inbox_path(identity)

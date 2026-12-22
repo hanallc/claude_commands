@@ -32,7 +32,7 @@ from scripts.aws_target.gate_box import (
     boot_trap as boot_trap, log_push_loop as log_push_loop,
     RUN_FIELDS as RUN_FIELDS, validate_paired_result as validate_paired_result,
 )
-from scripts.aws_target import cloud_gate, cloud_gate_run, gate_source, key_refusal, launch_watch, ledger
+from scripts.aws_target import cargo_box, cloud_gate, cloud_gate_run, gate_source, key_refusal, launch_watch, ledger
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
 from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions, trial_spot_policy
@@ -365,12 +365,22 @@ def cpu_trial_result(folder: Path, request: dict[str, object], book: ledger.Cost
     row: dict[str, object] = {'attempt': folder.name, 'instance_type': request[CPU_TRIAL_TYPE],
                               'verdict': 'incomplete'}
     outcome_path = folder / 'outcome.json'
-    if not outcome_path.is_file():
-        return row
-    outcome = cloud_gate.read(outcome_path)
-    if outcome.get('status') != 'complete':
-        return {**row, 'reason': outcome.get('reason', outcome.get('status'))}
-    result = cloud_gate_run.outcome_result(folder, outcome)
+    outcome = cloud_gate.read(outcome_path) if outcome_path.is_file() else {}
+    if request.get('task') == 'cargo':
+        verdict = cargo_box.outcome(folder, request, outcome)
+        if isinstance(verdict, cargo_box.GuestError):
+            row['reason'] = verdict.reason
+        elif isinstance(verdict, cargo_box.NotRun):
+            return {**row, 'verdict': 'error', 'reason': verdict.reason}
+        result = verdict.report
+        row.update({key: result[key] for key in ('cargo_commit', 'exit_code', 'crates', 'passed', 'failed', 'skipped',
+                                                  'preparation_s', 'build_s', 'test_s', 'memory_peak_bytes') if key in result})
+    else:
+        if not outcome_path.is_file():
+            return row
+        if outcome.get('status') != 'complete':
+            return {**row, 'reason': outcome.get('reason', outcome.get('status'))}
+        result = cloud_gate_run.outcome_result(folder, outcome)
     launch = cloud_gate.read(folder / 'launch.json')
     row.update(verdict=result['verdict'], region=launch['region'], gate_seconds=result['gate_s'])
     launched = launch.get('launched_at')
@@ -442,7 +452,7 @@ def paired_module(folder: Path, directory: Path, settings_path: Path, connection
         initial = cloud_gate.read(folder / 'request.json')
         size = str(initial.get(CPU_TRIAL_TYPE, ''))
         job = (StepJob('test-modules', modules=len(cast(list[str], initial['modules'])))
-               if size else PAIRED_TRIAL_JOB)
+               if size and initial.get('task') != 'cargo' else PAIRED_TRIAL_JOB)
         worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
             cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path,
             folder / 'reservation.cgroup', clock=time.time, cpu_trial_type=size, start_launch_watch=launch_watch.start)
@@ -737,9 +747,11 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
     _ = parser.add_argument('--commit', help='Run one CPU gate on this commit.')
     _ = parser.add_argument('--cpu-box-type', help='Select the CPU instance type for --commit.')
     _ = parser.add_argument('--cpu-trial-id', help='Use the same ID for all runs in the $2 CPU trial.')
-    _ = parser.add_argument('--modules', nargs='+', required=True)
+    work = parser.add_mutually_exclusive_group(required=True)
+    _ = work.add_argument('--modules', nargs='+')
+    _ = work.add_argument('--nextest', action='store_true', help='End a CPU trial command with nextest arguments.')
     _ = parser.add_argument('--rounds', type=int, help='Set the repeat count for a paired trial.')
-    _ = parser.add_argument('--repo', type=Path, default=Path.home() / '.claude')
+    _ = parser.add_argument('--repo', type=Path)
     class PairedArguments(argparse.Namespace):
         base: str | None = None
         changed: str | None = None
@@ -748,8 +760,17 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         cpu_trial_id: str | None = None
         modules: list[str] = []
         rounds: int | None = None
-        repo: Path = Path()
-    args = parser.parse_args(list(argv), namespace=PairedArguments())
+        repo: Path | None = None
+    options = list(argv)
+    end = options.index('--nextest') + 1 if '--nextest' in options else len(options)
+    args = parser.parse_args(options[:end], namespace=PairedArguments())
+    nextest = options[end:] if '--nextest' in options else None
+    if nextest is not None and (not nextest or not args.commit
+            or any(word.partition('=')[0] == '--modules' for word in nextest)
+            or args.repo is None):
+        parser.error('Use --nextest last with --repo and --commit, without --modules.')
+    if args.repo is None:
+        args.repo = Path.home() / '.claude'
     if args.cpu_box_type or args.commit or args.cpu_trial_id:
         if (not args.commit or not args.cpu_box_type or not args.cpu_trial_id
                 or args.base is not None or args.changed is not None
@@ -778,7 +799,8 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         modules = args.modules
         if not args.cpu_box_type and len(modules) > cloud_gate.settings().whole('trial_module_limit'):
             raise GateRefused('The trial has more modules than trial_module_limit allows')
-        trial = trial_request(args.repo, base, changed, modules, 3 if args.rounds is None else args.rounds)
+        trial = (nextest if nextest is not None else
+                 trial_request(args.repo, base, changed, modules, 3 if args.rounds is None else args.rounds))
         home = conf.read(account_settings_path()).text('region')
         _ = gate_regions(home)
         deployment = gate_deployment(directory / 'gate-deployment.json', home)
@@ -797,30 +819,40 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
             assert args.cpu_trial_id
             path = folder / uuid4().hex
             path.mkdir()
-            request = cpu_gate_request(args.repo, path, trial, args.cpu_box_type, args.cpu_trial_id, expires, source)
+            if isinstance(trial, list):
+                if not isinstance(source, gate_source.CurrentFilesSource):
+                    raise GateRefused('The Cargo trial requires a current-files deployment')
+                request = cargo_box.request(args.repo, changed, path, trial, {})
+                request.update(cpu_trial_type=args.cpu_box_type, cpu_trial_id=args.cpu_trial_id, expires=expires,
+                               module_time_limit_s=cloud_gate.settings().number('module_time_limit_s'))
+                request[BOX_TYPE_PIN] = args.cpu_box_type
+            else:
+                request = cpu_gate_request(args.repo, path, trial, args.cpu_box_type, args.cpu_trial_id, expires, source)
             cloud_gate.save(path / 'request.json', request)
             cloud_gate.save(path / 'deployment.json', deployment)
             attempts.add(path.name)
-        elif isinstance(source, gate_source.CurrentFilesSource):
-            origin_main = checked_git(args.repo, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
-            gate_source.archive(args.repo, folder, (trial.base.commit, trial.changed.commit, origin_main))
-            source_fields = {'source_form': gate_source.SOURCE_FORM, 'origin_main': origin_main,
-                             'origin_main_tree': gate_source.git(args.repo, 'rev-parse', origin_main + '^{tree}')}
         else:
-            clone_url = trial.clone_url
-            prefix = cloud_gate.settings().text('trial_branch_prefix')
-            sweep_trial_branches(args.repo, clone_url, prefix, int(time.time()))
-            trial_id = folder.name
-            for variant, revision in (('base', trial.base), ('changed', trial.changed)):
-                branch = f'{prefix}-{expires}-{folder.name}-{variant}'
-                _ = checked_git(args.repo, 'check-ref-format', 'refs/heads/' + branch)
-                _ = checked_git(args.repo, 'push', clone_url, revision.commit + ':refs/heads/' + branch)
-        for module in (() if args.cpu_box_type else trial.modules):
-            path = folder / uuid4().hex
-            path.mkdir()
-            cloud_gate.save(path / 'request.json', {**module_request(trial, module, path.name, expires), **source_fields})
-            cloud_gate.save(path / 'deployment.json', deployment)
-            attempts.add(path.name)
+            assert isinstance(trial, PairedTrialRequest)
+            if isinstance(source, gate_source.CurrentFilesSource):
+                origin_main = checked_git(args.repo, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
+                gate_source.archive(args.repo, folder, (trial.base.commit, trial.changed.commit, origin_main))
+                source_fields = {'source_form': gate_source.SOURCE_FORM, 'origin_main': origin_main,
+                                 'origin_main_tree': gate_source.git(args.repo, 'rev-parse', origin_main + '^{tree}')}
+            else:
+                clone_url = trial.clone_url
+                prefix = cloud_gate.settings().text('trial_branch_prefix')
+                sweep_trial_branches(args.repo, clone_url, prefix, int(time.time()))
+                trial_id = folder.name
+                for variant, revision in (('base', trial.base), ('changed', trial.changed)):
+                    branch = f'{prefix}-{expires}-{folder.name}-{variant}'
+                    _ = checked_git(args.repo, 'check-ref-format', 'refs/heads/' + branch)
+                    _ = checked_git(args.repo, 'push', clone_url, revision.commit + ':refs/heads/' + branch)
+            for module in trial.modules:
+                path = folder / uuid4().hex
+                path.mkdir()
+                cloud_gate.save(path / 'request.json', {**module_request(trial, module, path.name, expires), **source_fields})
+                cloud_gate.save(path / 'deployment.json', deployment)
+                attempts.add(path.name)
         stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
         arguments = ['--paired-worker', str(folder), '--caller-pid', str(pid), '--caller-start-time', start]
         command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', arguments,

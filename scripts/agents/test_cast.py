@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -16,13 +17,16 @@ from unittest.mock import patch
 
 from scripts.accounts import accounts
 from scripts.agents import cast, pane_record, producer_creation, producer_lifecycle, remote, restart, restart_support, shutdown, stop_resume
-from scripts.agents.test_stop_resume import ProducerAdmissionWorld, producer_first_fixture, set_producer_profile
-from scripts.herdr import herdr, pane_launch
+from scripts.agents.test_stop_resume import (
+    STOP_BUDGET_SECONDS, STOP_GRACE_SECONDS, ProducerAdmissionWorld, producer_first_fixture, set_producer_profile,
+)
+from scripts.herdr import fake_herdr, herdr, pane_launch, pane_reader
 from scripts.lib import models_registry, session_footer
 from scripts.lib.test_models_registry import write_registry
-from scripts.message import roster
+from scripts.message import codex_daemon, roster
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_list_producer, fixture_runtime_id
+from scripts.worktree import worktrees
 
 
 def fixture_version(key: str, home: Path, timeout: float) -> str:
@@ -264,6 +268,36 @@ class CastTests(unittest.TestCase):
             (world.folder / "README.md").unlink()
             self.live_pane(world, "original")
             yield world
+
+    def test_cast_preview_reads_a_plain_daemon_client_without_a_pane_report(self) -> None:
+        native = pane_reader.native_process
+        with self.journal_fixture() as world:
+            world.case.client.rows[-1]["session_id"] = ""
+            proc = Path(os.environ["HERDR_PROC"])
+            fake_herdr.write_argv(proc, 456, ["codex"])
+            (proc / "456/cwd").symlink_to(world.folder)
+            session = codex_daemon.DaemonSession(world.identity, str(world.folder), "idle", user_thread=True)
+            with (patch.object(pane_reader, "native_process", native),
+                  patch.object(pane_reader, "process_environment", return_value=world.environment),
+                  patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
+                status, text = self.invoke(world.identity, "producer", "dwight", "--dry-run")
+            self.assertEqual(status, 0, text)
+            self.assertIn(world.identity, text)
+
+    def test_cast_test_producer_keeps_home_without_blocking_a_unit_branch(self) -> None:
+        with self.journal_fixture() as world, patch.object(remote, "local_machine", return_value="natedev"):
+            home = world.case.root
+            world.folder = home
+            status, text = self.invoke(world.identity, "producer", "i1716-dwight")
+            self.assertEqual(status, 0, text)
+            snapshot = staff.initial_snapshot()
+            row, = snapshot.rows
+            self.assertEqual(row.kind, "test_producer")
+            self.assertEqual(row.worktree, staff.PresentWorktree("natedev", home))
+
+            checkout = home / "checkout"
+            _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            self.assertEqual(worktrees.branch_keep_reason(checkout, "unit-feature", snapshot), "")
 
     def test_new_conversation_replaces_only_at_the_first_write(self) -> None:
         old = fixture_runtime_id("previous")
@@ -609,6 +643,100 @@ class CastTests(unittest.TestCase):
             status, text = self.invoke("dwight", "producer", "--dry-run")
             self.assertEqual(status, 0, text)
             self.assertIn("producer.dwight=codex:gpt-test:high", text)
+
+    def test_cast_waits_for_the_codex_daemon_before_resume(self) -> None:
+        self.check_daemon_stop(drops=True)
+
+    def test_cast_does_not_start_when_the_daemon_keeps_the_thread(self) -> None:
+        self.check_daemon_stop(drops=False)
+
+    def check_daemon_stop(self, *, drops: bool) -> None:
+        read = herdr.read_conversation
+        stop = stop_resume.stop_producer
+        with self.journal_fixture() as world:
+            case = world.case
+            remaining = 2
+            native = pane_reader.NativeAgentProcess(codex_daemon.DaemonThread(world.identity), "generation-1", world.environment)
+
+            def same_process(_pid: int, _started: str) -> bool:
+                return world.active
+
+            def signal_exit(_pid: int, _signal: int) -> None:
+                world.active = False
+
+            def scan(*, wanted: str) -> herdr.CodexConversations:
+                nonlocal remaining
+                self.assertEqual(wanted, world.identity)
+                if world.active:
+                    return herdr.CodexConversations({wanted: (456,)}, ())
+                if not drops or remaining:
+                    remaining -= 1
+                    return herdr.CodexConversations({wanted: ()}, ())
+                return herdr.CodexConversations({}, ())
+
+            def resume(_session: str, *, why: str, client: herdr.Herdr) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+                del why, client
+                current = stop_resume.running_on_account(world.identity, world.pane, kind="codex")
+                if isinstance(current, stop_resume.ResumeFailed):
+                    return current
+                return stop_resume.ClaudeUp(world.identity, world.pane, "codex1")
+
+            with (patch.object(pane_reader, "native_process", return_value=native),
+                  patch.object(stop_resume, "stop_producer", stop),
+                  patch.object(stop_resume, "_signal_process", side_effect=signal_exit),
+                  patch.object(stop_resume, "_same_process", side_effect=same_process),
+                  patch.object(herdr, "check_native_target", return_value=True),
+                  patch.object(herdr, "read_conversation", read),
+                  patch.object(herdr, "codex_conversations", side_effect=scan),
+                  patch.object(stop_resume, "resume", side_effect=resume) as start):
+                status, text = self.invoke(world.identity, "producer", "dwight")
+            if not drops:
+                self.assertEqual(status, 2, text)
+                self.assertIn("Codex still holds the conversation", text)
+                start.assert_not_called()
+                self.assertAlmostEqual(case.clock.elapsed, STOP_BUDGET_SECONDS + 60)
+                return
+            self.assertEqual(status, 0, text)
+            start.assert_called_once()
+            self.assertAlmostEqual(case.clock.elapsed, 0.2)
+            self.assertLessEqual(case.clock.elapsed, STOP_GRACE_SECONDS)
+
+    def test_cast_reports_an_unconfirmed_source_close(self) -> None:
+        with self.journal_fixture() as world:
+            with (patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp(world.identity, "w2:p8", "codex1")),
+                  patch.object(world.case.client, "close_tab_confirmed", return_value=False)):
+                status, text = self.invoke(world.identity, "producer", "dwight")
+            self.assertEqual(status, 0, text)
+            self.assertIn(f"Kept the source pane {world.pane}.", text)
+
+    def test_cast_closes_only_its_empty_source_terminal(self) -> None:
+        for route in ("new", "same", "retry", "resumed", "busy", "replacement"):
+            with self.subTest(route=route), self.journal_fixture() as world:
+                client = world.case.client
+                source = world.pane
+                destination = source if route == "same" else "w2:p8"
+                args = (world.identity, "producer", "dwight")
+
+                def resume(*_args: object, **_kwargs: object) -> stop_resume.ClaudeUp:
+                    world.active = route == "busy"
+                    if route == "replacement":
+                        client.rows[-1]["terminal_id"] = "other"
+                    return stop_resume.ClaudeUp(world.identity, destination, "codex1")
+
+                if route == "retry":
+                    with patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed(world.identity, "failed")):
+                        self.assertEqual(self.invoke(*args)[0], 2)
+                    self.assertFalse(client.closed)
+                    world.active = False
+                with patch.object(stop_resume, "resume", side_effect=resume) as start:
+                    if route == "resumed":
+                        with patch.object(client, "close_tab_confirmed", side_effect=RuntimeError("interrupted")):
+                            self.assertEqual(self.invoke(*args)[0], 2)
+                    status, text = self.invoke(*args)
+                    start.assert_called_once()
+                self.assertEqual(status, 0, text)
+                self.assertEqual(client.closed, [source] if route in ("new", "retry", "resumed") else [])
+                self.assertEqual(any(row["pane_id"] == source for row in client.rows), not client.closed)
 
     def test_id_adopts_the_live_thread_and_retries_after_stop(self) -> None:
         with producer_first_fixture("codex") as world:

@@ -234,6 +234,42 @@ class CreateProducerTests(unittest.TestCase):
                 self.assertEqual(readme.read_text(), "# dwight\n\nPlan the next work\n")
                 self.assertEqual(sent, [OPENING_TEXT[world.kind]] * (2 if rollout == "malformed-only" else 1))
 
+    def test_adoption_records_the_proved_home_before_pane_publication(self) -> None:
+        name = "i1716-adoption"
+        for account_changes in (False, True):
+            with self.subTest(account_changes=account_changes), producer_first_fixture("codex") as world:
+                world.folder = world.folder.rename(world.folder.with_name(name))
+                registry = world.case.root / "configuration/models.conf"
+                _ = write_registry(registry, {"roles": {f"producer.{name}": "codex:gpt-test:"}}, update=True)
+                configuration = models_registry.launch_snapshot()
+                settings = models_registry.producer_launch_settings(name=name, configuration=configuration)
+                _ = world.open_tab("agents", "producers", name, str(world.folder), {"CODEX_HOME": str(world.home)})
+                world.record_start(world.pane, ["--model", settings.model])
+                arguments = [world.kind, *world.arguments[-1]]
+                process = pane_reader.native_process(456, world.kind)
+                foreground = herdr.ForegroundLaunch(process, 456, str(world.folder), arguments)
+                if account_changes:
+                    # The publication reads the process again after the initial proof.
+                    world.environment = {**world.environment, "CODEX_HOME": str(world.case.root / ".codex2")}
+
+                def adopt() -> stop_resume.ClaudeUp:
+                    return stop_resume.adopt_named_producer(
+                        stop_resume.ProducerFirstStart(name, world.folder), world.identity, world.pane, world.case.client,
+                        settings=settings, configured_home=world.home, configuration=configuration)
+
+                with (patch.object(world.case.client, "foreground_launch", return_value=foreground),
+                      patch.object(pane_record, "process_arguments", return_value=arguments),
+                      redirect_stderr(io.StringIO()) as errors):
+                    if account_changes:
+                        with self.assertRaisesRegex(ValueError, "producer publication uses another account"):
+                            _ = adopt()
+                    else:
+                        self.assertEqual(adopt().session_id, world.identity)
+                        self.assertNotIn("session home is unknown", errors.getvalue())
+                row = staff.initial_snapshot().by_current_session(world.identity)
+                assert row is not None
+                self.assertEqual(row.home, staff.SessionHome(world.home))
+
     def test_named_producer_admits_the_native_profile_without_changing_the_default(self) -> None:
         cases: tuple[tuple[Literal["claude", "codex"], str, str], ...] = (
             ("claude", "create", "sonnet"),

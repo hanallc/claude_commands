@@ -79,6 +79,33 @@ def validate_paired_result(row: dict[str, object], request: dict[str, object], i
         raise ValueError('The paired result has no verdict')
 
 
+def validate_cargo_result(row: dict[str, object], task: dict[str, object]) -> None:
+    from scripts.aws_target import ledger
+    from scripts.aws_target.gpu_command_policy import nextest_allows_empty
+    from scripts.aws_target.gpu_trial_records import string_list
+    for key in ('attempt', 'commit', 'tree', 'cargo_commit', 'cargo_tree', 'arguments', 'nextest_version'):
+        if row.get(key) != task[key]:
+            raise ValueError('The Cargo result differs from ' + key)
+    for key in ('preparation_s', 'build_s', 'test_s', 'gate_s', 'memory_peak_bytes'):
+        value = row[key]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise ValueError('Invalid Cargo measurement for ' + key)
+    crates = ledger.mapping(row['crates'])
+    for key in ('passed', 'failed', 'skipped'):
+        counts = [ledger.mapping(item)[key] for item in crates.values()]
+        if (any(type(count) is not int or count < 0 for count in counts)
+                or type(row[key]) is not int or sum(cast(list[int], counts)) != row[key]):
+            raise ValueError('Invalid Cargo count for ' + key)
+    code = row['exit_code']
+    if type(code) is int:
+        if row['verdict'] == 'pass' and code == 0 and not row['failed'] and (
+                row['passed'] or nextest_allows_empty(string_list(task['arguments']))):
+            return
+        if row['verdict'] == 'fail' and (code == 101 or (code == 100 and row['failed'])):
+            return
+    raise ValueError('The Cargo result has no consistent verdict')
+
+
 # The candidate supplies the supervisor for both tested trees.
 PAIRED_GUEST = r'''from pathlib import Path
 import math, signal, tempfile
@@ -1191,7 +1218,11 @@ try:
         if timing_get is not None and timing_get.wait() == 0:
             # Keep the candidate's existing timing read and JSON check.
             links['module_seconds'] = timing_path.as_uri()
-        entry(root, links, result)
+        if gate_request.get('task') == 'cargo':
+            from scripts.aws_target import cargo_box
+            result.update(cargo_box.run_guest(root, gate_request, links, get))
+        else:
+            entry(root, links, result)
 except Exception as error:
     source_copy_reply(cancel=True)
     timing_transfer.close()
@@ -1503,7 +1534,8 @@ done
     printf '</fontconfig>\\n'
 } > "$box_dir/fonts.conf"
 '''
-    profile = f'''ln -sf "$(command -v bash)" /bin/bash
+    cargo_id = 'ln -sf "$(command -v id)" /usr/bin/id\n' if 'cargo_source' in links else ''
+    profile = f'''{cargo_id}ln -sf "$(command -v bash)" /bin/bash
 ln -sf "$(command -v zsh)" /bin/zsh
 mkdir -p "$box_dir/tool-profile"
 cp -a /run/current-system/sw/bin/. "$box_dir/tool-profile/"

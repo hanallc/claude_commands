@@ -5055,6 +5055,11 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = replace(changed, log=(*changed.log, *entries),
                               unread_since=kept_unread_since if isinstance(kept_unread_since, datetime)
                               else changed.unread_since)
+            if what is _start_event and not isinstance(changed.owner, UnassignedOwner):
+                notice = PageFeedback(f"list-follower:{keeper}:{identity}:{secrets.token_hex(16)}",
+                                      _start_words(keeper, changed, item.blocked_by),
+                                      action="follower-start", recipient=changed.owner)
+                changed = replace(changed, log=(*changed.log, ItemChange(moment, notice, PAGE_SOURCE)))
             changed = _record_cleared_question_updates(item, changed, moment)
             validate_item(changed)
             if changed.producer != item.producer or item.state == ItemState.CLOSED and changed.state != ItemState.CLOSED:
@@ -6569,39 +6574,48 @@ def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
         if (ItemMark.BLOCKED in follower.marks and len(befores) == len(follower.blocked_by)
                 and all(_done_before(keeper, before) for before in befores)):
             started = _change(keeper, follower.id, _start_follower, _start_event, FOLLOW_SOURCE)
-            if (isinstance(started, SavedEdit) and ItemMark.BLOCKED in started.before.marks
-                    and ItemMark.BLOCKED not in started.item.marks):
-                _notify_started_follower(keeper, started.item, befores)
+            if isinstance(started, SavedEdit):
+                for entry in started.item.log[len(started.before.log):]:
+                    if isinstance(entry.what, PageFeedback) and entry.what.action == "follower-start":
+                        deliver_start_notice(keeper, started.item.id, entry.what)
 
 
 def _start_follower(item: ListItem, moment: datetime) -> ListItem:
     return follow_start(item, moment) if ItemMark.BLOCKED in item.marks else item
 
 
-def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
-    """List 1114, nate Dec 1: "notify". The owner gets one message when its waiting item starts."""
-    if isinstance(item.owner, UnassignedOwner):
-        return
-
+def _start_words(keeper: staff.StaffId, item: ListItem, links: tuple[list_records.ItemDependency, ...]) -> str:
+    """Save the titles and start time before another edit can change them."""
     def before_text(number: int) -> str:
         try:
             return f"item {number} ({list_records.load(keeper, f'L{number}').title})"
         except (OSError, ListError):
             return f"item {number}"
 
-    try:
-        owner = staff.snapshot().by_id(item.owner)
+    done = ", ".join(before_text(number) for number in sorted(link.number for link in links))
+    run = follow_scheduled(item)
+    when = ("The item is Working now." if run is None
+            else f"The item starts at {shown_time(run.start, labeled=True)}.")
+    return (f"Item {item.number} can start: {item.title}\n"
+            + f"The items before it are done: {done}. {when}")
+
+
+def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedback) -> None:
+    """Use the same key if the process stops before it saves the receipt."""
+    def send(item: ListItem, saved: PageFeedback) -> PageFeedback:
+        owner = staff.snapshot().by_id(saved.recipient_id(keeper))
         if owner is None:
             raise ListError("the owner has no staff row")
-        done = ", ".join(before_text(number) for number in sorted(befores))
-        run = follow_scheduled(item)
-        when = ("The item is Working now." if run is None
-                else f"The item starts at {shown_time(run.start, labeled=True)}.")
-        _send_assignment_notice(owner, f"Item {item.number} can start: {item.title}\n"
-                                + f"The items before it are done: {done}. {when}")
+        if saved.action != "follower-start":
+            raise ListError(f"{item.id} has a different notice for this start")
+        _send_assignment_notice(owner, saved.words, once_key=saved.request)
+        return replace(saved, state="sent")
+
+    try:
+        deliver_feedback(keeper, identity, notice.request, send)
     except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
         details = " ".join(str(error).splitlines())
-        print(f"the_list: {item.id} started. The notice to its owner {item.owner} failed. {details}", file=sys.stderr)
+        print(f"the_list: {identity} started. The notice to its owner {notice.recipient} failed. {details}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -10402,6 +10416,10 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
             # The delivery result keeps the latest words after cleanup.
             if replace(latest, words=feedback.words, form_words=feedback.form_words) != feedback:
                 return
+            if latest.action == "follower-start":
+                # Remove the pending notice so the start remains the last event.
+                _save(store, replace(current, log=tuple(entry for entry in current.log if entry.what != latest)))
+                return
             result = replace(result, words=latest.words, form_words=latest.form_words)
             moment = now()
             if latest.action in (ReportVerdict.NOT_FIXED, "unpause") or latest.studio_save_notice:
@@ -11039,6 +11057,11 @@ def _cli_item_id(text: str) -> str:
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False,
                             accept_deferred: bool = False, once_key: str = "") -> None:
     """An urgent notice passes the recipient's review hold at once."""
+    if once_key.startswith("list-follower:"):
+        send = cast(Callable[[staff.StaffId, str, str], None],
+                    import_module("scripts.review_links.list_page").send_start_notice)
+        send(recipient.id, text, once_key)
+        return
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
                                      "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)

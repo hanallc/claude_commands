@@ -30,6 +30,7 @@ class CastStage(Enum):
 class StaffCast:
     stage: Literal[CastStage.ADMITTED, CastStage.RESUMED]
     staff_id: staff.StaffId
+    producer_pane: str = ""
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class Target:
     settings: models_registry.LaunchSettings
     home: Path
     account: str
+    terminal: str = ""
 
     def account_report(self, destination: str) -> str:
         if destination == self.account:
@@ -53,10 +55,10 @@ class Target:
         return registry_rows.RowChange("roles", key, f"{key}={settings.kind}:{settings.model}:{settings.effort}")
 
     def record(self, journal: Path, session: str, job: str, progress: Literal[CastStage.STARTED] | StaffCast) -> None:
-        fields = ({"stage": progress.stage.value, "staff": progress.staff_id} if isinstance(progress, StaffCast)
-                  else {"stage": CastStage.STARTED.value})
+        fields = ({"stage": progress.stage.value, "staff": progress.staff_id, "producer_pane": progress.producer_pane}
+                  if isinstance(progress, StaffCast) else {"stage": CastStage.STARTED.value})
         producer_creation.write_record(journal, {**fields, "session": session, "job": job,
-            "identity": self.identity, "pane": self.pane, "tab": self.tab, "account": self.account,
+            "identity": self.identity, "pane": self.pane, "terminal": self.terminal, "tab": self.tab, "account": self.account,
             "home": str(self.home), "kind": self.settings.kind, "model": self.settings.model, "effort": self.settings.effort})
 
 
@@ -124,7 +126,7 @@ def observe(client: herdr.Herdr, pane: str, identity: str, tab: str) -> Target:
     if settings.kind == "claude":
         settings = settings._replace(model=_claude_registry_key(settings.model, home, accounts.role_account("producer")))
     account = accounts.claude_config_label(home) if settings.kind == "claude" else agent_accounts.codex_home_role_label(home)
-    return Target(pane, tab, identity, settings, home, account)
+    return Target(pane, tab, identity, settings, home, account, client.command_terminal(pane))
 
 
 def _recover(saved: dict[str, object]) -> Target:
@@ -135,7 +137,8 @@ def _recover(saved: dict[str, object]) -> Target:
     if kind != "claude" and kind != "codex":
         raise ValueError("Unknown producer family in the saved cast")
     settings = models_registry.LaunchSettings(kind, field("model"), field("effort"), "")
-    return Target(field("pane"), field("tab"), field("identity"), settings, Path(field("home")), field("account"))
+    return Target(field("pane"), field("tab"), field("identity"), settings, Path(field("home")), field("account"),
+                  field("terminal") if saved.get("terminal") else "")
 
 
 @dataclass(frozen=True)
@@ -217,6 +220,16 @@ def _report_interruption(journal: Path, name: str, folder: Path) -> Generator[No
         raise ValueError(f"{error} Remaining records include {', '.join(remaining)}.{advice}") from error
 
 
+def _close_source(client: herdr.Herdr, target: Target, producer_pane: str) -> None:
+    if not target.terminal or not producer_pane or target.pane == producer_pane:
+        return
+    try:
+        if not client.close_tab_confirmed(target.pane, terminal=target.terminal):
+            print(f"Kept the source pane {target.pane}. Herdr did not confirm that the tab closed.")
+    except (herdr_types.HerdrFailure, OSError, ValueError) as error:
+        print(f"Kept the source pane {target.pane}. {error}")
+
+
 def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
     try:
         _ = staff.native_id(session)
@@ -249,6 +262,9 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
                 raise ValueError(f"{identity}: the producer changed. Run agents status.")
             if not dry_run:
                 with _report_interruption(journal, name, folder):
+                    destination = choice.journal_record.get("producer_pane")
+                    if isinstance(destination, str) and destination:
+                        _close_source(client, _recover(choice.journal_record), destination)
                     producer_lifecycle.tell_list_producer(own, job)
                     journal.unlink()
             return 0
@@ -315,7 +331,8 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
                 raise ValueError(resumed.reason if isinstance(resumed, stop_resume.ResumeFailed) else f"{name}: resume failed")
             if resumed.session_id != identity:
                 raise ValueError(f"{name}: expected conversation {identity}, resumed {resumed.session_id}. Run agents status.")
-            target.record(journal, session, job, StaffCast(CastStage.RESUMED, own.id))
+            target.record(journal, session, job, StaffCast(CastStage.RESUMED, own.id, resumed.pane_id))
+            _close_source(client, target, resumed.pane_id)
             print(f"Producer {name}, staff {own.id}, tab {name}, pane {resumed.pane_id}")
             print(target.account_report(resumed.account))
             print(f"Conversation before {identity}, after {resumed.session_id}")
