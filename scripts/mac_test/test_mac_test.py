@@ -3494,7 +3494,7 @@ fi
             send.assert_not_called()
 
     def test_retired_lost_claim_keeps_its_fence_until_the_mac_answers(self) -> None:
-        from scripts.mac_test import eligibility, offload
+        from scripts.mac_test import eligibility, offload, offload_folder_record
 
         path, remote = self.saved_mirror_claim()
         claim, = claim_state.read_claims(self.paths)
@@ -3518,12 +3518,12 @@ fi
             self.assertEqual(mac_test.free_now(self.paths, eligibility.DEFAULT_MAC_SETTINGS,
                                               self.root, mac_scope=claim.scope), "busy")
 
-        ended = offload.LeftoversEnded()
+        ended = offload_folder_record.LeftoversEnded()
         answer = (f"dispatch_mac_id={self.machine_id}\n"
                   + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(offload, "read_leftovers", side_effect=(
-                  offload.LeftoverObservation(offload.LeftoverCheckFailed("fixture unreachable"), ""),
+                  offload.LeftoverObservation(offload_folder_record.LeftoverCheckFailed("fixture unreachable"), ""),
                   offload.LeftoverObservation(ended, answer))) as observe,
               mock.patch.object(eligibility, "read_connection_settings")):
             self.assertTrue(mac_test.watch_lost_mac_fences(self.paths, (saved,)))
@@ -3641,7 +3641,7 @@ fi
         self.assertEqual(start.call_args_list, [mock.call(self.paths), mock.call(self.paths)])
 
     def test_floor_reader_protects_a_retired_mirror_until_reconciliation(self) -> None:
-        from scripts.mac_test import eligibility, floor_claims, offload
+        from scripts.mac_test import eligibility, floor_claims, offload, offload_folder_record
 
         path, _ = self.saved_mirror_claim()
         claim, = claim_state.read_claims(self.paths)
@@ -3675,7 +3675,7 @@ fi
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(eligibility, "read_connection_settings"),
               mock.patch.object(offload, "read_leftovers",
-                                return_value=offload.LeftoverObservation(offload.LeftoversEnded(), observed))):
+                                return_value=offload.LeftoverObservation(offload_folder_record.LeftoversEnded(), observed))):
             self.assertFalse(mac_test.claim_watch_pass(self.paths, mac_test.read_config()))
         self.assertEqual(reply(), {"repositories": [], "mirrors": []})
 
@@ -4081,13 +4081,21 @@ fi
                          + 'what="alpha tests" result=LeftoverCheckFailed leftovers=1 rc=0 '
                          + 'detail="remote work still holds the mirror"\n')
 
-        reply = subprocess.CompletedProcess(["ssh"], 0, reply.stdout, "")
-        with self.watch_mirror(mac_test.MacIdle(), remote=lambda *_args, **_options: reply) as check:
-            output = self.watch_once()
-        self.assertTrue(path.exists())
-        self.assertTrue(fence.exists())
-        check.assert_called_once()
-        self.assertIn("result=LeftoversRemain leftovers=1 rc=0 count=1", output)
+        claim, = claim_state.read_claims(self.paths)
+        key = claim_state.pending_start_key(claim_state.claim_identity(claim.record))
+        for stdout, expected in (
+            (reply.stdout, "result=LeftoversRemain leftovers=1 rc=0 count=1"),
+            (f"dispatch_mac_id={self.machine_id}\ndispatch_start_pending={key}\nleftovers=1\nrc=0\n",
+             'result=LeftoversRemain leftovers=1 rc=0 count=1 fence="the remote start fence is held"'),
+        ):
+            with self.subTest(stdout=stdout):
+                reply = subprocess.CompletedProcess(["ssh"], 0, stdout, "")
+                with self.watch_mirror(mac_test.MacIdle(), remote=lambda *_args, **_options: reply) as check:
+                    output = self.watch_once()
+                self.assertTrue(path.exists())
+                self.assertTrue(fence.exists())
+                check.assert_called_once()
+                self.assertIn(expected, output)
 
     def start_orphan_fence_holder(self, fence: Path) -> int:
         """Start a process that holds the start fence like the Mac tree of a stopped run, with no parent to wait for it."""
@@ -4802,7 +4810,7 @@ exec(program)
 
     def test_stopped_holder_release_ends_remote_work_before_the_fence_settles(self) -> None:
         from scripts.copies import copies
-        from scripts.mac_test import eligibility, offload, claim_state
+        from scripts.mac_test import eligibility, offload, offload_folder_record, claim_state
         from scripts.mac_test.mirror_root import MacMirrorRoot
 
         _ = self.enterContext(mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"))
@@ -4829,9 +4837,9 @@ exec(program)
                 self.assertEqual(self.read_claim(), record)
                 self.assertTrue(pending.exists())
 
-                def end_work(repository: offload.MirrorScope, target: str, slot: int, *,
+                def end_work(repository: offload_folder_record.MirrorScope, target: str, slot: int, *,
                              fence: Path, mode: offload.LeftoverCheckMode, mirror_root: MacMirrorRoot | None) -> str:
-                    self.assertEqual((repository, target, slot), (offload.ALL_MIRRORS, self.paths.target, 1))
+                    self.assertEqual((repository, target, slot), (offload_folder_record.ALL_MIRRORS, self.paths.target, 1))
                     self.assertEqual(self.root / fence, fence_directory / (pending.name + ".lock"))
                     self.assertIs(mode, offload.LeftoverCheckMode.STOP_FENCE_GROUPS)
                     self.assertIsNone(mirror_root)
@@ -4875,19 +4883,19 @@ exec(program)
                     self.paths.run.unlink()
 
     def test_stopped_legacy_claim_counts_all_mirrors_without_a_pending_fence(self) -> None:
-        from scripts.mac_test import eligibility, offload, claim_state
+        from scripts.mac_test import eligibility, offload, offload_folder_record, claim_state
 
         record = self.write_claim()
         identity = claim_state.ClaimIdentity(cast(str, record["claim_id"]), cast(str, record["episode"]),
                                              cast(str, record["attempt"]))
         stopped = mac_test.EndStoppedWork(eligibility.KnownRepository("alpha"))
-        observation = offload.LeftoverObservation(offload.LeftoversRemain(1), "leftovers=1\nrc=0\n")
+        observation = offload.LeftoverObservation(offload_folder_record.LeftoversRemain(1), "leftovers=1\nrc=0\n")
         with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "mirror-registry"), \
                 mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()), \
                 mock.patch.object(offload, "read_leftovers", return_value=observation), \
                 mock.patch.object(offload, "leftover_check_script", return_value="count all mirrors") as check:
             result = mac_test.release_exact_claims(self.paths, cast(int, record["pid"]), identity, "", remote_work=stopped)
-        check.assert_called_once_with(offload.ALL_MIRRORS, self.paths.target, 1,
+        check.assert_called_once_with(offload_folder_record.ALL_MIRRORS, self.paths.target, 1,
                                       fence=None, mode=offload.LeftoverCheckMode.STOP_FENCE_GROUPS, mirror_root=None)
         self.assertEqual(result, mac_test.ClaimReleaseRefused("the remote work of the claim has not ended"))
         self.assertEqual(self.read_claim(), record)

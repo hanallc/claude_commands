@@ -1295,7 +1295,7 @@ print("placement image", flush=True)
         from scripts.build_queue import placement
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker, PlacementFixture, publish_candidate
         from scripts.direct.runner_result import UsableRunnerResult, read_result
-        from scripts.mac_test import eligibility, offload
+        from scripts.mac_test import eligibility, offload, offload_folder_record
 
         with mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker), PlacementFixture() as fixture:
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True, timeout=10)
@@ -1350,7 +1350,7 @@ print("placement image", flush=True)
                     controller.attempt_evidence.provider = kept
                     controller.pending = offload.PendingStartOperation()
                     config = eligibility.read_config(settings)
-                    with mock.patch.object(offload, "check_taken_over_claim", return_value=offload.LeftoversEnded()):
+                    with mock.patch.object(offload, "check_taken_over_claim", return_value=offload_folder_record.LeftoversEnded()):
                         result = offload.cleanup_taken_over_claim(controller, config, runner,
                             offload.TakenOverMacClaim(assignment.destination.host),
                             eligibility.UNKNOWN_REPOSITORY, time.monotonic())

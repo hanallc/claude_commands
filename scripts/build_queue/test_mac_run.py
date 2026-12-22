@@ -19,7 +19,7 @@ from typing import cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import execution_identity, mac_run, placement, step_estimator
 from scripts.build_queue.admission_records import RepositoryIdentity
@@ -330,7 +330,7 @@ class MacRunTests(unittest.TestCase):
         self.assertEqual(kept.record.get("repo_key"), REPOSITORY_KEY)
         self.assertEqual(claim_state.claim_identity(kept.record), claim_state.claim_identity(held.record))
         with mock.patch.object(eligibility, "read_connection_settings"), \
-                mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as check:
+                mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversEnded()) as check:
             args = build_targets.CliArguments()
             args.pid, args.repo_root = waiting.pid, str(self.checkout)
             target = target_config.SshTarget("mac", "macos", self.root / "mac_test.conf")
@@ -424,7 +424,7 @@ sys.exit(71)
             script = script.replace(run_token.kill_command(run_token.token(identity)), "kill 41")
             result = subprocess.run(["bash", "-c", fixture + script], check=True, capture_output=True,
                                     text=True, timeout=5)
-            return offload.LeftoverObservation(offload.parse_leftover_check(result.stdout), result.stdout)
+            return offload.LeftoverObservation(offload_folder_record.parse_leftover_check(result.stdout), result.stdout)
 
         with mock.patch.object(eligibility, "read_connection_settings", return_value=eligibility.SshConnectionSettings(
                 "replacement-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)), mock.patch.object(offload, "read_leftovers", side_effect=local_ssh) as check:
@@ -466,12 +466,12 @@ sys.exit(71)
         config = eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
         diagnostic = StringIO()
         with mock.patch.object(eligibility, "read_connection_settings", return_value=config), \
-                mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as check, \
+                mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversEnded()) as check, \
                 redirect_stderr(diagnostic):
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
         second_identity = claim_state.ClaimIdentity("second", "wait", "attempt")
         folder = offload.fixed_folder_record(second_identity, "mac", "second")
-        check.assert_called_once_with(config, "second", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder,
+        check.assert_called_once_with(config, "second", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=folder,
                                       identity=second_identity)
         self.assertIn(str(lease), diagnostic.getvalue())
         self.assertEqual(first.read_bytes(), before)
@@ -705,7 +705,7 @@ sys.exit(71)
         target = target_config.SshTarget("mac", "macos", self.root / "mac_test.conf")
         connection = eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
         with mock.patch.object(eligibility, "read_connection_settings", return_value=connection), \
-                mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as check:
+                mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversEnded()) as check:
             before = cast(dict[str, object], json.loads(path.read_text()))
             with copies.remote_host_lease("fixture-mac", exclusive=True):
                 build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
@@ -721,7 +721,7 @@ sys.exit(71)
             build_targets.cleanup_refused_claims(target, args, session=NoOwningSession())
         old = claim_state.ClaimIdentity("old", "old-episode", "old-attempt")
         folder = offload.fixed_folder_record(old, "mac", path.stem)
-        check.assert_called_once_with(connection, "fixture-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=folder,
+        check.assert_called_once_with(connection, "fixture-mac", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=folder,
                                       identity=old)
         self.assertEqual(claim_state.read_claims(self.paths), ())
 
@@ -1359,8 +1359,8 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             return [sys.executable, "-c", script, "none", str(completed.path), *command[2:]]
 
         def finish_cleanup(*_args: object,
-                           saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder,
-                           identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity) -> offload.LeftoversEnded:
+                           saved_folder: offload_folder_record.SavedOffloadFolder | offload.NoFixedOffloadFolder,
+                           identity: claim_state.ClaimIdentity | claim_state.NoClaimIdentity) -> offload_folder_record.LeftoversEnded:
             retained, = claim_state.read_claims(self.paths)
             self.assertEqual(retained.path, completed.path)
             self.assertTrue(retained.record.get("cleanup_pending"))
@@ -1368,7 +1368,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             self.assertEqual(identity, expected)
             scope = claim_state.claim_fence_scope_key(completed.path, completed.record)
             self.assertEqual(saved_folder, offload.fixed_folder_record(expected, "mac", scope))
-            return offload.LeftoversEnded()
+            return offload_folder_record.LeftoversEnded()
 
         with (
             mock.patch.object(offload, "claim_arguments", side_effect=private_claim),
@@ -1549,7 +1549,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
 
                 with mock.patch.object(remote_copy_records, "remote_registry", return_value=self.root / "remote-registry"), \
                         mock.patch.object(offload, "claim_for_run", side_effect=claim) as take, \
-                        mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()) as check, \
+                        mock.patch.object(offload, "check_current_leftovers", return_value=offload_folder_record.LeftoversEnded()) as check, \
                         mock.patch.object(controller, "capture", side_effect=release) as release_child, \
                         mock.patch.object(offload, "claimed_run", return_value=offload.PassedOnMac(1)) as run:
                     with copies.remote_host_lease("old-mac", exclusive=True), copies.remote_lease(live_mirror):
@@ -1563,7 +1563,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                           offload.PassedOnMac)
                     self.assertEqual(take.call_count, 2)
                     saved_folder = offload.fixed_folder_record(identity, "mac", "run")
-                    check.assert_called_once_with(config, "old-mac", offload.ALL_MIRRORS if legacy else repo,
+                    check.assert_called_once_with(config, "old-mac", offload_folder_record.ALL_MIRRORS if legacy else repo,
                                                   "mac", 1, saved_folder=saved_folder, identity=identity)
                     release_child.assert_called_once()
                     run.assert_called_once()
@@ -1683,7 +1683,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                                          "direct", "", target="mac")
         old = offload.TakenOverMacClaim("old-mac", 1)
         with mock.patch.object(offload, "claim_for_run", return_value=old) as claim, \
-                mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()) as check, \
+                mock.patch.object(offload, "check_current_leftovers", return_value=offload_folder_record.LeftoversEnded()) as check, \
                 mock.patch.object(offload, "release_claim", return_value=offload.ClaimReleaseConfirmed()) as release, \
                 mock.patch.object(offload, "claimed_run") as run:
             with copies.remote_host_lease(old.host, exclusive=True):
@@ -1710,7 +1710,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
             result = offload.run_offload(offload.ProcessController(), config, request, time.monotonic())
             self.assertIsInstance(result, offload.PassedOnMac)
             self.assertEqual(claim.call_count, 3)
-            check.assert_called_once_with(config, config.host, offload.ALL_MIRRORS, "mac", 1,
+            check.assert_called_once_with(config, config.host, offload_folder_record.ALL_MIRRORS, "mac", 1,
                                           saved_folder=offload.NO_FIXED_OFFLOAD_FOLDER,
                                           identity=claim_state.NO_CLAIM_IDENTITY)
             release.assert_called_once()

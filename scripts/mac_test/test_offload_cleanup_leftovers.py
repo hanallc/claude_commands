@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import cast, override
 import unittest
 from unittest import mock
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib import build_folders
 from scripts.mac_test import claim_state, eligibility, offload
@@ -169,7 +169,7 @@ class OffloadCommandTests(SeededCleanupFixture):
         response = subprocess.CompletedProcess(["ssh"], 0, "leftovers=0\nrc=0\n", "")
         with mock.patch.object(subprocess, "run", return_value=response) as run:
             result = offload.check_leftovers(connection, "retained-host", repository)
-        self.assertEqual(result, offload.LeftoversEnded())
+        self.assertEqual(result, offload_folder_record.LeftoversEnded())
         arguments = cast(list[str], run.call_args.args[0])
         self.assertEqual(arguments[-2], "retained-host")
         self.assertNotIn("current-host", arguments)

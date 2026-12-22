@@ -1310,7 +1310,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
 
     from scripts.copies import copies, remote_copy_records
     from scripts.lib import conf, process_start as process_identity
-    from scripts.mac_test import eligibility, mac_test, offload
+    from scripts.mac_test import eligibility, mac_test, offload, offload_folder_record
 
     paths = mac_test.state_paths(target.name)
     scope = mac_test.target_claim_scope(paths, args.repo_root)
@@ -1339,7 +1339,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
         record = claim.record
         if "remote_host" not in record:
             continue
-        saved_folder: offload.SavedOffloadFolder | offload.NoFixedOffloadFolder = offload.NO_FIXED_OFFLOAD_FOLDER
+        saved_folder: offload_folder_record.SavedOffloadFolder | offload.NoFixedOffloadFolder = offload.NO_FIXED_OFFLOAD_FOLDER
         if paths.platform == "macos":
             mirror_number = 1
             saved = claim_state.saved_mac_repository(record)
@@ -1383,7 +1383,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                     return_claim = True
                 checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
                     saved_folder=saved_folder, identity=claim_state.claim_identity(record))
-                if isinstance(checked, offload.LeftoversEnded):
+                if isinstance(checked, offload_folder_record.LeftoversEnded):
                     return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
                 pass

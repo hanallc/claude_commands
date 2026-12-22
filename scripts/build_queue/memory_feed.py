@@ -131,7 +131,8 @@ def feed_code_paths() -> tuple[str, ...]:
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
     # Keep the offload sources in the version check without loading the Mac runner.
-    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/fix_return.py",
+    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/offload_folder_record.py",
+                  "scripts/mac_test/fix_return.py",
                   "scripts/buildlog/transfer_bytes.py", "scripts/mac_test/abandoned_sessions.py",
                   "scripts/lib/berth_board.py", "scripts/mac_test/nextest_log.py",
                   "scripts/mac_test/leftover_alert.py", "scripts/lib/mac_process_executable.py",

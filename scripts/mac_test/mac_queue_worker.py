@@ -122,9 +122,7 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     """Hold the folder until the offload coordinator confirms clearance."""
     from scripts.agents import remote
     from scripts.lib import build_folders
-    from scripts.mac_test.offload import (
-        SavedOffloadFolder, clear_fixed_folder_record, hold_fixed_folder_changes, recover_idle_fixed_offload_folder,
-    )
+    from scripts.mac_test.offload_folder_record import SavedOffloadFolder, clear_fixed_folder_record, hold_fixed_folder_changes
 
     if "/" in repository_request:
         raise ValueError("the offload request must name only a repository")
@@ -143,6 +141,8 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         try:
             checkout = lease.enter_context(build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit))
         except BlockingIOError:
+            from scripts.mac_test.offload import recover_idle_fixed_offload_folder
+
             path = build_folders.check_fixed_repository_placement(name, machine=machine)
             try:
                 recovered = recover_idle_fixed_offload_folder(path, target)

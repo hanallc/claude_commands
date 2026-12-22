@@ -644,7 +644,9 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   Other missing completions report the runner's exit status and exit 75 after cleanup.
   `check_leftovers` uses the two selectors from `mirror_selector_script(scope)`.
   The claim watcher uses `ALL_MIRRORS` for the host activity check and the saved mirror for the read-only release check.
-  The command selector uses `pgrep` for mirror command paths.
+  On Linux, `linux_runner.mirror_selector_script` runs `scripts.mac_test.slot_processes.print_slot_processes` from the remote `~/.claude` checkout.
+  If the checkout lacks that module, the check fails and the claim stays in place.
+  On the Mac, the command selector uses `pgrep` for mirror command paths.
   The working-directory selector uses `lsof` and `awk`.
 
   Mac control scripts quote each mirror path component separately.
@@ -932,6 +934,10 @@ Busy refusals can name the unit director's session.
 
 Offload, probe recovery, and hand-made runs use the `hold-offload-folder` action before they copy source.
 The coordinator keeps the preclaim lease that excludes historical claim cleanup.
+`scripts/mac_test/offload_folder_record.py` holds the checkout and record paths, checks clearance, clears the record, and retires the dispatch fence.
+The holder imports `offload.py` only to recover a busy checkout.
+The Mac selector in `offload_folder_record.py` checks commands and open files.
+The Linux selector uses `scripts/mac_test/slot_processes.py` for the same check.
 
 Remove the four historical Mac mirrors once from natedev.
 Start removal after this change is live on natedev and the Mac.

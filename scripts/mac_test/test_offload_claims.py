@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest import mock
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.lint.memory_test_support import write_config_fixture
@@ -56,7 +56,7 @@ class OffloadCommandTests(MacCommandFixture):
             state = offload.fixed_folder_record(claim_state.claim_identity(claim), "mac",
                                                claim_state.claim_fence_scope_key(self.claim_file, claim))
             with self.assertRaises(BlockingIOError):
-                offload.clear_fixed_folder_record(offload.SavedOffloadFolder(home / state.path))
+                offload_folder_record.clear_fixed_folder_record(offload_folder_record.SavedOffloadFolder(home / state.path))
         finally:
             _ = os.write(gate, b"continue\n")
             if process.poll() is None:

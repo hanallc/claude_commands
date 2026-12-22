@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from typing import cast
 from unittest import mock
-from scripts.mac_test import offload
+from scripts.mac_test import offload_folder_record
 from scripts.lib import build_folders
 from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -78,9 +78,9 @@ class OffloadCommandTests(MacCommandFixture):
         dispatch = Path(self.environment["HOME"]) / ".local/state/mac-test/dispatch-fences"
         record, = dispatch.rglob("*.folder")
         with mock.patch.dict(os.environ, self.environment, clear=True):
-            saved = offload.SavedOffloadFolder(record)
-            old_checkout = offload.read_fixed_folder_record(saved).path
-            offload.clear_fixed_folder_record(saved)
+            saved = offload_folder_record.SavedOffloadFolder(record)
+            old_checkout = offload_folder_record.read_fixed_folder_record(saved).path
+            offload_folder_record.clear_fixed_folder_record(saved)
             with build_folders.fixed_repository_build_folder(old_checkout.parent.name, machine="mac",
                                                              unit="next-run") as checkout:
                 self.assertEqual(checkout, old_checkout)
