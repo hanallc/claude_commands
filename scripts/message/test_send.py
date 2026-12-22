@@ -1048,8 +1048,15 @@ class SendTests(SendFixture):
                         send.release_retired_director_groups(row)
                     invoked.assert_not_called()
                 self.assertEqual(review_hold.reserved_batch(key), batch)
-                callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks()
-                             if timer.callback[0] == "_recover-director-groups")
+                timers = FakeProducerTimers(self.root)
+                for active in timers.active_callbacks(include_scan=True):
+                    timers.stop(active)
+                legacy = self.root / f"{review_hold.director_retry_unit(row.id)}.timer"
+                legacy.touch()
+                self.assertEqual(shutdown.main(["_recover-director-groups", row.id]), 0)
+                self.assertFalse(legacy.exists())
+                callback, = timers.active_callbacks(include_scan=True)
+                self.assertEqual(callback.callback, ["_scan-director-groups"])
                 for _retry in range(2):
                     with redirect_stderr(io.StringIO()) as errors:
                         self.assertEqual(shutdown.main(callback.callback), 0, errors.getvalue())

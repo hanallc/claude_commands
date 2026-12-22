@@ -238,6 +238,74 @@ class SendTests(SendFixture):
         self.assertLess(old.text.index(old_reports[0]), old.text.index(old_reports[1]))
         self.assertIn("New report.", new.text)
 
+    def test_old_director_tick_hands_a_saved_group_to_the_next_scan(self) -> None:
+        at = self.director_batch()
+        row = self.staff_rows["recipient"]
+        timers = FakeProducerTimers(self.root)
+        self.assertEqual(self.send_director("Only the old timer remains.").outcome, "kept")
+        for callback in timers.active_callbacks(include_scan=True):
+            timers.stop(callback)
+        timer = self.root / f"{review_hold.director_retry_unit(row.id)}.timer"
+        timer.touch()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            self.assertEqual(shutdown.main(["_recover-director-groups", row.id]), 0)
+            self.assertFalse(timer.exists())
+            self.assertEqual(self.relayed, [])
+            scan, = timers.active_callbacks(include_scan=True)
+            self.assertEqual(scan.callback, ["_scan-director-groups"])
+            self.assertEqual(shutdown.main(scan.callback), 0)
+        delivered, = self.relayed
+        self.assertIn("Only the old timer remains.", delivered.text)
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+
+    def test_director_scan_keeps_an_arm_during_its_empty_check(self) -> None:
+        at = self.director_batch()
+        review_hold.arm_director_group_retry()
+        timers = FakeProducerTimers(self.root)
+        scan, = timers.active_callbacks(include_scan=True)
+        stop = review_hold.stop_director_group_scan
+
+        def arm_then_save(generation: str) -> None:
+            review_hold.arm_director_group_retry()
+            stop(generation)
+            self.assertEqual(self.send_director("Report during the empty scan.").outcome, "kept")
+
+        with mock.patch.object(review_hold, "stop_director_group_scan", arm_then_save):
+            self.assertEqual(shutdown.main(scan.callback), 0)
+        for callback in timers.active_callbacks():
+            timers.stop(callback)
+        self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            self.assertEqual(shutdown.main(scan.callback), 0)
+            self.assertEqual(shutdown.main(scan.callback), 0)
+        delivered, = self.relayed
+        self.assertIn("Report during the empty scan.", delivered.text)
+        self.assertEqual(timers.active_callbacks(include_scan=True), [])
+
+    def test_director_scan_releases_other_groups_while_one_owner_is_busy(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First director.").outcome, "kept")
+        self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+        review_hold.arm_director_group_retry()
+        both = Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+        recover = send.recover_director_groups
+
+        def simultaneous(row: staff.StaffRow) -> send.Result:
+            _ = both.wait()
+            return recover(row)
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            with (review_hold.try_pause_lock(staff.StaffId("other")) as held,
+                  mock.patch.object(send, "recover_director_groups", simultaneous)):
+                self.assertTrue(held)
+                self.assertNotEqual(shutdown.main(["_scan-director-groups"]), 0)
+                delivered, = self.relayed
+                self.assertIn("First director.", delivered.text)
+            self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
+            self.assertEqual(len(self.relayed), 2)
+            self.assertIn("Second director.", self.relayed[-1].text)
+
     def test_director_start_restores_the_retry_before_locks_and_receipts(self) -> None:
         at = self.director_batch()
         row = self.staff_rows["recipient"]
@@ -263,7 +331,7 @@ class SendTests(SendFixture):
         receipts = send.STATE / "keys.json"
         due = at + timedelta(minutes=16)
         with mock.patch.object(send, "now", return_value=due):
-            for callback in timers.active_callbacks():
+            for callback in timers.active_callbacks(include_scan=True):
                 timers.stop(callback)
             refusal = self.root / "refuse-producer-timer"
             refusal.touch()
@@ -279,7 +347,7 @@ class SendTests(SendFixture):
             for fault in ("lock", "receipt", "batch", "directory"):
                 with (self.subTest(fault=fault), mock.patch.object(review_hold, "_start_release"),
                       ExitStack() as fault_context):
-                    for callback in timers.active_callbacks():
+                    for callback in timers.active_callbacks(include_scan=True):
                         timers.stop(callback)
                     if fault == "lock":
                         self.assertTrue(fault_context.enter_context(review_hold.try_pause_lock(staff.StaffId(old_key.value))))
@@ -307,11 +375,11 @@ class SendTests(SendFixture):
                         for start in launch.call_args_list:
                             command = cast(list[str], start.args[0])
                             self.assertNotEqual(shutdown.main(command[2:]), 0)
-                    callback, = timers.active_callbacks()
+                    callback, = timers.active_callbacks(include_scan=True)
                     self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
-                    self.assertEqual(callback.callback, ["_recover-director-groups", row.id])
+                    self.assertEqual(callback.callback, ["_scan-director-groups"])
                     self.assertNotEqual(shutdown.main(callback.callback), 0)
-                    self.assertEqual(timers.active_callbacks(), [callback])
+                    self.assertEqual(timers.active_callbacks(include_scan=True), [callback])
                     delivered, = self.relayed
                     self.assertEqual(delivered.key, newer.receipt)
             self.assertEqual(shutdown.main(callback.callback), 0)
@@ -321,7 +389,7 @@ class SendTests(SendFixture):
         self.assertEqual(new.key, newer.receipt)
         self.assertIn("Old report before reboot.", old.text)
         self.assertIn("New report before reboot.", new.text)
-        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(timers.active_callbacks(include_scan=True), [])
 
     def test_session_start_with_no_saved_group_or_journal_makes_no_timer_call(self) -> None:
         hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
@@ -370,20 +438,18 @@ class SendTests(SendFixture):
                 scanning = timers.active_callbacks(include_scan=True)
                 self.assertEqual([timer.callback for timer in scanning], [["_scan-director-groups"]])
                 scanner, = scanning
-                refusal = self.root / "refuse-producer-timer"
-                refusal.touch()
-                try:
+                with review_hold.try_pause_lock(row.id) as held:
+                    self.assertTrue(held)
                     self.assertNotEqual(shutdown.main(scanner.callback), 0)
                     self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
-                finally:
-                    refusal.unlink()
+                    self.assertEqual(send.read_queue(queue), [original])
                 with redirect_stderr(io.StringIO()) as scan_errors:
                     scanned = shutdown.main(scanner.callback)
                 self.assertEqual(scanned, 0, scan_errors.getvalue())
-                retry, = timers.active_callbacks()
-                self.assertEqual(retry.callback, ["_recover-director-groups", row.id])
-                self.assertEqual(shutdown.main(retry.callback), 0)
-                self.assertEqual(shutdown.main(retry.callback), 0)
+                self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
+                self.assertEqual(send.read_queue(queue), [])
+                self.assertEqual(shutdown.main(scanner.callback), 0)
+                self.assertEqual(shutdown.main(scanner.callback), 0)
                 self.assertEqual(shutdown.main(scanner.callback), 0)
                 # Nothing waits now, so the scan stops its own timer.
                 self.assertEqual(timers.active_callbacks(include_scan=True), [])

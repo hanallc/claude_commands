@@ -431,27 +431,31 @@ An early timer schedules the current release time when necessary.
 An early director callback returns after it schedules the later release.
 If a director group timer cannot start, the new message uses normal delivery.
 Typed input and session start update batches by staff ID. Director groups use separate keys.
-Session start arms a recurring timer for the director's staff ID before it tries delivery.
-Session start also arms one scan timer, but only when a file read finds a saved director group.
-The scan arms the timer of each owner. When no group or retirement journal waits, the scan stops its own timer.
-The scan timer starts Python through the same shell as the retry timer.
-The retry timer passes only the staff ID to its shell command.
-The shell checks the current group directory and staff mailbox on each tick.
-Registration replaces older timer commands after their recovery service exits.
-The scan retries replacement when the service is still active.
-The timer checks saved conversations for that staff ID in sent order.
+Session start checks for saved groups, unreadable files and retirement journals.
+If any need attention, it arms the shared scan timer.
+For a director with a saved group, it also starts immediate delivery with `shutdown.py _release-director-groups STAFF-ID`.
+A new retry request arms the scan even before the group file exists.
+An old staff timer calls `shutdown.py _recover-director-groups STAFF-ID` directly or through `director_group_recovery.sh`.
+That command arms the scan before it stops the staff timer.
+If the scan cannot start, the staff timer keeps the next attempt.
+
+The timer `director-group-scan-<platform>` runs `director_group_recovery.sh --scan`.
+One Python process finds the owners and retries them in parallel.
+Each owner has one retry interval for locks, receipt checks and delivery.
+The interval is `director_batch_retry_seconds` (30 seconds by default).
+The next tick targets 30 seconds from the start of the scan.
+Systemd does not start a second copy while the scan runs.
+The inactive trigger also schedules a retry after the scan ends.
+Each owner checks saved conversations in sent order.
 The release checks current staff ownership and the live process before it sends.
-An earlier pending group delays a later group.
-The timer stops when the batch has no waiting group, reserved group, or pause transfer that needs recovery.
-A busy lock, a pending receipt or an unreadable receipt keeps the timer active.
-After a failed try, the timer tries again after `director_batch_retry_seconds`.
-The first try that finds a busy lock prints one line to stderr. Later busy tries print nothing.
-The delivery after the wait prints one line with the wait time.
-The staff recovery timer runs `director_group_recovery.sh` with the staff ID and the saved group and mailbox paths.
-It also checks paths for groups with unknown owners or unreadable state.
-If a supplied path exists, the shell starts `shutdown.py _recover-director-groups` once.
-That command prints the same two lines.
-A timer start failure reports an error and keeps the saved groups.
+An earlier pending group delays a later group for the same owner.
+The scan uses the retirement journal and staff receipt to recover groups for retired directors.
+A busy lock, a pending receipt or an unreadable file keeps the timer active.
+The first busy attempt prints one line to stderr. The delivery prints the wait time.
+The scan reports each failed owner and continues with the others.
+Only an empty scan can stop the timer.
+The scan checks for a new arm and reads the group files again under the timer lock before it stops.
+A timer start failure reports an error and preserves the saved groups.
 A normal send checks for a due group before it saves the new message.
 
 Send tries immediate delivery to an active producer for messages with `--urgent` or the prefix `URGENT:`.

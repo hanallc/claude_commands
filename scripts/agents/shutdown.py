@@ -56,6 +56,8 @@ import signal
 import subprocess
 import time
 from collections.abc import Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from enum import Enum
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
@@ -1328,7 +1330,19 @@ def main(argv: list[str] | None = None) -> int:
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
     if len(arguments) == 2 and arguments[0] == "_recover-director-groups":
-        return recover_director_groups(staff.StaffId(arguments[1]))
+        try:
+            review_hold.migrate_director_group_retry(staff.StaffId(arguments[1]))
+        except RETIREMENT_IO_ERRORS as error:
+            print(f"director group for {arguments[1]}: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if len(arguments) == 2 and arguments[0] == "_release-director-groups":
+        identity = staff.StaffId(arguments[1])
+        try:
+            return recover_director_groups(identity, staff.authority_snapshot())
+        except RETIREMENT_IO_ERRORS as error:
+            print(f"director group for {identity}: {error}", file=sys.stderr)
+            return 1
     if arguments == ["_scan-director-groups"]:
         return scan_director_group_recovery()
     if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
@@ -3692,7 +3706,9 @@ def scan_director_group_recovery() -> int:
     from scripts.message import send
 
     errors: list[str] = []
+    failed = False
     try:
+        generation = review_hold.director_scan_generation()
         scan = review_hold.scan_director_batches()
         try:
             scan.require_complete()
@@ -3703,8 +3719,10 @@ def scan_director_group_recovery() -> int:
         for session, owner in scan.groups.items():
             if isinstance(owner, review_hold.NoDirectorBatchOwner):
                 row = record.by_current_session(session)
-                if row is not None and row.kind in ("unit", "showrunner"):
+                if row is not None and base_kind(row.kind) in ("unit", "showrunner"):
                     owners.add(row.id)
+                else:
+                    errors.append(f"{session}: the saved group has no confirmed director")
             else:
                 owners.add(owner)
         try:
@@ -3732,26 +3750,33 @@ def scan_director_group_recovery() -> int:
                     owners.add(identity)
             except RETIREMENT_IO_ERRORS as error:
                 errors.append(f"{identity}: {error}")
-        for identity in sorted(owners):
-            try:
-                review_hold.arm_director_group_retry(identity)
-            except OSError as error:
-                errors.append(str(error))
-        if not owners and not errors:
-            # Nothing waits, so the scan stops its own timer. Session start arms it again for a saved group.
-            review_hold.stop_director_group_scan()
+        if not owners and not errors and not scan.groups:
+            review_hold.stop_director_group_scan(generation)
+
+        def retry(identity: staff.StaffId) -> int:
+            with send.recipient_release_budget(deadline):
+                return recover_director_groups(identity, record)
+
+        if owners:
+            deadline = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
+            with ThreadPoolExecutor(max_workers=len(owners)) as pool:
+                jobs = {identity: pool.submit(copy_context().run, retry, identity) for identity in sorted(owners)}
+                for identity, job in jobs.items():
+                    try:
+                        failed |= bool(job.result())
+                    except Exception as error:
+                        errors.append(f"{identity}: {error}")
     except RETIREMENT_IO_ERRORS as error:
         errors.append(str(error))
     for message in errors:
         print(f"director group scan: {message}", file=sys.stderr)
-    return int(bool(errors))
+    return int(bool(errors) or failed)
 
 
-def recover_director_groups(identity: staff.StaffId) -> int:
+def recover_director_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
     from scripts.message import send
 
     try:
-        record = staff.authority_snapshot()
         row = record.by_id(identity)
         if row is not None:
             result = send.recover_director_groups(row)
@@ -3773,7 +3798,6 @@ def recover_director_groups(identity: staff.StaffId) -> int:
                     current = str(retired.current_session)
                 if send.retired_director_groups_pending(identity, current):
                     raise OSError("the staff record does not confirm retirement for the saved groups")
-            review_hold.stop_director_group_retry(identity)
     except RETIREMENT_IO_ERRORS as error:
         print(f"director group for {identity}: {error}", file=sys.stderr)
         return 1

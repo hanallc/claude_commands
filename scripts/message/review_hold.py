@@ -2014,29 +2014,29 @@ def _director_group_scan_unit() -> str:
     return f"director-group-scan-{sys.platform}"
 
 
-def _arm_director_scan_timer() -> bool:
-    return _arm_director_timer(_director_group_scan_unit(), _director_timer_command("--scan"))
+def director_scan_generation() -> str:
+    """An arm during discovery invalidates the scan's decision to stop."""
+    try:
+        return (_review_root() / ".director-scan-generation").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
 
 
 def arm_director_group_scan() -> None:
-    """Arm the backstop scan only while a director group or a retirement journal is saved.
-
-    File reads decide, so a session start with nothing saved makes no timer call.
-    """
+    """A session start with no saved work needs no timer call."""
     scan = scan_director_batches()
-    if not scan.groups and not scan.unreadable and scan.directory_error is None and not _retirement_journal_waits():
-        return
-    if not _arm_director_scan_timer():
-        raise OSError("cannot start the director group scan timer")
+    if scan.groups or scan.unreadable or scan.directory_error is not None or _retirement_journal_waits():
+        arm_director_group_retry()
 
 
-def stop_director_group_scan() -> None:
-    _ = _stop_timer(_director_group_scan_unit())
-
-
-def _director_timer_command(argument: str) -> list[str]:
-    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
-    return [str(shell), argument]
+def stop_director_group_scan(generation: str) -> None:
+    with _locked(_review_root() / ".director-scan"):
+        if director_scan_generation() != generation:
+            return
+        scan = scan_director_batches()
+        scan.require_complete()
+        if not scan.groups and not _stop_timer(_director_group_scan_unit()):
+            raise OSError("cannot stop the director group scan timer")
 
 
 def _director_timer_service(unit: str) -> dict[str, str]:
@@ -2045,39 +2045,47 @@ def _director_timer_service(unit: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in (output or "").splitlines() if "=" in line)
 
 
-def _arm_director_timer(unit: str, invocation: list[str], *, scan_can_retry: bool = False) -> bool:
-    command, _ = _timer_invocation(invocation)
+def _arm_director_scan_timer() -> bool:
+    unit = _director_group_scan_unit()
+    shell = Path(__file__).resolve().parents[1] / "agents/director_group_recovery.sh"
+    invocation = [str(shell), "--scan"]
+    command, environment = _timer_invocation(invocation)
     expected = f" ; argv[]={' '.join(command)} ; "
-    replacing = _timer_active(unit)
-    if replacing:
+    if _timer_active(unit):
         service = _director_timer_service(unit)
         if expected in service.get("ExecStart", ""):
             return True
-        # The scan retries migration after an active callback exits.
+        # An active Python scan already runs the same recovery. Never stop it during a handoff.
         if service.get("ActiveState") not in ("inactive", "failed"):
-            return scan_can_retry and _arm_director_scan_timer()
+            return "_scan-director-groups" in service.get("ExecStart", "")
         if not _stop_timer(unit):
             return False
-    if _launch_timer(unit, ProducerReleaseTime(time() + 30), invocation, report_failure=False):
+    interval = batch_retry_seconds()
+    if _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                   f"--on-active={interval:.6f}s", f"--on-unit-active={interval}s",
+                   f"--on-unit-inactive={interval}s", "--timer-property=AccuracySec=1ms",
+                   *environment, *command], report_failure=False):
         return True
-    if _timer_active(unit) and expected in _director_timer_service(unit).get("ExecStart", ""):
-        return True
-    # A tick can start before the stop takes effect. Let the scan retry recovery migration.
-    return replacing and scan_can_retry and _arm_director_scan_timer()
+    return _timer_active(unit) and expected in _director_timer_service(unit).get("ExecStart", "")
 
 
-def arm_director_group_retry(identity: StaffId) -> None:
-    if not _arm_director_timer(director_retry_unit(identity), _director_timer_command(identity), scan_can_retry=True):
-        raise OSError(f"cannot start the group retry timer for staff ID {identity}")
+def arm_director_group_retry() -> None:
+    """Arm before publication, even if the first group has no file yet."""
+    with _locked(_review_root() / ".director-scan"):
+        write_text_atomic(_review_root() / ".director-scan-generation", uuid4().hex, new_file_mode=0o600)
+        if not _arm_director_scan_timer():
+            raise OSError("cannot start the group retry timer for the director scan")
 
 
-def stop_director_group_retry(identity: StaffId) -> None:
-    _ = _stop_timer(director_retry_unit(identity))
+def migrate_director_group_retry(identity: StaffId) -> None:
+    arm_director_group_retry()
+    if not _stop_timer(director_retry_unit(identity)):
+        raise OSError(f"cannot stop the old group retry timer for {identity}")
 
 
 def start_director_batch_release(identity: StaffId) -> None:
-    arm_director_group_retry(identity)
-    _start_release(_director_recovery_command("_recover-director-groups", identity))
+    arm_director_group_retry()
+    _start_release(_director_recovery_command("_release-director-groups", identity))
 
 
 def start_legacy_review_release(session: str, *, previous_session: str = "") -> None:
@@ -2783,7 +2791,7 @@ def record_resumed_producer_batches(key: BatchRecipientKey, at: float, directory
         if completed_pause is not None and any(completed_pause.owns_transfer(item.resume_key) for item in pending):
             if not _continuation_accepted(keys, completed_pause.continuation_key):
                 raise ValueError("the director continuation has no receipt")
-            arm_director_group_retry(completed_pause.identity)
+            arm_director_group_retry()
             if not reservations and completed_pause.owns_transfer(pending[0].resume_key):
                 transfer = pending.pop(0)
                 reservations = (ReservedMessageBatch(transfer.receipt.removeprefix("producer-batch:"),
