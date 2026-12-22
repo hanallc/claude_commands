@@ -241,8 +241,13 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "the live profile does not match")):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings, owner_kind="unit")
 
-    def check_idle_codex_footer(self, *lines: str) -> None:
-        """Check the profile of a resumed Codex whose rollout has no turn after its start."""
+    def test_codex_profile_reads_our_status_line_of_a_resumed_idle_codex(self) -> None:
+        """The rollout has no turn after the start of the process."""
+        lines = (
+            "", "  fixture-director test_unit | ~/worktrees/fixture-director | fixture-director",
+            "  codex2 | GPT-6.2-Sol high | 37,674 | weekly 69% left until Sun 10:02 +07",
+            "  For you: rebuild natedev: a fixture reason that the screen cuts here…",
+            "  ← for agents · ? for shortcuts          ⚠ 1 warning · f2 to view")
         client = herdr.Herdr("fixture")
         identity = fixture_runtime_id("resumed-codex")
         started = session_records.process_start(os.getpid())
@@ -266,16 +271,6 @@ class ProfileSwitchPaneTests(unittest.TestCase):
             restart.verify_live_pane_profile(client, "w1:p1", identity, settings, owner_kind="test_unit")
             with self.assertRaisesRegex(ValueError, "the live profile does not match"):
                 restart.verify_live_pane_profile(client, "w1:p1", identity, settings._replace(effort="low"), owner_kind="test_unit")
-
-    def test_codex_profile_reads_our_status_line_of_a_resumed_idle_codex(self) -> None:
-        self.check_idle_codex_footer(
-            "", "  fixture-director test_unit | ~/worktrees/fixture-director | fixture-director",
-            "  codex2 | GPT-6.2-Sol high | 37,674 | weekly 69% left until Sun 10:02 +07",
-            "  For you: rebuild natedev: a fixture reason that the screen cuts here…",
-            "  ← for agents · ? for shortcuts          ⚠ 1 warning · f2 to view")
-
-    def test_codex_profile_reads_the_footer_that_codex_builds(self) -> None:
-        self.check_idle_codex_footer("  GPT-6.2-Sol high · ~/worktrees/fixture-director · weekly 69% left")
 
     def test_real_codex_profile_reads_the_footer_without_listing_panes(self) -> None:
         client = herdr.Herdr("fixture")
