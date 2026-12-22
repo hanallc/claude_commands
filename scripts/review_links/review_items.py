@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import change_review, change_routing, delivery_state, investigation, list_exchange, staff, update_registration
+from scripts.production import change_review, change_routing, delivery_state, investigation, list_exchange, new_records, staff, update_registration
 from scripts.production import issues as issue_store
 from scripts.production import proposal_issue, proposals_folder, proposals_table, record_store
 from scripts.production.record_store import state_root
@@ -1568,12 +1568,16 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
     zone = zone or user_zone()
     root = investigation.state_root()
     selected = owners
+    listed: dict[staff.StaffId, list[Path]] = {}
     with guard_source(root, sources, stage='investigation root'):
         if isinstance(selection, ExactReviewRecord):
             selected = (staff.StaffId(selection.key.split('/')[1]),)
-        elif not selected:
-            selected = tuple(sorted(record_store.store_owners(record_store.RecordKind.INVESTIGATION,
-                                                              strict=sources is not None, sources=sources)))
+        else:
+            listed = investigation.list_paths_by_owner(sources=sources)
+            if not selected:
+                previous = record_store.store_owners(record_store.RecordKind.INVESTIGATION,
+                                                     strict=sources is not None, sources=sources)
+                selected = tuple(sorted(set(previous).union(listed)))
     found: list[ReviewItem] = []
     for identity in selected:
         folder = investigation.folder(identity)
@@ -1583,7 +1587,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
             else:
                 folders = record_store.known_folders(record_store.RecordKind.INVESTIGATION, identity,
                                                     strict=sources is not None, sources=sources)
-                paths = store_paths(folders, sources)
+                paths = (*store_paths(folders, sources), *listed.get(identity, ()))
             for path in paths:
                 if sources is not None and not isinstance(sources, ReviewSourceStamps):
                     sources.append(path)
@@ -1591,7 +1595,13 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                   stage='investigation record') as readable:
                     if not readable or not path.is_file():
                         continue
-                    if (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
+                    if new_records.list_path(path):
+                        if linked_ids is not None and path.stem not in linked_ids[identity]:
+                            continue
+                        record = investigation.read_review_record(path)
+                        if isinstance(sources, ReviewSourceStamps):
+                            track_reply_proof(sources, record.submission, record.id)
+                    elif (isinstance(sources, ReviewSourceStamps) or isinstance(history, LinkedInvestigationHistory)
                             or linked_ids is not None):
                         with path.open(encoding='utf-8', newline='\n') as stream:
                             try:
@@ -2247,10 +2257,20 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     """Resolve a reply key without reading unrelated record bodies or queue state."""
     zone = user_zone()
     kind, _, value = key.partition('/')
-    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QI][1-9][0-9]*)', key)
+    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QIL][1-9][0-9]*)', key)
     if shown_id is not None:
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
+        if number.startswith('L'):
+            paths_for_number = investigation.investigation_paths(owner_id, number)
+            if paths_for_number:
+                path = paths_for_number[0]
+                return investigation_item(investigation.read_review_record(path), members, path, zone=zone)
+            for path in update_registration.list_question_paths(owner_id):
+                if path.stem == number and update_registration.question_number_at(path) == number:
+                    question = update_registration.read_question_record(path, owner_id)
+                    return question_item(question, members, zone=zone)
+            raise ReviewRecordMissing('The Review item does not exist.')
         kind = 'question' if number.startswith('Q') else 'investigation'
         value = f'{owner_id}/{number}'
     selected: list[ReviewItem] = []
@@ -2275,6 +2295,8 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
             paths = list(store_paths(record_store.known_folders(store, owner, current, document=doc), None))
             if store == record_store.RecordKind.QUESTION:
                 paths.extend(update_registration.list_question_paths(owner))
+            elif name.startswith('L'):
+                paths.extend(investigation.investigation_paths(owner, name))
             for path in paths:
                 if store == record_store.RecordKind.QUESTION:
                     if shown_id is not None:

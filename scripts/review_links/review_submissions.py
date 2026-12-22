@@ -30,6 +30,7 @@ from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
+from scripts.production.new_records import ListFilingRoute as ListFilingRoute, NoListFiling as NoListFiling
 from scripts.production import (
     investigation, issues, list_settings, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
@@ -1366,16 +1367,6 @@ def _stage_initial_delivery(folder: Path, address: SubmissionAddress,
         atomic_file.sync_folder(folder)
 
 
-class ListFilingRoute(TypedDict):
-    keeper: staff.StaffId
-    owner: staff.StaffId
-    producer: staff.StaffId
-    unit: str
-    source: str
-    unit_id: NotRequired[staff.StaffId]
-    author: NotRequired[staff.StaffId]
-
-
 @dataclass(frozen=True)
 class PendingProducerFiling:
     """Keep the selected List owner and producer while the keeper is unavailable."""
@@ -1495,11 +1486,6 @@ def _plan_producer_filing(filing: PendingProducerFiling,
     return route
 
 
-@dataclass(frozen=True)
-class NoListFiling:
-    """This request has no List row to write or skip."""
-
-
 def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
     """Read the saved List filing route or the assignee that still needs a route."""
     return request_filing_route(saved.request_id)
@@ -1559,17 +1545,24 @@ def retry_list_filing_route(saved: SavedSubmission, unavailable: ListFilingUnava
         if isinstance(current, dict):
             return current
         raise OSError(f"Cannot read the reserved List route for {saved.id}.")
+    route = resolve_filing_route(unavailable, saved.owner, saved.id, saved.details.notice, members)
+    _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
+    return route
+
+
+def resolve_filing_route(unavailable: ListFilingUnavailable, owner: staff.StaffId, label: str,
+                         notice: new_item_dialog.Notice, members: staff.StaffSnapshot) -> ListFilingRoute:
+    """Retry the saved assignee before the List reserves a number."""
     retry = unavailable.retry
     if isinstance(retry, PendingProducerFiling):
         route = _plan_producer_filing(retry, members)
     else:
-        recipient = members.by_id(saved.owner)
+        recipient = members.by_id(owner)
         if recipient is None:
-            raise OSError(f"The recipient for {saved.id} is unavailable.")
-        route = _plan_list_filing(retry, recipient, members, saved.details.notice)
+            raise OSError(f"The recipient for {label} is unavailable.")
+        route = _plan_list_filing(retry, recipient, members, notice)
     if isinstance(route, ListFilingUnavailable):
-        raise OSError(f"Cannot file {saved.id} on the List: {route.reason}")
-    _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
+        raise OSError(f"Cannot file {label} on the List: {route.reason}")
     return route
 
 
@@ -2018,7 +2011,8 @@ def _file_question_for_remote_owner(recipient: staff.StaffRow, title: str, membe
 
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
-          before_write: Callable[[str, Path], None]) -> NativeSubmittedRecord:
+          before_write: Callable[[str, Path], None],
+          route: ListFilingRoute | ListFilingUnavailable | NoListFiling) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
     why = f"{recipient.name} answers this"
     match kind:
@@ -2039,6 +2033,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: 
         case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
             return investigation.write_record(recipient.id, title, words, waiting_why=why,
                                       kind=investigation.InvestigationKind(kind.value), submission=details,
+                                      route=route if isinstance(route, dict) else NoListFiling(),
                                       before_write=before_write)
 
 
@@ -2409,6 +2404,7 @@ def _discard_unfiled_send(folder: Path) -> None:
     (index / "pending.json").unlink(missing_ok=True)
     atomic_file.sync_folder(index)
     (folder / "list-filing.json").unlink(missing_ok=True)
+    (folder / "list-number").unlink(missing_ok=True)
     (folder / "list-preview.json").unlink(missing_ok=True)
     atomic_file.sync_folder(folder)
 
@@ -2895,6 +2891,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     recipient, current, notice)
             if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
                 raise SubmissionError(f"Cannot file the Proposal on the List: {route.reason}")
+            if (_is_investigation(address) and isinstance(route, ListFilingUnavailable)
+                    and list_settings.is_moved(list_settings.Family.INVESTIGATIONS)):
+                route = resolve_filing_route(route, recipient.id, request_id, notice, current)
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
@@ -2910,8 +2909,6 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 if not staging_started:
                     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
                     staging_started = True
-                    if browser_draft and (not isinstance(hint, NoRequestFile) or (folder / "images").exists()):
-                        _discard_unfiled_send(folder)
                     if legacy_list_draft and (folder / "images").is_dir():
                         # The draft fingerprint excludes the page screenshot.
                         shutil.rmtree(folder / "images")
@@ -2957,7 +2954,9 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             try:
                 if not isinstance(notice, new_item_dialog.SubmissionNotice) or not notice.from_command:
                     new_item_dialog.log_page_send(request.page, request_id)
-                record = _file(kind, recipient, words, details, current, destination, before_write)
+                if browser_draft and (not isinstance(hint, NoRequestFile) or (folder / "images").exists()):
+                    _discard_unfiled_send(folder)
+                record = _file(kind, recipient, words, details, current, destination, before_write, route)
             except Exception:
                 if not browser_draft or not staging_started:
                     raise

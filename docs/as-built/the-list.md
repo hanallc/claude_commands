@@ -294,7 +294,13 @@ For both directions, Studio shows each question and answer once in the card or l
 If an update removes the Ask button during a send, Studio shows an error and keeps the draft.
 
 `investigation.py file` files an Investigation on the List.
-The command prints the native ID for the answer command.
+The route for investigations selects the number for the command and the New item forms.
+With `source`, the investigation has an `I<n>` number and a separate List item.
+With `moved`, the List item is the record. The command prints only `L<n>`.
+The forms for an Investigation, Bug, Enhancement, Feature and Task use the same rule.
+The report key is `investigation/<owner>/L<n>`.
+The optional `record_details` header stores a JSON object by record key.
+An investigation entry holds the waiting reason and the form submission, if present.
 An interrupted command with the same words resumes the filing until it prints the ID.
 `investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
 The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
