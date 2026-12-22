@@ -100,7 +100,8 @@ class BuiltEntryEvidence:
 class _CheckedBuild(BuiltEntryEvidence):
     """Rust selected the outcome from the admission and the applied proof."""
 
-    decision: AppliedCheck
+    effect: object
+    failures: tuple[FindingNotBuilt, ...]
 
 
 # `removed` closes a ticket cell whose file the ticket's own commits deleted; it is not a verdict on code.
@@ -6539,7 +6540,13 @@ class Ledger:
                     raise LedgerError(f"cargo style finding returned unknown rename admission {status!r}")
             applied = style_finding.applied_check(row["rename_applied"])
             if "outcome" in row:
-                return _CheckedBuild(applied, permission, style_finding.applied_check(row["outcome"]))
+                failures: tuple[FindingNotBuilt, ...] = ()
+                if "failure" in row:
+                    cause = style_finding.applied_check(row["failure"])
+                    if isinstance(cause, AppliedInCode):
+                        raise LedgerError("the checkpoint reported an applied finding as a failure")
+                    failures = (FindingNotBuilt(text(row["id"]), cause),)
+                return _CheckedBuild(applied, permission, row["outcome"], failures)
             return BuiltEntryEvidence(applied, permission)
         except (KeyError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot decode cargo style finding rename proofs: {error}") from error
@@ -6592,17 +6599,8 @@ class Ledger:
         for identity, evidence in checks:
             if not isinstance(evidence, _CheckedBuild):
                 raise LedgerError("missing Rust build outcome")
-            check = evidence.decision
-            outcome: str | dict[str, object]
-            if isinstance(check, AppliedInCode):
-                outcome = "applied"
-            else:
-                failures.append(FindingNotBuilt(identity, check))
-                if isinstance(check, OuterBindingBlocked | OuterBindingUnproved):
-                    outcome = {"blocked": self._rust_disposition(check)}
-                else:
-                    outcome = "not_applied" if isinstance(check, RenameNotApplied) else "unchecked"
-            results.append({"identity": identity, "outcome": outcome})
+            results.append({"identity": identity, "outcome": evidence.effect})
+            failures.extend(evidence.failures)
         return results, tuple(failures)
 
     def _write_build_change(self, now: str, effect: dict[str, object]) -> None:
@@ -12720,9 +12718,9 @@ class Ledger:
         """Read and apply the marks under one write lock."""
         with self._proof_write():
             reply = json_object(_decision(writer, "finding-marks", {operation: inputs}))
-            now = _now()
-            for effect in json_list(reply["effects"]):
-                self._write_build_change(now, json_object(effect))
+            effects = json_list(reply["effects"])
+            if effects:
+                self._apply_rust_ticket("build-change", {"revision": self.revision(), "recorded_at": _now(), "effects": effects})
             return reply
 
     def _rust_build(self, operation: str, inputs: dict[str, object]) -> dict[str, object]:
@@ -12753,9 +12751,10 @@ class Ledger:
                 if (reply["revision"] != self.revision()
                         or (ids and (len(findings) != len(ids) or rows() != findings))):
                     raise ChangedBeforeLock("the findings changed before the build update")
-                now = _now()
-                for effect in effects:
-                    self._write_build_change(now, effect)
+                if effects:
+                    self._apply_rust_ticket("build-change", {
+                        "revision": reply["revision"], "recorded_at": _now(), "effects": effects,
+                    })
             if "refusal" in reply:
                 raise LedgerError(text(reply["refusal"]))
             return reply

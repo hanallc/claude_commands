@@ -2621,6 +2621,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with self.assertRaisesRegex(style_ledger.LedgerError, "not built"):
                 copy.return_to_filed({ids[0]: style_ledger.NotReadByPerson()})
 
+        def batch(copy: style_ledger.Ledger) -> None:
+            tip = copy.synced_commit()
+            results = copy.mark_built_at_merge((*reversed(ids), *ids), tip, style_ledger.ReadByPerson("ana"))
+            self.assertEqual(results, tuple(style_ledger.BuiltAtMerge(identity, tip, style_ledger.NotReadByPerson())
+                                            for identity in sorted(ids)))
+            self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
+
+        self.compare_ticket_writers(ledger, ("build-change",), batch)
         self.compare_ticket_writers(ledger, ("build-change",) * 5, exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
