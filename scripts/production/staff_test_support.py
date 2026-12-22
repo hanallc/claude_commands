@@ -1256,8 +1256,8 @@ def guard_message_paths(root: Path) -> Generator[None]:
     def check(path: Path, *, notice: bool = False) -> None:
         if not path.resolve().is_relative_to(private):
             detail = "Unsafe unread notice path. " if notice else ""
-            caller = sys._getframe(2)
-            failures.append(f"{detail}Unsafe message write {path} outside {private}, caller {caller.f_code.co_filename}:{caller.f_lineno}")
+            caller = traceback.extract_stack(limit=3)[0]
+            failures.append(f"{detail}Unsafe message write {path} outside {private}, caller {caller.filename}:{caller.lineno}")
             raise AssertionError(failures[-1])
 
     def inbox() -> Path:
