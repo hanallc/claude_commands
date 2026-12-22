@@ -1,10 +1,19 @@
 """Run fast-track commands against private Git origins and checked tool replies."""
 from __future__ import annotations
 
-from typing import cast, final
+from contextlib import redirect_stdout
+import io
+import os
+from pathlib import Path
+import tempfile
+from typing import cast, final, override
+from unittest.mock import patch
 import shutil
 import unittest
 
+from scripts.lib import conf
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.production import fast_track
 from scripts.production.checkpoint_run_test_support import FastTrackFixture, MODULE
 from scripts.production.cli_fixture import process_boundary
 
@@ -164,3 +173,35 @@ class FastTrackTests(FastTrackFixture):
 
 if __name__ == "__main__":
     _ = unittest.main()
+
+
+@final
+class PatchTests(unittest.TestCase):
+    repo: Path
+    runner: fast_track.GitRunner
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = fixture_git_environment(root)
+        env["FAST_TRACK_STATE_DIR"] = str(root / "state")
+        _ = self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.repo = root / "repo"
+        self.runner = fast_track.GitRunner()
+        _ = self.runner.git(root, "init", "--quiet", "repo")
+
+    def test_pending_shows_files_outside_the_current_folder(self) -> None:
+        folder = self.repo / "sub"
+        folder.mkdir()
+        _ = (self.repo / "outside").write_text("root file\n")
+        _ = (folder / "inside").write_text("nested file\n")
+        commit = commit_repository(self.repo, "Add both files")
+        _ = self.runner.git(self.repo, "config", "diff.relative", "true")
+        with fast_track.record_lock():
+            fast_track.save_records([fast_track.PushRecord(
+                unit="alpha", commit=commit, review="pending", why="test", time="", patch_sha256="",
+                repo=str(self.repo), paths=["outside", "sub/inside"], review_pass="")])
+        with redirect_stdout(io.StringIO()) as review:
+            fast_track.pending(self.runner, folder, "alpha", conf.read("fast_track"))
+        self.assertIn("+++ b/outside", review.getvalue())
+        self.assertIn("+++ b/sub/inside", review.getvalue())

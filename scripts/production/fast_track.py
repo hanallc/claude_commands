@@ -353,7 +353,7 @@ def pending(runner: GitRunner, repo: Path, unit: str, settings_read: conf.Config
     for row in rows:
         if row["unit"] == unit and row["review"] == "pending":
             print(f"\n## Fast-track {row['commit']} — {row['why']}\n")
-            print(runner.git(repo, "show", "--format=fuller", "--binary", row["commit"]))
+            print(runner.git(repo, "show", "--format=fuller", "--binary", "--no-relative", row["commit"]))
 
 
 def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
