@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 
 from scripts.build_targets import target_config
 from scripts.buildlog import repository, store
-from scripts.lib import conf
+from scripts.lib import cargo_target_config, conf
 from scripts.mac_test import cargo_manifest
 from scripts.mac_test.mirror_root import RESOLVE_MAC_REPOSITORY, ResolveMacRepository
 
@@ -516,8 +516,9 @@ class IneligibleMacStep:
 
 def workspace_has_linux_only(repo_root: Path, excluded: set[str]) -> bool:
     # Cargo adds in-tree path dependencies to workspace membership.
-    root = repo_root.resolve()
-    manifest = cargo_manifest.toml_table(root / "Cargo.toml")
+    path = cargo_target_config.cargo_workspace_manifest([], str(repo_root.resolve()))
+    root = path.parent.resolve()
+    manifest = cargo_manifest.toml_table(path)
     workspace = cargo_manifest.nested_table(manifest, "workspace")
     shared = cargo_manifest.nested_table(workspace, "dependencies")
     members = set(cargo_manifest.member_directories(root, manifest))
