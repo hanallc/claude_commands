@@ -873,7 +873,7 @@ if sys.argv[1] == "prepare":
     def test_probe_waits_for_a_block_after_its_placement(self) -> None:
         self.check_kind_waits_for_a_block_after_its_placement("probe")
 
-    def test_expired_block_lifts_without_the_watcher_and_preserves_a_failed_ci_restore(self) -> None:
+    def test_expired_block_allows_immediate_work_even_when_ci_restore_fails(self) -> None:
         for restore_fails in (False, True):
             with self.subTest(restore_fails=restore_fails), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -884,84 +884,54 @@ if sys.argv[1] == "prepare":
                 _ = write_config_fixture(root / "config/mac_test.conf", "ci_repo=fixture/project\n")
                 with (mock.patch.dict(os.environ, environment, clear=True),
                       mock.patch.object(mac_test, "switch_ci_back", return_value=mac_test.GhFailure("fixture CI error")) as restore,
-                      mock.patch.object(mac_test, "send_to_block_recipients"),
+                      mock.patch.object(mac_test, "send_to_block_recipients") as send,
                       mock.patch.object(mac_test, "record_hold_event") as hold,
                       mock.patch.object(mac_test, "start_watcher") as watcher,
                       mock.patch.object(mac_queue_run, "wait_to_retry") as wait,
                       redirect_stdout(io.StringIO()) as output):
                     status = mac_queue_run.main(["--no-wait", *self.command(root, "run")[3:]])
-                watcher.assert_not_called()
                 wait.assert_not_called()
-                self.assertEqual(block.exists(), restore_fails)
-                self.assertEqual((root / "remote").exists(), not restore_fails)
+                self.assertFalse(block.exists())
+                self.assertTrue((root / "remote").exists())
+                self.assertEqual(status, 0)
+                self.assertEqual(output.getvalue().splitlines(), ["Mac output", "mac_exit=0"])
+                hold.assert_called_once()
+                send.assert_called_once()
+                due = mac_test.read_ci_restore(mac_test.StatePaths(block.parent))
                 if restore_fails:
-                    self.assertEqual(status, mac_queue_run.MAC_BUSY_STATUS)
-                    self.assertIn("Mac blocked held by fixture-holder", output.getvalue())
                     restore.assert_called_once()
-                    hold.assert_not_called()
+                    watcher.assert_called_once()
+                    self.assertIsInstance(due, mac_test.CiRestoreDue)
                 else:
-                    self.assertEqual(status, 0)
-                    self.assertEqual(output.getvalue().splitlines(), ["Mac output", "mac_exit=0"])
                     restore.assert_not_called()
-                    hold.assert_called_once()
+                    watcher.assert_not_called()
+                    self.assertIsInstance(due, mac_test.NoCiRestoreDue)
 
-    def test_two_waiters_keep_waiting_after_one_failed_ci_restore(self) -> None:
+    def test_two_sessions_run_without_waiting_or_repeating_a_failed_ci_restore(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            environment = {**queue_fixture(root), "CLAUDE_CODE_SESSION_ID": "first-waiter"}
+            environment = queue_fixture(root)
             block = Path(environment["MAC_TEST_STATE_DIR"]) / "block.json"
             block.parent.mkdir()
             self.write_block(block, expired=True, ci="off_by_this_block")
             _ = write_config_fixture(root / "config/mac_test.conf", "ci_repo=fixture/project\n")
-            args = self.command(root, "run")[3:]
-            first_waits = second_waits = 0
-            second_output = io.StringIO()
-            restores = [mac_test.GhFailure("fixture CI error"), mac_test.GhAnswer("")]
-
-            def check_wait() -> None:
-                self.assertTrue(block.is_file())
-                self.assertFalse((root / "events").exists())
-                restore.assert_called_once()
-
-            def wait_second() -> None:
-                nonlocal second_waits
-                second_waits += 1
-                check_wait()
-                if second_waits == 2:
-                    unblock = mac_test.CliArguments()
-                    unblock.holder = "fixture-holder"
-                    with redirect_stdout(io.StringIO()):
-                        self.assertEqual(mac_test.command_unblock(
-                            unblock, mac_test.state_paths(), mac_test.read_config()), 0)
-
-            def wait_first() -> None:
-                nonlocal first_waits
-                first_waits += 1
-                check_wait()
-                if first_waits == 2:
-                    with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "second-waiter"}),
-                          mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=wait_second),
-                          redirect_stdout(second_output)):
-                        self.assertEqual(mac_queue_run.main(args), 0)
-
             with (mock.patch.dict(os.environ, environment, clear=True),
-                  mock.patch.object(mac_test, "switch_ci_back", side_effect=restores) as restore,
+                  mock.patch.object(mac_test, "switch_ci_back", return_value=mac_test.GhFailure("fixture CI error")) as restore,
                   mock.patch.object(mac_test, "send_to_block_recipients") as send,
-                  mock.patch.object(mac_test, "record_hold_event"),
-                  mock.patch.object(mac_test, "skipped_ci_runs", return_value=""),
-                  mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=wait_first),
-                  redirect_stdout(io.StringIO()) as first_output):
-                self.assertEqual(mac_queue_run.main(args), 0)
-            self.assertEqual((first_waits, second_waits), (2, 2))
-            self.assertEqual(restore.call_count, 2)
+                  mock.patch.object(mac_test, "record_hold_event") as hold,
+                  mock.patch.object(mac_test, "start_watcher") as watcher,
+                  mock.patch.object(mac_queue_run, "wait_to_retry", side_effect=AssertionError("unexpected wait"))):
+                for session in ("first-waiter", "second-waiter"):
+                    with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session}),
+                          redirect_stdout(io.StringIO()) as output):
+                        self.assertEqual(mac_queue_run.main(self.command(root, "run")[3:]), 0)
+                    self.assertEqual(output.getvalue().splitlines(), ["Mac output", "mac_exit=0"])
+                    self.assertFalse(block.exists())
+                    self.assertIsInstance(mac_test.read_ci_restore(mac_test.StatePaths(block.parent)), mac_test.CiRestoreDue)
+            restore.assert_called_once()
             send.assert_called_once()
-            self.assertFalse(block.exists())
-            self.assertFalse((block.parent / "block-lift-failure.json").exists())
-            for output in (first_output, second_output):
-                self.assertEqual(output.getvalue().splitlines(), [
-                    "Waiting for the Mac block held by fixture-holder: fixture work needs the Mac",
-                    "Mac output", "mac_exit=0",
-                ])
+            watcher.assert_called_once()
+            hold.assert_called_once()
 
     def test_installed_run_refuses_a_mac_state_override_before_placement(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

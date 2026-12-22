@@ -2228,7 +2228,7 @@ class AccountsTests(unittest.TestCase):
 
     def test_worker_model_uses_the_staff_pane_when_the_pane_list_has_no_session_id(self) -> None:
         self._check_worker_model(
-            screen="›\n\n  gpt-6.2-sol medium · fixture",
+            screen="›\n\n  gpt-6.2-sol medium | fixture",
             reported=False, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"))
 
     def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
@@ -2247,7 +2247,7 @@ class AccountsTests(unittest.TestCase):
         home = self.home / ".codex1"
         reader = accounts.SessionModelReader()
         arguments = ["codex", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']
-        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high · fixture",), ()]),
+        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high | fixture",), ()]),
               patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             readings = (reader.worker(home, "footer-worker", "codex", staff_pane="fixture:footer"),
                         reader.worker(home, "launch-worker", "codex", staff_pane="fixture:launch"))

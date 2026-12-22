@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar
 from contextlib import redirect_stdout, redirect_stderr
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import io
 import json
 import os
@@ -35,8 +35,9 @@ from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.production.cli_fixture import process_boundary_for_case
 from scripts.production import hold_words
 
-# A dated release ETA far ahead. A clock time such as 23:59 passes for one minute each day.
-FUTURE_RELEASE_ETA = ("--release-eta", "2099-12-31T23:59", "--zone", "UTC")
+# Use a dated end so that tests near midnight can cross into tomorrow.
+FUTURE_RELEASE_ETA = ("--release-eta", (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="minutes")[:16],
+                      "--zone", "UTC")
 
 _finish_writers: ContextVar[Callable[[], None] | None] = ContextVar("finish_hold_writers", default=None)
 
@@ -47,6 +48,24 @@ FIXTURE_SAID_AT = datetime(2026, 10, 1, 15, 30, tzinfo=UTC)
 
 def fixture_hold_words() -> hold_words.HoldWords:
     return hold_words.HoldWords(FIXTURE_QUOTE, Path("/fixture/session.jsonl"), FIXTURE_SAID_AT)
+
+
+def terminal_fixture(case: unittest.TestCase) -> None:
+    """Run terminal commands without sending a notice to a live recipient."""
+    from scripts.build_queue import named_machines
+
+    _ = case.enterContext(mock.patch.object(named_machines, "hold_caller", return_value=named_machines.UserTerminal()))
+    _ = case.enterContext(mock.patch.object(build_hold, "send_holder_message", return_value=build_hold.HolderMessageSent()))
+
+
+TERMINAL_CHILD = """import sys
+from pathlib import Path
+from unittest import TestCase
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
+sys.argv = sys.argv[1:]
+from scripts.build_hold.build_hold_test_support import terminal_fixture
+terminal_fixture(TestCase())
+"""
 
 
 def invoke_hold(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -142,6 +161,7 @@ class IsolatedBuildHoldTest(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        terminal_fixture(self)
         self.scratch = self.case
         _ = shutil.copytree(self.seed, self.scratch)
         self.addCleanup(shutil.rmtree, self.scratch)

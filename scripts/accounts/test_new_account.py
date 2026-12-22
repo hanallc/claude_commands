@@ -58,7 +58,6 @@ account.claude4=orange
 account.codex1=pink
 account.codex2=teal
 
-counts.questions=bright-red
 level.ok=bright-green
 tokens.warn=80
 """

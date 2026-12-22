@@ -300,9 +300,9 @@ class StatusBoardTests(unittest.TestCase):
         footers: dict[str, tuple[bool, tuple[str, ...]]] = {
             **{member.current_session: (False, (f"  fixture | {label} {effort} | 1,000 | weekly 80% left",))
                for member, label, effort in zip(claude_roles, claude_labels, (*efforts, "medium"))},
-            **{member.current_session: (True, (f"  {label} {effort} · fixture/worktree",))
+            **{member.current_session: (True, (f"  {label} {effort} | fixture/worktree",))
                for member, label, effort in zip(codex_roles, codex_labels, codex_efforts)},
-            open_worker.current_session: (True, ("  gpt-6.2-sol low fast · fixture/worktree",)),
+            open_worker.current_session: (True, ("  gpt-6.2-sol low fast | fixture/worktree",)),
         }
         live = [sessions.SessionRecord(pid=990001 + index, sessionId=member.current_session, name=member.name,
             messagingSocketPath="", updatedAt=1, tmux="", formerNames=[], cwd=str(workspace.path), status="busy")
@@ -496,8 +496,8 @@ class StatusBoardTests(unittest.TestCase):
             "no-footer": (False, ()),
             "no-effort": (False, ("  fixture | Opus 5.5 | 1,000",)),
             "codex-no-footer": (True, ()),
-            "codex-two-models": (True, ("  GPT high · fixture/worktree",)),
-            "codex-two-settings": (True, ("  gpt-6.2-sol high · gpt-6.2-sol low",)),
+            "codex-two-models": (True, ("  GPT high | fixture/worktree",)),
+            "codex-two-settings": (True, ("  gpt-6.2-sol high | gpt-6.2-sol low",)),
         }
         with shown_footers(footers):
             reader = accounts.SessionModelReader()
