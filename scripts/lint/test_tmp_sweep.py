@@ -2120,7 +2120,7 @@ class OwnerTests(TmpSweepCase):
         self.assertTrue(ended.is_dir())
         self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
         reasons = {entry["path"]: entry["reason"] for entry in result.review}
-        self.assertEqual(reasons[str(ended)], f"idle and unused for 7 days; tier A; session {ENDED_SESSION}")
+        self.assertEqual(reasons[str(ended)], "ended session scratch folder")
 
     def test_session_rows_name_tier_b_and_clone_only_after_7_days(self) -> None:
         live = self.project / LIVE_SESSION
@@ -2397,6 +2397,95 @@ class RetiredRunTests(RunDataCase):
         self.check_bubblewrap("test_retired_run_removal_requires_proof_and_approval")
 
 
+class EndedScratchTests(RunDataCase):
+    now: float = 0.0
+    live: frozenset[str] | None = None
+    kind: removal_approval.RemovalKind = removal_approval.RemovalKind.SCRATCH
+
+    def test_session_scratch_guards(self) -> None:
+        self.now += 6 * DAY
+        live = self.project / LIVE_SESSION
+        current, worker, recent, busy, dirty, bare, kept, control = (
+            self.project / fixture_runtime_id(label)
+            for label in ("current", "worker", "recent", "busy", "dirty", "bare", "kept", "control"))
+        other = self.project / "notes"
+        for folder in (live, current, worker, recent, busy, dirty, bare, kept, control, other):
+            _ = write(folder / "trace")
+        _ = fixture_member("showrunner", name="paused", runtime_id=current.name)
+        run = self.unit / "active"
+        _ = self.open_run(run, LIVE_SESSION)
+        _ = write(run / "detached_runs/job.json", json.dumps({"status": "running", "cwd": str(worker)}))
+        os.utime(recent / "trace", (self.now - 6 * DAY, self.now - 6 * DAY))
+        fake_process(self.proc, 105, fds=(str(busy / "trace"),))
+        repo = write(dirty / "a/b/c/d/repo/edit").parent
+        _ = subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        _ = subprocess.run(["git", "init", "--bare", "-q", str(bare / "store")], check=True)
+        _ = write(kept / "KEEP", "notes")
+        result = self.sweep()
+        self.assertIs(sweep.row_kind(self.plan.rows[control]), self.kind)
+        for folder, reason in (
+            (live, tmp_sweep.SESSION_RUNS), (current, "a staff row names this session"),
+            (worker, tmp_sweep.WORKER_USES), (recent, tmp_sweep.IDLE_AND_UNUSED),
+            (busy, tmp_sweep.IN_USE), (dirty, tmp_sweep.UNSAVED_WORK),
+            (bare, "a bare repository"), (kept, "KEEP: notes"), (other, tmp_sweep.IDLE_AND_UNUSED),
+            (control, tmp_sweep.NO_SESSIONS), (control, tmp_sweep.UNREADABLE),
+        ):
+            with self.subTest(folder=folder.name, reason=reason):
+                if reason == tmp_sweep.NO_SESSIONS:
+                    self.unreadable_sessions()
+                    result = self.sweep()
+                elif reason == tmp_sweep.UNREADABLE:
+                    self.live = frozenset({LIVE_SESSION})
+                    write_text_atomic(self.tmp.parent / "staff.json", "not json")
+                    with redirect_stderr(io.StringIO()):
+                        result = self.sweep()
+                if reason == tmp_sweep.IDLE_AND_UNUSED:
+                    self.assertIsNone(sweep.row_kind(self.plan.rows[folder]))
+                else:
+                    self.assertNotIn(folder, self.plan.rows)
+                    self.assertTrue(any(reason in why and any(path.startswith(str(folder)) for path in paths)
+                                        for why, paths in result.kept.items()), result.kept)
+
+    def test_scratch_removal_requires_proof_and_approval(self) -> None:
+        self.now += 6 * DAY
+        root = self.tmp / "session"
+        folder = root / ENDED_SESSION
+        payload = write(folder / "trace", "ended")
+        live = write(root / LIVE_SESSION / "trace", "live")
+        size = payload.stat().st_blocks * 512
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=remove\n")
+        self.assertIn("scratch proof record", tmp_sweep.summary(self.sweep()))
+        self.assertEqual(payload.read_text(), "ended")
+        self.check_proof(self.kind, folder)
+        self.assertIn("waits for nate's approval", tmp_sweep.summary(self.sweep()))
+        self.assertEqual(payload.read_text(), "ended")
+        _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
+        result = self.sweep()
+        self.assertFalse(folder.exists(), (result.kept, result.failed))
+        self.assertEqual(live.read_text(), "live")
+        lines = [line for log in Path(os.environ["BUILDLOG_DIR"]).glob("*/*.jsonl")
+                 for line in log.read_text().splitlines()]
+        row, = [cast(dict[str, object], json.loads(line)) for line in lines]
+        self.assertEqual((row["kind"], row["cause"], row["folder"], row["bytes_freed"], row["extent"]),
+                         ("sweep_trim", "ended session scratch", str(folder), size, "whole"))
+
+    def test_scratch_removal_in_bubblewrap(self) -> None:
+        self.check_bubblewrap("test_scratch_removal_requires_proof_and_approval")
+
+    def test_session_starts_after_listing(self) -> None:
+        self.now += 6 * DAY
+        payload = write(self.project / ENDED_SESSION / "trace", "needed")
+        self.check_proof(self.kind, payload.parent)
+        _ = self.sweep()
+        _ = removal_approval.write_record(self.kind, "test approval", "0" * 64, self.plan.publish())
+        entry = next(item for item in tmp_sweep.judge_entries(self.roots(), self.now, str(self.proc))
+                     if isinstance(item, tmp_sweep.EndedScratch))
+        self.live = frozenset({ENDED_SESSION})
+        reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), self.roots())
+        self.assertEqual(reason, tmp_sweep.SESSION_RUNS)
+        self.assertEqual(payload.read_text(), "needed")
+
+
 class NoApprovalTests(RunDataCase):
     def test_remove_mode_only_lists_each_kind_with_no_approval(self) -> None:
         live = self.unit / "live"
@@ -2410,8 +2499,8 @@ class NoApprovalTests(RunDataCase):
               mock.patch.object(build_folders, "remove_build_folder", side_effect=AssertionError("removal with no approval"))):
             result = self.sweep()
         self.assertEqual({path: sweep.row_kind(row) for path, row in self.plan.rows.items()}, {
-            closed: removal_approval.RemovalKind.SCRATCH, retired: removal_approval.RemovalKind.RETIRED_UNIT_RUN,
-            scratch_entry: removal_approval.RemovalKind.SCRATCH})
+            closed: None, retired: removal_approval.RemovalKind.RETIRED_UNIT_RUN,
+            scratch_entry: None})
         self.assertEqual(result.failed, [])
         self.assertTrue(all(path.exists() for path in (closed, retired, scratch_entry)))
 
@@ -2508,7 +2597,7 @@ class EndedWorkTests(RunDataCase):
             (path / work_record.FILE).unlink()
         result = self.sweep()
         self.assertEqual({path: sweep.row_kind(row) for path, row in self.plan.rows.items()},
-                         {folder: removal_approval.RemovalKind.SCRATCH})
+                         {folder: None})
         self.assertEqual(result.kept["KEEP: need these notes"], [str(noted)])
         self.assertEqual(result.kept["bulk/KEEP: need this trace"], [str(traced)])
 
@@ -2672,7 +2761,7 @@ class ScratchListTests(TmpSweepCase):
                             if line.startswith("removal list: ")))
         rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines() if line]
         self.assertTrue(rows)
-        self.assertEqual({sweep.row_kind(row) for row in rows}, {removal_approval.RemovalKind.SCRATCH})
+        self.assertEqual({sweep.row_kind(row) for row in rows}, {None})
 
 
 class RunFolderTests(TmpSweepCase):

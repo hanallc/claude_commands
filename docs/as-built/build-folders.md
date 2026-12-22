@@ -749,7 +749,15 @@ Process use, recent changes and unsaved Git work also keep the folder.
 The sweep checks every folder level for unsaved Git work.
 Remove mode requires `retired-unit-run-removal-proof.json` and nate's approval of `retired-unit-run`.
 The sweep checks the run again before removal.
-The sweep only lists `scratch` and `dataclass-code`. Neither kind has a proof record, so `approve` refuses both.
+The `scratch` kind covers only the whole scratch folder of an ended session.
+Its name must match a full session id under a project folder or the session temp root.
+The folder must stay idle for `tmp_sweep.task_idle_seconds` (seven days by default).
+A running session or a staff row with that `current_session` keeps it, even if the staff member paused or exited.
+Unreadable records, worker use, process use, a top-level `KEEP`, unsaved Git work and separate bare repositories also keep it.
+Use three clean tmp sweep lists for `sweep.py prove scratch`.
+Removal requires `scratch-removal-proof.json` and nate's approval of `scratch folders of ended sessions`.
+The sweep checks the folder and permission again under the locks. It records the size and cause `ended session scratch` in the build log.
+The sweep only lists other temporary entries and `dataclass-code` rows. The latter have no proof record.
 nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
 It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
 It shows the rule, the proof record and the first-run list with totals. A kind with a missing proof record cannot be approved.

@@ -679,7 +679,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
-                             "leftover part", "session clone target", "ended session folder",
+                             "leftover part", "session clone target", "ended session folder", "ended session scratch",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
