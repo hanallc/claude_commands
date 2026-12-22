@@ -933,6 +933,11 @@ class RunNotice(StrEnum):
 START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
 
 
+def run_start_notices(owner: staff.StaffId, producer: staff.StaffId) -> tuple[RunNotice, ...]:
+    """One person who is the owner and the producer gets the instruction only."""
+    return (RunNotice.OWNER_START,) if owner == producer else START_NOTICES
+
+
 TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
 
 
@@ -2281,7 +2286,10 @@ def validate_item(item: ListItem) -> None:
             validate_time(confirmation.deadline)
         timeouts = (TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
         kinds = {notice.kind for notice in delivery.notices}
-        if (len(delivery.notices) != len(kinds) or kinds not in [{*START_NOTICES, *timeout} for timeout in timeouts]
+        # An older run of one person has both start notices.
+        starts = (START_NOTICES, run_start_notices(delivery.owner, delivery.producer))
+        if (len(delivery.notices) != len(kinds)
+                or kinds not in [{*start, *timeout} for start in starts for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)

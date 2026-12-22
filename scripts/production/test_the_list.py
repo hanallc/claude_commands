@@ -2455,6 +2455,28 @@ else:
                 list_records.ScheduledNotice(producer, list_records.NoticeState.ACCEPTED),
             ))
 
+    def test_an_owner_who_is_the_producer_gets_one_start_message(self) -> None:
+        schedule = list_records.ScheduledRun(START, "Check the figures.")
+        item = self.add("One person", changes={"state": list_records.ItemState.SCHEDULED, "schedule": schedule,
+                                               "owner": MORTY.id, "producer": MORTY.id})
+        start, timeout = list_records.RunNotice.OWNER_START, list_records.RunNotice.PRODUCER_TIMEOUT
+        sends: list[list_records.RunNotice] = []
+        with (fixed_scheduled_clock(), patch.object(remote, "local_machine", return_value="natedev"),
+              accept_scheduled_sends(lambda _identity, notice: sends.append(notice))):
+            for _ in range(2):
+                the_list.fire_scheduled(UPKEEP_INTERVAL)
+            self.assertEqual(sends, [start])
+            started = list_records.load(MORTY.id, item.id)
+            run = started.run_deliveries[0]
+            self.assertEqual(run.notices, (list_records.ScheduledNotice(start, list_records.NoticeState.ACCEPTED),))
+            older = replace(run, notices=(*run.notices, list_records.ScheduledNotice(list_records.RunNotice.PRODUCER_START)))
+            list_records.validate_item(replace(started, run_deliveries=(older,)))
+            with self.assertRaisesRegex(list_records.ListError, "invalid scheduled run delivery"):
+                list_records.validate_item(replace(started, run_deliveries=(replace(run, producer=BOB.id),)))
+            with patch.object(the_list, "now", return_value=START + timedelta(hours=1)):
+                the_list.fire_scheduled(UPKEEP_INTERVAL)
+        self.assertEqual(sends, [start, timeout])
+
     def test_deadline_before_sender_start_restores_ready(self) -> None:
         schedule = list_records.ScheduledRun(START, "Check the figures.")
         item = self.add("Restore ready", changes={"state": list_records.ItemState.SCHEDULED, "schedule": schedule})

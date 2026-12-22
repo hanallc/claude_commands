@@ -6132,7 +6132,8 @@ def _prepare_scheduled_runs(item: ListItem, moment: datetime, normal_window: tim
     item = _with_working_eta(replace(item, state=ItemState.WORKING, schedule=due.remaining, log=(*item.log, *missed)))
     for run in due.starts:
         delivery = RunDelivery(secrets.token_hex(16), run, item.title, owner, item.producer, len(item.log),
-                               AwaitingInstruction.OWNER, tuple(ScheduledNotice(kind) for kind in START_NOTICES))
+                               AwaitingInstruction.OWNER, tuple(
+                                   ScheduledNotice(kind) for kind in list_records.run_start_notices(owner, item.producer)))
         item = _with_run_delivery(item, delivery, moment, model=model)
     if model is list_settings.Model.NEW:
         item = step_events.transition(before, item, moment, "the List")
