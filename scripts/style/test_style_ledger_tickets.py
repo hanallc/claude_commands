@@ -1952,6 +1952,41 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.withdraw_duplicates((duplicate,))
                 self.assertEqual(copy.moved_findings(source), dict.fromkeys(ids, decision))
 
+            # Leave lower priority evidence in each row to check the order of the reasons.
+            reasons: dict[str, style_ledger.WithdrawnBy] = {
+                "body": style_ledger.RuleBodyChanged("changed"),
+                "unfolded": style_ledger.FoldUndone("restored"),
+                ids[1]: style_ledger.DuplicateOf(ids[0]),
+                "gone": style_ledger.DeclarationGone("removed"),
+                "exception": style_ledger.ExceptionVerdict(17),
+                "judged": style_ledger.JudgedAgain(17),
+            }
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("UPDATE held_findings SET declaration_gone_at='removed' WHERE finding_id=?", (ids[1],))
+                for identity in ("body", "unfolded", "gone", "exception", "judged"):
+                    _ = db.execute(
+                        "INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,"
+                        + "state,proposal,created_at,updated_at,duplicate_of,declaration_gone_at,withdrawn_by) "
+                        + "SELECT ?,rule,path,line,text,kind,before,after,rule_blob,ticket,state,?,created_at,updated_at,?,?,17 "
+                        + "FROM held_findings WHERE finding_id=?",
+                        (identity, "" if identity == "judged" else str(decision),
+                         ids[0] if identity in ("body", "unfolded") else "",
+                         "removed" if identity in ("body", "unfolded", "gone") else "", ids[1]),
+                    )
+                _ = db.execute("INSERT INTO rule_body_withdrawals VALUES ('body','changed')")
+                _ = db.execute("INSERT INTO fold_withdrawals VALUES ('body','restored'),('unfolded','restored')")
+            listed = {item.finding_id: item for item in copy.held_findings(style_ledger.AllHeldFindings())}
+            with copy.finding_reads():
+                withdrawn = copy.held_findings(style_ledger.HeldFindingsInState("withdrawn"))
+                self.assertEqual({item.finding_id for item in withdrawn}, set(reasons))
+                self.assertEqual(withdrawn, tuple(listed[item.finding_id] for item in withdrawn))
+            for identity, reason in reasons.items():
+                with self.subTest(identity=identity):
+                    single, = copy.named_held((identity,))
+                    self.assertEqual(single, listed[identity])
+                    self.assertEqual(single.state, style_ledger.Withdrawn(
+                        style_ledger.NoDecision() if identity == "judged" else decision, reason))
+
         self.compare_ticket_writers(ledger, ("move-issue", "duplicate"), exercise)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

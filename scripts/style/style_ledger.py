@@ -3344,7 +3344,8 @@ def command_ticket_holder(reference: str, ledger: Ledger) -> staff.StaffRow:
 type HeldFindingRow = tuple[
     str, str, str, int, str, FindingKind, str, str, str, str, HeldStateName,
     str, str, int, str, str, str, str, int, str, str, str, str,
-    str, str, int, str, str, str, str, int, str,
+    str, str, int, str, str, str, str,
+    int | Literal["body", "unfolded", "duplicate", "gone", "exception", "judged"], str,
 ]
 
 
@@ -8320,6 +8321,17 @@ class Ledger:
     def _held_rows(self, where: str = "", parameters: tuple[str, ...] = (), *,
                    order_by: str = "h.created_at,h.finding_id") -> tuple[HeldFindingRow, ...]:
         """Read finding states, withdrawal reasons, and rename dispositions in one query."""
+        if self._finding_reader is not None:
+            # Keep the caller's filter and the Rust row projection in one SQLite snapshot.
+            query = ("SELECT style_ticket_write('decide-finding-list',"
+                     + "json_array(json_object('reservation',json_group_array(finding_id)))) "
+                     + "FROM (SELECT h.finding_id FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket "
+                     + where + " ORDER BY " + order_by + ")")
+            encoded, = cast(tuple[str], self._connection.execute(query, parameters).fetchone())
+            reply = json_object(cast(object, json.loads(encoded)))
+            if "refused" in reply:
+                raise LedgerError(text(reply["refused"]))
+            return tuple(cast(list[HeldFindingRow], reply["result"]))
         columns = ("finding_id,rule,path,line,text,kind,before,after,rule_blob,ticket,state,proposal,"
                    "build_ticket,withdrawn_by,person_read_by,duplicate_of,unwaived_by,followed_from,"
                    "followed_from_line,followed_at,declaration_gone_at,waive_provenance,waived_by")
@@ -8358,8 +8370,8 @@ class Ledger:
                 state = Waived()
             case "built":
                 state = Built(Path(row[11]))
-            case "withdrawn" if self._finding_reader is not None:
-                reason = _decision(self._finding_reader, "finding-withdrawal", row[30], row[31], row[15], row[20], row[11])
+            case "withdrawn" if isinstance(row[30], str):
+                reason = row[30]
                 state = Withdrawn(Path(row[11]) if row[11] else NoDecision(),
                                   RuleBodyChanged(row[23]) if reason == "body" else FoldUndone(row[31]) if reason == "unfolded" else
                                   DuplicateOf(row[15]) if reason == "duplicate" else DeclarationGone(row[20]) if reason == "gone"
