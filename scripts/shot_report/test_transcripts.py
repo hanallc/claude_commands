@@ -683,7 +683,19 @@ class TranscriptTest(unittest.TestCase):
             self.assertEqual(first.bytes_read, transcript.stat().st_size)
             self.assertLess(cache.path.stat().st_size, 100_000)
             self.assertNotIn(payload[:100].encode(), cache.path.read_bytes())
-            self.assertEqual(scan_calls(root / "claude", root / "codex", cache=cache).bytes_read, 0)
+            for change in ("unchanged", "mtime"):
+                with self.subTest(change=change):
+                    if change == "mtime":
+                        stat = transcript.stat()
+                        os.utime(transcript, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                    again = scan_calls(root / "claude", root / "codex", cache=cache)
+                    self.assertEqual(again.bytes_read, 0)
+                    self.assertEqual(list(again), list(first))
+            line = b'{"type":"system","message":"done"}\n'
+            with transcript.open("ab") as output:
+                _ = output.write(line)
+            appended = scan_calls(root / "claude", root / "codex", cache=cache)
+            self.assertEqual(appended.bytes_read, len(line))
 
     def test_truncated_record_rebuilds_only_once(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
