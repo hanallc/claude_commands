@@ -28,6 +28,11 @@ class PageSaveReportTests(ReviewLinksServerFixture):
         status, _, reply = self.held_http("POST", page_frame.PAGE_SAVE_REPORT_PATH, body, headers={**FORM, **(headers or {})})
         return status, reply
 
+    def test_stored_calls_have_no_failure_banner_or_report_queue(self) -> None:
+        for script in (page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT, page_frame.SAVE_TIMEOUT_SCRIPT):
+            for text in ("Not saved", "No answer in ", "console-page-save-reports"):
+                self.assertNotIn(text, script)
+
     def test_a_failed_save_goes_to_the_save_faults_duty_and_returns_the_notice(self) -> None:
         notice: review_save_bug.SaveNotice = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
         for page in ("Images", "Settings", "Accounts", "Alerts"):

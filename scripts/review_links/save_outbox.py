@@ -1,0 +1,146 @@
+"""Keep a browser save until the server confirms the result."""
+
+from scripts.review_links import send_hold
+
+SCRIPT = r'''window.saveOutbox || (() => {
+ const prefix='console-save:',base=HOLD_PATH+'/',requestHeader=REQUEST_HEADER;
+ const delays=[1000,2000,5000,10000,15000];
+ const wakeups=new Set();
+ let consoleView=window;
+ try{if(window.top.saveOutbox) consoleView=window.top;}catch{}
+ const active=consoleView.saveOutbox?.active ?? new Map();
+ const localKeys=new Set();
+ addEventListener('pagehide',()=>{
+  if(consoleView===window) return;
+  for(const key of localKeys) active.delete(key);
+  consoleView.setTimeout(consoleView.saveOutbox.resume,0);
+ });
+ function write(entry){
+  try{localStorage.setItem(entry.key,JSON.stringify(entry));return true;}
+  catch{return false;}
+ }
+ function read(key){
+  try{return JSON.parse(localStorage.getItem(key));}catch{return null;}
+ }
+ function update(entry){
+  if(entry.key && read(entry.key)) write(entry);
+ }
+ function remove(entry){
+  if(!entry.key) return;
+  active.delete(entry.key);localKeys.delete(entry.key);
+  try{localStorage.removeItem(entry.key);}catch{}
+ }
+ function failed(entry,code){
+  entry.failedAt??=Date.now();
+  if(code==='console_down') entry.code=code;
+  update(entry);
+  const detail={id:entry.id,failedAt:entry.failedAt,code:entry.code};
+  consoleView.dispatchEvent(new CustomEvent('console-save-failed',{detail}));
+ }
+ function retryAfter(ms){
+  return new Promise(resolve=>{
+   const wake=()=>{clearTimeout(timer);wakeups.delete(wake);resolve();};
+   const timer=setTimeout(wake,ms);
+   wakeups.add(wake);
+  });
+ }
+ // Give each attempt a new deadline. A signal from the caller applies only to the first attempt.
+ async function exchange(entry,url,options,stage,initialSignal){
+  for(let attempt=0;;attempt++){
+   let code;
+   try{
+    const timeout=AbortSignal.timeout(entry.timeout);
+    const signal=!attempt && initialSignal ? AbortSignal.any([initialSignal,timeout]) : timeout;
+    const response=await fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
+    const state=response.headers.get('X-Send-Hold');
+    if(stage==='confirm'){
+     if(response.ok && state!=='pending') return response;
+    }else{
+     // Fetch can resolve before the last byte arrives.
+     const body=await response.clone().text();
+     const json=state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
+     const reply=json && response.status!==204 ? JSON.parse(body) : null;
+     code=reply?.code;
+     if(response.status<500 || stage==='result' && code!=='console_down' && reply?.send_failure)
+      return response;
+    }
+   }catch{}
+   failed(entry,code);
+   await retryAfter(delays[Math.min(attempt,delays.length-1)]);
+  }
+ }
+ function start(id,url,headers,body,item,button,seconds){
+  const path=new URL(url,location.href);
+  const entry={id,key:prefix+id+'-'+crypto.getRandomValues(new Uint32Array(1))[0],
+   path:path.pathname+path.search,headers:[...headers],body,item,button,pressedAt:Date.now(),
+   stored:true,timeout:(seconds ?? 30)*1000};
+  active.set(entry.key,entry);
+  localKeys.add(entry.key);
+  entry.stored=write(entry);
+  return entry;
+ }
+ async function post(entry,url=entry.path,options={}){
+  const response=await exchange(entry,url,{method:'POST',headers:entry.headers,body:entry.body,...options},'post',options.signal);
+  if(response.headers.get('X-Send-Hold')==='held'){
+   entry.hold=(await response.clone().json()).hold;
+   update(entry);
+  }
+  return response;
+ }
+ async function confirm(entry){
+  entry.delay??=Math.max(0,Date.now()-entry.pressedAt);
+  update(entry);
+  await exchange(entry,base+(entry.hold || entry.id)+'/confirm',{method:'POST',
+   headers:{[requestHeader]:entry.id,'X-Save-Pressed-Ms':String(entry.pressedAt),
+            'X-Save-Delay-Ms':String(entry.delay)}},'confirm');
+  remove(entry);
+ }
+ async function result(entry,onPending){
+  for(;;){
+   const headers=onPending ? {[requestHeader]:entry.hold} : {};
+   const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
+   const outcome=response.headers.get('X-Send-Hold-Outcome');
+   if(outcome==='undone'){remove(entry);return response;}
+   if(outcome==='missing'){
+    // Another tab can confirm the result while this tab reads it.
+    if(entry.body===undefined || entry.stored && !read(entry.key)){
+     remove(entry);
+     return response;
+    }
+    const again=await post(entry);
+    if(again.headers.get('X-Send-Hold')==='held') continue;
+    await confirm(entry);
+    return again;
+   }
+   if(response.headers.get('X-Send-Hold')!=='pending'){
+    await confirm(entry);
+    return response;
+   }
+   if(onPending && await onPending(response)) onPending=null;
+  }
+ }
+ async function recover(entry){
+  active.set(entry.key,entry);
+  if(entry.delay!==undefined) return confirm(entry);
+  if(!entry.hold) await post(entry);
+  if(entry.hold) return result(entry);
+  return confirm(entry);
+ }
+ function resume(){
+  for(const wake of wakeups) wake();
+  if(window!==window.top) return;
+  let keys;
+  try{keys=Object.keys(localStorage);}catch{return;}
+  for(const key of keys){
+   if(!key.startsWith(prefix) || active.has(key)) continue;
+   const entry=read(key);
+   if(entry) void recover(entry);
+  }
+ }
+ addEventListener('online',resume);
+ addEventListener('pageshow',resume);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
+ window.saveOutbox={start,post,result,confirm,remove,resume,active};
+ if(window===window.top) resume();
+})();
+'''.replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))

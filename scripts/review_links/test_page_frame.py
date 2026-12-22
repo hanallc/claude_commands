@@ -1000,12 +1000,12 @@ class PageStatusTests(unittest.TestCase):
                 done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
 
-    def test_save_timeout_words_name_only_a_timeout(self) -> None:
+    def test_save_timeout_keeps_the_current_status(self) -> None:
         source = "function pageRequestSeconds(){return 7;}\n" + page_frame.SAVE_TIMEOUT_SCRIPT + r"""
-const words='No answer in 7 s. The save can still finish.';
+const words='';
 const results=[
  saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'))===words,
- saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'),3)==='No answer in 3 s. The save can still finish.',
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'),3)===words,
  saveTimeoutWords(new TypeError('NetworkError when attempting to fetch resource.'))==='',
  saveTimeoutWords(new DOMException('The operation was aborted.','AbortError'))===''];
 console.log(results.every(Boolean) ? 'PASS' : JSON.stringify(results));

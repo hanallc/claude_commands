@@ -1,0 +1,214 @@
+"""Exercise browser recovery against a separate loopback server for each case."""
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast, final, override
+
+from scripts.review_links import page_frame, save_outbox
+from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
+
+SEND = r"""
+const field=document.querySelector('textarea');
+field.value='These words must survive.';
+const save=heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:field.value}),
+ headers:{'X-Action':'answer'},itemName:'L7',buttonName:'Answer'},null);
+save.then(async response=>{
+ if((await response.json()).saved) field.value='';
+},error=>{if(error instanceof SendUndone) document.title='undone';});
+"""
+
+OUTAGE = r"""
+const now=Date.now;
+let elapsed=0;
+Date.now=()=>now()+elapsed;
+const later=window.setTimeout;
+window.setTimeout=(callback,ms,...args)=>{
+ elapsed+=ms;
+ return later(callback,0,...args);
+};
+const failures=[];
+addEventListener('console-save-failed',event=>{
+ failures.push(event.detail);
+ document.body.dataset.failures=JSON.stringify(failures);
+});
+"""
+
+
+@final
+class SaveOutboxTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.origin = ""
+        self.pages: dict[str, str] = {}
+        self.posts: list[tuple[str, str, bytes, str]] = []
+        self.confirmations: list[tuple[str, int, int]] = []
+        self.first = threading.Event()
+        self.confirmed = threading.Event()
+        self.release = threading.Event()
+        self.second = threading.Event()
+        self.outages = 0
+        self.lose_answer = False
+        self.lose_confirm = False
+        self.undo = False
+        self.block_first = False
+
+    @property
+    def browser(self) -> MarionetteFirefox:
+        return shared_firefox()
+
+    @override
+    def setUp(self) -> None:
+        case = self
+
+        class Fixture(BaseHTTPRequestHandler):
+            def reply(self, content: str, status: int = 200, state: str = "") -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html" if content.startswith("<") else "application/json")
+                if state:
+                    self.send_header("X-Send-Hold", state)
+                self.end_headers()
+                _ = self.wfile.write(content.encode())
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/send-hold/"):
+                    self.reply('{"saved":true}')
+                else:
+                    self.reply(case.pages.get(self.path, "<html></html>"))
+
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/answer?item=7":
+                    request = self.headers["X-Undo-Request"]
+                    case.posts.append((request, self.headers["Content-Type"], body, self.headers["X-Action"]))
+                    if len(case.posts) == 1:
+                        case.first.set()
+                        if case.block_first:
+                            _ = case.release.wait(30)
+                            return
+                        if case.lose_answer:
+                            return
+                    else:
+                        case.second.set()
+                    if len(case.posts) <= case.outages:
+                        self.reply('{"code":"console_down"}', 503)
+                    else:
+                        self.reply(json.dumps({"hold": request, "seconds": 30 if case.undo else 0}), 202, "held")
+                elif self.path.endswith("/confirm"):
+                    case.confirmations.append((self.path, int(self.headers["X-Save-Pressed-Ms"]),
+                                               int(self.headers["X-Save-Delay-Ms"])))
+                    if case.lose_confirm and len(case.confirmations) == 1:
+                        return
+                    self.reply("{}")
+                    case.confirmed.set()
+                elif self.path.endswith("/undo"):
+                    self.reply('{"outcome":"undone"}')
+                else:
+                    self.reply("{}")
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Fixture))
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(self.release.set)
+        self.origin = f"http://127.0.0.1:{server.server_port}"
+        self.pages["/console"] = "<script>" + save_outbox.SCRIPT + "</script>"
+
+    def open_sender(self, setup: str = "", *, framed: bool = False) -> None:
+        self.pages["/send"] = "<textarea></textarea><script>" + setup + page_frame.HELD_SEND_SCRIPT + SEND + "</script>"
+        self.pages["/frame"] = self.pages["/console"] + '<iframe src="/send"></iframe>'
+        path = "/frame" if framed else "/send"
+        _ = self.enterContext(self.browser.page(self.origin + path, 1000, 760))
+        self.assertTrue(self.first.wait(10))
+
+    def until(self, condition: str) -> None:
+        result = self.browser.command("WebDriver:ExecuteAsyncScript", {"script": """
+const done=arguments[0],end=performance.now()+10000;
+function check(){
+ if(CONDITION) done(true);
+ else if(performance.now()>end) done(false);
+ else requestAnimationFrame(check);
+}
+check();
+""".replace("CONDITION", condition), "args": []})
+        self.assertTrue(cast(dict[str, object], result)["value"], condition)
+
+    def check_result(self) -> None:
+        self.assertTrue(self.confirmed.wait(20))
+        self.until("!localStorage.length")
+        request = self.posts[0][0]
+        self.assertTrue(request)
+        self.assertEqual(set(self.posts), {(request, "application/x-www-form-urlencoded;charset=UTF-8",
+                                            b"words=These+words+must+survive.", "answer")})
+        self.assertEqual(self.confirmations[0][0], f"/send-hold/{request}/confirm")
+
+    def test_outage_beyond_both_old_limits(self) -> None:
+        self.outages = 48
+        self.open_sender(OUTAGE)
+        self.check_result()
+        self.assertGreater(self.confirmations[0][2], 600000)
+        self.assertTrue(self.browser.script("""
+const failures=JSON.parse(document.body.dataset.failures);
+return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failedAt && f.code==='console_down');
+""", []))
+
+    def test_lost_answers_keep_the_request_and_delay(self) -> None:
+        self.lose_answer = self.lose_confirm = True
+        self.open_sender()
+        self.check_result()
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.confirmations, [self.confirmations[0]] * 2)
+
+    def test_console_reloads_without_the_sender(self) -> None:
+        self.block_first = True
+        self.open_sender(framed=True)
+        pressed = self.browser.script("return JSON.parse(localStorage.getItem(localStorage.key(0))).pressedAt;", [])
+        _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+        self.check_result()
+        self.assertEqual(self.confirmations[0][1], pressed)
+
+    def test_closing_the_frame_retries_the_lost_request(self) -> None:
+        self.block_first = True
+        self.open_sender(framed=True)
+        _ = self.browser.script("document.querySelector('iframe').remove();", [])
+        self.check_result()
+
+    def test_two_tabs_send_the_same_request(self) -> None:
+        self.block_first = True
+        self.open_sender()
+        first = cast(dict[str, str], self.browser.command("WebDriver:GetWindowHandle"))["value"]
+        second = cast(dict[str, str], self.browser.command("WebDriver:NewWindow", {"type": "tab"}))["handle"]
+        try:
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": second})
+            _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
+            self.assertTrue(self.second.wait(10))
+            self.check_result()
+        finally:
+            _ = self.browser.command("WebDriver:CloseWindow")
+            _ = self.browser.command("WebDriver:SwitchToWindow", {"handle": first})
+
+    def test_undo_keeps_the_words_in_the_field(self) -> None:
+        self.undo = True
+        self.open_sender()
+        self.until("document.querySelector('[data-send-undo] button')")
+        _ = self.browser.script("document.querySelector('[data-send-undo] button').click();", [])
+        self.until("document.title==='undone' && !localStorage.length")
+        self.assertEqual(self.browser.script("return document.querySelector('textarea').value;", []),
+                         "These words must survive.")
+        self.assertEqual(self.confirmations, [])
+
+    def test_unavailable_storage_keeps_the_field_until_confirmation(self) -> None:
+        self.block_first = True
+        self.open_sender("Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};")
+        self.assertEqual(self.browser.script("return document.querySelector('textarea').value;", []),
+                         "These words must survive.")
+        self.release.set()
+        self.check_result()
+        self.until("!document.querySelector('textarea').value")
