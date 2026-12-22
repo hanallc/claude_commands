@@ -986,6 +986,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             ("scripts/herdr/pane_reader.py", True),
             ("scripts/mac_test/command_capture.py", True),
             ("scripts/mac_test/offload.py", True),
+            ("scripts/mac_test/offload_folder_record.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
             ("scripts/production/hold_words.py", True),
