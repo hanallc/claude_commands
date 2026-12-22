@@ -10,10 +10,10 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast, final, override
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import latest_save, new_item_dialog, page_frame, picture_saves, save_outbox
+from scripts.review_links import latest_save, new_item_dialog, page_frame, save_outbox
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox, write_workflow_fixture
 
 SEND = r"""
@@ -168,8 +168,7 @@ class SaveOutboxTests(unittest.TestCase):
                         self.reply(json.dumps({"hold": request, "seconds": 30 if case.undo else 0}), 202, "held")
                 elif self.path.startswith("/console/save-picture?"):
                     query = parse_qs(urlsplit(self.path).query)
-                    identity, name = query["id"][0], query["name"][0]
-                    _ = picture_saves.declared(case.manifest, identity, name)
+                    identity, name = query["number"][0], query["name"][0]
                     attempts = case.uploads.setdefault(name, [])
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
                     if name == "screen & view.png" and not case.without_storage:
@@ -181,6 +180,9 @@ class SaveOutboxTests(unittest.TestCase):
                             self.reply('{"result":"retry"}', 503)
                             return
                         if len(attempts) == 3:
+                            return
+                        if len(attempts) == 4:
+                            self.reply("<html>Not a receipt</html>")
                             return
                     self.reply(json.dumps({"result": "stored" if body else "unreadable"}))
                 elif self.path.endswith("/confirm"):
@@ -359,23 +361,30 @@ saveOutbox.stage(id,saveOutbox.describe(pictures,5),pictures);
 """ + SEND.replace("method:'POST'", "holdRequestId:id,method:'POST'"))
 
     def check_pictures(self, attempts: int, *, word_posts: int = 1) -> None:
-        self.until("!saveOutbox.active.size")
+        try:
+            self.until("!saveOutbox.active.size")
+        except AssertionError as error:
+            pending = self.browser.script("return Array.from(saveOutbox.active.values(),entry=>entry.pictures);", [])
+            self.fail(f"{error}. Pending {pending}. Uploads {self.uploads}")
         self.check_result()
         self.assertEqual(len(self.posts), word_posts)
-        rows = cast(list[dict[str, str]], json.loads(unquote(self.manifest)))
-        self.assertEqual([row["name"] for row in rows], ["screen & view.png", "unreadable.png", "large.png"])
-        self.assertEqual(len({row["id"] for row in rows}), 3)
-        for row, data, large, count in zip(rows, (b"image", b"", b""), ("", "", "1"), (attempts, 1, 1), strict=True):
-            self.assertEqual(self.uploads[row["name"]], [(self.posts[0][0], row["id"], data, large)] * count)
+        self.assertEqual(self.manifest, "3")
+        names = ["screen & view.png", "unreadable.png", "large.png"]
+        self.assertCountEqual(self.uploads, names)
+        for number, (name, data, large, count) in enumerate(zip(
+                names, (b"image", b"", b""), ("", "", "1"), (attempts, 1, 1), strict=True), 1):
+            self.assertEqual(self.uploads[name], [(self.posts[0][0], str(number), data, large)] * count)
 
     def test_pictures_resume_after_the_words_and_survive_a_lost_reply(self) -> None:
+        # Advance the retry clock for the three failures after reload.
+        self.pages["/console"] = "<script>" + OUTAGE + "</script>" + self.pages["/console"]
         self.open_picture_sender()
         self.assertTrue(self.hanging.wait(10))
         self.assertTrue(self.confirmed.is_set())
         self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
         self.until("JSON.parse(localStorage.getItem(localStorage.key(0))).pictures.length===1")
         _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/console"})
-        self.check_pictures(4)
+        self.check_pictures(5)
 
     def test_unavailable_storage_keeps_the_field_until_confirmation(self) -> None:
         self.block_first = True

@@ -5157,6 +5157,43 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - A preview is an image link with `data-image-zoom`. A click opens the shared image zoom, and the browser menu opens it in a new tab.
 - An image whose line nate deletes before the send stays in `pasted/`.
 
+### Ten rules for Studio saves
+
+1. **Store first.** In `serve.py`, check the address, origin, request size and credentials before admission.
+   `send_hold.Holds` syncs the request file and folder before HTTP 202. The action handler checks the words and item later.
+2. **Apply once.** Use the same ID and body on retry. `Holds.request_key` separates different words that share an ID.
+   The server orders related actions by due time. A List stop delays application of List actions.
+3. **Keep the words when the action no longer fits.** `unapplied_saves.keep` records the button, words and reason.
+   `finish` sends the producer a message. An old Go cannot approve a changed ask.
+4. **Recover from the receipt.** Keep the request during application. Add each action to `save_receipts.check` and the receipt table below.
+   Finish only the missing steps. A confirmed send stays confirmed if the result write fails.
+5. **Keep the page token.** Reuse the private token across starts.
+   On `stale_token`, `save_outbox.py` renews the token for the same draft and recipient.
+   If the recipient left, the dialog handles the selection.
+6. **Keep the browser copy.** Store the request before the first POST. Resume the POST, result read or confirmation after a reload.
+   Keep pending pictures until their own replies arrive.
+7. **Send pictures separately.** File the words first. Use the original hold and picture number for each upload and retry.
+   `picture_saves.py` reports an unreadable file by name.
+8. **Keep long text.** Disable the button for a blank required field. New item shortens the title and keeps the full words.
+9. **Retry an outage.** The outbox retains the request and reports `console-save-failed` to the outer console.
+   A failed request write gives HTTP 503 with `console_down`. This event alone displays no outage view and sends no alert.
+10. **Record the result.** Use `save_log.record` for the server transitions. Send the browser delay with confirmation.
+    Keep the words and token out of the log.
+
+Run the ten failure cases with `scripts/review_links/save_proof.py` from the checkout root.
+
+```sh
+systemd-run --user --scope --collect -q -p MemoryMax=8G -- \
+  ./scripts/lib/py scripts/list_copy/list_copy.py run -- \
+  /sealed/code/scripts/lib/py /sealed/code/scripts/review_links/save_proof.py
+```
+
+The proof uses the console and message outbox of a fresh sealed copy.
+The copy includes only showrunner documents. The proof sets the copied List producer’s document path to the report directory so Studio offers that producer.
+It kills the console during application and before a retry. It changes the saved result time for the late read.
+Each line counts the complete texts on the item. Case 9 gives two counts because the same ID carries two different texts.
+The proof exits with zero only when all ten cases pass. The address check stays active.
+
 ### Undo after Send
 
 The following actions wait so the user can undo them.
@@ -5247,13 +5284,13 @@ A repeated Undo, after a lost answer, also gets 200.
 The page then shows "Undone. Edit and send again." and keeps the draft.
 **Undo** restores the item. If the item is still open, **Undo** focuses its editable draft field.
 A failed send restores the item and its draft with the failure message.
-Review keeps the draft when the server saves the record and reports a delivery failure.
-Response sends report delivery failures when Undo is off.
-When Review hides or removes a card, the notice shows its unsaved words.
-The notice uses the current draft. A confirmed retry clears the refusal for that draft.
-Each entry for unsent words offers the original card action.
-A change to the card state, action, or recipient stops the retry.
-The entry shows **Open the card** and asks the user to choose again.
+Review and Studio keep a card with unsent words visible through refreshes, searches, and filter changes.
+If another session closes the item, its row stays until the user sends or deletes the words.
+The user can collapse the row and open it again to edit the words.
+If the action no longer applies, the server keeps the words on the item.
+This includes a **Later** note that reaches the server after its deadline.
+Once the server saves a Response, the page clears the submitted words and closes the card.
+The server repeats an unconfirmed owner message with the same delivery key until the sender confirms delivery.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
 The server tries the first alert immediately.
 It includes the page, time, a safe card ID when available, and a fixed reason.
@@ -5364,7 +5401,7 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
-The browser removes the entry after confirmation or Undo.
+The browser removes the entry after Undo or after confirmation and any picture uploads.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
 The page receives the final reply while the outbox confirms it in the background.
@@ -5380,7 +5417,8 @@ The server checks the address, page token and size before it stores a held reque
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.
-It derives the second ID from the first ID, the path and the original browser body.
+It derives the second ID from the first ID, the path and the request body.
+For New item, `send_hold.draft_identity` excludes the token. The server also accepts a matching full body digest from an older hold.
 Fields that the server adds for replay do not change the digest.
 The List form keeps the signed prefix and gets a retry suffix.
 A Review attempt or a New item draft gets a separate ID.
@@ -5414,18 +5452,26 @@ The sweep removes a confirmation mark or an Undo mark after 30 days from its cre
 
 ### Pictures after the words
 
-A words request can list pictures in `X-Save-Pictures`. Each entry gives the ID, file name, number and count.
+The browser sends the picture count in `X-Save-Pictures` with the words.
 The server files the words and starts delivery before any picture arrives.
-The hold keeps the list and the destination after the browser confirms the words.
+The hold keeps the count, destination and results by picture number after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.
 
-The browser can send each file to `POST /console/save-picture` with the hold ID, picture ID and name.
+The browser can send each file to `POST /console/save-picture` with the query fields `hold`, `number` and `name`. Picture numbers start at 1.
 The server checks the type, byte limits and contents. It adds a valid picture to the original item or message.
 A late picture keeps the filing digest. Older forms can still send images with the words.
 The producer gets a separate line with the file name and path or the reason the server could not read the picture.
 A repeat returns the first result. The browser can retry a lost response or a temporary failure.
 
 ### Save log and recovery
+
+`change_page.deliver_with_outcome` keeps a confirmed send successful if the server cannot write its delivery result.
+A message that the sender keeps for later still needs confirmation.
+`ReviewSaveAttempts` uses the saved delivery intent and result to clear a stale failure during recovery.
+
+During the first Review build, `ReviewSnapshotCache.for_page` can raise `ReviewStarting`.
+The waiting page opens the same address every two seconds. A data request gets HTTP 503 with `starting`.
+`readReviewPage` retries with a fresh timeout. A failed build keeps its error until publication succeeds.
 
 The server records the UTC time, request ID, item, action, state and delay in seconds in `<root>/.review-link-save-log.jsonl`.
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.

@@ -198,7 +198,6 @@ def write_server_config(configuration: Path) -> dict[str, str]:
     _ = write_config_fixture(configuration / "change_review.conf")
     _ = write_config_fixture(configuration / "review_links.conf",
         "code_check_seconds=5\ntailscale_check_seconds=60\nsnapshot_sweep_seconds=3600\n"
-        + "# whole: 1..40000\nnew_item.max_words_chars=40000\n"
         + "# whole: 1..4\nnew_item.max_images=4\n"
         + "# whole: 1..5242880\nnew_item.max_image_bytes=5242880\n"
         + "# whole: 1..12582912\nnew_item.max_total_image_bytes=12582912\n"
@@ -334,7 +333,6 @@ class FailedHoldDelivery(NamedTuple):
     attempts: list[str]
     hold_id: str
     original_key: str
-    retry: str
 
 
 class ReviewLinksServerFixture(unittest.TestCase):
@@ -496,11 +494,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                hold_admission: bool = False) -> None:
                 with review_posts.running():
                     super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
-
-            @override
-            def review_delivery_retry_post(self, query: str) -> None:
-                with review_posts.running():
-                    super().review_delivery_retry_post(query)
 
             @override
             def list_post(self, received: bytes | None = None) -> None:
@@ -742,11 +735,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
     def check_new_item_command(
         self, *, fail_retry: bool = False, change_mapping: bool = False, kind: new_item.ItemType = new_item.ItemType.BUG,
         review_type: review_items.ReviewType = review_items.ReviewType.BUG,
-        words_for_limit: Callable[[int], str] = lambda _limit: "The frame time graph has a gap.", prefix: str = "",
+        words: str = "The frame time graph has a gap.", prefix: str = "",
         legacy_notice: bool = False,
     ) -> list_records.ListItem:
         case = self.review_fixture()
-        words = words_for_limit(conf.read("review_links").whole("new_item.max_words_chars"))
         filed_words = prefix + words
         owner = case.ready_submission_recipient()
         unit = case.fixture.unit
@@ -819,6 +811,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(self.server, "delivery_status", case.status),
               patch.object(for_you, "console_address", return_value=for_you.ConsoleAddress("127.0.0.1", self.port)),
               patch("platform.system", return_value="Linux"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}),
               patch.object(new_item, "exchange", post),
               patch.object(case.status, "locked", track_delivery_lock),
               patch.object(record_store.NumberedRecords, "locked", track_list_lock),
@@ -830,7 +823,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 code = new_item.main(arguments)
             self.finish_new_item_posts()
             if fail_retry:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("The automatic retry could not connect.", errors.getvalue())
                 self.assertEqual(len(the_list.records(morty.id)), 1)
@@ -838,7 +831,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 if change_mapping:
                     _ = conf.path("producer_map").write_text("", encoding="utf-8")
             else:
-                self.assertEqual(code, new_item.Outcome.FAILED)
+                self.assertEqual(code, new_item.Outcome.FAILED, errors.getvalue())
                 self.assertEqual(output.getvalue(), "")
                 self.assertIn("Pick a producer.", errors.getvalue())
                 self.assertEqual(investigation.records(owner.id), [])
@@ -1736,6 +1729,43 @@ class ReviewLinksServerFixture(unittest.TestCase):
                                  (200, {'outcome': 'saved', 'words_saved': True}))
         self.assertEqual(self.save_alerts, [])
 
+    def assert_pending_response(self, reply: dict[str, object]) -> None:
+        self.assertIs(reply.get("words_saved"), True, reply)
+        self.assertIs(reply.get("delivery_pending"), True)
+        self.assertIs(reply.get("detail_closed"), True)
+        self.assertTrue({"send_failure", "retry_delivery", "save_fault"}.isdisjoint(reply))
+
+    def release_pending_response(self, hold_id: str) -> None:
+        holds = self.server.send_holds
+        scheduled = threading.Event()
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def schedule(key: str, seconds: float) -> None:
+            start(key, seconds)
+            if key == hold_id:
+                scheduled.set()
+
+        with patch.object(holds, "_start_timer", side_effect=schedule):
+            self.assertTrue(holds.send_now(hold_id))
+            self.assertTrue(scheduled.wait(TEST_HANG_GUARD_SECS))
+        status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}",
+                                          headers={send_hold.REQUEST_HEADER: hold_id})
+        self.assertEqual(status, 202, reply)
+        self.assert_pending_response(reply)
+
+    def finish_response(self, hold_id: str) -> None:
+        holds = self.server.send_holds
+        with holds._lock:  # pyright: ignore[reportPrivateUsage]
+            self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
+                lambda: hold_id not in holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(holds.send_now(hold_id), holds.result(hold_id, wait=0))
+        status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+        self.assertEqual(status, 200, reply)
+        self.assertIs(reply.get("words_saved"), True)
+        self.assertFalse(reply.get("delivery_pending"))
+        self.assertNotIn("send_failure", reply)
+        self.assertTrue(self.review_posts.wait_until_none_run())
+
     def failed_delivery_on_one_hold(self) -> FailedHoldDelivery:
         morty, case, cache = self.review_save_fault_fixture()
         key, owner, snapshot = self.answered_review_submission(case, cache)
@@ -1750,13 +1780,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)[:2],
                              (202, 'held'))
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')) as send:
-            self.assertTrue(self.server.send_holds.send_now(hold_id))
-            self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+            self.release_pending_response(hold_id)
             self.assertTrue(self.review_posts.wait_until_none_run())
             original_key = next(cast(str, call.kwargs['key']) for call in send.call_args_list if call.args[0] == owner.id)
-        fields = review_page.review_fields(form)
-        retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempts[1]})
-        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key, retry)
+        return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key)
 
     def filed_studio_team_question(self, *, changes: int = 0) -> tuple[ReviewPageFixture, str, list_page.ListRecord]:
         case = self.review_fixture(changes=changes)
@@ -3406,23 +3433,20 @@ class ReviewPageFixture(unittest.TestCase):
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
  const {realFetch,until}=fixtureUndo(),heldFetch=window.fetch,failures=[];
- const content=document.querySelector('[data-review]'),message='Delivery failed: The owner is offline.';
- const retryFailure='Delivery failed: The relay stopped.';
- const lost=LOST;
- let report,reported,retried,retries=0;
+ const content=document.querySelector('[data-review]'),lost=LOST;
  const row=()=>content.querySelector('[data-list-item][data-type="response"]');
  const empty={version:'after-save',index:{n:[],r:[]},facts:pageRefreshFacts()};
+ const key=row().dataset.key;
+ let reads=0,finish;
  window.fetch=(url,options)=>{
-  if(url===reviewSaveFailurePath) return new Promise(resolve=>{report=resolve;reported=new URLSearchParams(options.body);});
-  if(url==='/console/review-delivery-retry'){
-   retried=new URLSearchParams(options.body);
-   if(++retries===1) return Promise.resolve(Response.json({outcome:'saved',words_saved:true,
-    send_failure:retryFailure,retry_delivery:true}));
-   return Promise.resolve(Response.json({outcome:'saved',words_saved:true}));
+  if(url===reviewSaveFailurePath) failures.push('A saved Response needs no report from the page.');
+  if(String(url).endsWith('/'+'a'.repeat(24))){
+   reads++;
+   if(lost && reads===1) return Promise.reject(new TypeError('Lost reply.'));
+   if(reads===(lost ? 2 : 1)) return Promise.resolve(Response.json({pending:true,delivery_pending:true,
+    words_saved:true,detail_closed:true,answer:'feedback sent'},{status:202,headers:{'X-Send-Hold':'pending'}}));
+   return new Promise(resolve=>{finish=resolve;});
   }
-  if(String(url).endsWith('/'+'a'.repeat(24)))
-   return lost ? Promise.resolve(Response.json({hold_state:'missing'},{status:404})) :
-    Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,send_failure:message}));
   const query=new URL(url,location.href).searchParams;
   if(query.get('version')==='1' || query.has('index')) return Promise.resolve(Response.json(empty));
   return heldFetch(url,options);
@@ -3436,49 +3460,12 @@ class ReviewPageFixture(unittest.TestCase):
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   toast().getAnimations()[0].finish();
   await until(()=>content.dataset.version===empty.version,'The refreshed index did not arrive.');
-  await until(()=>report,'Review did not check the delivery failure.');
-  report(Response.json({outcome:'saved',words_saved:true,send_failure:message,hold:'a'.repeat(24),
-   retry_delivery:true,save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
-  await until(()=>!reviewSaveReports.active,'The outcome check did not finish.');
-  const entry=document.querySelector('[data-draft-list-key]');
-  if(!entry?.textContent.includes('Save failed at 7:30')) failures.push('Show the alert for the failed delivery.');
-  if(lost){
-   if(entry?.querySelector('textarea').value!==words || entry?.querySelector('p').textContent!=='Save failed at 7:30 AM; sent to save-holder' ||
-    entry?.querySelector('button').textContent!=='Got it')
-    failures.push('The receipt keeps the words, the delivery failure, and Got it in Not saved.');
-  }
-  const current=row() && recordDetails(row()).querySelector('[data-review-form]');
-  if(!current?.isConnected || !recordIsOpen(row()) || current.elements.feedback.value!==words ||
-   current.querySelector('[data-send-status]').textContent!==message)
-   failures.push('A failed delivery keeps the Response, the words, and the failure after refresh.');
-  if(lost){
-   document.querySelector('[data-review-draft-toggle]').click();
-   const button=entry.querySelector('button');
-   if(button.disabled) failures.push('Got it remains enabled for the closed Response.');
-   row().querySelector('.list-toggle').click();
-   await until(()=>!row() || !recordIsOpen(row()),'The Response stayed open.');
-   const originalReport=reported;
-   report=null;
-   button.click();
-   if(!button.disabled || !entry.querySelector('p').hidden || entry.getAttribute('aria-busy')!=='true')
-    failures.push('Got it must hide the old failure while delivery starts.');
-   await until(()=>retried,'Got it did not retry delivery.');
-   if(retried.get('row')!==originalReport.get('row') || retried.get('token')!==originalReport.get('token') ||
-    retried.get('failure_attempt')!==originalReport.get('failure_attempt') || retried.has('feedback'))
-    failures.push('Got it retries the signed delivery without submitting the feedback again.');
-   await until(()=>report && !button.disabled,'Got it did not report the failed retry.');
-   if(entry.querySelector('p').hidden || entry.textContent.includes('Save failed at 7:30') || entry.querySelector('p').textContent!==retryFailure ||
-      entry.querySelector('textarea').value!==words)
-    failures.push('Show the new failure and keep the words before the report arrives.');
-   report(Response.json({outcome:'saved',words_saved:true,send_failure:retryFailure,hold:'a'.repeat(24),
-    retry_delivery:true,save_fault:'Save failed at 7:31 AM; sent to save-holder'}));
-   await until(()=>!reviewSaveReports.active,'The retry report did not finish.');
-   if(!entry.textContent.includes('Save failed at 7:31') || entry.textContent.includes('Save failed at 7:30') ||
-    entry.querySelector('p').textContent!=='Save failed at 7:31 AM; sent to save-holder')
-    failures.push('Show the alert from the latest failed retry.');
-   button.click();
-   await until(()=>!document.querySelector('[data-draft-list-key]'),'A successful retry did not clear Not saved.');
-  }
+  await until(()=>finish,'The server did not receive the next result read.');
+  if(reviewDraftWords(key)) failures.push('The draft stayed after the save.');
+  if(row() && recordIsOpen(row())) failures.push('The card stayed open after the save.');
+  if(content.querySelector('.review-drafts') || /Delivery failed|Save failed|Got it/.test(content.innerText))
+   failures.push('A pending message needs no action on the page.');
+  finish(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true},{headers:{'X-Send-Hold-Outcome':'result'}}));
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -3580,6 +3567,7 @@ class ReviewPageFixture(unittest.TestCase):
  const check=(ok,message)=>{if(!ok) failures.push(message);};
  const requests=[],filings=[];
  window.fetch=(url,options)=>{
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   if(url===reviewSaveFailurePath)
    return new Promise(respond=>filings.push({respond,body:new URLSearchParams(options.body)}));
   if(options?.method==='POST') return new Promise(resolve=>requests.push(resolve));
@@ -3593,10 +3581,10 @@ class ReviewPageFixture(unittest.TestCase):
   row.querySelector('.list-toggle').click();
   return readyReviewCard(row);
  };
- const draftButton=document.querySelector('[data-review-draft-toggle]');
- const list=document.querySelector('#review-draft-list');
  const inline=key=>content.querySelector('[data-unsaved-review-key="'+CSS.escape(key)+'"]');
- const entry=key=>list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
+ const entry=key=>reviewDrafts.get(key);
+ const fault=key=>entry(key)?.saveFault || '';
+ const currentForm=key=>recordDetails(row(key))?.querySelector('[data-review-form]');
  try{
   top.document.body.style.margin='0';
   frameElement.style.cssText='display:block;width:100vw;height:100vh;border:0';
@@ -3626,6 +3614,7 @@ class ReviewPageFixture(unittest.TestCase):
         setup = r"""
   const fetchSnapshot=window.fetch,posts=[],replies=[];
   window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(options?.method!=='POST') return fetchSnapshot(url,options);
    posts.push(new URLSearchParams(options.body));
    return new Promise(resolve=>replies.push(resolve));
@@ -3636,17 +3625,13 @@ class ReviewPageFixture(unittest.TestCase):
    row.querySelector('.list-toggle').click();
    return readyReviewCard(row);
   };
-  const list=document.querySelector('#review-draft-list');
   const refuse=async key=>{
    await until(()=>posts.length===1,'the first POST');
    await open(OTHER_KEY);
    shown='fresh';
    replies[0](Response.json({reason:'this item changed while Review was open.'},{status:409}));
    await until(()=>document.querySelector('[data-review]').dataset.version===snapshots.fresh.version,'the refreshed index');
-   document.querySelector('[data-review-draft-toggle]').click();
-   const entry=list.querySelector('[data-draft-list-key="'+CSS.escape(key)+'"]');
-   await until(()=>entry && !entry.querySelector('button').disabled,'the list action');
-   return entry;
+   return open(key);
   };
 """.replace('OTHER_KEY', json.dumps(other_key))
         self.assertEqual(firefox_probe_results(snapshot_probe_page(

@@ -58,7 +58,6 @@ class LivePageCaptureLimits:
 
 @dataclass(frozen=True)
 class NewItemLimits:
-    words_chars: int
     images: int
     image_bytes: int
     total_image_bytes: int
@@ -115,7 +114,7 @@ def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], in
     body_read_bytes = _body_budget(upper_bound(total_image_key), upper_bound("new_item.max_page_data_bytes"),
                                    upper_bound(bug_state_key))
     return NewItemLimits(
-        read("new_item.max_words_chars"), read("new_item.max_images"), read("new_item.max_image_bytes"),
+        read("new_item.max_images"), read("new_item.max_image_bytes"),
         total_image_bytes, page_data, read("new_item.max_page_url_chars"), read("page_capture.max_active"),
         LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes"),
                               read("new_item.max_capture_width"), read("new_item.max_capture_height")),
@@ -1187,11 +1186,9 @@ def read_request_id(value: object) -> str:
     return identity
 
 
-def read_words(value: object, label: str, maximum: int | None = None, *,
+def read_words(value: object, label: str, *,
                kind: SubmissionKind | ListKind | None = None) -> str:
     """Check the user's words before adding the Enhancement or Feature prefix."""
-    # Older callers pass the former character limit. Only the request byte limit applies.
-    del maximum
     if not isinstance(value, str) or not value.strip():
         raise SubmissionError(f"{label} must be text.")
     try:
@@ -1215,9 +1212,9 @@ MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item o
 NO_MOCKUP = "No mockup."
 
 
-def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
+def request_words(request: NewItemRequest, *, nate_requested: bool = True) -> str:
     """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
-    words = read_words(request.words, "Your words", maximum, kind=request.kind)
+    words = read_words(request.words, "Your words", kind=request.kind)
     if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
         return words
     if not request.mockup_first:
@@ -2295,6 +2292,7 @@ function bindDraft(dialog, fresh = false) {
    // The server keeps a held result for a limited time and then answers 404. The save is not known then.
    failure.definiteRefusal = response.status >= 400 && response.status < 500 && response.status !== 404 &&
      data?.code !== 'draft_pending';
+   failure.retried = saveOutbox.wasRetried(response);
    failure.staleToken = response.status === 403 && data?.code === 'stale_token';
    failure.screenshotExpired = response.status === 409 && data?.code === 'screenshot_expired';
    if (response.status === 409 && data?.code === 'already_filed' &&
@@ -2607,21 +2605,44 @@ function bindDraft(dialog, fresh = false) {
     const compressed = await new Response(stream).blob();
     if (compressed.size > limits.captureBytes) continue;
     const {base64_data} = await pastedData(compressed, signal);
-    if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
-    return;
+    return {status: 'prepared', request, document_gzip: base64_data};
    }
   } catch (_) {
-   // Use the page data if the browser cannot prepare a screenshot.
-  } finally {
-   if (!signal.aborted && pageCapture.status === 'preparing') pageCapture = {status: 'unavailable'};
+   // The browser can still send the page data.
   }
+  return {status: 'unavailable'};
  }
 
  function prepareCapture(signal) {
-  const preparation = {status: 'preparing'};
+  const controller = new AbortController();
+  const preparation = {status: 'preparing', sent: false};
+  signal.addEventListener('abort', () => {
+   if (!preparation.sent) controller.abort();
+  }, {once: true});
   pageCapture = preparation;
-  preparation.ready = preparePageSnapshot(signal);
+  preparation.ready = preparePageSnapshot(controller.signal).then(snapshot => {
+   if (pageCapture === preparation && !preparation.sent) pageCapture = snapshot;
+   return snapshot;
+  });
   return preparation.ready;
+ }
+
+ async function lateScreenshot(preparation, page, token, capture_key) {
+  const snapshot = await preparation.ready;
+  const route = newItemEndpoint(page);
+  const signal = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
+  const page_capture = {...snapshot.request, document_gzip: snapshot.document_gzip};
+  let image;
+  try {
+   if (snapshot.status === 'prepared') {
+    const response = await fetch(route, {method: 'POST', headers: {'Content-Type': 'application/json'},
+     body: JSON.stringify({token, page_capture, capture_key}), signal});
+    if (response.ok) image = await readPreview({page, token}, (await response.json()).capture_key, signal);
+   }
+  } catch (_) {
+   // A failed capture leaves the saved page data in the item.
+  }
+  return new File(image ? [image.blob] : [], 'Screenshot.png', {type: 'image/png'});
  }
 
  function snapshotUpload() {
@@ -2753,35 +2774,37 @@ function bindDraft(dialog, fresh = false) {
 
  function loadCapturePreview(session, captureKey) {
   const signal = session.controller.signal;
-  void captureKey.then(async key => {
-   if (!key) return null;
-   const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
-   const getPreview = () => fetch(path, {cache: 'no-store',
-    headers: {'X-Review-Token': session.token}, signal});
-   let refreshToken = true;
-   while (!signal.aborted) {
-    const response = await getPreview().catch(() => null);
-    if (signal.aborted) return null;
-    if ((!response || response.status === 403) && refreshToken) {
-     const fresh = await loadOptions(signal, session.page);
-     if (!fresh.token) return null;
-     session.token = fresh.token;
-     if (captureSession === session) setOptions(fresh);
-     refreshToken = false;
-    } else if (response?.status === 202) {
-     await new Promise(resolve => setTimeout(resolve, 250));
-    } else {
-     return response?.ok ? {key, blob: await response.blob()} : null;
-    }
-   }
-   return null;
-  }).catch(() => null).then(image => {
+  void captureKey.then(key => readPreview(session, key, signal)).catch(() => null).then(image => {
    if (captureSession !== session) return;
    session.preview = image
     ? {status: 'ready', key: image.key, size: image.blob.size, url: URL.createObjectURL(image.blob)}
     : {status: 'unavailable'};
    showSentDetails();
   });
+ }
+
+ async function readPreview(session, key, signal) {
+  if (!key) return null;
+  const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
+  const getPreview = () => fetch(path, {cache: 'no-store',
+   headers: {'X-Review-Token': session.token}, signal});
+  let refreshToken = true;
+  while (!signal.aborted) {
+   const response = await getPreview().catch(() => null);
+   if (signal.aborted) return null;
+   if ((!response || response.status === 403) && refreshToken) {
+    const fresh = await loadOptions(signal, session.page);
+    if (!fresh.token) return null;
+    session.token = fresh.token;
+    if (captureSession === session) setOptions(fresh);
+    refreshToken = false;
+   } else if (response?.status === 202) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+   } else {
+    return response?.ok ? {key, blob: await response.blob()} : null;
+   }
+  }
+  return null;
  }
 
  function randomNonce() {
@@ -2845,7 +2868,11 @@ function bindDraft(dialog, fresh = false) {
   } catch (_) {
    // The live draft and the outbox still work without browser storage.
   }
-  if (submittedDraft === draft) clearEdit();
+  if (submittedDraft === draft) {
+   // The outbox now owns the edit files, including the copy for a failed write.
+   if (draft.pictures?.some(row => row.editKey === imageKey)) imageKey = undefined;
+   clearEdit();
+  }
  }
 
  async function persistSubmittedDraft(draft, id) {
@@ -2895,7 +2922,7 @@ function bindDraft(dialog, fresh = false) {
    }
    if (saved.pictures?.length) {
     void Promise.all(saved.pictures.map(row =>
-     draftTransaction('readonly', store => store.get(row.id)).then(record => record?.file).catch(() => undefined)))
+     saveOutbox.pictureFile(row).catch(() => undefined)))
      .then(files => {
       if (submittedDraft?.payload.request_id === id && files.every(Boolean)) replaceImages(files);
      });
@@ -2914,7 +2941,7 @@ function bindDraft(dialog, fresh = false) {
  function clearSubmittedDraft() {
   if (!submittedDraft) return;
   const nativeKey = submittedDraft.nativeListEdit?.imageKey;
-  if (nativeKey) void draftTransaction('readwrite', store => store.delete(nativeKey)).catch(() => {});
+  if (nativeKey && nativeListEdit?.imageKey !== nativeKey) void draftTransaction('readwrite', store => store.delete(nativeKey)).catch(() => {});
   const key = submittedStorageKey;
   let stored;
   try {
@@ -2948,6 +2975,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function discardRecovery(id) {
+  saveOutbox.discardPictures(submittedDraft?.pictures);
   const page = submittedDraft?.payload.page;
   if (id) {
    try {
@@ -2969,7 +2997,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function saveImages() {
-  if (awaitingEarlierSend || separateFromNativeDraft) return;
+  if ((awaitingEarlierSend && !awaitingNativeRecovery) || separateFromNativeDraft) return;
   imageKey ||= 'images.' + randomNonce();
   const key = imageKey, files = images.map(image => image.file);
   void draftTransaction('readwrite', store => files.length ? store.put(files, key) : store.delete(key))
@@ -3073,7 +3101,8 @@ function bindDraft(dialog, fresh = false) {
   if (!canEditSeparateListDraft()) return;
   discardCapture();
   if (awaitingNativeRecovery) {
-   nativeListEdit = editSnapshot();
+   nativeListEdit = {...editSnapshot(), imageKey};
+   imageKey = undefined;
    separateFromNativeDraft = true;
    awaitingEarlierSend = awaitingNativeRecovery = false;
   }
@@ -3324,6 +3353,8 @@ function bindDraft(dialog, fresh = false) {
    form.elements.kind.value = kind;
    if (nativeListEdit && awaitingNativeRecovery && nativeListEdit.id === draftId) {
     showEdit(nativeListEdit);
+    imageKey = nativeListEdit.imageKey;
+    if (!imageKey && nativeListEdit.files.length) saveImages();
     nativeListEdit = undefined;
    }
   }
@@ -3336,6 +3367,8 @@ function bindDraft(dialog, fresh = false) {
  }
 
  async function openDraftForm({focus, newDraft = false, resetScroll = false, initialKind = 'bug'}) {
+  // Open the store while the dialog loads. A paste can then start its write before navigation.
+  void saveOutbox.openDraftStore().catch(() => {});
   token = '';
   sendNotice.hidden = true;
   sendNotice.textContent = '';
@@ -3396,7 +3429,7 @@ function bindDraft(dialog, fresh = false) {
    setOptions(data, newDraft && !restored);
    if (focus === send && document.activeElement === initialFocus) send.focus({preventScroll: true});
    if (pageCapture.status === 'preparing') await pageCapture.ready;
-   if (signal.aborted) return;
+   if (signal.aborted || pageCapture.sent) return;
    startCapture();
    showSentDetails();
    if (restored?.mode === 'retry' && token) {
@@ -3477,15 +3510,29 @@ function bindDraft(dialog, fresh = false) {
     if (!token) throw Object.assign(new Error(sendNotice.textContent), {sendDisabled: true});
    }
    const item = submissionPayload();
+   const pictures = images.map(image => image.file);
    if (submittedDraft?.payload !== item) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
     const draft = {payload: item, mode: 'live', recipientName, pageContext, selectedKind: form.elements.kind.value,
                    includeScreenshot: includePage.checked, holdRequestId: heldFetch.newId()};
-    if (item.kind !== 'scheduled' && images.length)
-     draft.pictures = saveOutbox.describe(images.map(image => image.file), limits.imageBytes);
+    if (item.kind !== 'scheduled') {
+     const pending = includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing';
+     const files = pending ? [...pictures, {name: 'Screenshot.png', type: 'image/png'}] : pictures;
+     if (files.length) draft.pictures = saveOutbox.describe(files, limits.imageBytes);
+     if (imageKey) for (const row of draft.pictures ?? []) {
+      if (row.number <= pictures.length) row.editKey = imageKey;
+     }
+     if (pending) {
+      pageCapture.sent = true;
+      pictures.push(lateScreenshot(pageCapture, ownerPage, token, item.request_id + randomNonce()));
+     }
+    }
     if (separateFromNativeDraft && nativeListEdit) {
-     const key = 'images.' + randomNonce();
-     void draftTransaction('readwrite', store => store.put(nativeListEdit.files, key)).catch(() => {});
+     const key = nativeListEdit.imageKey || 'images.' + randomNonce();
+     if (!nativeListEdit.imageKey) {
+      const files = nativeListEdit.files;
+      void draftTransaction('readwrite', store => store.put(files, key)).catch(() => {});
+     }
      draft.nativeListEdit = {...nativeListEdit, files: [], imageKey: key};
     }
     void storeSubmittedDraft(draft);
@@ -3502,7 +3549,7 @@ function bindDraft(dialog, fresh = false) {
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
     submittedDraft.holdRequestId ??= heldFetch.newId();
-    saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, images.map(image => image.file));
+    saveOutbox.stage(submittedDraft.holdRequestId, submittedDraft.pictures, pictures);
     return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
                 holdRequestId: submittedDraft.holdRequestId, buttonName, allowUndo: !submittedDraft.undoEnded});
    };
@@ -3513,6 +3560,8 @@ function bindDraft(dialog, fresh = false) {
     if (!failure?.staleToken) throw failure;
     await renewOptions();
     if (!pendingPayload() && selectedRecipient !== item.recipient_id) throw failure;
+    // The old hold has a final refusal. Keep the filing ID and its pictures.
+    void storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
    }
    if (result.detail_unavailable) { finishDraft(); return; }
@@ -3524,7 +3573,7 @@ function bindDraft(dialog, fresh = false) {
    saved = result;
   } catch (failure) {
    if (resend.canceled) return;
-   if (resending && failure?.filed) {
+   if ((resending || failure?.retried) && failure?.filed) {
     saved = failure.filed;
     savedLabel = failure.filedLabel;
     return;
@@ -3554,7 +3603,7 @@ function bindDraft(dialog, fresh = false) {
     setError('');
     return;
    }
-   const chooseCapture = failure?.screenshotExpired && isRecovering();
+   const chooseCapture = failure?.screenshotExpired && (isRecovering() || failure.retried);
    if (chooseCapture) {
     submittedDraft.mode = 'screenshot-expired';
     try { await storeSubmittedDraft(submittedDraft); } catch (_) {}
@@ -3611,7 +3660,7 @@ function bindDraft(dialog, fresh = false) {
      if (dialog.open) hideDialog();
      finishSend(saved, savedLabel, usedPreview, onList);
     }
-    else if (canceled) close({sent: true});
+    else if (canceled) { discardRecovery(draftId); close({sent: true}); }
     else send.focus();
    }
   }

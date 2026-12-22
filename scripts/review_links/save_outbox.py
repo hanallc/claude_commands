@@ -14,60 +14,93 @@ SCRIPT = r'''window.saveOutbox || (() => {
   return;
  }
  const active=new Map(),running=new WeakMap(),slots=new Map();
- const replies=new Map(),senders=new WeakMap();
+ const replies=new Map(),senders=new WeakMap(),retried=new WeakSet();
  function sender(entry){return senders.get(entry) || window;}
  const canceled=new WeakSet();
  const unavailable=Symbol('storage unavailable');
  const keepMs=KEEP_MS;
  let order=0;
- const staged=new Map(),files=new Map();
+ const staged=new Map(),files=new Map(),returns=new WeakMap(),writes=new WeakMap();
  let draftDatabase;
- function draftTransaction(mode,action){
+ function openDraftStore(){
   draftDatabase ||= new Promise((resolve,reject)=>{
    const request=indexedDB.open('console.new-item',1);
    request.onupgradeneeded=()=>request.result.createObjectStore('submitted');
    request.onsuccess=()=>resolve(request.result);
    request.onerror=()=>reject(request.error);
   });
-  return draftDatabase.then(database=>new Promise((resolve,reject)=>{
+  return draftDatabase;
+ }
+ function draftTransaction(mode,action){
+  return openDraftStore().then(database=>new Promise((resolve,reject)=>{
    const transaction=database.transaction('submitted',mode);
    const request=action(transaction.objectStore('submitted'));
    transaction.oncomplete=()=>resolve(request.result);
    transaction.onabort=()=>reject(transaction.error);
+   if(mode==='readwrite') transaction.commit();
   }));
  }
  function describe(pictures,limit){
   return pictures.map((file,index)=>({
-   id:Array.from(crypto.getRandomValues(new Uint8Array(12)),byte=>byte.toString(16).padStart(2,'0')).join(''),
-   name:file.name || 'Picture '+(index+1),number:index+1,count:pictures.length,
+   id:crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(12))).join('-'),
+   name:Array.from(file.name || 'Picture '+(index+1)).slice(0,200).join(''),number:index+1,
    type:file.type,tooLarge:file.size>limit
   }));
  }
- function stage(id,rows,pictures){
-  if(rows?.length) staged.set(id,{rows,pictures});
+ function stage(id,rows,pictures,restore){
+  if(rows?.length) staged.set(id,{rows,pictures,restore});
  }
  function forgetPicture(row){
   files.delete(row.id);
   void draftTransaction('readwrite',store=>store.delete(row.id)).catch(()=>{});
  }
+ function discardPictures(rows){
+  for(const row of rows ?? []) forgetPicture(row);
+  const key=rows?.find(row=>row.editKey)?.editKey;
+  if(key) void draftTransaction('readwrite',store=>store.delete(key)).catch(()=>{});
+ }
+ async function pictureFile(row){
+  const file=files.get(row.id) ?? (await draftTransaction('readonly',store=>store.get(row.id)))?.file;
+  if(file || !row.editKey) return file;
+  return (await draftTransaction('readonly',store=>store.get(row.editKey)))?.[row.number-1];
+ }
+ async function keepPicture(row,file){
+  if(!file) return;
+  files.set(row.id,file);
+  const ready=await file;
+  if(!files.has(row.id)) return;
+  await draftTransaction('readwrite',store=>store.put({file:ready},row.id));
+ }
  async function sendPicture(entry,row){
+  // A reload during the upload needs the file. The words never wait for this write.
+  await writes.get(row);
   const hold=entry.hold || entry.id;
-  const url='/console/save-picture?'+new URLSearchParams({hold,id:row.id,name:row.name});
+  const url='/console/save-picture?'+new URLSearchParams({hold,number:row.number,name:row.name});
   const headers={'Content-Type':row.type || 'application/octet-stream'};
   let body=new Uint8Array();
   if(row.tooLarge) headers['X-Picture-Too-Large']='1';
-  else try{
-   const file=files.get(row.id) ?? (await draftTransaction('readonly',store=>store.get(row.id)))?.file;
-   if(file) body=await file.arrayBuffer();
-  }catch{} // An empty body asks the server to name the unreadable picture.
+  else{
+   let file;
+   for(let attempt=0;;attempt++){
+    let absent=false;
+    try{file=await pictureFile(row);absent=!file;}catch{}
+    // A page that closed before it stored the file cannot store it later.
+    if(file || absent && Date.now()-entry.pressedAt>10*entry.timeout) break;
+    if(entry.stored && read(entry.key)===null){active.delete(entry.key);return;}
+    await retryAfter(delays[Math.min(attempt,delays.length-1)]);
+   }
+   try{body=await file.arrayBuffer();}catch{} // Zero bytes name a picture that nobody can read.
+  }
   await exchange(entry,url,{method:'POST',headers,body},'picture');
-  forgetPicture(row);
   entry.pictures=entry.pictures.filter(other=>other.id!==row.id);
   if(entry.pictures.length) update(entry);
   else remove(entry);
+  if(row.editKey && !entry.pictures.some(other=>other.editKey===row.editKey)) discardPictures([row]);
+  else forgetPicture(row);
  }
  function sendPictures(entry){
-  // Return the words receipt to the page before starting the uploads.
+  entry.confirmed=true;
+  update(entry);
   setTimeout(()=>{for(const row of entry.pictures) void sendPicture(entry,row);},0);
  }
  function changed(){window.dispatchEvent(new Event('console-save-changed'));}
@@ -84,6 +117,10 @@ SCRIPT = r'''window.saveOutbox || (() => {
   }catch{}
   return last;
  }
+ function returnPictures(entry){
+  returns.get(entry)?.();
+  returns.delete(entry);
+ }
  function write(entry){
   try{localStorage.setItem(entry.key,JSON.stringify(entry));return true;}
   catch{return false;}
@@ -99,7 +136,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  function remove(entry){
   if(!entry.key) return;
-  for(const row of entry.pictures ?? []) forgetPicture(row);
+  discardPictures(entry.pictures);
   active.delete(entry.key);
   senders.delete(entry);
   if(!entry.stored || read(entry.key)===unavailable) return;
@@ -141,9 +178,13 @@ SCRIPT = r'''window.saveOutbox || (() => {
       continue;
      }
     }else{
+     if(stage==='picture' && response.status>=400 && response.status<500){
+      failed(entry);
+      return response;
+     }
      // Fetch can resolve before the last byte arrives.
      const body=await response.clone().text();
-     const json=state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
+     const json=stage==='picture' || state==='held' || state==='pending' || response.headers.get('Content-Type')?.includes('application/json');
      const reply=json && response.status!==204 ? JSON.parse(body) : null;
      code=reply?.code;
      if(stage==='post' && response.status===403 && code==='stale_token' &&
@@ -166,7 +207,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
       throw new Error();
      }
      if(stage==='picture'){
-      if(response.status===200) return response;
+      if(response.status===200 && ['stored','unreadable'].includes(reply?.result)) return response;
      }else if(response.status<500){
       if(stage==='result' && state==='pending' && response.status===202) return response;
       if(stage==='post' && state==='held') return response;
@@ -200,14 +241,17 @@ SCRIPT = r'''window.saveOutbox || (() => {
   const path=new URL(url,location.href);
   const batch=staged.get(id) ?? pasted;
   staged.delete(id);
-  if(batch) headers.set('X-Save-Pictures',encodeURIComponent(JSON.stringify(
-   batch.rows.map(({id,name,number,count})=>({id,name,number,count})))));
+  if(batch) headers.set('X-Save-Pictures',String(batch.rows.length));
   const entry={id,key,slot,order:++order,
    path:path.pathname+path.search,headers:[...headers],body,item,button,hasWords,pressedAt:Date.now(),
    stored:true,timeout:(seconds ?? 30)*1000};
   active.set(entry.key,entry);
 
-  if(batch) entry.pictures=batch.rows;
+  if(batch){
+   entry.pictures=batch.rows;
+   if(batch.restore) returns.set(entry,batch.restore);
+   for(const row of batch.rows) writes.set(row,keepPicture(row,batch.pictures[row.number-1]).catch(()=>{}));
+  }
   entry.stored=existing!==unavailable && write(entry);
   if(entry.stored) changed();
   if(slot && replace){
@@ -218,23 +262,12 @@ SCRIPT = r'''window.saveOutbox || (() => {
     }
    }
   }
-  if(batch) for(const row of batch.rows){
-   const file=batch.pictures[row.number-1];
-   if(!file) continue;
-   files.set(row.id,file);
-   void draftTransaction('readwrite',store=>store.put({...row,request:id,file},row.id)).catch(()=>{});
-  }
   return entry;
  }
  async function post(entry,options={}){
   entry.sent=true;
   update(entry);
   const response=await exchange(entry,entry.path,{...options,method:'POST',headers:entry.headers,body:entry.body},'post',options.signal);
-  entry.accepted=response.ok;
-  if(entry.pictures && !response.ok){
-   const result=await response.clone().json().catch(()=>null);
-   if(['draft_pending','stale_token','screenshot_expired'].includes(result?.code)) delete entry.pictures;
-  }
   if(response.headers.get('X-Send-Hold')==='held'){
    entry.hold=(await response.clone().json()).hold;
    update(entry);
@@ -246,8 +279,6 @@ SCRIPT = r'''window.saveOutbox || (() => {
    headers:{[requestHeader]:entry.id,'X-Save-Pressed-Ms':String(entry.pressedAt),
             'X-Save-Delay-Ms':String(entry.delay)}},'confirm');
   if(!entry.accepted || !entry.pictures?.length){remove(entry);return;}
-  entry.confirmed=true;
-  update(entry);
   sendPictures(entry);
  }
  function remember(key,reply){
@@ -269,7 +300,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
  }
  async function finish(entry,response){
   const outcome=response.headers.get('X-Send-Hold-Outcome');
-  if(outcome==='undone'){remove(entry);return response;}
+  if(outcome==='undone'){returnPictures(entry);remove(entry);return response;}
   if(outcome==='confirmed'){
    const reply=saved(entry);
    entry.accepted=true;
@@ -278,6 +309,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
    return reply;
   }
   entry.accepted=response.ok;
+  if(entry.pictures && !response.ok){
+   returnPictures(entry);
+   const result=await response.clone().json().catch(()=>null);
+   if(['draft_pending','stale_token','screenshot_expired'].includes(result?.code)) delete entry.pictures;
+  }
   if(entry.pressedAt===undefined){
    remove(entry);
    return response;
@@ -301,7 +337,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
     if(entry.final || stored?.final || replies.has(entry.key) ||
        entry.pressedAt && Date.now()-entry.pressedAt>keepMs){
      const reply=saved(entry);
-     remove(entry);
+     if(entry.pictures?.length && reply.ok) sendPictures(entry);
+     else remove(entry);
      return reply;
     }
     if(entry.body===undefined){remove(entry);return response;}
@@ -325,6 +362,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
    if(onHeld){
     try{
      if(await onHeld(await first.json())){
+      returnPictures(entry);
       remove(entry);
       return Response.json({outcome:'undone'},{headers:{'X-Send-Hold-Outcome':'undone'}});
      }
@@ -359,7 +397,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
     promise.then(release,release);
    }
   }
-  return promise.then(response=>response.clone());
+  return promise.then(response=>{
+   const copy=response.clone();
+   if(entry.failedAt!==undefined) retried.add(copy);
+   return copy;
+  });
  }
  function resumeHold(id,seconds,onPending){
   const entry=find(id);
@@ -371,21 +413,18 @@ SCRIPT = r'''window.saveOutbox || (() => {
   // Each frame shares this queue. Let each retry enter fetch before recovery ends.
   for(const wake of wakeups) wake();
   await Promise.resolve();
-  if(window!==window.top) return;
   let keys;
   try{keys=Object.keys(localStorage);}catch{return;}
   const entries=keys.filter(key=>key.startsWith(prefix) && !active.has(key))
-   .map(read).filter(entry=>entry && entry!==unavailable)
+   .map(read).filter(entry=>entry && entry!==unavailable && (window===window.top || entry.confirmed))
    .sort((a,b)=>a.pressedAt-b.pressedAt || a.order-b.order);
   for(const entry of entries) void send(entry);
  }
  addEventListener('online',resume);
  addEventListener('pageshow',resume);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden) resume();});
- window.saveOutbox={start,send,cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,lastPress,draftTransaction,describe,stage};
- if(window===window.top){
-  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
-  else resume();
- }
+ window.saveOutbox={start,send,wasRetried:response=>retried.has(response),cancelRetry,resumeHold,has:id=>Boolean(find(id) || replies.has(prefix+id)),resume,active,lastPress,openDraftStore,draftTransaction,describe,stage,discardPictures,pictureFile};
+ if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',resume,{once:true});
+ else resume();
 })();
 '''.replace("KEEP_MS", str(send_hold.result_keep_seconds()*1000)).replace("HOLD_PATH", repr(send_hold.HOLD_PATH)).replace("REQUEST_HEADER", repr(send_hold.REQUEST_HEADER))

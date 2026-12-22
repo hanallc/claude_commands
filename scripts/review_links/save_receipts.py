@@ -61,9 +61,8 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
     if route.path == pause_actions.PATH:
         return _pause(pause_actions.Request.read(cast(object, json.loads(body))))
     fields = dict(parse_qsl(body.decode(), keep_blank_values=True))
-    if route.path in serve.REVIEW_RECOVERY_PATHS:
-        return _review(root, fields.get("failure_attempt", ""), card=fields.get("row", ""),
-                       retry=route.path == review_page.DELIVERY_RETRY_PATH)
+    if route.path == review_page.SAVE_FAILURE_PATH:
+        return _review(root, fields.get("failure_attempt", ""), card=fields.get("row", ""))
     if route.path == settings_page.PAGE_PATH:
         preference = _preference(root, fields)
         if isinstance(preference, Done):
@@ -215,7 +214,7 @@ def _conversation(root: Path, key: str, attempt: str) -> Receipt:
     return NotDone()
 
 
-def _review(root: Path, attempt: str, *, card: str = "", retry: bool = False) -> Receipt:
+def _review(root: Path, attempt: str, *, card: str = "") -> Receipt:
     if not re.fullmatch("[0-9a-f]{32}", attempt):
         return NotDone()
     attempts = serve.ReviewSaveAttempts(root / serve.REVIEW_SAVE_ATTEMPTS_FOLDER)
@@ -228,8 +227,6 @@ def _review(root: Path, attempt: str, *, card: str = "", retry: bool = False) ->
     if isinstance(target, serve.ResponseFeedbackDeliveryTarget):
         if card and target.card_key != card:
             return NotDone()
-    elif retry:
-        return NotDone()
     if isinstance(receipt.delivery_outcome, (serve.ReviewDeliveryInProgress, serve.ReviewDeliveryFailure)):
         if isinstance(target, serve.ReviewDeliveryRetryAbsent) or not isinstance(receipt.delivery_id, str):
             return Partly("owner-message")

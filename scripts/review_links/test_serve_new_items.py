@@ -280,32 +280,26 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.addCleanup(configuration.write_bytes, configuration.read_bytes())
         _ = write_config_fixture(
             configuration,
-            "# whole: 1..20\nnew_item.max_words_chars=20\n"
-            + "# whole: 1..\nnew_item.max_words_chars.testhost=30\n"
-            + "# whole: 1..60\nnew_item.max_total_image_bytes=60\n"
+            "# whole: 1..60\nnew_item.max_total_image_bytes=60\n"
             + "# whole: 1..\nnew_item.max_total_image_bytes.testhost=600\n"
             + "# whole: 1..128\nnew_item.max_page_data_bytes=128\n"
             + "# whole: 1..128\nnew_item.max_bug_page_state_bytes=128\n")
         words = "Check the worker queue today."
         request = case.submission_request(new_item_dialog.SubmissionKind.QUESTION, producer.id)
-        body = self.new_item_body(replace(request, words=words.ljust(30, "?")))
+        body = self.new_item_body(replace(request, words=words))
         machine_request_bytes = 256 * 1024 + 800 + 128 + 128
         padded_body = body.ljust(machine_request_bytes, b" ")
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(conf, "local_host_key_name", return_value="otherhost"):
-                self.assertEqual(new_item_dialog.read_new_item_limits().words_chars, 20)
-                refused = self.new_item_http(body, finished=True)
-                self.assertEqual((refused.status, json.loads(refused.body)),
-                                 (400, {"error": "Your words must be text with at most 20 characters."}))
                 refused = self.new_item_http(padded_body, finished=True)
                 self.assertEqual((refused.status, json.loads(refused.body)),
                                  (400, {"error": "Invalid New item request size."}))
                 deliver.assert_not_called()
             with patch.object(conf, "local_host_key_name", return_value="testhost"):
                 limits = new_item_dialog.read_new_item_limits()
-                self.assertEqual((limits.words_chars, limits.body_read_bytes), (30, len(padded_body)))
+                self.assertEqual(limits.body_read_bytes, len(padded_body))
                 reply = self.new_item_http(padded_body, finished=True)
                 self.assertEqual(reply.status, 200, reply.body)
                 deliver.assert_called_once()
@@ -859,16 +853,10 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(options["page_owner"], keeper.id)
             recipients = cast(list[dict[str, object]], options["recipients"])
             self.assertNotIn(other.id, [row["id"] for row in recipients])
-            configuration = conf.path("review_links")
-            original_limit = conf.read("review_links").whole("new_item.max_words_chars")
-            for words_limit in (original_limit, 1):
-                with self.subTest(words_limit=words_limit):
-                    _ = write_config_fixture(configuration, f"new_item.max_words_chars={words_limit}\n")
-                    response = self.new_item_http(self.new_item_body(request), finished=True)
-                    self.assertEqual(response.status, 200, response.body)
-                    replay = cast(dict[str, object], json.loads(response.body))
-                    self.assertEqual(replay, {**saved, "version": replay["version"]})
-
+            response = self.new_item_http(self.new_item_body(request), finished=True)
+            self.assertEqual(response.status, 200, response.body)
+            replay = cast(dict[str, object], json.loads(response.body))
+            self.assertEqual(replay, {**saved, "version": replay["version"]})
         self.assertEqual(cache.get().records[cast(str, saved["key"])].owner, other.id)
         self.assertEqual(len(investigation.records(other.id)), 1)
         self.assertEqual(the_list.records(other.id), [])
@@ -3022,7 +3010,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_new_item_command_files_a_proposal_for_its_producer(self) -> None:
         _ = self.check_new_item_command(kind=new_item.ItemType.PROPOSAL, review_type=review_items.ReviewType.PROPOSAL,
-                                        words_for_limit=lambda _limit: "frame time graph")
+                                        words="frame time graph")
 
     def test_new_item_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         for change_mapping in (False, True):
@@ -3074,18 +3062,18 @@ addEventListener('DOMContentLoaded', async () => {
         author = cast(dict[str, object], json.loads((self.submission_draft_folder(draft) / "list-filing.json").read_text()))
         self.assertEqual(author["author"], caller.id)
 
-    def test_enhancement_command_files_and_prefixes_the_list_title_at_the_word_limit(self) -> None:
+    def test_enhancement_command_files_and_prefixes_the_list_title_with_long_words(self) -> None:
         first_line = "Show the next check in the row."
         _ = self.check_new_item_command(
             kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            words=first_line + "\n" + "x" * 40_001,
             prefix="Enhancement: ")
 
     def test_feature_command_files_a_feature_and_prefixes_the_list_title(self) -> None:
         first_line = "Add a button that opens the run log."
         item = self.check_new_item_command(
             kind=new_item.ItemType.FEATURE, review_type=review_items.ReviewType.INVESTIGATION,
-            words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
+            words=first_line + "\n" + "x" * 40_001,
             prefix="Feature: ")
         self.assertIs(list_records.item_type(item), list_records.ItemType.FEATURE)
 
@@ -3094,7 +3082,7 @@ addEventListener('DOMContentLoaded', async () => {
         with self.lose_list_send_response() as responses:
             item = self.check_new_item_command(
                 fail_retry=True, kind=new_item.ItemType.ENHANCEMENT, review_type=review_items.ReviewType.INVESTIGATION,
-                words_for_limit=lambda _limit: words, prefix="Enhancement: ")
+                words=words, prefix="Enhancement: ")
         first, = responses
         assert isinstance(item.report, list_records.ListReport)
         self.assertEqual((first["list_number"], first["key"]), (item.number, item.report.evidence_key))
@@ -5462,7 +5450,7 @@ addEventListener('DOMContentLoaded', async () => {
         images = tuple(new_item_dialog.PastedImage("image/png", base64.b64encode(byte * size).decode())
                        for byte, size in ((b"A", per_image), (b"B", per_image), (b"C", total - 2 * per_image)))
         request = replace(request, images=images, evidence=data, page_state=state,
-                          words="Preserve the image budget\n" + "😀" * (settings.whole("new_item.max_words_chars") // 2))
+                          words="Preserve the image budget\n" + "😀" * 20_000)
         payload = self.new_item_body(request)
         former_limit = total * 4 // 3 + 256 * 1024
         self.assertGreater(len(payload), former_limit)

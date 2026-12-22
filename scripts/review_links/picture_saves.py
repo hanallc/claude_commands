@@ -1,26 +1,17 @@
-"""Store pictures after the words.
-
-Send X-Save-Pictures with the words. Use encodeURIComponent(JSON.stringify(rows)).
-Each row has id (24 lowercase hex digits), name, number (from 1) and count.
-Keep images empty on a new filing. Keep the IDs and numbers across retries.
-After success, POST raw bytes to /console/save-picture?hold=...&id=...&name=...
-Use URLSearchParams and the file Content-Type. Send zero bytes for a read failure.
-For a file above the byte limit, send zero bytes with X-Picture-Too-Large: 1.
-HTTP 200 ends retries. The result field is stored or unreadable (with name and reason).
-Retry a lost response or HTTP 503 (result retry) with the same IDs.
-The browser can confirm the words before it sends any pictures.
-"""
+"""Join each numbered picture to its words after the server saves the words."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import re
+import sys
 import threading
-from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
+from scripts.build_queue import admission_wire, kill_action
 from scripts.production import list_destination, list_records, staff, the_list
 from scripts.review_links import (
     change_page, images, list_page, new_item_dialog, review_actions, review_items, review_submissions, send_hold,
@@ -30,102 +21,144 @@ from scripts.review_links import (
 _locks = tuple(threading.Lock() for _ in range(64))
 
 
-@dataclass(frozen=True)
-class Picture:
-    name: str
-    number: int
+class InvalidPicture(ValueError):
+    """The picture number is outside the count on the words request."""
 
 
-def declared(manifest: str, identity: str, name: str) -> Picture:
-    rows = cast(list[dict[str, object]], json.loads(unquote(manifest)))
-    for index, row in enumerate(rows, 1):
-        if (row.get("id") == identity and row.get("name") == name and row.get("number") == index
-                and row.get("count") == len(rows)):
-            return Picture(" ".join(name.splitlines()) or f"Picture {index}", index)
-    raise ValueError("The picture does not belong to this send.")
+def _destination(root: Path, path: str, fields: dict[str, str], reply: dict[str, object]) -> send_hold.PictureDestination:
+    if isinstance(submission := reply.get("picture_submission"), str):
+        return send_hold.FiledSubmission(kind="submission", submission=submission)
+    if path == kill_action.PATH and re.fullmatch("[0-9a-f]{64}", reference := fields["reference"]):
+        record = root / ".review-link-build-kill" / f"{reference}.json"
+        action = admission_wire.parse_record(record.read_text(), kill_action.SavedKillAction)
+        if action.run.reference == reference and action.result.get("kill_number", 0) == int(fields["kill_number"]) + 1:
+            return send_hold.KillPicture(kind="kill", reference=reference, recipient=action.recipient)
+    if path == images.PAGE_PATH:
+        image = fields["image"]
+        if fields.get("action") == "question":
+            question = reply.get("picture_question")
+            if not isinstance(question, str):
+                question = images.saved_question_id(root, image, fields["feedback"].strip())
+            return send_hold.QuestionPicture(kind="question", image=image, question=question)
+        if isinstance(answer := reply.get("picture_answer"), str):
+            return send_hold.AnswerPicture(kind="answer", image=image, answer=answer)
+    if row := fields.get("row"):
+        return send_hold.ReviewPicture(kind="review", row=row)
+    if isinstance(address := reply.get("list_key"), str):
+        keeper, _, item = address.partition("/")
+    else:
+        keeper, item = fields.get("keeper", ""), fields.get("id", "")
+    if keeper and item:
+        return send_hold.ListPicture(kind="list", keeper=keeper, item=item)
+    raise ValueError("Unknown picture destination.")
 
 
-def batch(manifest: str, saved: send_hold.PendingFile, response: send_hold.HeldResponse) -> send_hold.PictureBatch:
-    """Keep only the address of the saved words after confirmation."""
-    target: dict[str, str] = {}
+def batch(root: Path, count: str, saved: send_hold.PendingFile, response: send_hold.HeldResponse) -> send_hold.PictureBatch:
+    """Keep the destination and count after the browser confirms the words."""
+    path = urlsplit(saved["path"]).path
+    number = 0
     try:
+        number = int(count)
         body = base64.b64decode(saved["body"])
-        if not body.lstrip().startswith(b"{"):
-            fields = dict(parse_qsl(body.decode()))
-            target = {key: fields[key] for key in ("keeper", "id", "row", "image") if key in fields}
-        reply = cast(object, json.loads(response.body))
-        if isinstance(reply, dict):
-            for key in ("picture_submission", "picture_answer", "list_key"):
-                value = cast(dict[str, object], reply).get(key)
-                if isinstance(value, str):
-                    target[key] = value
-    except (ValueError, RecursionError):
-        pass
-    target["path"] = urlsplit(saved["path"]).path
-    return send_hold.PictureBatch(manifest=manifest, target=target, results={})
+        fields = {} if body.lstrip().startswith(b"{") else dict(parse_qsl(body.decode()))
+        reply: dict[str, object] = cast(dict[str, object], json.loads(response.body)) if response.body.startswith(b"{") else {}
+        target = _destination(root, path, fields, reply)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, RuntimeError) as error:
+        print(f"Studio picture destination fault for {path}: {error}", file=sys.stderr)
+        target = send_hold.UnknownDestination(kind="unknown", path=path)
+    return send_hold.PictureBatch(count=number, target=target, results={})
 
 
-def _notice(root: Path, target: dict[str, str], key: str, line: str) -> None:
-    if "picture_submission" in target:
-        scoped = new_item_dialog.read_submission_key(target["picture_submission"])
+def _send(recipient: staff.StaffId, label: str, key: str, line: str) -> None:
+    delivery = change_page.send_to_staff(recipient, change_page.SENDER, f"{label}\n{line}", key=key)
+    if isinstance(delivery, change_page.FailedDelivery):
+        raise OSError("Studio could not deliver the picture.")
+
+
+def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: str) -> None:
+    if target["kind"] == "submission":
+        scoped = new_item_dialog.read_submission_key(target["submission"])
         with review_submissions.scoped_submission(scoped) as located:
             recipient = located.destination.owner
-        label = scoped.item_id
-    elif target["path"] == images.PAGE_PATH:
-        label = target["image"]
-        recipient = images.attach_answer_picture(root, label, target.get("picture_answer", ""), line)
-    else:
-        keeper, label = target.get("keeper", ""), target.get("id", "")
-        if "list_key" in target:
-            keeper, _, label = target["list_key"].partition("/")
-        if row := target.get("row"):
-            destination = the_list.review_fallback_destination(row)
-            if not isinstance(destination, list_destination.ListDestination):
-                item = review_items.read_reply_target(root, row, staff.snapshot())
-                destination = review_actions.review_destination(item)
-                if not isinstance(destination, list_destination.ListDestination):
-                    _ = change_page.send_to_staff(item.owner, change_page.SENDER, f"{row}\n{line}", key=key)
-                    return
-            keeper, label = destination.keeper, f"L{destination.number}"
-        owner = staff.StaffId(keeper)
-        item_record = list_records.load(owner, label)
-        feedback = list_records.PageFeedback(key, f"{label}\n{line}", action="action-words", recipient=item_record.producer)
-        if the_list.save_feedback(owner, label, feedback).state != "sent":
-            list_page.deliver(review_actions.ListFeedbackDelivery(owner, label, key))
+        _send(recipient, scoped.item_id, key, line)
         return
-    _ = change_page.send_to_staff(recipient, change_page.SENDER, f"{label}\n{line}", key=key)
+    if target["kind"] == "kill":
+        _send(staff.StaffId(target["recipient"]), "Builds Kill " + target["reference"], key, line)
+        return
+    if target["kind"] == "question":
+        recipient = images.attach_question_picture(root, target["image"], target["question"], key, line)
+        _send(recipient, target["image"] + "/" + target["question"], key, line)
+        return
+    if target["kind"] == "answer":
+        route = images.attach_answer_picture(root, target["image"], target["answer"], line)
+        if not isinstance(route, images.JoinedAnswer):
+            _send(route, target["image"], key, line)
+        return
+    if target["kind"] == "unknown":
+        # A repeat cannot find a destination. The picture stays saved, and the log gives its place.
+        print(f"Studio picture fault: no destination for {target['path']}. {line}", file=sys.stderr)
+        return
+    if target["kind"] == "review":
+        row = target["row"]
+        destination = the_list.review_fallback_destination(row)
+        if not isinstance(destination, list_destination.ListDestination):
+            item = review_items.read_reply_target(root, row, staff.snapshot())
+            destination = review_actions.review_destination(item)
+            if not isinstance(destination, list_destination.ListDestination):
+                _send(item.owner, row, key, line)
+                return
+        owner, label = destination.keeper, f"L{destination.number}"
+    else:
+        owner, label = staff.StaffId(target["keeper"]), target["item"]
+    item_record = list_records.load(owner, label)
+    feedback = list_records.PageFeedback(key, f"{label}\n{line}", action="action-words", recipient=item_record.producer)
+    if the_list.save_feedback(owner, label, feedback).state != "sent":
+        list_page.deliver(review_actions.ListFeedbackDelivery(owner, label, key))
 
 
-def receive(root: Path, holds: send_hold.Holds, hold: str, identity: str, name: str,
+def receive(root: Path, holds: send_hold.Holds, hold: str, number: str, name: str,
             media_type: str, data: bytes, *, too_large: bool = False) -> dict[str, str]:
-    if not send_hold.valid_hold_id(hold) or not send_hold.valid_hold_id(identity):
-        raise ValueError("Invalid picture address.")
+    if not send_hold.valid_hold_id(hold) or not re.fullmatch("[1-9][0-9]*", number):
+        raise InvalidPicture("Invalid picture address.")
     with _locks[int(hold, 16) % len(_locks)]:
         saved = holds.pictures(hold)
-        picture = declared(saved["manifest"], identity, name)
-        if previous := saved["results"].get(identity):
-            return previous
-        limits = new_item_dialog.read_new_item_limits()
-        target = saved["target"]
-        try:
-            if not data and not too_large:
-                raise review_submissions.SubmissionError("The browser could not read the picture.")
-            if too_large:
-                raise review_submissions.SubmissionError(f"The picture exceeds {limits.image_bytes} bytes.")
-            used = sum(int(row.get("bytes", "0")) for row in saved["results"].values())
-            if picture.number > limits.images or used + len(data) > limits.total_image_bytes:
-                raise review_submissions.SubmissionError("The pictures exceed the attachment limits.")
-            path = review_submissions.save_picture_bytes(media_type, data)
-            if "picture_submission" in target:
-                scoped = new_item_dialog.read_submission_key(target["picture_submission"])
-                review_submissions.attach_picture(scoped, picture.number, path)
-            result = {"result": "stored", "name": picture.name, "path": str(path), "bytes": str(len(data))}
-            line = f"Picture {picture.number} ({picture.name}) {path}"
-        except review_submissions.SubmissionError as error:
-            reason = " ".join(str(error).splitlines())
-            result = {"result": "unreadable", "name": picture.name, "reason": reason}
-            line = f"Picture {picture.number} ({picture.name}) {reason}"
-        key = hashlib.sha256(f"{hold}/{identity}".encode()).hexdigest()[:32]
-        _notice(root, target, key, line)
-        holds.record_picture(hold, identity, result)
+        if len(number) > len(str(saved["count"])) or (index := int(number)) > saved["count"]:
+            raise InvalidPicture("The picture does not belong to this send.")
+        result = saved["results"].get(number)
+        if result is None:
+            result = _store(saved, index, name, media_type, data, too_large)
+            holds.record_picture(hold, number, {**result, "notice": "pending"})
+        elif "notice" not in result:
+            return result
+        else:
+            result = dict(result)
+            del result["notice"]
+        detail = result["path"] if result["result"] == "stored" else result["reason"]
+        line = f"Picture {number} ({result['name']}) {detail}"
+        key = hashlib.sha256(f"{hold}/{number}".encode()).hexdigest()[:32]
+        _notice(root, saved["target"], key, line)
+        holds.record_picture(hold, number, result)
         return result
+
+
+def _store(saved: send_hold.PictureBatch, index: int, name: str, media_type: str, data: bytes,
+           too_large: bool) -> dict[str, str]:
+    name = " ".join(name.splitlines()) or f"Picture {index}"
+    limits = new_item_dialog.read_new_item_limits()
+    target = saved["target"]
+    try:
+        if not data and not too_large:
+            raise review_submissions.SubmissionError("The browser could not read the picture.")
+        if too_large:
+            raise review_submissions.SubmissionError(f"The picture exceeds {limits.image_bytes} bytes.")
+        used = sum(int(row.get("bytes", "0")) for row in saved["results"].values())
+        if index > limits.images or used + len(data) > limits.total_image_bytes:
+            raise review_submissions.SubmissionError("The pictures exceed the attachment limits.")
+        path = review_submissions.save_picture_bytes(media_type, data)
+        if target["kind"] == "submission":
+            scoped = new_item_dialog.read_submission_key(target["submission"])
+            review_submissions.attach_picture(scoped, index, path)
+        return {"result": "stored", "name": name, "path": str(path), "bytes": str(len(data))}
+    except review_submissions.SubmissionError as error:
+        reason = " ".join(str(error).splitlines())
+        return {"result": "unreadable", "name": name, "reason": reason}

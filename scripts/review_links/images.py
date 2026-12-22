@@ -194,7 +194,12 @@ def image_review(status: change_page.DeliveryStatus, record: image_store.ImageRe
         if saved["answer"] is None:
             target = change_page.image_question_target(images_root(status.root) / record["id"] / image_store.RECORD, record)
             _ = pending.setdefault(saved["question_id"], target.saved(question_record.read(saved)))
-    shown = _with_questions(record, questions)
+    shown: image_store.ImageRecord = _with_questions(record, questions)
+    if pictures := record.get("question_pictures"):
+        # The receipt matches the original words. Add the lines only to the question on the page.
+        shown = {**shown, "questions": [
+            {**row, "words": "\n".join((row["words"], *pictures.get(row["question_id"], {}).values()))}
+            for row in shown.get("questions", [])]}
     if not pending:
         return ImageReview(shown)
     with status.locked():
@@ -1576,18 +1581,49 @@ def save_answer(root: Path, identity: str, answer: str, feedback: str, round_id:
                             claim if isinstance(claim, file_lock.ExclusiveLock) else None)
 
 
-def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> staff.StaffId:
-    """Add the line once. Keep the original words for the answer receipt."""
+def saved_question_id(root: Path, identity: str, words: str) -> str:
+    """Recover the question when a restart supplies only the words receipt."""
+    record = image_store.read_record(images_root(root) / identity)
+    if "list_item" in record:
+        item = list_records.load(_linked_image_keeper(record, record["list_item"]), record["list_item"])
+        record = _with_questions(record, _picture_questions(record, item))
+    for row in reversed(record.get("questions", [])):
+        if row["words"] == words:
+            return row["question_id"]
+    raise ValueError("The image has no matching question.")
+
+
+def attach_question_picture(root: Path, identity: str, question: str, key: str, line: str) -> staff.StaffId:
     directory = images_root(root)
     with file_lock.exclusive(directory / LOCK):
-        if not key:
-            return staff.StaffId(image_store.read_record(directory / identity)["owner"])
+        record = image_store.read_record(directory / identity)
+        lines = record.setdefault("question_pictures", {}).setdefault(question, {})
+        if key not in lines:
+            lines[key] = line
+            image_store.write_record(directory / identity, record)
+        return staff.StaffId(record["owner"])
+
+
+class JoinedAnswer(Enum):
+    PENDING = "The answer includes the picture."
+
+
+def attach_answer_picture(root: Path, identity: str, key: str, line: str) -> staff.StaffId | JoinedAnswer:
+    """Choose one delivery while the answer sender cannot change its state."""
+    directory = images_root(root)
+    lock = _answer_receipt(directory, identity, key).with_suffix(".lock")
+    with file_lock.exclusive(lock), file_lock.exclusive(directory / LOCK):
         answers = image_store.read_answers(directory, identity)
         attempt = answers["attempts"][key]
+        recipient = attempt["recipients"][-1] if attempt["recipients"] else answers["owner"]
         if line not in attempt["message"].splitlines():
             attempt["message"] += "\n" + line
+            if recipient not in attempt["confirmed"] and not attempt.get("pending") and recipient not in attempt.get("waits", {}):
+                attempt.setdefault("joined_pictures", []).append(line)
             image_store.write_answers(directory, answers)
-        return staff.StaffId(attempt["recipients"][-1] if attempt["recipients"] else answers["owner"])
+        if line in attempt.get("joined_pictures", []):
+            return JoinedAnswer.PENDING
+        return staff.StaffId(recipient)
 
 
 def deliver_saved_answer(saved: SavedImageAnswer) -> None:

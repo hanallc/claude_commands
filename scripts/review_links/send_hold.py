@@ -92,9 +92,51 @@ class PendingFile(TypedDict):
     token_checked: NotRequired[Literal[True]]
 
 
+class FiledSubmission(TypedDict):
+    kind: Literal["submission"]
+    submission: str
+
+
+class ListPicture(TypedDict):
+    kind: Literal["list"]
+    keeper: str
+    item: str
+
+
+class ReviewPicture(TypedDict):
+    kind: Literal["review"]
+    row: str
+
+
+class AnswerPicture(TypedDict):
+    kind: Literal["answer"]
+    image: str
+    answer: str
+
+
+class QuestionPicture(TypedDict):
+    kind: Literal["question"]
+    image: str
+    question: str
+
+
+class KillPicture(TypedDict):
+    kind: Literal["kill"]
+    reference: str
+    recipient: str
+
+
+class UnknownDestination(TypedDict):
+    kind: Literal["unknown"]
+    path: str
+
+
+type PictureDestination = FiledSubmission | ListPicture | ReviewPicture | AnswerPicture | QuestionPicture | KillPicture | UnknownDestination
+
+
 class PictureBatch(TypedDict):
-    manifest: str
-    target: dict[str, str]
+    count: int
+    target: PictureDestination
     results: dict[str, dict[str, str]]
 
 
@@ -620,7 +662,8 @@ class Holds:
         self._active[hold_id] = saved
         if hold_id not in self._targets:
             self._targets[hold_id] = save_log.target(saved["path"], base64.b64decode(saved["body"]))
-        item = self._targets[hold_id].item
+        # A status request can read the saved words while the owner message waits.
+        item = "" if urlsplit(saved["path"]).path == "/console/review-save-failure" else self._targets[hold_id].item
         self._order[hold_id] = self.shared_values(saved) | (frozenset((item,)) if item else frozenset())
         if saved["state"] == "applying":
             self._recovering.add(hold_id)
@@ -943,9 +986,9 @@ class Holds:
         target = self._targets[hold_id]
         released.update(item=target.item, action=target.action, log_offset=save_log.end(self._folder.parent))
         saved = self._active[hold_id]
-        manifest = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
-        if manifest and self._picture_receipt and 200 <= response.status < 300:
-            released["pictures"] = self._picture_receipt(manifest, saved, response)
+        count = next((value for name, value in saved["headers"].items() if name.lower() == PICTURES_HEADER.lower()), "")
+        if count and self._picture_receipt and 200 <= response.status < 300:
+            released["pictures"] = self._picture_receipt(count, saved, response)
         digest = saved.get("digest")
         if saved["path"] in self.new_item_paths:
             original = base64.b64decode(saved["body"])
