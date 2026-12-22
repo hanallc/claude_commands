@@ -400,11 +400,74 @@ class ChangeMoveTests(ListPageFixture):
             staff_send.assert_not_called()
 
     def test_moved_question_keeps_its_orders(self) -> None:
+        self.follow_questions("open")
+
+    def test_moved_question_of_a_closed_item_keeps_its_orders(self) -> None:
+        self.follow_questions("closed before the move")
+
+    def test_close_of_the_item_keeps_the_orders_of_a_waiting_question(self) -> None:
+        self.follow_questions("closed while a question waits")
+
+    def test_close_of_the_item_ends_a_question_with_the_verdict_on_both_routes(self) -> None:
+        doc = self.root / "sdlc-production.md"
+        _ = doc.write_text(f"# sdlc\n\n{change_review.LIST_HEADER} `{self.path}`\n")
+        members = staff.StaffSnapshot((MORTY, replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))))
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
+        store = r.item_store(MORTY.id)
+        later = ASKED + timedelta(days=1)
+        shown: list[str] = []
+        with patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent), "REVIEW_LINKS_ROOT": str(self.root / "reviews")}):
+            for route in (list_settings.Route.SOURCE, list_settings.Route.MOVED):
+                with self.subTest(route=route):
+                    list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.SOURCE})
+                    item = replace(self.add("Check the close", ItemState.WORKING), reviews=(KEY,))
+                    with store.locked():
+                        the_list.save_item(store, item)
+                    cells = row("C1", item, events=(ASK,)) | {"Producer": str(OWNER.id), "Production": str(OWNER.id)}
+                    _ = self.path.write_text(table(cells))
+                    _ = self.delivery(question={"question_id": SLOT, "text": QUESTION}, handed_at=ASKED.isoformat())
+                    if route is list_settings.Route.MOVED:
+                        _ = self.save(item, self.history(item))
+                        list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: route})
+                    self.assertEqual(len(the_list.due_change_question_orders(store, members, later)), 1)
+                    _ = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
+                    self.assertEqual(the_list.due_change_question_orders(store, members, later), [])
+                    opened = the_list.reopen(MORTY.id, item.id, source="nate")
+                    shown.append(list_page.action_state(MORTY.id, opened)["reply_chip"])
+                    self.assertEqual(the_list.due_change_question_orders(store, members, later), [])
+        self.assertEqual(shown[0], shown[1])
+
+    def test_moved_question_with_no_time_or_owner_gets_its_orders(self) -> None:
+        store = r.item_store(MORTY.id)
+        with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, OWNER))):
+            item = self.add("Check the orders", ItemState.WORKING)
+            cells = row("C1", item, events=(ASK,)) | {"Producer": str(OWNER.id), "Production": str(OWNER.id)}
+            _ = self.path.write_text(table(cells))
+            _ = self.delivery(question={"question_id": SLOT, "text": QUESTION})
+            saved = self.save(item, self.history(item))
+        list_settings.write_routes(store.folder(), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        thread = saved.conversation
+        assert thread is not None
+        prompt = replace(thread.messages[-1], time=exchange.TimeNotRecorded.ABSENT)
+        with store.locked():
+            the_list.save_item(store, replace(saved, conversation=replace(thread, messages=(*thread.messages[:-1], prompt))))
+        for members, owner, reminder in (
+                (staff.StaffSnapshot((MORTY, OWNER)), OWNER.id, the_list.QuestionReminder.OWNER),
+                (staff.StaffSnapshot((MORTY,)), None, the_list.QuestionReminder.PRODUCER)):
+            with self.subTest(owner=owner):
+                order, = the_list.due_change_question_orders(store, members, ASKED)
+                self.assertEqual((order.owner, order.reminder, order.producer, order.question.question_id, order.question.asked_at),
+                                 (owner, reminder, MORTY.id, SLOT, ""))
+
+    def follow_questions(self, case: str) -> None:
+        """Follow three questions on one change: before the move, until an answer, and until a verdict."""
         doc = self.root / "sdlc-production.md"
         _ = doc.write_text("# sdlc\n")
         members = staff.StaffSnapshot((MORTY, replace(OWNER, doc=staff.LiveDoc(local_machine(), doc))))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         item = self.add("Check the orders", ItemState.WORKING)
+        if case == "closed before the move":
+            item = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
         cells = row("C1", item, events=(ASK,)) | {"Producer": str(OWNER.id), "Production": str(OWNER.id)}
         _ = self.path.write_text(table(cells))
         _ = self.delivery(question={"question_id": SLOT, "text": QUESTION}, handed_at=ASKED.isoformat())
@@ -446,6 +509,15 @@ class ChangeMoveTests(ListPageFixture):
                         _ = status.save_question_answer(page, "C1", SLOT, ANSWER)
                     asked = status.ask(page, "C1", f"Which {end} is next?")
                     assert isinstance(asked, change_page.QuestionDelivery)
+                    if case == "closed while a question waits" and end == "answer":
+                        # The close gives the change its verdict. A failed verdict write leaves the question open.
+                        with patch.object(change_review, "record_close_verdicts"):
+                            _ = the_list.close(MORTY.id, item.id, "Finished.", source="nate")
+                    current = r.load(MORTY.id, item.id)
+                    assert current.conversation is not None
+                    closed = case != "open"
+                    self.assertEqual((current.state is ItemState.CLOSED,
+                                      current.conversation.turn is exchange.ConversationTurn.CLOSED), (closed, closed))
                     later = datetime.now(ASKED.tzinfo) + timedelta(hours=1)
                     due = the_list.due_change_question_orders(store, members, later)
                     self.assertEqual([order.question.question_id for order in due], [asked.question_id])

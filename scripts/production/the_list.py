@@ -3627,12 +3627,15 @@ def _move_question(item: ListItem, move: QuestionMove, state: ItemState, moment:
 
 
 def _close_conversation(item: ListItem) -> ListItem:
+    """Close the conversation and cancel its open questions. A question on an open change still waits for its answer."""
+    from scripts.production import item_changes
     conversation = item.conversation
     if conversation is None or conversation.turn is list_exchange.ConversationTurn.CLOSED:
         return item
     replies = conversation.replies()
+    waiting = {message.id for _, message in item_changes.waiting_questions(item)}
     cancelled = frozenset(message.id for message in conversation.messages
-                          if message.recipient is not None and message.id not in replies)
+                          if message.recipient is not None and message.id not in replies and message.id not in waiting)
     return replace(item, conversation=replace(conversation, turn=conversation.next_turn(end=True),
                                                cancelled=conversation.cancelled | cancelled))
 
@@ -6968,8 +6971,7 @@ class QuestionReminder(StrEnum):
     PRODUCER = "producer"
 
 
-_QUESTION_WATCH_FIELDS = frozenset({"questions", "state"})
-_CHANGE_QUESTION_WATCH_FIELDS = frozenset({"conversation", "state"})
+_QUESTION_WATCH_FIELDS = frozenset({"questions", "conversation", "state"})
 
 
 def _question_receipts(keeper_folder: Path) -> Path:
@@ -7074,25 +7076,42 @@ def _send_question_order(order: QuestionOrder, receipts: Path, members: staff.St
     write_text_atomic(receipt, now().isoformat() + "\n", new_file_mode=0o600)
 
 
-def due_question_reminders(store: record_store.NumberedRecords, moment: datetime
+type QuestionHeaders = dict[str, dict[str, str]]
+
+
+def question_headers(store: record_store.NumberedRecords) -> QuestionHeaders:
+    """Read each item header one time, for the questions on items and on their changes."""
+    found: QuestionHeaders = {}
+    for path in sorted(store.folder().glob("L*.md")):
+        operation_deadline.check()
+        try:
+            with path.open(encoding="utf-8", newline="\n") as stream:
+                header = issues.read_numbered_header(stream)
+            values = issues.encoded_numbered_header_values(header, _QUESTION_WATCH_FIELDS)
+            found[path.stem] = {name: issues.decode_numbered_field(words[0]) for name, words in values.items()}
+        except (ValueError, OSError) as error:
+            print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
+    return found
+
+
+def due_question_reminders(store: record_store.NumberedRecords, moment: datetime, headers: QuestionHeaders | None = None
                            ) -> list[tuple[ListItem, question_record.Question, QuestionReminder]]:
     """Return the orders that are due now. A Closed or Parked item gets no order."""
     receipts = _question_receipts(store.folder())
     due: list[tuple[ListItem, question_record.Question, QuestionReminder]] = []
-    for path in sorted(store.folder().glob("L*.md")):
+    for identity, fields in (question_headers(store) if headers is None else headers).items():
+        if fields.get("state") == ItemState.CLOSED or "null" not in fields.get("questions", ""):
+            continue
         operation_deadline.check()
         try:
-            fields = record_store.read_header(path, keys=_QUESTION_WATCH_FIELDS)
-            if fields.get("state") == [ItemState.CLOSED.value] or "null" not in "".join(fields.get("questions", [])):
-                continue
-            item = list_records.load(store.owner, path.stem)
+            item = list_records.load(store.owner, identity)
             if item.parked_until is not NoTimestamp.UNSET:
                 continue
             due.extend((item, question, reminder) for question in item.questions if question.answer is None
                        for reminder in (_question_reminder_due(item.id, question, receipts, moment),)
                        if reminder is not None)
         except (ListError, ValueError, OSError) as error:
-            print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
+            print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
     return due
 
 
@@ -7167,31 +7186,31 @@ def _keep_change_receipts(receipts: Path, key: str, item_id: str, question: ques
 
 
 def _moved_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
-                                  moment: datetime) -> list[QuestionOrder]:
-    """Read the open questions on changes from the conversations of their List items."""
+                                  moment: datetime, headers: QuestionHeaders) -> list[QuestionOrder]:
+    """Read the open questions on changes from the conversations of their List items, also of a Closed item."""
     from scripts.production import item_changes
     due: list[QuestionOrder] = []
-    for path in sorted(store.folder().glob("L*.md")):
+    for identity, fields in headers.items():
+        if "source_slot" not in (words := fields.get("conversation", "")):
+            continue
         operation_deadline.check()
         try:
-            fields = record_store.read_header(path, keys=_CHANGE_QUESTION_WATCH_FIELDS)
-            if fields.get("state") == [ItemState.CLOSED.value] or "source_slot" not in "".join(fields.get("conversation", [])):
+            conversation = list_exchange.decode_conversation(words)
+            if conversation is None or not any(message.source_slot for message in conversation.waiting()):
                 continue
-            item = list_records.load(store.owner, path.stem)
+            item = list_records.load(store.owner, identity)
             for key, question in item_changes.open_questions(item):
                 owner = _change_question_owner(item_changes.cells(item, key), members)
-                if owner is None:
-                    continue
                 _keep_change_receipts(_question_receipts(store.folder()), key, item.id, question)
                 if order := change_question_order(store, key, item.id, question, owner, members, moment):
                     due.append(order)
         except (ListError, ValueError, OSError) as error:
-            print(f"the_list: {path.stem}: question reminder: {error}", file=sys.stderr)
+            print(f"the_list: {identity}: question reminder: {error}", file=sys.stderr)
     return due
 
 
 def due_change_question_orders(store: record_store.NumberedRecords, members: staff.StaffSnapshot,
-                               moment: datetime) -> list[QuestionOrder]:
+                               moment: datetime, headers: QuestionHeaders | None = None) -> list[QuestionOrder]:
     """Return the due orders for the questions on open changes.
 
     A change with a verdict gets no order. After the move of the changes, the List items hold the questions.
@@ -7199,7 +7218,7 @@ def due_change_question_orders(store: record_store.NumberedRecords, members: sta
     from scripts.production import change_review, change_routing, list_settings
     folder = change_routing.lists_directory_if_configured()
     if list_settings.read_routes(store.folder())[list_settings.Family.CHANGES] is list_settings.Route.MOVED:
-        return _moved_change_question_orders(store, members, moment)
+        return _moved_change_question_orders(store, members, moment, question_headers(store) if headers is None else headers)
     if folder is None:
         return []
     root = change_routing.review_root()
@@ -7246,14 +7265,15 @@ def remind_unanswered_questions(store: record_store.NumberedRecords, members: st
     from scripts.production import change_review
     receipts = _question_receipts(store.folder())
     moment = now()
+    headers = question_headers(store)
     answer = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer"
     orders = [QuestionOrder(item.id, f"List item {item.number}", question, reminder,
                             _question_owner(item, question, store.owner), item.producer or store.owner,
                             f"{answer} {item.id} --keeper {store.owner} --question {question.question_id} --text '<your answer>'")
-              for item, question, reminder in due_question_reminders(store, moment)]
+              for item, question, reminder in due_question_reminders(store, moment, headers)]
     _send_question_orders(orders, receipts, members, moment)
     try:
-        changes = due_change_question_orders(store, members, moment)
+        changes = due_change_question_orders(store, members, moment, headers)
     except (change_review.ChangeReviewError, ValueError, OSError) as error:
         print(f"the_list: changes: question reminder: {error}", file=sys.stderr)
         return
@@ -10361,7 +10381,14 @@ def reopen(keeper: staff.StaffId, identity: str, *, source: str,
             item = _with_item_changes(item, fields)
             state = item.state
         if item.conversation is not None:
-            item = replace(item, conversation=replace(item.conversation, turn=item.conversation.next_turn(reopen=True)))
+            from scripts.production import item_changes
+            # The close gives each open change its verdict. The question on the change ended then.
+            ended = item_changes.ended_questions(item)
+            conversation = replace(item.conversation, cancelled=item.conversation.cancelled | ended)
+            turn = conversation.next_turn(reopen=True)
+            if ended and turn is list_exchange.ConversationTurn.NATE:
+                turn = list_exchange.ConversationTurn.CLOSED
+            item = replace(item, conversation=replace(conversation, turn=turn))
         if not answered and item.question_kind is QuestionItemKind.TO_NATE and _new_model(keeper):
             state = ItemState.WORKING
             if waits_for_nate_answer(item):

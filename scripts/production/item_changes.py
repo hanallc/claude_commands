@@ -166,18 +166,32 @@ def _row(item: ListItem, report: ListReport, details: ChangeDetails,
     return row
 
 
-def open_questions(item: ListItem) -> Iterator[tuple[str, question_record.Question]]:
-    """Read each question of nate that waits on a change. Feedback and a change with a verdict do not wait."""
-    if item.conversation is None:
-        return
-    answered = item.conversation.replies().keys() | item.conversation.cancelled
-    for message in item.conversation.messages:
+def _waiting_prompts(item: ListItem) -> Iterator[tuple[str, ChangeDetails, list_exchange.Message]]:
+    for message in item.conversation.waiting() if item.conversation else ():
         key = message.id.rpartition("/")[0]
-        if message.recipient is None or not message.source_slot or message.id in answered or key not in item.record_details:
-            continue
-        details = cast(ChangeDetails, item.record_details[key])
-        if details.get("withdrawn") or details.get("verdict") or message.source_slot in details.get("feedback_ids", []):
-            continue
+        if message.source_slot and key in item.record_details:
+            yield key, cast(ChangeDetails, item.record_details[key]), message
+
+
+def waiting_questions(item: ListItem) -> Iterator[tuple[str, list_exchange.Message]]:
+    """Read each question of nate that waits on a change. Feedback and a change with a verdict do not wait.
+
+    The state of the item does not count: a question on a change of a Closed item also waits.
+    """
+    for key, details, message in _waiting_prompts(item):
+        if not (details.get("withdrawn") or details.get("verdict") or message.source_slot in details.get("feedback_ids", [])):
+            yield key, message
+
+
+def ended_questions(item: ListItem) -> frozenset[str]:
+    """Name each question without a reply on a change that has a verdict."""
+    return frozenset(message.id for _, details, message in _waiting_prompts(item)
+                     if details.get("withdrawn") or details.get("verdict"))
+
+
+def open_questions(item: ListItem) -> Iterator[tuple[str, question_record.Question]]:
+    """Read each waiting question as the reminder job takes it. A question with no saved time has an empty time."""
+    for key, message in waiting_questions(item):
         asked = message.time.isoformat() if isinstance(message.time, datetime) else ""
         yield key, question_record.Question(message.source_slot, asked, message.words)
 

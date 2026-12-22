@@ -372,8 +372,8 @@ def question_orders(keeper: staff.StaffId, moment: datetime, *hours: int) -> tup
     return tuple(sent)
 
 
-def ask_change(plan: family_move.Plan, stopped: str) -> AskedChange:
-    """Put a sent question of nate on the last open change that can take one."""
+def ask_change(plan: family_move.Plan, stopped: str, *, closed: bool) -> AskedChange:
+    """Put a sent question of nate on the last open change that can take one, on an open or a Closed item."""
     status = change_page.DeliveryStatus(review_link.review_root())
     members = staff.snapshot()
     for row in reversed(plan.moved()):
@@ -386,7 +386,7 @@ def ask_change(plan: family_move.Plan, stopped: str) -> AskedChange:
         snapshot = change_review.review_snapshot(path)
         cells = next((entry for entry in snapshot.pending if entry["#"] == number), None)
         if (cells is None or cells.get("Verdict") or cells.get(change_review.ITEM) != item.id
-                or item.state is list_records.ItemState.CLOSED or not item.producer
+                or (item.state is list_records.ItemState.CLOSED) is not closed or not item.producer
                 or item.parked_until is not list_records.NoTimestamp.UNSET):
             continue
         assignment = change_page.list_routing({path: snapshot}).owner_and_production(path, cells)
@@ -405,9 +405,9 @@ def ask_change(plan: family_move.Plan, stopped: str) -> AskedChange:
         orders = question_orders(plan.keeper, the_list.now(), 1, 2)
         found = tuple(order for order in orders if identity in order[1])
         assert [target for target, _ in found] == [unit.id, item.producer], orders
-        print(f"The question on {key} ({item.id}) sent its two orders before the move.", flush=True)
+        print(f"The question on {key} ({item.id}, {item.state}) sent its two orders before the move.", flush=True)
         return AskedChange(key, page, identity, found)
-    raise RuntimeError("The plan has no open change for a new question.")
+    raise RuntimeError(f"The plan has no open change for a new question on {'a Closed' if closed else 'an open'} item.")
 
 
 def check_question_orders(keeper: staff.StaffId, asked: AskedChange, proof: Proof) -> None:
@@ -435,20 +435,20 @@ def check_question_orders(keeper: staff.StaffId, asked: AskedChange, proof: Proo
     saved = sorted(receipts.glob(f"*-{asked.question_id}-*"))
     moved = [path.rename(path.with_name(asked.key.replace("/", "-") + path.name[path.name.index("-"):])) for path in saved]
     later = question_orders(keeper, the_list.now(), 72)
-    proof.check("receipts with the change key also stop a second order, and the job keeps them",
+    proof.check(f"receipts with the key {asked.key} also stop a second order, and the job keeps them",
                 len(saved) == 2 and not any(asked.question_id in name for _, name in later)
                 and all(path.exists() for path in (*saved, *moved)), 0)
     answer(asked.question_id)
     second = ask("Which shape does this change use?")
     proof.check(f"a new question on the moved {asked.key} waits for its orders", second in waiting(), 0)
     orders = [order for order in question_orders(keeper, the_list.now(), 1, 2, 3) if second in order[1]]
-    proof.check("the new question sends one order to the unit and one to the producer",
+    proof.check(f"the new question on {asked.key} sends one order to the unit and one to the producer",
                 [target for target, _ in orders] == targets, 0)
     answer(second)
     third = ask("Which size does this change use?")
-    proof.check("the next question on the change waits for its orders", third in waiting(), 0)
+    proof.check(f"the next question on {asked.key} waits for its orders", third in waiting(), 0)
     _ = change_review.record_verdict(asked.page.review_list, number, "works", change_review.today(), asked.page.production)
-    proof.check("an answer or a verdict ends the orders of each question",
+    proof.check(f"an answer or a verdict ends the orders of each question on {asked.key}",
                 not {asked.question_id, second, third} & set(waiting()), 0)
 
 
@@ -1610,8 +1610,9 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
         item = items[identity]
         thread = item.conversation
         state = list_records.ItemState.DELIVERED if identity in plan.delivered else original[identity]["state"]
+        turn = list_exchange.ConversationTurn.CLOSED if state == list_records.ItemState.CLOSED else item.producer
         proof.check(f"{identity} is {state} and waits for its producer",
-                    item.state == state and thread is not None and thread.turn == item.producer
+                    item.state == state and thread is not None and thread.turn == turn
                     and prompt not in thread.cancelled and prompt not in thread.replies()
                     and [m.recipient for m in thread.messages if m.id == prompt] == [item.producer], 0)
     closed = [item for item in items.values() if item.state is list_records.ItemState.CLOSED and item.conversation]
@@ -1675,7 +1676,7 @@ def main() -> int:
     initial = family_move.make_plan(family)
     claim = stop_answer(initial)
     verdict = stop_verdict(initial) if family is Family.CHANGES else None
-    asked = ask_change(initial, verdict.key) if verdict else None
+    asked = tuple(ask_change(initial, verdict.key, closed=closed) for closed in (False, True)) if verdict else ()
     plan = family_move.make_plan(family)
     marks = show_marks(plan) if family is Family.CHANGES else {}
     card = answer_card(plan) if family is Family.CHANGES else ""
@@ -1857,9 +1858,10 @@ def main() -> int:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
         _check_changes(plan, proof, verdicts, seen, feedback, marks, card)
-        assert asked
-        proof.check(f"the question on {asked.key} gets no second order after the move",
-                    not any(asked.question_id in name for _, name in question_orders(plan.keeper, the_list.now(), 3, 4, 48)), 0)
+        orders = question_orders(plan.keeper, the_list.now(), 3, 4, 48)
+        for question in asked:
+            proof.check(f"the question on {question.key} gets no second order after the move",
+                        not any(question.question_id in name for _, name in orders), 0)
     if view is not None:
         # A record that did not name its item shows before the move. Its item hides it after the move, as each other item does.
         after_move = NateView.read(family)
@@ -1912,8 +1914,8 @@ def main() -> int:
         retry_saved_publication(plan.keeper, path, change_review.production_doc("linus", record=record), record, proof)
         _close_efficiencies(plan, proof)
         _change_forms(plan, proof)
-        assert asked
-        check_question_orders(plan.keeper, asked, proof)
+        for question in asked:
+            check_question_orders(plan.keeper, question, proof)
         _released_history(plan, proof)
     if family is Family.QUESTIONS:
         for identity, state in states.items():
