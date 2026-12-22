@@ -2097,6 +2097,37 @@ class SendTests(SendFixture):
 
     def test_older_handoff_cannot_block_later_results(self) -> None:
         self.check_uncertain_results(2, attempted=True)
+        director = self.staff_rows["director"]
+        worker = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(director.id))
+        self.staff_rows["recipient"] = worker
+        bodies = [f"Detached run: {name}\n" + "details " * 80 + f"\nLog: /private/{name}" for name in ("A", "B")]
+        for body in bodies:
+            send.queue_run_result(worker.id, body[-1], body)
+        source = send.queue_path(send.staff_queue_key(worker.id))
+        target = send.queue_path(send.staff_queue_key(director.id))
+        expiry = max(row["kept_notice_at"] for row in send.read_queue(source))
+
+        def wake(identity: staff.StaffId) -> bool:
+            review_hold.mark_kept(identity)
+            return True
+
+        with (mock.patch.object(send, "now", return_value=datetime.fromtimestamp(expiry, timezone.utc)),
+              mock.patch.object(review_hold, "request_kept_delivery", side_effect=wake)):
+            with mock.patch.object(send, "_send", self.busy_director):
+                for body in bodies:
+                    send.deliver_kept(worker.id)
+                    self.assertTrue(any(body in item["text"] for item in send.read_queue(target)), body[-1])
+                    self.assertEqual(len(send.read_queue(source)), 2)
+            for _ in bodies:
+                send.deliver_kept(director.id)
+            for body in bodies:
+                self.assertTrue(any(body in item.text and item.to.endswith("director.sock") for item in self.relayed))
+
+    def busy_director(self, incoming: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
+        message = send.Message(incoming.to, incoming.sender or "send.py", "Result", incoming.text or "",
+                               incoming.key, once_per_key=incoming.once_per_key, result_context=incoming.result_context)
+        return send.keep_after_busy_lock(message, incoming, self.staff_rows["director"], membership,
+                                         send.now(), "busy", keeps=True)
 
     def test_retained_result_gets_a_turn_during_continuous_arrivals(self) -> None:
         director = self.result_mailboxes()
@@ -2143,6 +2174,10 @@ class SendTests(SendFixture):
         for stopped in (True, False):
             with self.subTest(stopped=stopped):
                 body = f"Detached run: peer stop {stopped}"
+                worker = self.staff_rows["recipient"]
+                send.queue_run_result(worker.id, f"stop-{stopped}", body, after_stop=stopped)
+                source = send.queue_path(send.staff_queue_key(worker.id))
+                pending = source.read_bytes()
                 key = f"kept-handoff:kept-attempt:stop-{stopped}"
                 context = send.ResultContext(role="handoff", after_stop=stopped)
                 message = send.Message(address, "send.py", "Result", body, key, once_per_key=True, result_context=context)
@@ -2152,13 +2187,15 @@ class SendTests(SendFixture):
                     send.remote(message, "peer", options)
                 command, = peer.call_args.args[1]
                 with mock.patch.dict(os.environ, {"SSH_CONNECTION": "127.0.0.1 50000 127.0.0.1 22"}):
-                    remote = send.parse([*shlex.split(command.removeprefix(send.REMOTE)), "--text", body])
+                    args = [*shlex.split(command.removeprefix(send.REMOTE)), "--text", body]
+                    remote = send.parse(args)
+                    index = args.index("--result-context")
+                    older = send.parse(args[:index] + args[index + 2:])
 
-                def busy(incoming: send.Options, *, membership: staff.StaffSnapshot) -> send.Result:
-                    return send.keep_after_busy_lock(replace(message, key=incoming.key), incoming,
-                                                     self.staff_rows["director"], membership, send.now(), "busy", keeps=True)
-
-                with mock.patch.object(send, "_send", busy):
+                with mock.patch.object(send, "_send", self.busy_director):
+                    self.assertEqual(send.send(older).outcome, "retry")
+                    self.assertFalse(send.read_queue(send.queue_path(address)))
+                    self.assertEqual(source.read_bytes(), pending)
                     self.assertEqual(send.send(remote).outcome, "queued")
                 send.restore_kept_notices()
                 row, = send.read_queue(send.queue_path(address))
@@ -2194,7 +2231,8 @@ class SendTests(SendFixture):
                 receipt = send.result_peer_key("staff:director", key, body)
                 send.settle_peer_copy(receipt, "accepted" if prior == "accepted" else "limit")
                 options = local_options(["--to", "staff:director", "--from", "send.py", "--text", body,
-                                         "--key", key, "--once-per-key"])._replace(peer_receipt=receipt, forwarded_kept=True)
+                                         "--key", key, "--once-per-key"])._replace(peer_receipt=receipt, forwarded_kept=True,
+                                             result_context=send.ResultContext(role="handoff", after_stop=False))
                 self.relayed.clear()
                 self.assertEqual(send.send(options).outcome, "sent")
                 self.assertEqual(send.send(options).outcome, "sent")
@@ -2289,8 +2327,7 @@ class SendTests(SendFixture):
         self.result_mailboxes()
         source = subprocess.run(["git", "show", "36f1ebe70238ed35e290fa913d33c66961d7f30c:scripts/message/send.py"],
                                 capture_output=True)
-        if source.returncode:
-            self.skipTest("The checkout lacks the pre-upgrade main revision.")
+        self.assertEqual(source.returncode, 0, source.stderr)
         old = types.ModuleType("scripts.message.main_send")
         old.__file__ = send.__file__
         with (mock.patch.dict(sys.modules, {old.__name__: old}),

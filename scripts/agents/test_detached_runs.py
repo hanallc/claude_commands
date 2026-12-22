@@ -4338,7 +4338,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_parked_result_retries_when_the_parent_pane_returns(self) -> None:
-        for case in ("changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
+        for case in ("launch", "restored-launch", "retry-launch", "changing", "interrupted", "parent-absent", "lost-report", "repeat", "lock", "refusal",
                      "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
                      "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
                      "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
@@ -4351,7 +4351,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker(case, family="codex")
         record = self.record(row, case)
         record["pid"] = DEAD_PID
-        if case not in ("unlinked", "early-outage", "partial-staff", "notice-write",
+        if case not in ("launch", "retry-launch", "unlinked", "early-outage", "partial-staff", "notice-write",
                      "worker-back", "director-back", "duty-failed", "duty-saved"):
             dispatch, _ = self.begin_pane_pass(row)
             record["pane_dispatch_id"] = dispatch
@@ -4364,6 +4364,40 @@ class PaneRunDeliveryTests(unittest.TestCase):
             write_text_atomic(done, "The custom check passed.")
             record["done_message_file"] = str(done)
         write_text_atomic(path, json.dumps(record))
+        if case in ("launch", "restored-launch", "retry-launch"):
+            inbox = self.fixture.root / case
+            inbox.mkdir()
+            at = send.now()
+            deliver = send.send_worker_result
+
+            def attempt(member: staff.StaffRow, entry: send.QueuedMessage, receipt: str) -> send.Result:
+                if case == "retry-launch" and send.now() == at:
+                    return send.Result("retry", "temporarily offline")
+                return deliver(member, entry, receipt)
+
+            def advance(seconds: float) -> list[object]:
+                clock.return_value = send.now() + timedelta(seconds=seconds)
+                return []
+
+            with (patch.object(review_hold, "request_kept_delivery", self.real_request),
+                  patch.object(review_hold, "start_kept_delivery", self.real_start),
+                  patch.object(review_hold, "release_inbox", return_value=inbox),
+                  patch.object(review_hold, "arm_kept_timer", return_value=False),
+                  patch.object(review_hold, "subprocess", wraps=subprocess) as processes,
+                  patch.object(send, "now", return_value=at) as clock,
+                  patch.object(send.selectors.DefaultSelector, "select", side_effect=advance),
+                  patch.object(send, "send_worker_result", side_effect=attempt),
+                  patch.object(send, "queue_run_result", wraps=send.queue_run_result) as admit):
+                processes.DEVNULL = subprocess.DEVNULL
+                processes.Popen.side_effect = OSError("worker launch failed")
+                self.assertEqual(finish(path, 23), 0)
+                admit.assert_called_once()
+                self.assertGreaterEqual(processes.Popen.call_count, 4 if case == "retry-launch" else 2)
+            (recipient, body), = self.inputs
+            self.assertEqual(recipient, row.id)
+            self.assertIn(record["run_id"], body)
+            self.assertIn(record["log"], body)
+            return
         if case in ("lock", "refusal", "repeat", "staff-expiry", "staff-outage", "copy-limit", "custom", "active", "unlinked",
                      "write-error", "parked-queue", "early-outage", "partial-staff", "notice-write",
                      "worker-back", "director-back", "duty-failed", "duty-saved", "old-park"):
