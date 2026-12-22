@@ -3427,6 +3427,8 @@ class Ledger:
         self.database: Path = database
         self.git_cache: GitReadCache | NoGitReadCache = git_cache
         self._rule_checkouts: list[Path] = []
+        self._selection_catalog: tuple[Rule, ...] = ()
+        self._selected_rules: dict[tuple[str, bool], Rule] = {}
         self._loaded_catalog: tuple[Rule, ...] | UnloadedRuleCatalog = UnloadedRuleCatalog()
         self._tips: OrderedDict[str, RepositoryTip] = OrderedDict()
         self._fingerprints: dict[tuple[str, CellInputScope, str], str] = {}
@@ -3678,6 +3680,9 @@ class Ledger:
         self._loaded_catalog = catalog
 
     def _load_rules(self) -> tuple[Rule, ...]:
+        if self._ticket_writer is not None:
+            selected = _decision(self._ticket_writer, "rule-checkout", str(self.repo), list(map(str, self._rule_checkouts)))
+            return rule_catalog.load_rules(Path(str(selected)))
         checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
         return rule_catalog.load_rules(checkout)
 
@@ -12975,9 +12980,27 @@ class Ledger:
         return self._unclassified_rules()
 
     def _unclassified_rules(self) -> tuple[str, ...]:
+        if self._ticket_writer is not None:
+            return tuple(cast(list[str], _decision(self._ticket_writer, "rule-unclassified",
+                                                    [(rule.rule_id, rule.tier) for rule in self._catalog])))
         return tuple(rule.rule_id for rule in self._catalog if rule.tier == "unclassified")
 
+    def _selected_rule(self, writer: style_reader.TicketWriter, rule_id: str, *, component: bool) -> Rule:
+        catalog = self._catalog
+        if self._selection_catalog is not catalog:
+            self._selection_catalog = catalog
+            self._selected_rules.clear()
+        key = (rule_id, component)
+        if key not in self._selected_rules:
+            rows = [(rule.rule_id, rule.tier, rule.candidates.surface if rule.candidates else "") for rule in catalog]
+            index, tier = cast(tuple[int, Tier], _decision(writer, "rule-select", rule_id, component, rows))
+            rule = catalog[index]
+            self._selected_rules[key] = rule if rule.rule_id == rule_id else replace(rule, rule_id=rule_id, tier=tier)
+        return self._selected_rules[key]
+
     def _rule(self, rule_id: str) -> Rule:
+        if self._ticket_writer is not None:
+            return self._selected_rule(self._ticket_writer, rule_id, component=False)
         catalog = self._catalog
         if isinstance(catalog, rule_catalog._Catalog):
             if rule_id not in catalog.classified:
@@ -12994,6 +13017,8 @@ class Ledger:
         return rule
 
     def _component_rule(self, rule_id: str) -> Rule:
+        if self._ticket_writer is not None:
+            return self._selected_rule(self._ticket_writer, rule_id, component=True)
         definition = self._rule(base_rule(rule_id))
         if rule_id.endswith("#uncovered"):
             catalog = self._catalog

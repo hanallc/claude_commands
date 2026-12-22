@@ -1360,6 +1360,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         seed, rule, base = self.removed_ticket()
         path, other = self.sources[:2]
         pin = self.blob(rule)
+        partial = self.rule("partial", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                            + "  kind: regex\n  pattern: absent_marker\n  surface: partial\n  uncovered: other names\n")
+        legacy = self.rule("legacy", "mechanism: llm\n")
         replies: list[list[tuple[int, str, str]]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
@@ -1367,6 +1370,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.record(rule, path, base, pin, "clean", ticket="1", worker="judge",
                             input_scope=style_ledger.DeclaredInputScope.RULE, reads=(other, other))
 
+            self.assertIn(legacy, copy.unclassified_rules())
+            self.assertEqual(copy._component_rule(partial + "#uncovered").tier, "C")
+            for invalid, reason in ((legacy, "unclassified"), ("absent", "unknown"), (rule + "#uncovered", "unknown")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, f"{reason} rule {invalid}"):
+                    _ = copy._component_rule(invalid)
             with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket absent"):
                 _ = copy.pinned_rule_texts("absent")
             with copy.rules_from_checkout(self.repo):
