@@ -4284,12 +4284,11 @@ def _note_line(note: Mapping[str, object]) -> str:
             return f"waiting {value(note['ticket'])}: {value(note['reason'])}"
         case "follow":
             return _follow_note_line(note)
-        case "decision_skip":
-            return f"skipped {value(note['issue'])}: {value(note['reason'])}"
-        case "decision_close":
-            return f"closed {value(note['issue'])}: {value(note['reason'])}"
-        case "decision_wait":
-            return f"waiting {value(note['issue'])}: {value(note['reason'])}"
+        case "decision_skip" | "decision_close" | "decision_wait" as kind:
+            verb = {"decision_skip": "skipped", "decision_close": "closed", "decision_wait": "waiting"}[kind]
+            issue = value(note["issue"])
+            reason = value(note["reason"]).removeprefix(f"{issue}: ")
+            return f"{verb} {issue}: {reason}"
         case "finding_wait":
             count = style_reader.json_integer(note["count"])
             return (f"waiting {value(note['issue'])}: {value(note['path'])} {value(note['reason'])} "

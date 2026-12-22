@@ -226,6 +226,10 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(note_line({"kind": "unsynced_change", "ticket": "4", "path": "a.rs", "commit": "1234567890",
                                     "synced_tip": "abcdef0123"}),
                          "waiting for sync: 4: a.rs changed in 1234567, not in the synced tip abcdef0")
+        for kind, verb in (("decision_skip", "skipped"), ("decision_close", "closed"), ("decision_wait", "waiting")):
+            for reason in ("missing body", "d.md: missing body"):
+                self.assertEqual(note_line({"kind": kind, "issue": "d.md", "reason": reason}),
+                                 f"{verb} d.md: missing body")
         self.assertEqual(note_line({"kind": "finding_wait", "issue": "d.md", "path": "a.rs", "count": 1,
                                     "reason": "changed since it was judged"}),
                          "waiting d.md: a.rs changed since it was judged (1 finding)")
