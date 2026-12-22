@@ -83,6 +83,7 @@ from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, build_folders, copy_record, git_files, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
+from scripts.lib.process_failure import failure_detail
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import worker_lifecycle
@@ -1635,7 +1636,7 @@ def _berth(root: Path, *arguments: str, session_key: str = "") -> dict[str, obje
     except ValueError:
         answer = {}
     if not _string(answer.get("message")) and (result.returncode or not answer):
-        answer["message"] = result.stderr.strip() or result.stdout.strip() or "cargo-berth gave no answer"
+        answer["message"] = failure_detail(result)
     return answer
 
 
