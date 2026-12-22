@@ -46,8 +46,8 @@
 8. **Change and approval.** Get the user's approval for each value change.
    Run `/tune` with the user's words.
    Send each key change, rename, or deletion to the showrunner for Nate's approval before merge.
-   Merge a new key with the working name that Bob gives through the showrunner.
-   Bob asks Nate about the name after the merge.
+   Merge a new key with the working name that the producer gives through the showrunner.
+   The producer asks Nate about the name after the merge.
    A later name change is a rename.
    You can delete a key without approval if no code reads it.
 9. **Tests.** Set `CONF_DIR` and write fixtures with `write_config_fixture`.
