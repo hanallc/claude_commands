@@ -9,7 +9,7 @@ from scripts.production.list_records import (
     EtaStatus, ItemChange, ItemState, ItemType, ListItem, NoItemType, NoStep, NoTimestamp,
     RequestedBy, StepStarted, WorkStep, shown_step,
 )
-from scripts.production.step_events import begin_again, record, working_count
+from scripts.production.step_events import begin_again, first_step, record, return_step, working_count
 
 OWNER = staff.StaffId("00000000-0000-4000-8000-000000000001")
 START = datetime(2026, 12, 22, 2, tzinfo=UTC)
@@ -26,6 +26,50 @@ SECOND = START + timedelta(minutes=4)
 
 
 class StepEventTests(unittest.TestCase):
+    def test_first_step(self) -> None:
+        for kind, expected in (
+            (ItemType.BUG, WorkStep.WRITING),
+            (ItemType.ENHANCEMENT, WorkStep.WRITING),
+            (ItemType.FEATURE, WorkStep.WRITING),
+            (ItemType.INVESTIGATION, WorkStep.INVESTIGATING),
+            (ItemType.PROPOSAL, WorkStep.INVESTIGATING),
+            (ItemType.TASK, WorkStep.TASK_WORKING),
+            (ItemType.SCHEDULED, WorkStep.TASK_WORKING),
+            (ItemType.QUESTION, NoStep.ABSENT),
+            (ItemType.PLAN, NoStep.ABSENT),
+        ):
+            with self.subTest(kind=kind):
+                self.assertIs(first_step(kind), expected)
+
+    def test_return_step(self) -> None:
+        for kind, current, found_kind, expected in (
+            (ItemType.FEATURE, WorkStep.TESTING, ItemType.TASK, WorkStep.WRITING),
+            (ItemType.PROPOSAL, WorkStep.REPORTING, ItemType.BUG, WorkStep.INVESTIGATING),
+            (ItemType.TASK, WorkStep.REVIEWING, ItemType.TASK, WorkStep.WRITING),
+            (ItemType.TASK, WorkStep.TASK_WORKING, ItemType.BUG, WorkStep.WRITING),
+            (ItemType.TASK, WorkStep.REPORTING, ItemType.TASK, WorkStep.TASK_WORKING),
+        ):
+            with self.subTest(kind=kind, current=current, found=found_kind):
+                item = record(replace(WORKING, item_type=kind), replace(WRITING, step=current),
+                              source="morty", moment=FIRST)
+                found = list_records.FoundWork("Check the link", "The link fails.", "The link opens.",
+                                               found_kind, list_records.FoundWorkAnswer.ADD, "The page needs it.")
+                self.assertIs(return_step(item, found), expected)
+
+        task = replace(WORKING, item_type=ItemType.TASK)
+        found_task = list_records.FoundWork("Check the link", "The link fails.", "The link opens.",
+                                            ItemType.TASK, list_records.FoundWorkAnswer.ADD, "The page needs it.")
+        proving = replace(WRITING, event_id="proof", step=WorkStep.PROVING, started=SECOND)
+        for earlier, expected in (
+            (replace(WRITING, step=WorkStep.TASK_WORKING), WorkStep.TASK_WORKING),
+            (WRITING, WorkStep.WRITING),
+            (replace(WRITING, working_count=2), WorkStep.TASK_WORKING),
+        ):
+            with self.subTest(earlier=earlier):
+                started = record(task, earlier, source="morty", moment=FIRST)
+                proof = record(started, proving, source="morty", moment=SECOND)
+                self.assertIs(return_step(proof, found_task), expected)
+
     def test_repeated_id(self) -> None:
         item = record(WORKING, WRITING, source="morty", moment=FIRST)
         for step in (WorkStep.WRITING, WorkStep.TESTING):
