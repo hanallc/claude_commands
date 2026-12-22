@@ -6821,7 +6821,10 @@ class Ledger:
 
     def _queue_ticket_drop(self, ticket: TicketRecord) -> None:
         """Save the owner's run in the transaction that drops the ticket."""
-        if not ticket["branch"]:
+        if self._ticket_writer is not None:
+            if not _decision(self._ticket_writer, "claim-drop-queue", ticket["branch"]):
+                return
+        elif not ticket["branch"]:
             return
         self._queue_drop_owner(ticket["id"], ticket["unit"])
 
@@ -6859,7 +6862,12 @@ class Ledger:
                 saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
                     "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
         session, checkpoint = self._ticket_reservation(id)
-        if session and checkpoint:
+        writer = self._ticket_writer
+        if writer is not None:
+            recover, clear_reference = cast(tuple[bool, bool], _decision(writer, "claim-drop-checkpoint", session, checkpoint))
+        else:
+            recover, clear_reference = bool(session and checkpoint), bool(session or checkpoint)
+        if recover:
             checkpoint_folder = phase_reservation.phase_directory(Path(session), checkpoint)
             held = phase_reservation.saved_ticket_checkpoint(checkpoint_folder, id)
             if held is not None and held.worktree is not None:
@@ -6877,24 +6885,41 @@ class Ledger:
                     + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
                     + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
         runs = {phase_reservation.run_directory(Path(directory)) for _, _, directory, _ in claims if directory}
-        if saved:
-            runs.add(Path(saved))
-        if pending_phase:
-            self._record_phase_drop(ticket, Path(pending_run), pending_phase)
+        if writer is not None:
+            selected, retry = cast(tuple[list[str], tuple[str, str] | None], _decision(
+                writer, "claim-drop-runs", saved, pending_run, pending_phase, list(map(str, runs))))
+            runs = set(map(Path, selected))
+            if retry is not None:
+                self._record_phase_drop(ticket, Path(retry[0]), retry[1])
+        else:
+            if saved:
+                runs.add(Path(saved))
+            if pending_phase:
+                self._record_phase_drop(ticket, Path(pending_run), pending_phase)
         for run in runs:
             state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
-            if state.get("owner_staff_id") != ticket["unit"]:
-                raise LedgerError(f"ticket {id}: cannot confirm the phase owner in {run}")
+            owner = state.get("owner_staff_id")
             phases = recorder_state.open_phases(state)
-            phases = [phase for phase in phases if phase.get("title") == id]
-            for phase in phases:
-                phase_id = phase.get("id")
-                if not isinstance(phase_id, str) or not phase_id:
+            if writer is not None:
+                phase_ids = cast(list[object], _decision(writer, "claim-drop-phases", id, ticket["unit"],
+                                                         str(run), owner, phases, None))
+            else:
+                if owner != ticket["unit"]:
+                    raise LedgerError(f"ticket {id}: cannot confirm the phase owner in {run}")
+                phase_ids = [phase.get("id") for phase in phases if phase.get("title") == id]
+            for phase_id in phase_ids:
+                if writer is not None:
+                    phase_id = str(_decision(writer, "claim-drop-id", id, str(run), phase_id))
+                elif not isinstance(phase_id, str) or not phase_id:
                     raise LedgerError(f"ticket {id}: missing phase ID in {run}")
                 folder = phase_reservation.phase_directory(run, phase_id)
                 # The edit hook can save the phase record even if the ledger write fails.
-                claim = phase_reservation.saved_ticket_claim(folder, id, publishing=True)
-                if claim and not any(row[0] == claim and row[2] for row in claims):
+                claim: str | None = phase_reservation.saved_ticket_claim(folder, id, publishing=True)
+                if writer is not None:
+                    claim = cast(str | None, _decision(writer, "claim-drop-recover", claim, [(r[0], r[2]) for r in claims]))
+                elif claim and any(row[0] == claim and row[2] for row in claims):
+                    claim = None
+                if claim:
                     root = phase_reservation.phase_worktree(folder).root
                     self._save_phase_claim(id, claim, root, folder, "dropped")
                     name = phase_reservation.read_phase_work_name(folder, staff.caller_identity(), root=root)
@@ -6909,12 +6934,18 @@ class Ledger:
                 self._record_phase_drop(ticket, run, phase_id)
         for reservation, worktree, directory, name in claims:
             folder = Path(directory) if directory else None
-            if folder is not None and any(
+            if writer is not None and folder is not None:
+                open_ids = recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))
+                _ = _decision(writer, "claim-drop-open", id, str(folder), phase_reservation.phase_name(folder),
+                              [phase_reservation.phase_directory_name(value) for value in open_ids])
+            elif folder is not None and any(
                     phase_reservation.phase_directory_name(phase_id) == phase_reservation.phase_name(folder)
                     for phase_id in recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
             release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name, keep_work=True)
-            if release.still_held:
+            if writer is not None:
+                _ = _decision(writer, "claim-drop-release", release.still_held, release.line)
+            elif release.still_held:
                 raise LedgerError(f"{release.line}. Retry ticket drop.")
             if folder is not None:
                 _ = phase_reservation.clear(folder, repo=Path(worktree), dropped_claim=(id, reservation))
@@ -6927,7 +6958,7 @@ class Ledger:
 
         # A retry can reach this transaction after clear() removed the phase record.
         with self._write_transaction(immediate=True):
-            if session or checkpoint:
+            if clear_reference:
                 self._write_row(
                     "berth-clear-phase",
                     "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? AND "
@@ -6945,7 +6976,10 @@ class Ledger:
 
         id = ticket["id"]
         state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
-        if state.get("owner_staff_id") != ticket["unit"] or any(
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "claim-drop-phases", id, ticket["unit"], str(run),
+                          state.get("owner_staff_id"), recorder_state.open_phases(state), phase_id)
+        elif state.get("owner_staff_id") != ticket["unit"] or any(
                 phase.get("id") == phase_id and phase.get("title") != id for phase in recorder_state.open_phases(state)):
             raise LedgerError(f"ticket {id}: cannot confirm the owner of phase {phase_id} in {run}")
         scripts = Path(__file__).resolve().parents[1]
@@ -7513,8 +7547,13 @@ class Ledger:
 
     @_ticket_operation("record berth claim")
     def record_berth_claim(self, id: str, reservation: str, worktree: Path, *,
-                           phase_directory: Path | None = None) -> None:
+                           phase_directory: Path | None = None, owner: staff.StaffId | None = None) -> None:
         """Save the exact claim that the phase acquired."""
+        if owner is not None:
+            if self._ticket_writer is not None:
+                _ = _decision(self._ticket_writer, "claim-owner", id, owner)
+            elif self.ticket_get(id)["unit"] != owner:
+                raise LedgerError(f"ticket {id} belongs to another unit")
         self._save_phase_claim(id, reservation, worktree, phase_directory, "assigned")
 
     def _save_phase_claim(self, id: str, reservation: str, worktree: Path, phase_directory: Path | None,
@@ -7523,7 +7562,10 @@ class Ledger:
 
         _ = phase_reservation.berth_claim_id(reservation, f"ticket {id}")
         root = worktree.resolve()
-        if self.git_common_directory(root) != self.git_common_directory(self.repo):
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "claim-repository", id, str(self.git_common_directory(root)),
+                          str(self.git_common_directory(self.repo)))
+        elif self.git_common_directory(root) != self.git_common_directory(self.repo):
             raise LedgerError(f"ticket {id}: Berth claim needs a worktree in this repository")
         name = (phase_reservation.read_phase_work_name(phase_directory, staff.caller_identity(), root=root)
                 if phase_directory is not None else "")
@@ -7590,12 +7632,20 @@ class Ledger:
         """Record the holder worktree while the ticket is assigned."""
         output = _git(self.repo, "for-each-ref", "--format=%(refname)%00%(worktreepath)", branch)
         refs = [(ref, path) for ref, _, path in (line.partition("\0") for line in output.splitlines())]
-        worktree = next((path for ref, path in refs if ref == branch and path), None)
+        writer = self._ticket_writer
+        worktree = (cast(str | None, _decision(writer, "claim-branch", branch, refs)) if writer is not None else
+                    next((path for ref, path in refs if ref == branch and path), None))
         if worktree:
             self._save_ticket_berth_worktree(ticket["id"], Path(worktree).resolve())
             return
         row = self.unit_row(ticket["unit"]).worktree
-        if isinstance(row, staff.PresentWorktree):
+        if writer is not None:
+            selected = str(_decision(writer, "claim-staff-tree", False,
+                                     str(row.path) if isinstance(row, staff.PresentWorktree) else "",
+                                     str(row.path) if isinstance(row, staff.RemovedWorktree) else ""))
+            if selected:
+                self._save_ticket_berth_worktree(ticket["id"], Path(selected).resolve())
+        elif isinstance(row, staff.PresentWorktree):
             self._save_ticket_berth_worktree(ticket["id"], row.path.resolve())
 
     def _save_ticket_berth_worktree(self, ticket: str, worktree: Path) -> None:
@@ -7617,6 +7667,11 @@ class Ledger:
         from scripts.direct import phase_reservation
 
         row = ticket_holder(unit, staff.snapshot()).worktree
+        if self._ticket_writer is not None:
+            selected = str(_decision(self._ticket_writer, "claim-staff-tree", True,
+                                     str(row.path) if isinstance(row, staff.PresentWorktree) else "",
+                                     str(row.path) if isinstance(row, staff.RemovedWorktree) else ""))
+            return phase_reservation.holder_path(Path(selected)) if selected else None
         return phase_reservation.holder_path(row.path) if isinstance(row, staff.PresentWorktree | staff.RemovedWorktree) else None
 
     def _holder_has_live_ticket(self, id: str, unit: str, worktree: Path) -> bool:
@@ -14057,9 +14112,7 @@ def record_phase_berth_claim(root: Path, owner: staff.StaffId, ticket_id: str, r
                             phase_directory: Path) -> None:
     """Record a phase's exact claim under its ticket owner's identity."""
     with open_ledger(root) as ledger:
-        if ledger.ticket_get(ticket_id)["unit"] != owner:
-            raise LedgerError(f"ticket {ticket_id} belongs to another unit")
-        ledger.record_berth_claim(ticket_id, reservation, root, phase_directory=phase_directory)
+        ledger.record_berth_claim(ticket_id, reservation, root, phase_directory=phase_directory, owner=owner)
 
 
 def record_refill(repo: Path, unit: str, outcome: str) -> None:

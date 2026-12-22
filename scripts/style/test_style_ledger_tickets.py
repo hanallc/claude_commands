@@ -315,7 +315,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         seed.ticket_assign("1", "main")
         seed.record_berth_claim("1", "01900000-0000-7000-8000-000000000001", self.repo)
 
-        def exercise(copy: style_ledger.Ledger) -> None:
+        def exercise(copy: style_ledger.Ledger, *, changed_owner: bool = False) -> None:
             with mock.patch.object(copy, "_release_berth_claim", side_effect=[
                 style_ledger.HeldReservationRelease("busy", True), style_ledger.HeldReservationRelease("released", False)
             ]) as release:
@@ -324,6 +324,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 with closing(sqlite3.connect(copy.database)) as db:
                     self.assertEqual(db.execute("SELECT ticket FROM pending_ticket_drops").fetchall(), [("1",)])
                     self.assertEqual(db.execute("SELECT released FROM ticket_berth_claims").fetchall(), [(0,)])
+                    if changed_owner:
+                        with db:
+                            _ = db.execute("UPDATE pending_ticket_drops SET phase_run=?,phase='retry'", (str(self.root),))
+                        with (mock.patch("scripts.direct.recorder_state.read_state", return_value={"owner_staff_id": "other"}),
+                              self.assertRaisesRegex(style_ledger.LedgerError, "cannot confirm the owner of phase retry")):
+                            copy.ticket_drop("1")
+                        with db:
+                            _ = db.execute("UPDATE pending_ticket_drops SET phase_run='',phase=''")
                     copy.ticket_drop("1")
                     self.assertEqual(db.execute("SELECT ticket FROM pending_ticket_drops").fetchall(), [])
                     self.assertEqual(db.execute("SELECT released FROM ticket_berth_claims").fetchall(), [(1,)])
@@ -348,6 +356,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         queue = ("berth-drops-table", "berth-queue-drop")
         self.compare_ticket_writers(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), interrupt)
         self.compare_ticket_writers(seed, ("drop",) + queue * 3 + ("berth-drop-claim", "berth-finish-drop"), exercise)
+        self.compare_ticket_writers(seed, ("drop",) + queue * 4 + ("berth-drop-claim", "berth-finish-drop"),
+                                    lambda copy: exercise(copy, changed_owner=True))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_claims(self) -> None:
@@ -361,6 +371,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             _ = copy.ticket_base("1")
+            with (mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "ticket 1 belongs to another unit")):
+                style_ledger.record_phase_berth_claim(self.repo, staff.StaffId(ticket_owner_id("modules")), "1", first, self.root)
+            with (mock.patch.object(copy, "git_common_directory", side_effect=[self.repo / "other", self.repo]),
+                  self.assertRaisesRegex(style_ledger.LedgerError, "claim needs a worktree in this repository")):
+                copy.record_berth_claim("1", first, self.repo)
             copy.record_berth_claim("1", first, self.repo)
             copy.record_berth_claim("1", first, self.repo)
             self._check_writer_rollback(copy, "INSERT ON ticket_berth_claims",
