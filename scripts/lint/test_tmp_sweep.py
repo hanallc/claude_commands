@@ -45,7 +45,7 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.herdr import pane_reader, herdr
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_main_checkout_fixture
 
 DAY = 86_400
 LIVE_SESSION = "11111111-2222-3333-4444-555555555555"
@@ -3129,56 +3129,71 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assert_reviewed(repo.parent)
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
-    def test_removed_worktree_requires_one_shared_object_source(self) -> None:
+    def test_removed_worktree_uses_the_verified_main_checkout(self) -> None:
         source = self.clone("base")
+        origin = "https://example.invalid/team/widget.git"
+        self.git(source, "remote", "set-url", "origin", origin)
+        config = conf.path("build_folders").parent
         linked = self.tmp.parent / "linked"
-        common = source / ".git"
         work = tmp_sweep.GitWork
         for case, expected in (
             ("saved", work.SAVED), ("own commit", work.UNSAVED), ("landed", work.SAVED),
-            ("missing", work.UNREADABLE), ("two", work.UNREADABLE), ("symlink", work.UNREADABLE),
-            ("relative", work.UNREADABLE), ("wrong name", work.UNREADABLE),
-            ("not common", work.UNREADABLE), ("existing", work.UNREADABLE),
-            ("lookup error", work.UNREADABLE), ("gone", work.UNREADABLE),
+            ("no origin", work.UNREADABLE), ("no checkout", work.UNREADABLE),
+            ("wrong word", work.UNREADABLE), ("invalid Git", work.UNREADABLE), ("unknown home", work.UNREADABLE),
+            ("existing", work.UNREADABLE), ("lookup error", work.UNREADABLE),
+            ("bare backup", work.UNSAVED), ("same", work.UNREADABLE),
+            ("inside main", work.UNREADABLE), ("inside clone", work.UNREADABLE),
         ):
             with self.subTest(case=case):
-                repo = self.tmp.parent / case
+                run = self.tmp / case
+                run.mkdir()
+                repo = (source if case == "inside main" else run) / "clone"
                 self.git(source, "worktree", "add", "-q", "--detach", str(linked))
-                self.git(source, "clone", "-q", "--shared", str(linked), str(repo))
+                if case == "bare backup":
+                    backup = run / "backup.git"
+                    self.git(source, "clone", "-q", "--bare", str(source), str(backup))
+                    self.git(source, "clone", "-q", "--shared", "--origin", "source", str(backup), str(repo))
+                    self.git(repo, "remote", "set-url", "source", str(linked))
+                    self.git(repo, "commit", "-qm", "only in run", "--allow-empty")
+                    self.git(backup, "fetch", "-q", "--update-head-ok", str(repo), "HEAD:refs/heads/main")
+                else:
+                    self.git(source, "clone", "-q", "--shared", "--origin", "source", str(linked), str(repo))
                 self.git(source, "worktree", "remove", str(linked))
-                alternate = repo / ".git/objects/info/alternates"
+                if case != "no origin":
+                    self.git(repo, "remote", "add", "origin", origin)
                 if case in ("own commit", "landed"):
-                    self.git(repo, "commit", "-qm", "local", "--allow-empty")
+                    self.git(repo, "commit", "-qm", case, "--allow-empty")
                     if case == "landed":
                         self.git(source, "fetch", "-q", str(repo), "HEAD")
                         self.git(source, "merge", "-q", "--ff-only", "FETCH_HEAD")
-                if expected is work.UNREADABLE:
-                    # Keep the clone readable even when its shared objects disappear.
-                    self.git(repo, "repack", "-a", "-d", "-q")
-                if case == "missing":
-                    alternate.unlink()
-                elif case == "two":
-                    _ = alternate.write_bytes(alternate.read_bytes() * 2)
-                elif case == "symlink":
-                    alternate.symlink_to(alternate.rename(alternate.with_name("saved")))
-                elif case == "relative":
-                    _ = alternate.write_text(os.path.relpath(common / "objects") + "\n")
-                elif case == "wrong name":
-                    _ = alternate.write_text(str(common / "pack") + "\n")
-                elif case == "not common":
-                    (source / "objects").mkdir()
-                    _ = alternate.write_text(str(source / "objects") + "\n")
                 elif case == "existing":
                     nested = source / "nested"
                     nested.mkdir()
-                    self.git(repo, "remote", "set-url", "origin", str(nested))
+                    self.git(repo, "remote", "set-url", "source", str(nested))
                 elif case == "lookup error":
-                    self.git(repo, "remote", "set-url", "origin", str(source / "file/child"))
-                elif case == "gone":
-                    _ = common.rename(source / "moved")
+                    self.git(repo, "remote", "set-url", "source", str(source / "file/child"))
+                checkout = source
+                if case in ("no checkout", "wrong word", "invalid Git"):
+                    checkout = run / "other"
+                    if case == "wrong word":
+                        self.git(source, "clone", "-q", str(source), str(checkout))
+                    elif case == "invalid Git":
+                        (checkout / ".git").mkdir(parents=True)
+                elif case == "unknown home":
+                    checkout = Path("~no-such-sweep-user/widget")
+                elif case == "same":
+                    checkout = repo
+                elif case == "inside clone":
+                    checkout = repo / "main"
+                    _ = write(repo / ".git/info/exclude", "/main/\n")
+                    self.git(source, "clone", "-q", str(source), str(checkout))
+                    self.git(checkout, "remote", "set-url", "origin", origin)
+                write_main_checkout_fixture(config, "widget", checkout)
                 self.assertIs(tmp_sweep.git_work(repo), expected)
                 if case == "landed":
                     self.assertIsInstance(session_sweep.saved_repo_files(repo), session_sweep.SavedRepoFiles)
+                if case == "invalid Git":
+                    self.assertIs(session_sweep.saved_repo_files(repo), work.UNREADABLE)
 
     def test_alternate_refs_without_a_remote_do_not_save_a_shared_clone(self) -> None:
         repo = self.clone("shared", "--shared")
