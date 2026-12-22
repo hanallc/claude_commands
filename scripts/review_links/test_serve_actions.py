@@ -4992,15 +4992,17 @@ const until=async(test,message)=>{
         morty, item = self.list_keeper_item("The feedback item")
         sent = threading.Event()
         completed = threading.Event()
-        real_deliver = list_page.deliver
-        def complete_delivery(message: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery) -> None:
-            real_deliver(message)
+        real_deliver = list_page.deliver_with_outcome
+        def complete_delivery(message: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery
+                              ) -> change_page.DeliveryOutcome:
+            outcome = real_deliver(message)
             completed.set()
+            return outcome
         def send(_recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
             sent.set()
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(list_page, "deliver", side_effect=complete_delivery),
+              patch.object(list_page, "deliver_with_outcome", side_effect=complete_delivery),
               patch.object(change_page, "send_to_staff", side_effect=send) as delivery):
             request = list_page.ListFormRequestPrefix(uuid4().hex, the_list.unread_update(item)).format()
             # The park deadline must stay in the future of the real clock.
