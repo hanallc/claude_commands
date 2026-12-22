@@ -18,7 +18,7 @@ from typing import TypedDict, cast, override
 from scripts.lib import conf
 from scripts.list_copy import manifest
 from scripts.list_copy.box import BOX_ADDRESS, INSTALLED, LIBRARY, OUTBOX, REPORT, SEND_OUTCOME
-from scripts.production import staff
+from scripts.production import record_store, staff
 from scripts.review_links.browser_test_support import MarionetteFirefox
 
 PY = INSTALLED / "scripts/lib/py"
@@ -61,13 +61,6 @@ class ScriptedRole:
     """One staff member that runs the agent tools with its own session identity and no model."""
     row: staff.StaffRow
 
-    @classmethod
-    def named(cls, name: str) -> ScriptedRole:
-        rows = [row for row in staff.local_snapshot().rows if row.name == name and row.current_session]
-        if len(rows) != 1:
-            raise ValueError(f"{len(rows)} staff rows with a session have the name {name}")
-        return cls(rows[0])
-
     def tool(self, *arguments: str, program: Path = LIST_TOOL) -> subprocess.CompletedProcess[str]:
         """Run one agent tool as this role. A refused command raises its message."""
         result = subprocess.run([str(PY), str(program), *arguments], stdin=subprocess.DEVNULL, capture_output=True,
@@ -76,6 +69,23 @@ class ScriptedRole:
         if result.returncode:
             raise RuntimeError(f"{program.name} {arguments[0]} ended with {result.returncode}: {result.stderr.strip()}")
         return result
+
+
+def proof_roles() -> tuple[ScriptedRole, ScriptedRole]:
+    """Select the List producer and the unit from the copied staff file."""
+    snapshot = staff.local_snapshot()
+    producer = record_store.list_keeper_row(conf.read("console"), snapshot)
+    if not producer.current_session:
+        raise ValueError("The List producer in the copy needs a session.")
+    for unit in sorted(staff.active(snapshot, "unit"), key=lambda row: row.id):
+        if not unit.current_session or isinstance(unit.exited, staff.Exited) or isinstance(unit.paused, staff.Paused):
+            continue
+        parent = snapshot.parent_of(unit)
+        if (parent and parent.kind == "showrunner" and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc))
+                and parent.doc.path.is_file()):
+            return ScriptedRole(producer), ScriptedRole(unit)
+    raise ValueError("The copy has no suitable unit. The unit needs a session and must not be paused or exited. "
+                     + "The copy must contain the production document of its parent showrunner.")
 
 
 class PageServer:

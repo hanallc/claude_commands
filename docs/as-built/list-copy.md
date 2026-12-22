@@ -37,7 +37,17 @@ An import of `send.py` or `pushover.py` gets the real module. A send from that m
 
 ## Roles, server and browser
 
-`inside.ScriptedRole.named(<staff name>)` runs an agent tool with the session of that staff member and with no model.
+`inside.proof_roles()` returns two `ScriptedRole` objects from the copied staff file.
+The first role is the active List producer that `page.list.owner` names. The producer needs a session.
+The second role is the active unit with the lowest staff ID that meets all these conditions.
+
+- The unit has a session.
+- The unit has no pause or exit request.
+- The copy contains the production document of the parent showrunner.
+
+The proof stops before the first operation if either role is unavailable.
+Each role runs the agent tools with its own session and no model.
+
 `inside.PageServer` runs the real page server. It can stop and start again.
 `inside.box_browser` opens a headless browser that reaches only the box.
 The workflow page loads one library from the internet. The copy gets that file before the box starts, and the browser answers the address from it.
