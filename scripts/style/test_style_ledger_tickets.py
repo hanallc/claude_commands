@@ -758,6 +758,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def exercise(copy: style_ledger.Ledger) -> None:
             replies.append([])
+            for line, idea in ((0, "idea"), (1, "  "), (1, "two\nlines")):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "candidate requires a positive line and one line of text"):
+                    copy.record_candidate("missing", self.sources[0], line, idea)
             self._check_writer_rollback(copy, "INSERT ON rule_candidates",
                                         lambda: copy.record_candidate("1", self.sources[0], 1, "idea"))
             location = style_ledger.LedgerLocation(self.repo, copy.database)
@@ -1072,6 +1075,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_listing(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
+        _ = self.rule("unlisted")
         ledger = self.ledger()
         # Commit the independent refill cache before the listing transaction.
         ledger.set_tip(self.initial_tip, "main")

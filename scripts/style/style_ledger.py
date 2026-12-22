@@ -9249,17 +9249,18 @@ class Ledger:
                     )
 
     def record_candidate(self, ticket: str, path: str, line: int, idea: str) -> None:
+        if self._ticket_writer is not None:
+            with self._connection:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+                reply = self._candidate_snapshot({"record_candidate": {
+                    "ticket": ticket, "path": path, "line": line, "idea": idea}})
+                self._apply_rust_ticket("candidate", {**json_object(reply["candidate"]), "now": _now()})
+            return
         path = self._path(path)
         if line < 1 or not idea.strip() or len(idea.splitlines()) != 1:
             raise LedgerError("candidate requires a positive line and one line of text")
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
-            if self._ticket_writer is not None:
-                unit = text(_decision(self._ticket_writer, "candidate-owner", ticket))
-                self._apply_rust_ticket("candidate", {
-                    "ticket": ticket, "unit": unit, "path": path, "line": line, "idea": idea, "now": _now(),
-                })
-                return
             owner = self._ticket(ticket)
             _ = self._connection.execute(
                 "INSERT INTO rule_candidates VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
@@ -13264,17 +13265,38 @@ class Ledger:
         finally:
             self._refill_changes += self._connection.total_changes - before
 
+    def _candidate_snapshot(self, decision: dict[str, object]) -> dict[str, object]:
+        request = json.dumps({"operation": "candidates", "decision": decision})
+        try:
+            with _rule_request.session(_requirements(self._ticket_writer) if self._ticket_writer is not None else None):
+                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
+        except (OSError, ValueError, style_reader.ReaderError) as error:
+            raise LedgerError(str(error)) from error
+        if reply.get("status") == "changed":
+            raise ChangedBeforeLock(text(reply["message"]))
+        return reply
+
     def _refresh_candidate_sites(self, tip: RepositoryTip) -> None:
-        definitions = [
-            rule for rule in self._catalog
-            if (rule.tier in ("B", "D") and rule.candidates is not None)
-            or (rule.tier == "B" and rule.pre_filter is not None)
-        ]
-        checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
+        if self._ticket_writer is not None:
+            facts = [(rule.rule_id, rule.blob, rule.tier, rule.candidates.kind if rule.candidates else "",
+                      rule.pre_filter is not None) for rule in self._catalog]
+            indices, selected, regex = cast(tuple[list[int], list[tuple[str, str]], bool],
+                                            _decision(self._ticket_writer, "record-listing", facts))
+            definitions = [self._catalog[index] for index in indices]
+            checkout = Path(text(_decision(self._ticket_writer, "rule-checkout", str(self.repo), list(map(str, self._rule_checkouts)))))
+            pins = tuple((name, blob) for name, blob in selected)
+            tool = regex_tool_identity() if regex else ""
+        else:
+            definitions = [
+                rule for rule in self._catalog
+                if (rule.tier in ("B", "D") and rule.candidates is not None)
+                or (rule.tier == "B" and rule.pre_filter is not None)
+            ]
+            checkout = self._rule_checkouts[-1] if self._rule_checkouts else self.repo
+            pins = tuple(sorted((rule.rule_id, rule.blob) for rule in definitions))
+            tool = regex_tool_identity() if any(rule.candidates is not None and rule.candidates.kind == "regex"
+                                                 for rule in definitions) else ""
         catalog = json.dumps((str(checkout.resolve()), str(style_rules.NATE_STYLE_DIR.resolve())))
-        pins = tuple(sorted((rule.rule_id, rule.blob) for rule in definitions))
-        tool = regex_tool_identity() if any(rule.candidates is not None and rule.candidates.kind == "regex"
-                                             for rule in definitions) else ""
         observation = ListedSiteObservation(tip.commit, catalog, pins, tool)
         if self._ticket_writer is not None:
             previous = self._listed_site_observation
@@ -13410,7 +13432,7 @@ class Ledger:
         pins = observation.pins
         if self._ticket_snapshot_available():
             previous = self._listed_site_observation
-            reply = self._ticket_read("candidates", decision={"refresh_candidate_sites": {
+            reply = self._candidate_snapshot({"refresh_candidate_sites": {
                 "checkout": str(checkout), "current": asdict(observation),
                 "previous": asdict(previous) if isinstance(previous, ListedSiteObservation) else None,
             }})
@@ -13462,7 +13484,7 @@ class Ledger:
 
     def _rust_site_groups(self, rules: Sequence[str], tip: RepositoryTip) -> dict[str, list[ListedSite]]:
         def read() -> dict[str, list[ListedSite]]:
-            reply = self._ticket_read("candidates", decision={"listed_sites": {"tip": tip.commit, "rules": rules}})
+            reply = self._candidate_snapshot({"listed_sites": {"tip": tip.commit, "rules": rules}})
             if reply["revision"] != self.revision():
                 raise ChangedBeforeLock("the listed sites changed during the read")
             groups: dict[str, list[ListedSite]] = {rule: [] for rule in rules}
@@ -13608,7 +13630,7 @@ class Ledger:
     def _record_inputs(self, writer: style_reader.TicketWriter, definition: Rule, tip: RepositoryTip,
                        paths: tuple[str, ...], verdict: str = "", declared: str = "",
                        reads: tuple[str, ...] | None = None) -> list[str]:
-        listed = definition.tier == "B" or (definition.tier == "D" and definition.candidates is not None)
+        listed = bool(_decision(writer, "record-listed", definition.tier, definition.candidates is not None))
         if listed:
             self._refresh_sites(self._synced_tip())
         reach = definition.reach.crate_dir.as_posix() if isinstance(definition.reach, MemberReach) else "."
