@@ -843,7 +843,7 @@ The command reports the staff id, account and tab.
 
 `agents rename OLD NEW` renames the staff row and retains the staff id.
 It updates the session label and tab title.
-When the document folder has the old name, the command moves it to the new name and updates the staff document path.
+When the document folder has the old name, the command moves it to the new name, updates the staff document path, and changes the full old path in the vault.
 Rename and retire refuse while the producer has a pending admission.
 
 `agents retire NAME [--to PRODUCER]` requires no open questions.
