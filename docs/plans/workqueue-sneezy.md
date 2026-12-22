@@ -253,7 +253,7 @@ The row LINK_MARK depends on the answer of nate about the Blocked mark (see Phas
 
 **State:** List records, queue order files and the List projection cache.
 
-**Constraints from prior phases:** Phase 1 gives `WorkRow`, `WorkCase` and `WorkAction`. A role never calculates readiness, place or reason itself.
+**Constraints from prior phases:** Phase 1 gives `WorkRow`, `WorkCase` and `WorkAction`. A role never calculates readiness, place or reason itself. Give the calculation the whole List, not only the items of the owner: it counts the state of each Plan, of each owner, from the member items, and After links use that counted state.
 
 **Acceptance gate:** the changed test modules pass, and the affected gate of the Delegation Context passes. On a sealed copy with the switch on: each row of both tables for a unit, a showrunner and a producer; two takers at the same time make one start; a delivered item starts only a Task. `test_the_list.py` has one test for each of the three Blocked rules of point 5. With the switch off, the page HTML and the queue JSON are the same as before.
 
