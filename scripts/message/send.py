@@ -11079,7 +11079,7 @@ def release_retired_director_groups(row: staff.StaffRow) -> None:
     conversations = scan.conversations_for(row.id, current)
     if not (conversations or scan.unreadable or scan.directory_error is not None or path.exists()):
         return
-    review_hold.arm_director_group_retry(row.id)
+    review_hold.arm_director_group_retry()
     with review_hold.try_director_release_locks(), review_hold.pause_lock(row.id, timeout=0):
         scan = review_hold.scan_director_batches()
         scan.require_complete()
@@ -11344,6 +11344,8 @@ def release_director_conversations(conversations: tuple[str, ...], *, schedule: 
     for conversation in conversations:
         operation_deadline.check()
         attempt = release_director_batch(conversation, schedule=schedule)
+        if not schedule and isinstance(attempt, BatchMessageStateBusy):
+            attempt = retry_busy_message_state(review_hold.BatchRecipientKey.director(conversation), attempt, scan=True)
         if isinstance(attempt, DirectorBatchLockBusy) or attempt.outcome not in ("sent", "queued", "kept", "skipped"):
             blocked = blocked or attempt
         elif attempt.outcome != "skipped":
@@ -11358,13 +11360,7 @@ def recover_director_groups(row: staff.StaffRow) -> Result:
     scan = review_hold.scan_director_batches()
     scan.require_complete()
     conversations = scan.conversations_for(row.id, current)
-    result = release_director_conversations(conversations, schedule=False)
-    if result.outcome in ("sent", "queued", "kept", "skipped"):
-        scan = review_hold.scan_director_batches()
-        scan.require_complete()
-        if not scan.conversations_for(row.id, current):
-            review_hold.stop_director_group_retry(row.id)
-    return result
+    return release_director_conversations(conversations, schedule=False)
 
 
 def release_director_batch_for_lifecycle(session: str, *, stopped: bool = False) -> None:
@@ -14473,7 +14469,8 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         write_atomic(path, f"{retries[identity]} {delay}")
 
 
-def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "") -> Result:
+def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "",
+                             *, scan: bool = False) -> Result:
     if not isinstance(result, BatchMessageStateBusy):
         return result
     attempts = conf.read("send").value("release_request_attempts", conf.positive_whole, default=3)
@@ -14488,7 +14485,10 @@ def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result,
         except review_hold.MessageStateBusy:
             break
         operation_deadline.check()
-        result = release_producer_batch(key, worker=True, previous_session=previous_session)
+        if scan:
+            result = release_director_batch(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), schedule=False)
+        else:
+            result = release_producer_batch(key, worker=True, previous_session=previous_session)
         if not isinstance(result, BatchMessageStateBusy):
             break
     return result

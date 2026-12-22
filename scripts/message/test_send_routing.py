@@ -18,6 +18,7 @@ import shlex
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -238,6 +239,209 @@ class SendTests(SendFixture):
         self.assertLess(old.text.index(old_reports[0]), old.text.index(old_reports[1]))
         self.assertIn("New report.", new.text)
 
+    def test_old_director_tick_hands_a_saved_group_to_the_next_scan(self) -> None:
+        at = self.director_batch()
+        row = self.staff_rows["recipient"]
+        timers = FakeProducerTimers(self.root)
+        self.assertEqual(self.send_director("Only the old timer remains.").outcome, "kept")
+        for callback in timers.active_callbacks(include_scan=True):
+            timers.stop(callback)
+        timer = self.root / f"{review_hold.director_retry_unit(row.id)}.timer"
+        timer.touch()
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            self.assertEqual(shutdown.main(["_recover-director-groups", row.id]), 0)
+            self.assertFalse(timer.exists())
+            self.assertEqual(self.relayed, [])
+            scan, = timers.active_callbacks(include_scan=True)
+            self.assertEqual(scan.callback, ["_retry-director-groups"])
+            self.assertEqual(shutdown.main(scan.callback), 0)
+        delivered, = self.relayed
+        self.assertIn("Only the old timer remains.", delivered.text)
+        self.assertEqual(delivered.to, f"uds:{self.root / 'recipient.sock'}")
+
+    def test_director_scan_keeps_an_arm_during_its_empty_check(self) -> None:
+        at = self.director_batch()
+        review_hold.arm_director_group_retry()
+        timers = FakeProducerTimers(self.root)
+        scan, = timers.active_callbacks(include_scan=True)
+        self.assertEqual(shutdown.main(scan.callback), 0)
+        self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
+        self.assertEqual(self.send_director("Report during the empty scan.").outcome, "kept")
+        for callback in timers.active_callbacks():
+            timers.stop(callback)
+        self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            self.assertEqual(shutdown.main(scan.callback), 0)
+            self.assertEqual(shutdown.main(scan.callback), 0)
+        delivered, = self.relayed
+        self.assertIn("Report during the empty scan.", delivered.text)
+        self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
+
+    def test_scan_reports_each_directory_failure_on_every_attempt(self) -> None:
+        _ = self.director_batch()
+        entries = Path.iterdir
+        for folder in (send.STATE / "queue", shutdown.retirement_journal_folder()):
+            def denied(path: Path) -> Iterator[Path]:
+                if path == folder:
+                    raise PermissionError(f"cannot list {folder}")
+                yield from entries(path)
+
+            with self.subTest(folder=folder), mock.patch.object(Path, "iterdir", denied):
+                for _attempt in range(2):
+                    with redirect_stderr(io.StringIO()) as errors:
+                        self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+                    self.assertIn(str(folder), errors.getvalue())
+
+    def test_scan_reports_unfinished_owners_before_the_last_join(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Delayed report.").outcome, "kept")
+        stopped = Event()
+        join = threading.Thread.join
+        recover = send.recover_director_groups
+        errors = io.StringIO()
+        reports: list[str] = []
+
+        def delayed(row: staff.StaffRow) -> send.Result:
+            if not stopped.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The scan did not release the test owner.")
+            return recover(row)
+
+        def finish(thread: threading.Thread, timeout: float | None = None) -> None:
+            if timeout is None:
+                reports.append(errors.getvalue())
+                stopped.set()
+                join(thread)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(send, "recover_director_groups", delayed),
+              mock.patch.object(threading.Thread, "join", finish), redirect_stderr(errors)):
+            result = shutdown.scan_director_group_recovery()
+        self.assertIn("recipient", reports[0])
+        self.assertNotEqual(result, 0)
+        delivered, = self.relayed
+        self.assertIn("Delayed report.", delivered.text)
+
+    def test_scan_cutoff_preserves_a_reservation_during_delivery(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertEqual(self.send_director("Interrupted report.").outcome, "kept")
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            stop_in_child(shutdown.scan_director_group_recovery, send, "route_director_batch", when="before")
+            batch = review_hold.reserved_batch(key)
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+            self.assertEqual(shutdown.main(["_retry-director-groups"]), 0)
+            delivered, = self.relayed
+            self.assertEqual(delivered.key, batch.receipt)
+            self.assertIn("Interrupted report.", delivered.text)
+            self.assertTrue(send.once_accepted(batch.receipt))
+            self.assertEqual(shutdown.main(["_retry-director-groups"]), 0)
+            self.assertEqual(self.relayed, [delivered])
+
+    def test_scan_continues_when_one_owner_thread_cannot_start(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        self.assertEqual(self.send_director("Other report.", recipient="other").outcome, "kept")
+        start = threading.Thread.start
+        failures = ["no worker"]
+
+        def refuse_first(thread: threading.Thread) -> None:
+            if failures:
+                raise RuntimeError(failures.pop())
+            start(thread)
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            with mock.patch.object(threading.Thread, "start", refuse_first), redirect_stderr(io.StringIO()) as errors:
+                self.assertNotEqual(shutdown.main(["_retry-director-groups"]), 0)
+            self.assertIn("no worker", errors.getvalue())
+            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(shutdown.main(["_retry-director-groups"]), 0)
+            self.assertEqual(len(self.relayed), 2)
+
+    def test_director_scan_releases_other_groups_while_one_owner_is_busy(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First director.").outcome, "kept")
+        self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+        review_hold.arm_director_group_retry()
+        both = Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+        recover = send.recover_director_groups
+
+        def simultaneous(row: staff.StaffRow) -> send.Result:
+            _ = both.wait()
+            return recover(row)
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            with (review_hold.try_pause_lock(staff.StaffId("other")) as held,
+                  mock.patch.object(send, "recover_director_groups", simultaneous)):
+                self.assertTrue(held)
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+                self.assertNotIn("retry pending", errors.getvalue())
+                delivered, = self.relayed
+                self.assertIn("First director.", delivered.text)
+            self.assertEqual(shutdown.main(["_retry-director-groups"]), 0)
+            self.assertEqual(len(self.relayed), 2)
+            self.assertIn("Second director.", self.relayed[-1].text)
+
+    def test_scan_retries_a_message_lock_collision_between_due_directors(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First director.").outcome, "kept")
+        self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+        resume = review_hold.record_resumed_producer_batches
+        collision = [review_hold.BatchRecipientKey.director("recipient")]
+
+        def resume_group(key: review_hold.BatchRecipientKey, stamp: float, folder: Path, *, schedule: bool) -> None:
+            if collision and key == collision[0]:
+                collision.clear()
+                raise review_hold.MessageStateBusy("Another director holds the message lock.")
+            resume(key, stamp, folder, schedule=schedule)
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
+              mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group)):
+            self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+        self.assertCountEqual([item.to for item in self.relayed],
+                              [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
+
+    def test_scan_reports_each_unowned_group_once_and_skips_an_empty_retired_mailbox(self) -> None:
+        at = self.director_batch()
+        self.session("owner", "Owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        before_retirement = staff.snapshot()
+        retired = self.staff_rows.pop("gone").id
+        target = send.staff_queue_key(retired)
+        queue = send.queue_path(target)
+        queue.parent.mkdir(parents=True, exist_ok=True)
+        queue.touch()
+        claim = staff.RetirementCheckoutClaim("token", send.machine(), self.root, self.root)
+        record = staff.StaffSnapshot(tuple(self.staff_rows.values()), retirement_cleanup={retired: claim})
+        with (mock.patch.object(staff, "authority_snapshot", return_value=record),
+              mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
+              mock.patch.object(review_hold, "request_kept_delivery"), redirect_stderr(io.StringIO()) as errors):
+            with self.subTest(case="empty"):
+                self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+                self.assertEqual(errors.getvalue(), "")
+            errors.seek(0)
+            _ = errors.truncate()
+            send.enqueue(send.Message(target, "send.py", "Grouped messages", "Retired report.",
+                                      "producer-batch:gone", once_per_key=True, review_batch=True),
+                         "busy", at, recipient=send.StableRecipient(target), membership=before_retirement,
+                         kept_after_busy=True)
+            key = review_hold.BatchRecipientKey.director("lost-session")
+            _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", at.timestamp(), "Lost report."),
+                                                  urgent=False, wait=review_hold.BatchWait.DIRECTOR)
+            for _ in range(2):
+                self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+            notices = send.read_queue(send.queue_path("staff:owner"))
+            for identity in (retired, "lost-session"):
+                with self.subTest(owner=identity):
+                    self.assertEqual(sum(identity in line for line in errors.getvalue().splitlines()), 1)
+                    self.assertEqual(sum(identity in entry["text"] for entry in notices), 1)
+            self.assertTrue(review_hold.has_producer_batch(key))
+            self.assertTrue(send.retired_director_mailbox(retired))
+
     def test_director_start_restores_the_retry_before_locks_and_receipts(self) -> None:
         at = self.director_batch()
         row = self.staff_rows["recipient"]
@@ -263,7 +467,7 @@ class SendTests(SendFixture):
         receipts = send.STATE / "keys.json"
         due = at + timedelta(minutes=16)
         with mock.patch.object(send, "now", return_value=due):
-            for callback in timers.active_callbacks():
+            for callback in timers.active_callbacks(include_scan=True):
                 timers.stop(callback)
             refusal = self.root / "refuse-producer-timer"
             refusal.touch()
@@ -271,7 +475,8 @@ class SendTests(SendFixture):
                 with (mock.patch("sys.stdin", io.StringIO(payload)), redirect_stderr(io.StringIO()) as errors,
                       mock.patch.object(review_hold, "_start_release") as launch):
                     main()
-                    launch.assert_not_called()
+                    launch.assert_called_once()
+                    self.assertEqual(launch.call_args.args[0][-2:], ["_release-director-groups", row.id])
                 self.assertIn("cannot start the group retry timer", errors.getvalue())
                 self.assertEqual(review_hold.reserved_batch(old_key), batch)
             finally:
@@ -279,7 +484,7 @@ class SendTests(SendFixture):
             for fault in ("lock", "receipt", "batch", "directory"):
                 with (self.subTest(fault=fault), mock.patch.object(review_hold, "_start_release"),
                       ExitStack() as fault_context):
-                    for callback in timers.active_callbacks():
+                    for callback in timers.active_callbacks(include_scan=True):
                         timers.stop(callback)
                     if fault == "lock":
                         self.assertTrue(fault_context.enter_context(review_hold.try_pause_lock(staff.StaffId(old_key.value))))
@@ -307,11 +512,11 @@ class SendTests(SendFixture):
                         for start in launch.call_args_list:
                             command = cast(list[str], start.args[0])
                             self.assertNotEqual(shutdown.main(command[2:]), 0)
-                    callback, = timers.active_callbacks()
+                    callback, = timers.active_callbacks(include_scan=True)
                     self.assertIn(f"--on-unit-inactive={review_hold.batch_retry_seconds()}s", callback.arguments)
-                    self.assertEqual(callback.callback, ["_recover-director-groups", row.id])
+                    self.assertEqual(callback.callback, ["_retry-director-groups"])
                     self.assertNotEqual(shutdown.main(callback.callback), 0)
-                    self.assertEqual(timers.active_callbacks(), [callback])
+                    self.assertEqual(timers.active_callbacks(include_scan=True), [callback])
                     delivered, = self.relayed
                     self.assertEqual(delivered.key, newer.receipt)
             self.assertEqual(shutdown.main(callback.callback), 0)
@@ -321,7 +526,7 @@ class SendTests(SendFixture):
         self.assertEqual(new.key, newer.receipt)
         self.assertIn("Old report before reboot.", old.text)
         self.assertIn("New report before reboot.", new.text)
-        self.assertEqual(timers.active_callbacks(), [])
+        self.assertEqual(timers.active_callbacks(include_scan=True), [callback])
 
     def test_session_start_with_no_saved_group_or_journal_makes_no_timer_call(self) -> None:
         hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
@@ -330,7 +535,7 @@ class SendTests(SendFixture):
         with (mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")}),
               mock.patch("sys.stdin", io.StringIO('{"session_id":"fixture","source":"startup"}'))):
             start()
-        self.assertNotIn("director-group-scan", log.read_text() if log.exists() else "")
+        self.assertNotIn("director-group-", log.read_text() if log.exists() else "")
 
     def test_unrelated_session_start_recovers_a_retired_directors_mailbox(self) -> None:
         _ = self.director_batch()
@@ -368,25 +573,37 @@ class SendTests(SendFixture):
                     with mock.patch("sys.stdin", io.StringIO('{"session_id":"fixture","source":"startup"}')):
                         start()
                 scanning = timers.active_callbacks(include_scan=True)
-                self.assertEqual([timer.callback for timer in scanning], [["_scan-director-groups"]])
+                self.assertEqual([timer.callback for timer in scanning], [["_retry-director-groups"]])
                 scanner, = scanning
-                refusal = self.root / "refuse-producer-timer"
-                refusal.touch()
-                try:
+                missing = staff.StaffSnapshot(tuple(self.staff_rows.values()))
+                with mock.patch.object(staff, "authority_snapshot", return_value=missing):
+                    for _attempt in range(2):
+                        with redirect_stderr(io.StringIO()) as errors:
+                            self.assertNotEqual(shutdown.main(scanner.callback), 0)
+                        self.assertIn(row.id, errors.getvalue())
+                        self.assertIn("does not confirm retirement", errors.getvalue())
+                        self.assertEqual(send.read_queue(queue), [original])
+                        self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
+                with review_hold.try_pause_lock(row.id) as held:
+                    self.assertTrue(held)
                     self.assertNotEqual(shutdown.main(scanner.callback), 0)
                     self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
-                finally:
-                    refusal.unlink()
-                with redirect_stderr(io.StringIO()) as scan_errors:
-                    scanned = shutdown.main(scanner.callback)
-                self.assertEqual(scanned, 0, scan_errors.getvalue())
-                retry, = timers.active_callbacks()
-                self.assertEqual(retry.callback, ["_recover-director-groups", row.id])
-                self.assertEqual(shutdown.main(retry.callback), 0)
-                self.assertEqual(shutdown.main(retry.callback), 0)
-                self.assertEqual(shutdown.main(scanner.callback), 0)
-                # Nothing waits now, so the scan stops its own timer.
-                self.assertEqual(timers.active_callbacks(include_scan=True), [])
+                    self.assertEqual(send.read_queue(queue), [original])
+                entries = Path.iterdir
+
+                def no_queue_listing(path: Path) -> Iterator[Path]:
+                    if path == queue.parent:
+                        raise PermissionError(f"cannot list {path}")
+                    yield from entries(path)
+
+                with mock.patch.object(Path, "iterdir", no_queue_listing), redirect_stderr(io.StringIO()) as scan_errors:
+                    self.assertNotEqual(shutdown.main(scanner.callback), 0)
+                self.assertIn(str(queue.parent), scan_errors.getvalue())
+                self.assertEqual(send.read_queue(queue), [])
+                for _repeat in range(2):
+                    self.assertEqual(shutdown.main(scanner.callback), 0)
+                    self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
+                    self.assertEqual(send.read_queue(queue), [])
             self.assertTrue(journal.exists())
         delivered, = self.relayed
         self.assertEqual(delivered.key, f"retired-director:{row.id}:{original['key']}")
