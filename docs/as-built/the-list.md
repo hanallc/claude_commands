@@ -402,7 +402,13 @@ The model setting does not affect later changes to a saved design.
 With the new model, assigned New Bugs, Enhancements, Features, Investigations and Proposals show **Work on now** and **Add to queue**.
 Queued items of these types show **Work on now**.
 **Add to queue** puts the item last.
-**Work on now** removes only Paused, and each page action marks what nate saw as read.
+**Make top priority** starts the same items as **Work on now** before it moves the flag.
+A refused start keeps the old flag. A failed flag save leaves the item Working.
+A retry of the same request reuses the start notice. The producer receives any words in the text box.
+A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
+The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
+**Work on now** removes only Paused. A priority start keeps **Mark read** available.
+The other page actions mark what nate saw as read.
 The List saves Working and one pending start message together without a readiness check.
 Both start buttons replace a retired ETA with No ETA yet.
 A retry keeps the first message and recipient and completes any missing queue update.
