@@ -36,7 +36,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import stop_in_child
-from scripts.message import review_hold, send
+from scripts.message import review_hold, send, waiting_notice
 from scripts.message import failed_lookup
 from scripts.message import repeat_guard
 from scripts.lib import process_start, models_registry
@@ -464,6 +464,11 @@ class SendTests(SendFixture):
                     _ = send.check_kept_notices(member)
                     self.assertFalse(send.read_queue(reader))
                     self.assertFalse(send.send(options).not_arrived)
+                    reader_for_timer = waiting_notice.ReceiptReader()
+                    reader_for_timer.requested.add("review:" + name)
+                    evidence = reader_for_timer.prepare()
+                    # The second copy still has a relay claim. The sender must resolve it.
+                    self.assertEqual(("review:" + name, "person") in evidence.waits, copies == 1)
                     if arrived:
                         proof = self.relayed[-1].delivery_id
                         assert proof
@@ -799,6 +804,10 @@ class SendTests(SendFixture):
             self.assertEqual(history, [("kept", 2), ("kept", 3)] + [("retry", 3)] * 58, str(history[-1]))
             self.assertIn("copy limit", send.send(options).not_arrived)
             self.assertEqual(len(send.read_key_states()["review:hour"].get("missed_reviews", {})), 1)
+            reader_for_timer = waiting_notice.ReceiptReader()
+            reader_for_timer.requested.add("review:hour")
+            evidence = reader_for_timer.prepare()
+            self.assertIn(("review:hour", "person"), evidence.waits)
             proof = self.relayed[-1].delivery_id
             assert proof
             write_text_atomic(send.STATE / "postmaster/results" / (proof + ".json"), json.dumps({

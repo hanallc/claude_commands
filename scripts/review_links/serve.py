@@ -6659,6 +6659,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.image_read: Future[ImageReadResult] = Future()
         self.image_read.set_result(ImageReadResult(ImageReadState.IDLE))
         self._list_store_lock: threading.RLock = threading.RLock()
+        from scripts.message.waiting_notice import ReceiptReader
+
+        self.receipt_reader: ReceiptReader = ReceiptReader()
         self._list_projection_lock: threading.Lock = threading.Lock()
         self._list_projection_thread: threading.Thread | None = None
         self._stopping: threading.Event = threading.Event()
@@ -7491,7 +7494,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     raise ListRecoveryStopped
                 yield
 
-        with reply_tokens.serving(self.store_folder), suppress(ListRecoveryStopped), unrouted_alert.list_timer_sends():
+        evidence = self.receipt_reader.prepare()
+        with reply_tokens.serving(self.store_folder), suppress(ListRecoveryStopped), unrouted_alert.list_timer_sends(evidence):
             stopping = self._stopping.is_set
             list_page.recover_goes(self.store_folder, stopping=stopping, admit=admit)
             if not stopping():

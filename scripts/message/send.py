@@ -1968,6 +1968,14 @@ def _read_queue_rows(path: Path, *, claims_needed: bool = True) -> list[QueueRow
     return rows
 
 
+def waiting_queue_entries(path: Path) -> Iterable[tuple[str, QueuedMessage]]:
+    for row in _read_queue_rows(path, claims_needed=False):
+        if not isinstance(row, ReadableQueueRow):
+            raise ValueError("Unreadable queue row")
+        if row.message.get("review_notice"):
+            yield _saved_mailbox_key(row.message), row.message
+
+
 def read_queue(path: Path) -> list[QueuedMessage]:
     return [row.message for row in _read_queue_rows(path) if isinstance(row, ReadableQueueRow)]
 
@@ -3768,6 +3776,25 @@ def unique_old_receipt(receipt: RelayTranscriptReceipt, timestamp: datetime, bod
         return False
 
 
+def relay_envelope_body(record: dict[str, object]) -> str:
+    from scripts.production import worker_admission
+
+    entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
+    if not entry.startswith("user:\n"):
+        return ""
+    envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
+    return envelope[1] if envelope else ""
+
+
+def matches_relay_body(receipt: RelayTranscriptReceipt, body: str, digest: str) -> bool:
+    if digest != receipt.get("body_sha256"):
+        return False
+    if "delivery_id" not in receipt:
+        return True
+    tag = receipt["delivery_id"]
+    return f" · Delivery ID: {tag}" in body or body.endswith(f"\nBatch receipt: {tag}")
+
+
 def relay_body_received(receipts: list[RelayTranscriptReceipt], sources: Iterable[Path]) -> bool:
     from scripts.herdr.worker_panes import reverse_transcript_lines
     from scripts.production import worker_admission
@@ -3789,21 +3816,13 @@ def relay_body_received(receipts: list[RelayTranscriptReceipt], sources: Iterabl
                         break
                 except (TypeError, ValueError):
                     continue
-                entry = worker_admission.transcript_entry(record, set(), include_meta_user=True)
-                if not entry.startswith("user:\n"):
+                body = relay_envelope_body(record)
+                if not body:
                     continue
-                envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
-                if envelope is None:
-                    continue
-                digest = hashlib.sha256(envelope[1].encode()).hexdigest()
+                digest = text_hash(body)
                 for at, receipt in candidates:
-                    if timestamp <= at or digest != receipt.get("body_sha256"):
-                        continue
-                    if "delivery_id" in receipt:
-                        tag = receipt["delivery_id"]
-                        if f" · Delivery ID: {tag}" in envelope[1] or envelope[1].endswith(f"\nBatch receipt: {tag}"):
-                            return True
-                    elif unique_old_receipt(receipt, timestamp, digest):
+                    if (timestamp > at and matches_relay_body(receipt, body, digest)
+                            and ("delivery_id" in receipt or unique_old_receipt(receipt, timestamp, digest))):
                         return True
     return False
 

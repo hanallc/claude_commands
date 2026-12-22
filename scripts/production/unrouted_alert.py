@@ -6,11 +6,14 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from scripts.message.waiting_notice import TimerRound
 
 from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
@@ -43,14 +46,32 @@ class TimerSendStopped(send_result.UnconfirmedSendOutcome):
 
 
 _list_timer = ContextVar("list_timer", default=False)
+timer_round: ContextVar[TimerRound | None] = ContextVar("timer_round", default=None)
+_saved_status: ContextVar[dict[str, bool]] = ContextVar("saved_status", default={})
 
 
 @contextmanager
-def list_timer_sends() -> Generator[None]:
-    token = _list_timer.set(True)
+def saved_list_status(people: tuple[staff.StaffId, ...], failed: tuple[staff.StaffId, ...],
+                      stopped: Iterable[str]) -> Generator[None]:
+    token = _saved_status.set({person: person in failed for person in people if person not in stopped})
     try:
         yield
     finally:
+        _saved_status.reset(token)
+
+
+def status_unchanged(person: str, reason: str) -> bool:
+    return _saved_status.get().get(person) == bool(reason)
+
+
+@contextmanager
+def list_timer_sends(evidence: TimerRound | None = None) -> Generator[None]:
+    token = _list_timer.set(True)
+    active = timer_round.set(evidence)
+    try:
+        yield
+    finally:
+        timer_round.reset(active)
         _list_timer.reset(token)
 
 

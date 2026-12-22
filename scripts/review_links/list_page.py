@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
-from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, workflow
+from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -5544,13 +5544,14 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                                                  missing_names(previous, members, feedback.recipient_names))
             return feedback
         failures: list[change_page.DeliveryFailure] = []
-        if feedback.typed_words:
-            for person in recipients:
-                note = the_list.choice_feedback_note(item, delivery.keeper, person, feedback.choice_ids)
-                text = message + "\n\n" + note if note else message
-                failures.extend(send_to_recipients((person,), text, key, members))
-        else:
-            failures = change_page.send_once(change_page.SENDER, recipients, message, key=key, confirm=True)
+        with unrouted_alert.saved_list_status(recipients, previous, dict(feedback.stopped_sends)):
+            if feedback.typed_words:
+                for person in recipients:
+                    note = the_list.choice_feedback_note(item, delivery.keeper, person, feedback.choice_ids)
+                    text = message + "\n\n" + note if note else message
+                    failures.extend(send_to_recipients((person,), text, key, members))
+            else:
+                failures = change_page.send_once(change_page.SENDER, recipients, message, key=key, confirm=True)
         unresolved = {failure.recipient for failure in failures}
         confirmed_now = tuple(person for person in recipients if person not in unresolved)
         missing = missing_recipients(recipients, previous, failures)
@@ -5859,8 +5860,10 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
-                                      pending=pending_words)
+        reported = tuple(person for person in targets if entry["reported"].get(person))
+        with unrouted_alert.saved_list_status(targets, reported, stops):
+            failures = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
+                                          pending=pending_words)
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str)
                            and not failure.not_arrived and not failure.stopped)
@@ -6070,7 +6073,9 @@ def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.Deliver
             return
         try:
             if feedback.action == "follower-start":
-                the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
+                with unrouted_alert.saved_list_status((feedback.recipient_id(entry.keeper),),
+                                                       feedback.failed_recipients, dict(feedback.stopped_sends)):
+                    the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                 continue
             if startup and _feedback_needs_preparation(feedback):
                 notice = the_list.recover_priority_words(entry.keeper, entry.item.id,

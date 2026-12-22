@@ -3295,6 +3295,11 @@ They start another group only if the recipient has a session that received no pr
 Each group uses the same notice key and can send up to three copies.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.
 If a copy waits or a receipt confirms delivery, the button sends no new copy.
+Before List admission, the timer checks new transcript lines for receipts.
+It checks the history again if the file shrinks, another file replaces it or the receipts change.
+It can wait for the queue to send the first copy, for a receipt or for a late receipt after the copy limit.
+It starts the sender for a new key or session, a restart, a receipt, a due action, a status change or doubt.
+Page actions use the sender directly.
 The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.
 The name stays until the recipient receives each missing notice that contains the user's words.

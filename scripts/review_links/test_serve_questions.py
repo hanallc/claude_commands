@@ -443,6 +443,142 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertNotIn("Not sent to morty.", list_page.render(self.root).decode())
             self.assertEqual(the_list.feedback_requests(list_records.load(morty.id, item.id))[request].state, "sent")
 
+    def test_twenty_saved_notices_share_one_transcript_read_before_list_admission(self) -> None:
+        from scripts.production import worker_admission
+        from scripts.message import send, waiting_notice
+        from scripts.message.send_test_support import relay_transcript
+
+        _ = write_config_fixture(conf.path("send"))
+        morty, unit, _, _, body = self.go_fixture()
+        morty = replace(morty, launch_folder=staff.SessionLaunchFolder(send.machine(), self.root))
+        members = staff.StaffSnapshot((morty, unit))
+        state = self.root / "messages"
+        (state / "queue").mkdir(parents=True)
+        path = self.root / "history.jsonl"
+        at = datetime.now(timezone.utc)
+        stamp = at.isoformat()
+        session_mailbox = "session:" + morty.current_session
+        staff_mailbox = send.staff_queue_key(morty.id)
+        keys: send.KeyStates = {}
+        rows: list[str] = []
+        _ = path.write_text(relay_transcript("other", at))
+        with (patch.object(send, "STATE", state), patch.object(staff, "snapshot", return_value=members),
+              patch.object(staff, "authority_snapshot", return_value=members),
+              patch.object(waiting_notice, "paths_for", return_value={morty.current_session: {path}})):
+            _, item = self.list_keeper_item("Check the timer")
+            first = uuid4().hex
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(first, "Send first."))
+            source = list_records.folder(morty.id) / f"{item.id}.md"
+            first_key = change_page.review_delivery_key(source, item.id, first)
+            for index in range(20):
+                mailbox = staff_mailbox if index == 1 else session_mailbox
+                request = uuid4().hex
+                words = f"Check notice {index}"
+                ended = index >= 10
+                feedback = list_records.PageFeedback(request, words, failed_recipients=(morty.id,) if ended else ())
+                _ = the_list.save_feedback(morty.id, item.id, feedback)
+                words = f"List page: nate's words for item {item.number}\n{words}"
+                key = change_page.review_delivery_key(list_records.folder(morty.id) / f"{item.id}.md", item.id, request)
+                receipt = send.RelayTranscriptReceipt(session=morty.current_session, text="", sent_at=stamp,
+                    delivery_id=request, body_sha256=send.text_hash(words + " · Delivery ID: " + request))
+                record = send.KeyState(last={morty.id: stamp, mailbox: stamp}, review_notices={morty.id: request})
+                keys[key] = record
+                if ended:
+                    record["missed_reviews"] = {morty.id: send.MissedReview(mailbox=mailbox, queued_at=stamp,
+                        reason="Delivery copy limit reached.", copies_exhausted=True, receipts=[receipt])}
+                else:
+                    for slot in (morty.id, mailbox):
+                        send.save_key_handoff(record, slot, stamp, send_result.HandoffWait.QUEUED, send.text_hash(words))
+                    if index >= 2:
+                        keys["kept-attempt:" + request] = {"last": {}, "delivery_copies": {mailbox: 1},
+                                                           "kept_receipts": [receipt]}
+                    rows.append(json.dumps({"from": "List", "to": mailbox, "key": key, "time": stamp, "text": words,
+                        "reason": "waiting", "summary": words, "review_recipient": morty.id, "stable_recipient": mailbox,
+                        "review_notice": request, "kept_id": request, "kept_after_busy": True,
+                        "recipient_session": morty.current_session, "kept_notice_at": at.timestamp() + 900}))
+            send.write_key_states(keys)
+            _ = send.queue_path(staff_mailbox).write_text(rows.pop(1) + "\n")
+            _ = send.queue_path("session-" + morty.current_session).write_text("\n".join(rows) + "\n")
+            first_row = cast(dict[str, str], json.loads(rows[0]))
+            reader = waiting_notice.ReceiptReader()
+            reader.requested.add(first_row["key"])
+            with patch.object(waiting_notice, "paths_for", side_effect=AssertionError("No copy needs a transcript")):
+                self.assertIn((first_row["key"], morty.id), reader.prepare().waits)
+            attempt = "kept-attempt:" + first_row["review_notice"]
+            keys[attempt] = {"last": {}, "delivery_copies": {session_mailbox: 1}}
+            send.write_key_states(keys)
+            reader.requested.add(first_row["key"])
+            self.assertFalse(reader.prepare().waits)
+            del keys[attempt]
+            send.write_key_states(keys)
+            held = subprocess.CompletedProcess(["send.py"], 0, "KEPT: waiting", "")
+            wire = Mock(return_value=held)
+            with (patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire)),
+                  patch.object(worker_admission, "transcript_record", wraps=worker_admission.transcript_record) as decode):
+                # The first round learns the keys. Each later start replaces the key file.
+                self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 21)
+                self.assertEqual(decode.call_count, 0)
+                first_command = cast(list[str], wire.call_args_list[0].args[0])
+                self.assertEqual(first_command[first_command.index("--key") + 1], first_key)
+                wire.reset_mock()
+
+                def publish(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(command[command.index("--key") + 1], first_key)
+                    send.write_key_states(keys)
+                    return held
+
+                wire.side_effect = publish
+                for _ in range(2):
+                    self.server.resend_list_words()
+                    self.assertEqual(wire.call_count, 1)
+                    self.assertEqual(decode.call_count, 1)
+                    wire.reset_mock()
+                wire.side_effect = None
+                wire.return_value = subprocess.CompletedProcess(["send.py"], 0, "SENT: ok", "")
+                self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 1)
+                wire.reset_mock()
+                wire.return_value = held
+                self.server.resend_list_words()
+                self.assertEqual(decode.call_count, 1)
+                self.server.resend_list_words()
+                self.assertEqual(decode.call_count, 1)
+                self.assertEqual(wire.call_count, 0)
+                with patch.object(send, "now", return_value=at + timedelta(minutes=15)):
+                    self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 10)
+                wire.reset_mock()
+                with change_page.retry_saved_words():
+                    self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 20)
+                wire.reset_mock()
+                with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((
+                        replace(morty, current_session=staff.StaffId("new-session")), unit))):
+                    self.server.resend_list_words()
+                self.assertEqual(wire.call_count, 20)
+
+            entered = threading.Event()
+            release = threading.Event()
+            scan = waiting_notice.scan
+
+            def hold(source: Path, receipts: list[send.RelayTranscriptReceipt],
+                     previous: waiting_notice.CheckedTranscript | None, matches: set[str]) -> waiting_notice.CheckedTranscript:
+                entered.set()
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+                return scan(source, receipts, previous, matches)
+
+            with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
+                  patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):
+                timer = pool.submit(self.server.resend_list_words)
+                try:
+                    self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                    self.assertEqual(self.post_go(body)[0], 200)
+                    _ = the_list.save_title(morty.id, item.id, uuid4().hex, item.title, "Edited")
+                finally:
+                    release.set()
+                timer.result()
+
     def test_list_timer_releases_admission_before_the_next_item(self) -> None:
         morty, first = self.list_keeper_item("First")
         _, second = self.list_keeper_item("Second")

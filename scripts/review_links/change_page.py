@@ -2721,6 +2721,12 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
     if is_test_kind(row.kind):
         members = staff.authority_snapshot()
     owner = page_frame.console_owner(members, identity)
+    evidence = unrouted_alert.timer_round.get()
+    if (evidence and purpose == "console words" and not _retry_words.get()
+            and isinstance(owner, staff.LegacyOwner)):
+        wait = evidence.waiting(key, owner.row, message)
+        if wait and unrouted_alert.status_unchanged(identity, wait.reason):
+            return DeliveryUnconfirmed(held=True, kept=bool(wait.digest), not_arrived=wait.reason)
     if isinstance(owner, staff.LegacyOwner):
         address = f"session:{owner.row.current_session}"
         if not key:
