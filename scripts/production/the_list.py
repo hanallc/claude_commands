@@ -10908,7 +10908,7 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
     if copy is not None and copy.action == "action-words":
         return copy
     notice = notices.get(request)
-    if notice is not None and notice.carries_action_words:
+    if notice is not None and not notice.assignment_notice and notice.carries_action_words:
         return notice
     return NoPageRequest.ABSENT
 
@@ -11518,7 +11518,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
         with store.locked():
             item = list_records.load(keeper, identity)
             feedback = feedback_requests(item).get(request)
-        if feedback is None or not feedback.can_deliver():
+        if feedback is None or feedback.assignment_notice or not feedback.can_deliver():
             return
         words_retry = retry_words and feedback.carries_action_words
         if not (feedback.state == "pending"
@@ -11558,7 +11558,7 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     for entry in reversed(item.log):
         if not is_page_source(entry.source):
             break
-        if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver():
+        if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver() and not entry.what.assignment_notice:
             return entry.time
     return NoTimestamp.UNSET
 
