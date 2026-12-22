@@ -4723,7 +4723,15 @@ class WorkerResumePreview(Protocol):
     def detached_context(self) -> str: ...
 
 
+@dataclass(frozen=True)
+class WorkerMoveSelection:
+    selected: tuple[staff.StaffRow, ...]
+    empty: tuple[staff.StaffRow, ...]
+
+
 class PaneMoves(Protocol):
+    def select_workers(self, rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> WorkerMoveSelection: ...
+
     def move_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                     why: str, run: Path, *, operation: str = "") -> SessionMoveOutcome: ...
 
@@ -4972,7 +4980,7 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                 return checked
     if not dry_run:
         destination = FollowWorkersRole() if _label_is(target, "codex") else FixedClaudeWorkersTarget(target)
-        return _run_worker_moves(destination, why, cause=cause, user_command=user_command)
+        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command)
     return _preview_worker_moves(target, why)
 
 
@@ -5007,8 +5015,9 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     identities = tuple(str(row.id) for row in rows)
 
     lines: list[str] = []
-    nothing = 0
-    for row in rows:
+    selection = pane_moves.select_workers(rows, record)
+    nothing = len(selection.empty)
+    for row in selection.selected:
         if base_kind(row.kind) != "worker":
             lines.append(f"{row.name} ({row.id}): would stop and resume the same conversation on {target}")
             continue
@@ -5101,7 +5110,7 @@ def _codex_target_credit_block(label: str, now: datetime) -> TargetCanWork | Cre
 
 
 @settings_report_scope()
-def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *,
+def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *, target: str,
                       cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
     from scripts.production import staff
 
@@ -5114,21 +5123,61 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
                     _queue_worker_moves(_resolve_worker_move_target(destination))
+        record = staff.local_snapshot()
+        selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
+        pending_rows = list(selection.selected)
         while True:
-            record = staff.local_snapshot()
-            for row in _workers_move_rows(record, family):
-                target = _resolve_worker_move_target(destination)
-                if attempted.get(row.id) == target:
-                    continue
-                block = _codex_target_credit_block(target, datetime.now(timezone.utc)) if family == "codex" else TargetCanWork()
-                results[row.id] = (SessionMoveRefused(row.id, block.reason) if isinstance(block, CreditsOffTarget)
-                                   else _move_worker_row(pane_moves, row, record, target, why, cause=cause,
-                                                         user_command=user_command))
-                attempted[row.id] = target
+            for row in selection.empty:
+                if row.id not in attempted:
+                    results[row.id] = SessionMoveRefused(row.id, "nothing to move", 0)
+
+            deadline = worker_lifecycle.effective_deadline()
+            progress_lock = Lock()
+            output = worker_lifecycle.stop_progress.get() or sys.stdout
+
+            class MoveProgress(io.StringIO):
+                """Send each stop notice as soon as the worker flushes it."""
+
+                @override
+                def flush(self) -> None:
+                    if lines := self.getvalue():
+                        with progress_lock:
+                            print(lines, end="", file=output, flush=True)
+                        _ = self.seek(0)
+                        _ = self.truncate()
+
+            def move(row: staff.StaffRow) -> tuple[str, SessionMoveOutcome]:
+                destination_label = target
+                try:
+                    with operation_deadline.within(deadline), worker_lifecycle.show_stop_progress(MoveProgress()):
+                        destination_label = _resolve_worker_move_target(destination)
+                        if family == "codex":
+                            block = _codex_target_credit_block(destination_label, datetime.now(timezone.utc))
+                            if isinstance(block, CreditsOffTarget):
+                                return destination_label, SessionMoveRefused(row.id, block.reason)
+                        return destination_label, _move_worker_row(
+                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
+                except Exception as error:
+                    reason = " ".join(str(error).splitlines()) or type(error).__name__
+                    return destination_label, SessionMoveRefused(row.id, reason)
+
+            # Session moves and test roles use the caller's lock and reporting context.
+            workers = [row for row in pending_rows if row.kind == "worker"]
+            if len(workers) > 1:
+                limit = conf.read("shutdown").whole("restart.start_parallel")
+                with ThreadPoolExecutor(max_workers=limit) as pool:
+                    jobs = [pool.submit(copy_context().run, move, row) for row in workers]
+                    for row, job in zip(workers, jobs, strict=True):
+                        attempted[row.id], results[row.id] = job.result()
+                pending_rows = [row for row in pending_rows if row.kind != "worker"]
+            for row in pending_rows:
+                attempted[row.id], results[row.id] = move(row)
             with _workers_move_lock("schedule") if isinstance(destination, FollowWorkersRole) else nullcontext():
                 target = _resolve_worker_move_target(destination)
-                latest = staff.local_snapshot()
-                if any(attempted.get(row.id) != target for row in _workers_move_rows(latest, family)):
+                record = staff.local_snapshot()
+                selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
+                pending_rows = [row for row in selection.selected if attempted.get(row.id) != target]
+                if pending_rows or any(row.id not in results for row in selection.empty):
                     continue
                 if isinstance(destination, FollowWorkersRole):
                     pending = _read_pending_worker_moves()

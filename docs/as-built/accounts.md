@@ -531,13 +531,19 @@ A later notes pass starts an unfinished move again; workers already on the targe
 The detached process confirms registered requests for its final target, with the target home.
 It fails registered requests for other targets with `superseded by <label>`.
 Replay consumes the queued entry after either completion result.
-Each worker row records its own move result.
+The runner reports one result for each worker, including workers with nothing to move.
 Worker refusals do not keep the group request open.
 The next assign moves a refused or stopped worker to the selected account, so a lasting anomaly cannot cause endless group retries.
 One `accounts-workers-move` unit serves every target.
-The runner reads the role before each worker and repeats after a changed final role.
-A run lock serializes worker moves, including the fallback without systemd.
-Direct Codex worker moves use this runner and read the selected role before each worker.
+The move and preview read the staff record, run folders and panes once per selection.
+They skip closed workers with no open task or detached run.
+They retain workers with uncertain evidence or a held lock.
+The runner starts busy workers with open tasks first, then other workers with open tasks, then the remaining workers.
+The setting `restart.start_parallel` in `config/shutdown.conf` limits concurrent worker moves.
+A run lock permits one group move at a time, including the fallback without systemd.
+The runner reads the selected Codex role before each move.
+Before completion, it checks the role and selects workers again.
+It moves newly eligible workers and repeats moves that used a different target.
 A Codex worker move skips a target that may not spend credits and whose stored reading has no included usage left. The worker stays, its row records the reason, and the group request fails with the same reason.
 Both direct preview and execution refuse a Codex target that differs from the workers role.
 The refusal says `workers role is <role>; run accounts.py swap workers <codexN> to select it`.
@@ -918,7 +924,7 @@ Closing the idle pane writes no move journal row.
 The next assign resumes it on the group account.
 A busy worker or a kept worker uses `restart.stop_row` and `worker_panes.start_or_resume` to keep its conversation and pane.
 A stopped worker with a held dispatch resumes in the same pane.
-A closed worker without an active dispatch has nothing to move.
+A closed worker has nothing to move if it has no active dispatch and no live detached run.
 An active or refused pass receives resume text through the shared target check.
 A worker with a live detached run also receives resume text when its pass has ended.
 Single moves, group moves, swaps, refusal moves, and shutdown recovery use the same run context formatter.
