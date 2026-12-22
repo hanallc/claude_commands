@@ -16,9 +16,9 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
-from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from dataclasses import replace
 from typing import cast, final
@@ -146,6 +146,20 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                         if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
                                         and not (coverage and _python_coverage_fact(line))))
         self.assertEqual(snapshots[0], snapshots[1])
+
+    @contextmanager
+    def _proof_change(self, copy: style_ledger.Ledger, sql: str, *values: str) -> Generator[None]:
+        """Python starts its own transaction. Give Rust the same change before commit."""
+        db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+            with copy.selection_write():
+                self.assertEqual(db.execute(sql, values).rowcount, 1)
+                yield
+                self.assertTrue(db.in_transaction)
+        else:
+            with db:
+                self.assertEqual(db.execute(sql, values).rowcount, 1)
+            yield
 
     def _check_coverage_rollback(self, ledger: style_ledger.Ledger, operation: Callable[[], object]) -> None:
         def read() -> None:
@@ -2519,6 +2533,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         seed, _, _, ids, commit = self.checkpointed_decision_ticket()
         replies: list[dict[str, approved_renames.AppliedCheck]] = []
 
+        changed: list[object] = []
+
         def exercise(copy: style_ledger.Ledger) -> None:
             findings = tuple(copy.named_held(ids))
             self.assertEqual(copy.named_held((*reversed(ids), *ids)), findings)
@@ -2536,10 +2552,26 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with copy.selection_write():
                 self.assertEqual(copy.proposal_applied_check(findings, commit), replies[-1])
                 self.assertEqual(copy.applied_check(findings[0], commit), replies[-1][findings[0].finding_id])
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = db.execute("UPDATE held_findings SET before='Outcome::New',after='Outcome::Old' WHERE finding_id=?",
+                               (ids[0],))
+                updated = copy.named_held(ids)
+                answers = copy.proposal_applied_check(updated, commit)
+                self.assertNotEqual(answers, replies[-1])
+                built = cast(Callable[..., style_ledger.BuiltEntryEvidence], getattr(copy, "_built_check"))
+                target = next(row for row in updated if row.finding_id == ids[0])
+                self.assertEqual(built(target, commit).outcome, answers[ids[0]])
+                _ = db.execute("UPDATE held_findings SET before='old',after='fresh',line=1,text='let old = 1;' WHERE finding_id=?",
+                               (ids[0],))
+                bindings = cast(Callable[..., tuple[approved_renames.BindingRename, ...]], getattr(copy, "_binding_renames"))
+                pairs = bindings(copy.ticket_get("1"), target.path, commit)
+                self.assertEqual(len(pairs), 1)
+                changed.append((answers, pairs))
             self._check_writer_rollback(copy, "INSERT ON processed_tips", lambda: copy.tip_done(commit))
             copy.tip_done(commit)
 
         self.compare_ticket_writers(seed, ("tip-done", "tip-done"), exercise)
+        self.assertEqual(changed[0], changed[1])
         self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -2609,9 +2641,18 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            state = "UPDATE tickets SET state=? WHERE id='1'"
+            with self._proof_change(copy, state, "checkpointed"):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "still holds"):
+                    copy.mark_built(ids[0])
+            with self._proof_change(copy, state, "merged"):
+                copy.mark_built(ids[0])
             copy.mark_built(ids[0])
-            copy.mark_built(ids[0])
-            self.assertEqual(copy.recheck_merged_findings(), ())
+            change = "UPDATE held_findings SET state=? WHERE finding_id=?"
+            with self._proof_change(copy, change, "built", ids[1]):
+                self.assertEqual(copy.recheck_merged_findings(), ())
+            with self._proof_change(copy, change, "filed", ids[1]):
+                self.assertEqual(copy.recheck_merged_findings(), ())
             self.assertEqual(copy.recheck_merged_findings(), ())
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
             with self.assertRaisesRegex(style_ledger.LedgerError, "cannot mark a built finding built"):
@@ -2623,7 +2664,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         def batch(copy: style_ledger.Ledger) -> None:
             tip = copy.synced_commit()
-            results = copy.mark_built_at_merge((*reversed(ids), *ids), tip, style_ledger.ReadByPerson("ana"))
+            state = "UPDATE tickets SET state=? WHERE id='1'"
+            with self._proof_change(copy, state, "checkpointed"):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "still holds"):
+                    _ = copy.mark_built_at_merge(ids, tip, style_ledger.NotReadByPerson())
+            with self._proof_change(copy, state, "merged"):
+                results = copy.mark_built_at_merge((*reversed(ids), *ids), tip, style_ledger.ReadByPerson("ana"))
             self.assertEqual(results, tuple(style_ledger.BuiltAtMerge(identity, tip, style_ledger.NotReadByPerson())
                                             for identity in sorted(ids)))
             self.assertTrue(all(isinstance(item.state, style_ledger.Built) for item in copy.named_held(ids)))
@@ -3226,6 +3272,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     item, = preview.withdrawn
                     self.assertEqual(item.verdict, style_ledger.SupersedingJudgment(later, "clean", finding.rule_blob))
                     self.assertEqual(copy.superseded_findings({}), style_ledger.Withdrawal((), ()))
+                    _ = connection.execute("DELETE FROM judgments WHERE id=?", (later,))
+                    self.assertEqual(copy.superseded_findings({rule: original_rule}), style_ledger.Withdrawal((), ()))
                 finally:
                     _ = connection.execute("ROLLBACK TO later_judgment")
                     _ = connection.execute("RELEASE later_judgment")
@@ -3265,7 +3313,12 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             copy.bulk_share_checkpoint(())
             with self.assertRaisesRegex(style_ledger.LedgerError, "unknown ticket missing"):
                 copy.bulk_share_checkpoint(("2", "missing", "2"))
-            copy.bulk_share_checkpoint(("2", "1"))
+            branch = "UPDATE tickets SET branch=? WHERE id='2'"
+            with self._proof_change(copy, branch, "other"):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "workspace proof requires"):
+                    copy.bulk_share_checkpoint(("2", "1"))
+            with self._proof_change(copy, branch, "main"):
+                copy.bulk_share_checkpoint(("2", "1"))
             copy.bulk_share_checkpoint(("1", "2"))
 
         self.compare_ticket_writers(ledger, ("share-checkpoint", "share-checkpoint"), exercise)
@@ -3904,6 +3957,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         def exercise(copy: style_ledger.Ledger) -> None:
             replies.append([])
+            state = "UPDATE tickets SET state=? WHERE id='2'"
+            with self._proof_change(copy, state, "queued"):
+                with self.assertRaisesRegex(style_ledger.LedgerError, "requires an assigned"):
+                    _ = copy.ticket_refuse("2", ids[:1], "Nate", "blocked")
+                with self.assertRaisesRegex(style_ledger.LedgerError, "requires an assigned"):
+                    _ = copy.bulk_release("2", {ids[0]: "blocked"})
+            with self._proof_change(copy, state, "assigned"):
+                self.assertEqual(copy.ticket_get("2")["state"], "assigned")
             for actor, reason, names, message in (
                     (" ", "blocked", ids, "non-empty --by"),
                     ("Nate", " ", (), "non-empty --by"),

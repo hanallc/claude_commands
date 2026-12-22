@@ -5429,23 +5429,22 @@ class Ledger:
                         pending.append(identity)
         return paths, tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
 
+    def _private_proof(self) -> bool:
+        """Only this connection can read an open transaction or an in-memory preview."""
+        return self._connection.in_transaction or (not self._maintain_findings and self._connection.execute(
+            "SELECT 1 FROM pragma_database_list WHERE name='main' AND file=''").fetchone() is not None)
+
     def _proof_read(self, operation: str, **inputs: object) -> dict[str, object]:
-        """Give the same reader the caller's uncommitted rows when a transaction owns the ledger."""
+        """Send the selected rows in one request when the reader cannot use the committed ledger."""
         writer = self._ticket_writer
         assert writer is not None
-        request = json.dumps({"operation": operation, **inputs})
+        request: dict[str, object] = {"operation": operation, **inputs}
         try:
+            if self._private_proof() and operation != "build_proof":
+                request = json_object(_decision(writer, "proof-rows", request))
             with _rule_request.session(_requirements(writer)):
-                private = self._connection.in_transaction or (not self._maintain_findings and self._connection.execute(
-                    "SELECT 1 FROM pragma_database_list WHERE name='main' AND file=''").fetchone() is not None)
-                if private and operation != "build_proof":
-                    # A separate connection cannot see changes inside a selection savepoint.
-                    with tempfile.TemporaryDirectory(prefix="ticket-proof-") as directory:
-                        snapshot = Path(directory) / "ledger.sqlite"
-                        _ = snapshot.write_bytes(self._connection.serialize())
-                        reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(snapshot), request=request)
-                else:
-                    reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
+                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database),
+                                           request=json.dumps(request))
         except (OSError, sqlite3.Error, style_reader.ReaderError, json.JSONDecodeError) as error:
             raise LedgerError(str(error)) from error
         if reply.get("status") == "changed":
@@ -5480,9 +5479,10 @@ class Ledger:
         This shares one family's workspace evidence, never approval or finding ownership. A partial checkpoint is recoverable:
         repeat the ordinary checkpoints, then this operation. No proof group exists until all have succeeded.
         """
-        if self._ticket_writer is not None:
+        writer = self._ticket_writer
+        if writer is not None:
             def share() -> None:
-                result = self._proof_read("share_checkpoint", ids=ids)
+                result = json_object(_decision(writer, "proof-share", ids))
                 members = tuple(map(text, json_list(result["members"])))
                 if not members:
                     return
@@ -6855,7 +6855,7 @@ class Ledger:
             proofs: tuple[dict[str, object], ...] = ()
             if target == "merged":
                 at_checkpoint = False
-                if findings and self._ticket_snapshot_available():
+                if findings and self._ticket_writer is not None:
                     proofs, at_checkpoint = self._merge_proofs(findings, checkpoint, self._style_branch_name())
                 if not at_checkpoint:
                     style_branch, branch_tip = self._style_branch_tip()
@@ -7330,7 +7330,7 @@ class Ledger:
             selected = cast(list[tuple[str, int, str, str, str, str, Verdict, str, str, str, str]], _decision(self._ticket_writer, "checkpoint", {"bindings": list(renames)}))
             for selected_row in selected:
                 by_path.setdefault(selected_row[0], []).append(selected_row[1:])
-        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_snapshot_available() else None
+        groups = self._rust_binding_renames(ticket, tuple(renames), checkpoint) if self._ticket_writer is not None else None
         for path in ticket["files"]:
             if path not in base.blobs or path not in tip.blobs or base.blobs[path] == tip.blobs[path]:
                 continue
@@ -9834,7 +9834,9 @@ class Ledger:
             }})
             if proof["revision"] != reply["revision"] or self.revision() != reply["revision"]:
                 raise ChangedBeforeLock("the ledger changed during withdrawal")
+            candidates = [base_rule(text(json_list(row)[0])) for row in json_list(reply["candidates"])]
             reply = json_object(_decision(writer, "withdrawal", rules, {"checked": proof["checked"]}))
+            reply["source_rules"] = candidates
             if json_object(reply["observed"])["ledger_revision"] != {"revision": proof["revision"]}:
                 raise ChangedBeforeLock("the ledger changed during withdrawal")
         return reply
@@ -9962,8 +9964,12 @@ class Ledger:
                                                     text(row["current_blob"]), tuple(map(number, json_list(row["fresh_judgments"])))))
             return plan, (), tuple(changes)
 
+        def policy(catalog: Mapping[str, Rule], names: set[str]) -> dict[str, object]:
+            return {name: (rule.tier, rule.input_scope, rule.family)
+                    for name, rule in catalog.items() if name in names}
+
         def attempt() -> Withdrawal:
-            canonical = writer is not None and definitions == {rule.rule_id: rule for rule in self._load_rules()}
+            catalog = {rule.rule_id: rule for rule in self._load_rules()} if writer is not None else {}
             reply = self._withdrawal_proof(definitions) if writer is not None else None
             plan, cancelled, generations = read(reply)
             if expected is not None and plan != expected:
@@ -9974,10 +9980,13 @@ class Ledger:
                 return plan
             with self._proof_write() if reply is not None else self._write_transaction(immediate=True):
                 if reply is not None:
-                    if (json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}
-                            or (canonical and definitions != {rule.rule_id: rule for rule in self._load_rules()})
-                            or (not canonical and self._withdrawal_proof(definitions) != reply)):
-                        raise ChangedBeforeLock("the ledger or rules changed during withdrawal")
+                    if json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}:
+                        raise ChangedBeforeLock("the ledger changed during withdrawal")
+                    names = set(map(text, json_list(reply.get("source_rules", []))))
+                    if catalog == definitions or names:
+                        current = {rule.rule_id: rule for rule in self._load_rules()}
+                        if (catalog != current if catalog == definitions else policy(catalog, names) != policy(current, names)):
+                            raise ChangedBeforeLock("the rules changed during withdrawal")
                 elif read(None) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
                 now = _now()
@@ -12730,10 +12739,13 @@ class Ledger:
             raise LedgerError("the build reader needs the ticket extension")
 
         def attempt() -> dict[str, object]:
-            selected = json_object(_decision(writer, "build-inputs", {operation: inputs}))
-            if "effects" in selected:
-                return selected
-            reply = selected if selected.get("status") == "full_proof" else self._proof_read("build_proof", inputs=selected)
+            if self._private_proof():
+                reply: dict[str, object] = {"status": "full_proof"}
+            else:
+                selected = json_object(_decision(writer, "build-inputs", {operation: inputs}))
+                if "effects" in selected:
+                    return selected
+                reply = selected if selected.get("status") == "full_proof" else self._proof_read("build_proof", inputs=selected)
             if reply.get("status") in ("binding_proof", "full_proof"):
                 policy = str(Path(approved_renames.__file__).with_name("rename_policy.toml"))
                 reply = self._proof_read("build", decision={operation: {**inputs, "policy": policy}})
