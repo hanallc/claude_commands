@@ -3126,7 +3126,7 @@ document.getElementById("result").textContent =
             (["--tests-only", "--full"], StepJob("test-all", branch="")),
             (["--tests-only", "--module", "a", "--module=b"], StepJob("test-modules", modules=2)),
             (["--tests-only"], StepJob("test-all")),
-            (["--nightly"], StepJob("test-nightly", branch="sdlc")),
+            (["--types-only"], StepJob("test-nightly", branch="sdlc")),
         )
         names = read_step_names()
         with tempfile.TemporaryDirectory() as folder:
@@ -3154,7 +3154,7 @@ document.getElementById("result").textContent =
              StepJob("integrate", unit="handler", branch="sdlc")),
             (["gate.py", "--tests-only"], StepJob("test-all")),
             (["gate.py", "--tests-only", "--module=a", "--module", "b"], StepJob("test-modules", modules=2)),
-            (["gate.py", "--nightly", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
+            (["gate.py", "--types-only", "--merge-branch", "sdlc"], StepJob("test-nightly", branch="sdlc")),
             (["./scripts/lib/py", "scripts/production/gate.py", "--types-only", "--merge-branch", "main"],
              StepJob("test-nightly", branch="main")),
             # The daily type check keeps the nightly job name.
@@ -3165,7 +3165,7 @@ document.getElementById("result").textContent =
             (["python3", "-m", "scripts.production.gate", "--tests-only"], StepJob("test-all")),
             (["python3", "-m", "scripts.production.gate", "--tests-only", "--module=a"],
              StepJob("test-modules", modules=1)),
-            (["python3", "-mscripts.production.gate", "--nightly", "--merge-branch=sdlc"],
+            (["python3", "-mscripts.production.gate", "--types-only", "--merge-branch=sdlc"],
              StepJob("test-nightly", branch="sdlc")),
             (["python3", "-m", "scripts.production.gate", "--promote-only", "--merge-branch", "sdlc"],
              StepJob("promote", branch="sdlc")),
@@ -3185,7 +3185,7 @@ document.getElementById("result").textContent =
             (["python3", "-Bc", "pass", "gate.py"], OTHER_COMMAND),
             (["python3", "-", "gate.py"], OTHER_COMMAND),
             (["bash", "-c", "true", "verify.sh"], OTHER_COMMAND),
-            (["python3", "-Xdev", "-mscripts.production.gate", "--nightly"], StepJob("test-nightly")),
+            (["python3", "-Xdev", "-mscripts.production.gate", "--types-only"], StepJob("test-nightly")),
             (["python3", "-u", "-W", "ignore", "gate.py", "--tests-only", "--full"], StepJob("test-all")),
             (["cargo", "build"], OTHER_COMMAND),
         ):

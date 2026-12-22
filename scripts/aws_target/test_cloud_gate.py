@@ -8694,7 +8694,7 @@ print('200', end='')
         book = ledger.CostLedger(self.state)
         common = ['--repo', str(repo), '--merge-branch', 'fixture', '--unit', 'fixture']
         merge = [*common, '--unit-branch', 'unit', '--phase', 'l1', '--checkpoint', tip, '--previous-checkpoint', base]
-        nightly = [*common, '--nightly', '--nightly-copy-commit', base]
+        nightly = [*common, '--types-only', '--nightly-report']
         for command in (merge, nightly):
             for status in (GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS):
                 with (self.subTest(nightly=command is nightly, status=status),
@@ -8736,23 +8736,19 @@ print('200', end='')
                                       # List 2607: the merge of phase l1 names L1, so L1 is on the fixture List.
                                       mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(list_records.ScannedListRow, object())}),
                                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
-                                      mock.patch.object(copies, 'standing', return_value=nullcontext(repo)),
-                                      mock.patch.object(gate, '_sweep_nightly_build_folders')):
+                                      mock.patch.object(gate, 'type_checker_requirement', return_value='basedpyright==1.39.10')):
                             _ = isolated.enter_context(patch)
                         nightly_red = isolated.enter_context(mock.patch.object(gate, 'nightly_red_lock',
                             side_effect=AssertionError('AWS dispatch status must not create a nightly red result')))
                         local = isolated.enter_context(mock.patch.object(gate, 'run_suites'))
                         notice = isolated.enter_context(mock.patch.object(nightly_run, 'tell_not_run'))
-                        reasons = isolated.enter_context(mock.patch.object(nightly_run, 'not_run_reason',
-                                                                           wraps=nightly_run.not_run_reason))
                         reader, writer = os.pipe()
                         os.environ[copies.PREPARED_GATE_FD] = str(reader)
                         try:
                             with os.fdopen(writer, 'wb') as token:
                                 _ = token.write(f'{os.getpid()}\n'.encode('ascii'))
-                            entry = (mock.patch.object(gate, '__file__', str(source / 'scripts/production/gate.py'))
-                                     if source is not None else nullcontext())
-                            with entry:
+                            from scripts.production.nightly_test_support import nightly_gate
+                            with nightly_gate():
                                 actual = gate.main(command)
                         finally:
                             if os.environ.pop(copies.PREPARED_GATE_FD, None) is not None:
@@ -8761,15 +8757,7 @@ print('200', end='')
                     self.assertTrue(fake.launches)
                     local.assert_not_called()
                     nightly_red.assert_not_called()
-                    if command is nightly:
-                        notice.assert_called_once()
-                        outcome = cast(object, reasons.call_args.args[0])
-                        self.assertIsInstance(outcome, GatePlacementIncomplete)
-                        assert isinstance(outcome, GatePlacementIncomplete)
-                        self.assertEqual(outcome.status, status)
-                        self.assertEqual(notice.call_args.args[2], nightly_run.not_run_reason(outcome))
-                    else:
-                        notice.assert_not_called()
+                    notice.assert_not_called()
                     self.assertEqual(gate.checked_git(repo, 'rev-parse', 'HEAD'), base)
                     journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                     booked, = book.gate_claim_reservations(binding.claim.claim_id)

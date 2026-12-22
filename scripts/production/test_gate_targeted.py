@@ -199,7 +199,7 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertIn(("test-affected", "affected"), [(row.get("step"), row.get("selection")) for row in rows])
 
     @gate_suites("lib", "hooks", "message")
-    def test_a_nightly_red_marker_keeps_selection_by_the_four_rules(self) -> None:
+    def test_selection_by_the_four_rules(self) -> None:
         subject = self.checkout / "scripts/hooks/affected_subject.py"
         self.write(subject, "VALUE = 1\n")
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + "\n# affected_subject\n")
@@ -210,7 +210,6 @@ argparse.ArgumentParser.exit = checked_exit
         base = self.commit(self.checkout, "four selection routes")
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        marker, notice = self.write_nightly_red_marker()
         self.write(subject, "VALUE = 2\n")
         self.write(self.checkout / "assets/changed.txt", "after\n")
         self.write(self.checkout / "scripts/lib/test_second.py", SUITE_MODULE + "\n# Changed test module.\n")
@@ -223,26 +222,22 @@ argparse.ArgumentParser.exit = checked_exit
                                        ("lib", "test_second.py"), ("message", "test_first.py")])
         self.assertIn(f"affected: 4 of 5 modules (base {base[:12]}, ", result.stdout)
         self.assertNotIn("full suite:", result.stdout)
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(self.pass_records()[-1]["kind"], "affected")
 
-    def test_a_nightly_red_marker_allows_reuse_and_stays_after_an_explicit_full_test(self) -> None:
+    def test_reuse_then_explicit_full_test(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        marker, notice = self.write_nightly_red_marker()
         self.clear_gate_events()
         reused = self.run_gate()
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
         self.assertIn("tests reused from", reused.stdout)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(len(self.pass_records()), 1)
         self.assertEqual(self.gate_run_records()[-1]["selection"], "reused")
         explicit = self.run_gate("--full")
         self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
         self.assert_all_modules_started()
         self.assertIn("full suite: --full", explicit.stdout)
-        self.assertEqual(marker.read_text(), notice)
 
     @gate_suites("lib", "hooks", "message")
     def test_a_dirty_path_selects_affected_modules_without_reuse_or_a_pass_record(self) -> None:

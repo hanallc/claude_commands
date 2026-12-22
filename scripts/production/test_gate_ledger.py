@@ -21,13 +21,13 @@ from zoneinfo import ZoneInfo
 from scripts.build_queue import named_machines
 from scripts.notify import push_texts
 from scripts.production import gate
-from scripts.lib import build_folders, conf
+from scripts.lib import conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
-from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites, nightly_child_process
+from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -307,7 +307,6 @@ class MergeGateLedgerTests(MergeGateFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = cast(object, self.enterContext(mock.patch.object(gate, "_sweep_nightly_build_folders")))
         # The memory tests measure real processes. The ledger tests need only available capacity.
         _ = self.enterContext(mock.patch.object(gate, "process_memory_mib", new=fixture_job_memory))
         completion = LedgerJobCompletion()
@@ -357,27 +356,20 @@ class MergeGateLedgerTests(MergeGateFixture):
                     self.assertIn("Dirty checkout: 1 paths", result.stdout)
 
     @gate_suites("lib", "hooks")
-    def test_full_flag_and_red_marker_force_all_modules_and_green_clears_the_marker(self) -> None:
+    def test_full_flag_forces_all_modules(self) -> None:
         first = self.run_gate("--tests-only")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        for trigger in ("--full", "red marker"):
-            with self.subTest(trigger=trigger):
-                marker = self.write_nightly_red_marker()[0]
-                if trigger == "--full":
-                    marker.unlink()
-                self.clear_gate_events()
-                result = self.run_gate("--tests-only", *(["--full"] if trigger == "--full" else []))
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assert_all_modules_started()
-                self.assertNotIn("tests reused from", result.stdout)
-                reason = ("--full" if trigger == "--full" else
-                          "last nightly run was red (red-tree, 2026-10-29T00:00:00+00:00)")
-                self.assertIn("full suite: " + reason, result.stdout)
-                summary = next(line for line in result.stdout.splitlines() if line.startswith("Gate tests:"))
-                self.assertIn("full suite: " + reason, summary)
-                self.assertEqual(self.pass_records()[-1]["reason"], reason)
-                self.assertFalse(marker.exists())
-                self.assertEqual(self.pass_records()[-1]["kind"], "full")
+        self.clear_gate_events()
+        result = self.run_gate("--tests-only", "--full")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_all_modules_started()
+        self.assertNotIn("tests reused from", result.stdout)
+        reason = "--full"
+        self.assertIn("full suite: " + reason, result.stdout)
+        summary = next(line for line in result.stdout.splitlines() if line.startswith("Gate tests:"))
+        self.assertIn("full suite: " + reason, summary)
+        self.assertEqual(self.pass_records()[-1]["reason"], reason)
+        self.assertEqual(self.pass_records()[-1]["kind"], "full")
 
     @gate_suites("lib", "hooks")
     def test_gate_runs_all_modules_on_a_small_change(self) -> None:
@@ -523,124 +515,6 @@ class MergeGateLedgerTests(MergeGateFixture):
             self.assertIsInstance(selected, CertifiedBase)
             assert isinstance(selected, CertifiedBase)
             self.assertEqual(selected.commit, head)
-
-    def test_nightly_without_a_build_cache_sends_the_result_and_releases_its_copy(self) -> None:
-        from scripts.production import showrunners
-
-        _ = self.git(self.checkout, "rm", "Cargo.toml")
-        tip = self.commit(self.checkout, "repository without a build cache")
-        _ = self.git(self.checkout, "push", "origin", "HEAD:integration")
-        self.write(self.state / "red-hooks", "red")
-        with (mock.patch.object(showrunners, "tell", return_value="sent to quiet") as notice,
-              nightly_child_process(), mock.patch.object(gate, "_sweep_nightly_build_folders")):
-            result = self.run_gate("--nightly")
-
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        starts = [(row["suite"], row["module"]) for row in self.module_events() if row["event"] == "start"]
-        self.assertCountEqual(starts, [(suite, "test_first.py") for suite in self.suites]
-                              + ([("lib", "test_second.py")] if "lib" in self.suites else [])
-                              + [("hooks", "test_first.py")])
-        type_calls = [call for call in self.calls() if call["tool"] == "basedpyright"]
-        self.assertCountEqual([call["args"][-1] for call in type_calls],
-                              ["scripts/hooks", "scripts/production", "scripts/test_times"])
-        checkout, = {Path(call["cwd"]) for call in type_calls}
-        self.assertNotEqual(checkout, self.checkout)
-        self.assertTrue(checkout.exists())
-        self.assertEqual(build_folders.build_folder_state(checkout), "free")
-        marker = Path(self.environment["GATE_STATE_DIR"]) / "full-required"
-        record = cast(dict[str, object], json.loads(marker.read_text()))
-        tree = self.git(self.checkout, "rev-parse", f"{tip}^{{tree}}")
-        self.assertEqual(record["tree"], tree)
-        self.assertEqual(record["failed_modules"], ["hooks/test_first.py"])
-        notice.assert_called_once()
-        self.assertEqual(notice.call_args.args[:2], ("quiet", f"gate-nightly:{tree}"))
-        message = cast(str, notice.call_args.args[2])
-        self.assertIn("hooks/test_first.py", message)
-        self.assertNotIn(str(checkout), message)
-
-    def test_nightly_reuses_a_cache_and_marks_and_notifies_only_red(self) -> None:
-        _ = self.git(self.unit, "push", "origin", "HEAD:integration")
-        self.write(self.checkout / "untracked.txt", "keep the caller's edits\n")
-        before_head = self.git(self.checkout, "rev-parse", "HEAD")
-        before_status = self.git(self.checkout, "status", "--porcelain")
-        before_branches = self.git(self.checkout, "show-ref", "--heads")
-        copies: list[Path] = []
-        caches: list[Path] = []
-        marker = Path(self.environment["GATE_STATE_DIR"]) / "full-required"
-        for red in (True, False):
-            with self.subTest(red=red):
-                def suite_run(repo: Path, type_dirs: tuple[str, ...], *, module_time_limit_s: float,
-                              full: bool, **_options: object) -> gate.GateRun:
-                    self.assertNotEqual(repo, self.checkout)
-                    self.assertTrue((repo / ".git").is_file())
-                    self.assertEqual(gate.checked_git(repo, "rev-parse", "HEAD"), self.checkpoint)
-                    self.assertEqual(gate.checked_git(repo, "status", "--porcelain"), "")
-                    self.assertTrue(full)
-                    self.assertGreater(module_time_limit_s, 0)
-                    self.assertEqual(type_dirs, ("scripts",))
-                    self.write(repo / "subject.txt", "only the copy changes\n")
-                    copies.append(repo)
-                    caches.append((repo / "target").resolve())
-                    return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", int(red), 0, "fixture"),), 0, 0)
-
-                output = io.StringIO()
-                with mock.patch.dict(os.environ, self.environment), nightly_child_process(), \
-                        mock.patch.object(gate, "_sweep_nightly_build_folders"), \
-                        mock.patch.object(gate, "run_gate_suites", side_effect=suite_run), \
-                        mock.patch.object(gate, "tell_nightly_red", return_value=gate.NightlyNoticeUnreceived()) as notice, \
-                        mock.patch.object(gate, "nightly_owner", return_value="quiet"), redirect_stdout(output):
-                    code = gate.main(["--nightly", "--repo", str(self.checkout), "--merge-branch", "integration",
-                                            "--unit", "fixture-merge"])
-                self.assertEqual(code, int(red), output.getvalue())
-                self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), before_head)
-                self.assertEqual(self.git(self.checkout, "status", "--porcelain"), before_status)
-                self.assertEqual(self.git(self.checkout, "show-ref", "--heads"), before_branches)
-                self.assertEqual((self.checkout / "subject.txt").read_text(), "base\n")
-                self.assertTrue(all(path.exists() for path in copies))
-                self.assertEqual({build_folders.build_folder_state(path) for path in copies}, {"free"})
-                self.assertEqual(len(set(copies)), 1)
-                self.assertEqual(len(set(caches)), 1)
-                self.assertTrue(caches[0].is_dir())
-                self.assertFalse((Path(self.environment["GATE_STATE_DIR"]) / "nightly-red").exists())
-                if red:
-                    record = cast(dict[str, object], json.loads(marker.read_text()))
-                    self.assertEqual(record["tree"], self.git(self.checkout, "rev-parse", f"{self.checkpoint}^{{tree}}"))
-                    self.assertEqual(record["failed_modules"], ["hooks/test_first.py"])
-                    notice.assert_called_once()
-                    self.assertEqual(notice.call_args.args[2], ["hooks/test_first.py"])
-                else:
-                    notice.assert_not_called()
-
-    def test_nightly_without_an_identified_production_uses_the_callers_unit(self) -> None:
-        from scripts.production import change_review, showrunners
-
-        _ = self.git(self.unit, "push", "origin", "HEAD:integration")
-        observed: list[Path] = []
-        retained: list[Path] = []
-
-        def suite_run(repo: Path, *_args: object, **_kwargs: object) -> gate.GateRun:
-            observed.append(repo)
-            retained.append((repo / "target").resolve().parent)
-            lease = cast(dict[str, object], json.loads(repo.with_name(repo.name + ".lease.json").read_text()))
-            self.assertEqual(lease["unit"], "fixture-merge")
-            self.assertTrue((repo / ".git").is_file())
-            return gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 0, "fixture"),), 0, 0)
-
-        with (mock.patch.dict(os.environ, self.environment), nightly_child_process(),
-              mock.patch.object(gate, "_sweep_nightly_build_folders"),
-              mock.patch.object(change_review, "production_doc", side_effect=change_review.ChangeReviewError("none")),
-              mock.patch.object(showrunners, "timer_docs", return_value={}),
-              mock.patch.object(gate, "run_suites", side_effect=suite_run),
-              redirect_stdout(io.StringIO())):
-            code = gate.main(["--nightly", "--repo", str(self.checkout), "--merge-branch", "integration",
-                                    "--unit", "fixture-merge"])
-        self.assertEqual(code, 0)
-        checkout, = observed
-        self.assertEqual(checkout, self.root / "build/origin/fixture-merge/1")
-        self.assertTrue(checkout.exists())
-        self.assertEqual(build_folders.build_folder_state(checkout), "free")
-        self.assertEqual(retained[0], checkout)
-        self.assertTrue((retained[0] / "target").is_dir())
 
     def test_nightly_notice_resolves_the_production_from_its_branch_without_a_calling_session(self) -> None:
         from scripts.production import showrunners, staff

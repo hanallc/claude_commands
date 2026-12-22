@@ -1149,13 +1149,10 @@ class GateRouteSuitesTests(GateSuitesFixture):
 
     @gate_suites("lib")
     def test_later_gate_cannot_reuse_a_pass_for_one_module_in_the_same_suite(self) -> None:
-        marker, _ = self.write_nightly_red_marker()
         first = gate.run_suites(self.checkout, selected=gate.SelectedModules((LIB_FIRST,)))
         self.assertTrue(first.passed, self.output.getvalue())
         self.assertEqual(self.pass_records(), [])
         self.assertEqual(self.gate_run_records()[-1]["selection"], "subset")
-        self.assertTrue(marker.exists())
-        marker.unlink()
         self.clear_gate_events()
         second = gate.run_gate_suites(self.checkout, target=gate.NO_GATE_ASSIGNMENT)
         self.assertTrue(second.passed, self.output.getvalue())

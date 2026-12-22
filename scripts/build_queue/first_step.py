@@ -399,7 +399,7 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
             arguments.extend(('--type-dirs', word.partition('=')[2]))
             break
     else:
-        if '--types-only' in script_arguments or '--nightly' in script_arguments:
+        if '--types-only' in script_arguments:
             arguments.extend(('--type-dirs', *NIGHTLY_TYPE_DIRS))
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
@@ -561,16 +561,6 @@ def gate_module_mode_error(*, has_modules: bool, tests_only: bool, affected: boo
     return ""
 
 
-def nightly_launch_command(command: Sequence[str]) -> bool:
-    """A nightly launcher fetches its test checkout before it requests placement."""
-    program = parse_command_program(command)
-    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
-        return False
-    arguments = program[1]
-    return '--nightly' in arguments and not any(word == '--nightly-copy-commit'
-        or word.startswith('--nightly-copy-commit=') for word in arguments)
-
-
 def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool = False) -> placement.GateTargets:
     """Read the source repository's gate targets from the configuration; no caller names one (L2602 part a)."""
     program = parse_command_program(command)
@@ -583,7 +573,6 @@ def gate_targets(command: Sequence[str], source: Path, *, registry_default: bool
     arguments = tuple(command)
     if isinstance(parent_reservation(arguments), wire.ParentReservation):
         return placement.GateTargets((), ())
-    registry_default = registry_default or '--nightly' in program[1]
     pin = None if registry_default else _gate_pin_module().command_pin(arguments)
     try:
         selected = eligible_gate_targets(source, arguments)
@@ -680,13 +669,9 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
     if isinstance(built, str):
         raise FirstStepRefused(built)
     candidates, targets = built
-    # The nightly uses the registry. Other requests carry the caller's pin.
-    program = parse_command_program(command)
-    nightly = not isinstance(program, OtherCommand) and '--nightly' in program[1]
     constraints = placement.PlacementConstraints(source_key, arguments, str(source), '', session,
         candidates, command_kind='final')
-    if not nightly:
-        constraints = replace(constraints, aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
+    constraints = replace(constraints, aws_only=cast('GatePin', _gate_pin_module().command_pin(arguments)))
     facts: list[wire.StepFactWord] = []
     if flag is not None:
         facts.append("local-only")
@@ -766,7 +751,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
     if gate and not PROC_ROOT.is_dir():
         raise FirstStepRefused('gate.py runs only on Linux; this host has no /proc')
     inherited = (os.environ.get('BUILDLOG_PLACEMENT_FILE')
-                 if gate and inherit_placement and not nightly_launch_command(command) else None)
+                 if gate and inherit_placement else None)
     if inherited is not None:
         try:
             file = Path(inherited)
