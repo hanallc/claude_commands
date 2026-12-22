@@ -7,13 +7,14 @@ The shared `config/build_targets.conf` sets `default_target=natedev`.
 Use `natedev`, `mac`, or `mac-linux`, as listed in the target configuration.
 An unknown target returns exit 2 and lists the valid names.
 Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance block.
-Only Nate's typed words from the last `quote_max_age_hours` hours allow a hold.
-Ask Nate for those words before you take a hold.
-Use the session record of the natedev tab where Nate typed them.
+Take a hold only when Nate requests it.
+Quote Nate's words in the reason for `--for`.
+The hold command does not verify those words.
+Only `/build:mac block` verifies the words for a Mac maintenance block.
 
 ## Clear existing work
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py clear [target] --for '<why>' --release-eta HH:MM --zone <IANA zone> --quote "<Nate's exact typed words>" --source <natedev session record>`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py clear [target] --for '<why>' --release-eta HH:MM --zone <IANA zone>`.
 2. Add `--keep <pid>` for each run that must continue.
 3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 4. Send the printed notice with `/notify_top_level --here`.
@@ -38,7 +39,7 @@ Other CI requests stay queued until release.
 
 ## Drain existing work
 
-1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py drain [target] --for '<why>' --release-eta HH:MM --zone <IANA zone> --quote "<Nate's exact typed words>" --source <natedev session record>`.
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/build_hold/build_hold.py drain [target] --for '<why>' --release-eta HH:MM --zone <IANA zone>`.
 2. Add `--keep <pid>` for an additional run that must continue.
 3. Use `YYYY-MM-DDTHH:MM` instead of `HH:MM` for a later date.
 

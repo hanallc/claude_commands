@@ -118,7 +118,8 @@ class NotUnit:
 
 WorkerRole = Literal["impl", "test", "review", "fix", "astra-designer", "astra-reviewer"]
 DocumentJobRole = Literal["designer", "reviewer"]
-WORKER_ROLES: tuple[WorkerRole, ...] = ("impl", "test", "review", "fix", "astra-designer", "astra-reviewer")
+ORDINARY_WORKER_ROLES: tuple[WorkerRole, ...] = ("impl", "test", "review", "fix")
+WORKER_ROLES: tuple[WorkerRole, ...] = (*ORDINARY_WORKER_ROLES, "astra-designer", "astra-reviewer")
 
 
 @dataclass(frozen=True)

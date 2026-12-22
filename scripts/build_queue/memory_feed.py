@@ -1355,7 +1355,8 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
-            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
+            if suffix := hold_words.saved_words(state.words, prefix=" | "):
+                parts.extend(staff_names.text_parts(suffix))
             notes["because_parts"] = parts
     return notes
 
@@ -3445,7 +3446,7 @@ def local_memory_wait_text(need: float, free: float) -> str:
 
 
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
-    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+    return admission_records.held_text(wait) + hold_words.saved_words(wait.words, prefix=" | ")
 
 
 AWS_SLOT_WAIT = "Waits for an AWS slot."

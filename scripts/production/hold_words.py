@@ -1,4 +1,4 @@
-"""Verify the words that authorize a build hold."""
+"""Verify Nate's words for a Mac block, and show the saved words of a hold."""
 
 from __future__ import annotations
 
@@ -64,6 +64,11 @@ def words_line(words: HoldWords | WordsNotRecorded) -> str:
         return "nate's words: not recorded"
     quote = json.dumps(words.quote, ensure_ascii=False)
     return f"nate: {quote} ({display_time(words.said_at, datetime.now(timezone.utc))})"
+
+
+def saved_words(words: HoldWords | WordsNotRecorded, *, prefix: str = "") -> str:
+    """Include the separator only when the holder file has a quote."""
+    return prefix + words_line(words) if isinstance(words, HoldWords) else ""
 
 
 class HoldWordsRecord(TypedDict):
