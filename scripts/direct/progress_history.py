@@ -1368,6 +1368,10 @@ def _work_order_metrics(work_order_file: str) -> dict[str, object]:
     }
 
 
+def _item_start(args: argparse.Namespace, phase_id: str, plan_doc: str) -> bool:
+    return not plan_doc and pass_recorder.optional_arg(args, "item").strip().upper() == f"L{phase_id}"
+
+
 def _start_phase(args: argparse.Namespace) -> None:
     from scripts.direct import phase_reservation
     from scripts.production.development_roles import is_test_kind
@@ -1388,6 +1392,7 @@ def _start_phase(args: argparse.Namespace) -> None:
     now = pass_recorder.now_epoch()
     phase_id = pass_recorder.arg_string(args, "phase_id", "ad hoc")
     plan_doc = pass_recorder.optional_arg(args, "plan_doc")
+    item_start = _item_start(args, phase_id, plan_doc)
     # An unchanged retry keeps the open phase, regardless of the caller's worktree.
     open_phase = pass_recorder.open_phase_named(state, phase_id)
     if open_phase is not None:
@@ -1396,7 +1401,8 @@ def _start_phase(args: argparse.Namespace) -> None:
                       or _optional_epoch(args, "started_at", "--started-at", now)
                       == pass_recorder.number(open_phase.get("started_at")))
         if same_title and same_start:
-            _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
+            if not item_start:
+                _ = _phase_missing_from_plan(state, phase_id, plan_doc, retry=True)
             _finish_phase_start(session_dir, state, open_phase)
             return
         worktree = phase_reservation.phase_worktree(phase_reservation.phase_directory(session_dir, phase_id))
@@ -1407,7 +1413,7 @@ def _start_phase(args: argparse.Namespace) -> None:
         return
     # The phase count reads the plan's headings, so a phase the plan lacks makes
     # every later report disagree with its own phase number.
-    missing_from = _phase_missing_from_plan(state, phase_id, plan_doc)
+    missing_from = None if item_start else _phase_missing_from_plan(state, phase_id, plan_doc)
     work_order = pass_recorder.arg_string(args, "work_order_file")
     kind, item = _work_identity(args, state, phase_id, plan_doc, work_order)
     if missing_from is not None:
@@ -1515,6 +1521,8 @@ def _work_identity(
     named = pass_recorder.optional_arg(args, "kind")
     if named:
         return work_record.WorkKind(named), item
+    if _item_start(args, phase_id, plan_doc):
+        return work_record.WorkKind.ITEM, item
     plan = Path(plan_doc).expanduser() if plan_doc else _run_plan_path(state)
     if plan is not None and _plan_lists_phase(plan, phase_id):
         return work_record.WorkKind.PHASE, item
@@ -2151,9 +2159,12 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
             link_dispatch_state(worker_id, session_dir)
             reconcile = cast(Callable[[staff.StaffId], None], import_module("scripts.message.send").reconcile_run_results)
             reconcile(worker_id)
-            return instance_id
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    from scripts.direct import item_steps
+
+    item_steps.pass_started(session_dir, instance_id)
+    return instance_id
 
 
 def complete_dispatch(session_dir: Path, slot: str, instance_id: str, *,
@@ -7291,9 +7302,9 @@ def _checkpoint_run(session_dir: Path) -> tuple[dict[str, object], list[dict[str
     return state, events
 
 
-def _checkpoint(args: argparse.Namespace) -> None:
+def _checkpoint(args: argparse.Namespace) -> dict[str, object] | None:
     if os.environ.get(PROBE_ENV) == "1":
-        return
+        return None
     from scripts.production import checkpoint_store
 
     session_dir = pass_recorder.argument_session_dir(args)
@@ -7322,7 +7333,7 @@ def _checkpoint(args: argparse.Namespace) -> None:
             _checkpoint_file(state, event, session_dir=session_dir,
                              phase_working_dir=_recorded_phase_working_dir(events, phase))
             print(pass_recorder.string(event.get("event_id")))
-            return
+            return event
     checked: list[str] = []
     for folder in _phase_working_dirs(session_dir, state, events, phase):
         if checkpoint_store.is_commit(folder, commit):
@@ -7340,6 +7351,7 @@ def _checkpoint(args: argparse.Namespace) -> None:
     _append_event(state, event)
     _checkpoint_file(state, event)
     print(event["event_id"])
+    return event
 
 
 def _recorded_phase_working_dir(events: list[dict[str, object]], phase: dict[str, object]) -> str:
@@ -9267,6 +9279,10 @@ def _run_recorder_command(args: argparse.Namespace) -> None:
                 result = handler(args)
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        if handler is _checkpoint and result is not None:
+            from scripts.direct import item_steps
+
+            item_steps.checkpoint(session_dir, cast(dict[str, object], result))
     finally:
         passes: object = getattr(args, "interrupted_worker_passes", result)
         if isinstance(passes, InterruptedWorkerPasses):

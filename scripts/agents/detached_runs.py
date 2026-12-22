@@ -2546,6 +2546,13 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {supervisor_log}",
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
+        if isinstance(target, DirectorCaller):
+            from scripts.direct import item_steps
+
+            phase = str(getattr(args, "phase_id", "") or environment.get("UNIT_PHASE_ID", ""))
+            argv = command[_command_program_index(command):]
+            item_steps.gate_started(Path(session_dir), _scope_command_tail(argv) or argv, phase, run_id,
+                                    record["started_at"], name, item=item.item if item is not None else "")
         destination = ("the result goes directly to the director" if record.get("after_stop")
                        else "its result arrives as your next message")
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); {destination}", flush=True)
@@ -3419,6 +3426,7 @@ def main(argv: list[str] | None = None) -> int:
     start = verbs.add_parser("start", help="run a command detached and deliver its result when it finishes")
     _ = start.add_argument("--session-dir", default="")
     _ = start.add_argument("--to", default="")
+    _ = start.add_argument("--phase-id", default="")
     _ = start.add_argument("--director-dir", default="", help="the run folder whose director hears results")
     _ = start.add_argument("--label", default="")
     _ = start.add_argument("--kind", type=DetachedRunKind, choices=list(DetachedRunKind), default=DetachedRunKind.DETECT)

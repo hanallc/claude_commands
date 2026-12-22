@@ -2996,6 +2996,8 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
         item = list_records.load(keeper, identity)
         if list_settings.read_model(store.folder()) is list_settings.Model.OLD:
             return item
+        if item.state is not ItemState.WORKING or item.working_count != event.working_count:
+            return item
         changed = step_events.record(item, event, source=source, moment=now())
         if changed is not item:
             _save(store, changed)

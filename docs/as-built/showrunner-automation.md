@@ -14,6 +14,14 @@ Command documents define decisions that require judgment.
 Each command performs repeatable steps and reports a named result.
 The showrunner uses those results to decide the next action.
 
+### Steps on a List item
+
+With the new model, a phase records steps on its Working item unless another open phase in the run shares that item.
+Implementation, test writing and fixes start Writing. A review starts Reviewing.
+A director's test gate starts Testing. A checkpoint starts Merging.
+Proving starts when `list-ready` or `live` records that the change is live.
+Retries use the original event ID and start time. The phase can finish before delivery.
+
 ### Shared conventions
 
 - **Production-doc reader** (`scripts/production/production_doc.py`): `read_production(name, record=None)` finds the showrunner staff row.

@@ -1380,10 +1380,11 @@ def start_pass(args: argparse.Namespace,
     return instance_id
 
 
-def _start_pass_command(args: argparse.Namespace) -> None:
+def _start_pass_command(args: argparse.Namespace) -> str:
     instance_id = start_pass(args)
     if getattr(args, "print_pass_id", False):
         print(instance_id)
+    return instance_id
 
 
 def _launcher_arguments(text: str) -> list[str]:
@@ -1736,6 +1737,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused) as error:
         raise SystemExit(str(error)) from error
 
+    if handler is _start_pass_command and isinstance(result, str):
+        started = cast(Callable[[Path, str], None], import_module("scripts.direct.item_steps").pass_started)
+        started(session_dir, result)
     if isinstance(result, CanceledWorkerPass):
         close = cast(Callable[[Path, staff.StaffId, str], None],
                      import_module("scripts.herdr.worker_panes").close_canceled_worker)
