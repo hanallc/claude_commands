@@ -2194,6 +2194,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             ticket = copy.ticket_get("1")
             before = self.ledger_contents(copy)
             results.append([])
+            with copy.selection_write(), copy.selection_effect():
+                for name, specs in (("New", ("*.rs",)), ("New", ("*.rs", "*.md")), ("New", ("*.md",)),
+                                    ("crate::New", ("*.rs",)), ("New", ("*.rs",))):
+                    results[-1].append(copy.files_naming(commit, name, specs))
             for _ in range(2):
                 plan = copy.reservation_plan(ticket, self.initial_tip, frozenset((self.initial_tip, commit)))
                 assert isinstance(plan, style_ledger.TicketReservation)

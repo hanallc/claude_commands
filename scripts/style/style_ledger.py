@@ -9484,8 +9484,12 @@ class Ledger:
     def _read_reference_names(self, commit: str, names: frozenset[str]) -> None:
         """Read known reservation names together. Dynamic searches share the word index."""
         specs = ("*.rs", "*.md")
-        missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
-                         and name.isascii() and re.fullmatch(r"\w+", name))
+        if self._ticket_writer is not None:
+            missing = cast(list[str], _decision(self._ticket_writer, "search-references",
+                                                [(name, (commit, name, specs) in self._named_files) for name in names]))
+        else:
+            missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
+                             and name.isascii() and re.fullmatch(r"\w+", name))
         if not missing:
             return
         reply = self._ticket_read("files_naming", commit=commit, files="rust_and_markdown",
@@ -9501,7 +9505,21 @@ class Ledger:
     def files_naming(self, tip: str, name: str, pathspecs: tuple[str, ...] = ("*.rs",)) -> tuple[str, ...]:
         """Return the files that match the path patterns and contain the whole word."""
         key = (tip, name, pathspecs)
-        if self._maintaining_findings:
+        if self._ticket_writer is not None:
+            action, track = cast(tuple[str, bool], _decision(
+                self._ticket_writer, "search-plan", name, pathspecs, self._maintaining_findings,
+                key in self._named_files, self._reader_source == style_config.ReaderSource.RUST))
+            if track:
+                domain = self._search_domain(tip, pathspecs)
+                self._finding_searches.add((domain.group, tip))
+                self._finding_objects.add(domain.group)
+            if action == "refill":
+                return self._indexed_files_naming(self._search_domain(tip, pathspecs), tip, name, pathspecs)
+            if action == "reader":
+                return self._rust_files_naming(self._search_domain(tip, pathspecs), tip, name, pathspecs)
+            if action == "cached":
+                return self._named_files[key]
+        elif self._maintaining_findings:
             domain = self._search_domain(tip, pathspecs)
             self._finding_searches.add((domain.group, tip))
             self._finding_objects.add(domain.group)
@@ -9510,7 +9528,7 @@ class Ledger:
         elif key in self._named_files:
             # A reservation can supply all the paths in one search.
             return self._named_files[key]
-        if ((self._reader_source == style_config.ReaderSource.RUST or self._ticket_writer is not None)
+        if (self._ticket_writer is None and self._reader_source == style_config.ReaderSource.RUST
                 and re.fullmatch(r"\w+", name) and pathspecs in (("*.rs",), ("*.rs", "*.md"))
                 and name.isascii()):
             return self._rust_files_naming(self._search_domain(tip, pathspecs), tip, name, pathspecs)
@@ -9525,10 +9543,13 @@ class Ledger:
         domain = self._search_domains.get((commit, pathspecs))
         if domain is None:
             paths: dict[str, list[str]] = {}
-            if (self._ticket_snapshot_available() and not self._maintaining_findings and self._follow_words is None
-                    and pathspecs in (("*.rs",), ("*.rs", "*.md"))):
-                reply = self._ticket_read("name_domain", commit=commit,
-                                          files="rust" if len(pathspecs) == 1 else "rust_and_markdown")
+            files, snapshot = ("custom", False)
+            if self._ticket_writer is not None:
+                files, snapshot = cast(tuple[str, bool], _decision(
+                    self._ticket_writer, "search-domain", pathspecs, self._connection.in_transaction,
+                    self._publishing_selection, self._maintaining_findings, self._follow_words is not None))
+            if snapshot:
+                reply = self._ticket_read("name_domain", commit=commit, files=files)
                 resolved = text(reply["commit"])
                 for pair in json_list(reply["paths"]):
                     path, blob = map(text, json_list(pair))
@@ -9544,9 +9565,15 @@ class Ledger:
             else:
                 tip = self._tip(commit)
                 resolved = tip.commit
-                for path, entry in sorted(tip.entries.items()):
-                    if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
-                        paths.setdefault(entry.object, []).append(path)
+                if self._ticket_writer is not None:
+                    entries = [(path, entry.mode, files == "custom" and any(
+                        fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs)) for path, entry in tip.entries.items()]
+                    for path in cast(list[str], _decision(self._ticket_writer, "search-paths", files, entries)):
+                        paths.setdefault(tip.entries[path].object, []).append(path)
+                else:
+                    for path, entry in sorted(tip.entries.items()):
+                        if entry.mode in REGULAR_FILE_MODES and any(fnmatch.fnmatchcase(path, pattern) for pattern in pathspecs):
+                            paths.setdefault(entry.object, []).append(path)
             blobs = tuple(paths)
             group = (refill_findings.OBJECT_GROUP_PREFIX + "search:"
                      + input_identity((resolved, pathspecs, SEARCH_DOMAIN_VERSION)))
@@ -9588,9 +9615,7 @@ class Ledger:
                 if not missing:
                     results.search.indexed_domains.add((domain.group, locale))
             matches = results.blobs_with_word(name, locale, domain.blob_set - missing if missing else domain.blob_set)
-            if missing and not matches:
-                _ = _git_bytes(self.repo, "cat-file", "blob", min(missing))
-            self._named_files[key] = tuple(sorted(path for blob in matches for path in domain.paths[blob]))
+            self._named_files[key] = self._search_matches(domain, matches, missing)
         return self._named_files[key]
 
     def _rust_files_naming(self, domain: SearchDomain, commit: str, name: str,
@@ -9628,10 +9653,19 @@ class Ledger:
                     "SELECT blob FROM names WHERE word_class=? AND word=?", (word_class.value, name)).fetchall())
                 matches = {blob for (blob,) in rows if blob in domain.blob_set}
             missing = self._reader_missing_blobs & domain.blob_set
-            if missing and not matches:
-                _ = _git_bytes(self.repo, "cat-file", "blob", min(missing))
-            self._named_files[key] = tuple(sorted(path for blob in matches for path in domain.paths[blob]))
+            self._named_files[key] = self._search_matches(domain, matches, missing)
         return self._named_files[key]
+
+    def _search_matches(self, domain: SearchDomain, matches: Iterable[str], missing: Iterable[str]) -> tuple[str, ...]:
+        paths = [path for blob in matches for path in domain.paths[blob]]
+        if self._ticket_writer is not None:
+            absent, ordered = cast(tuple[str, list[str]], _decision(self._ticket_writer, "search-matches", paths, tuple(missing)))
+            if absent:
+                _ = _git_bytes(self.repo, "cat-file", "blob", absent)
+            return tuple(ordered)
+        if missing and not paths:
+            _ = _git_bytes(self.repo, "cat-file", "blob", min(missing))
+        return tuple(sorted(paths))
 
     def _commit_file(self, commit: str, path: str) -> bytes | Folder | MissingFile:
         """What _file_at reads at a resolved commit, read once."""
@@ -10046,12 +10080,36 @@ class Ledger:
     def _trait_identity(self, left: TraitMembership, left_commit: str, left_path: str,
                         right: TraitMembership, right_commit: str, right_path: str) -> TraitIdentity:
         """Prove trait equality or difference; missing name evidence keeps the finding."""
-        if isinstance(left, UnreadableImplementedTrait) or isinstance(right, UnreadableImplementedTrait):
-            return TraitIdentity.UNCERTAIN
-        if isinstance(left, NoImplementedTrait) or isinstance(right, NoImplementedTrait):
-            return TraitIdentity.SAME if left == right else TraitIdentity.DIFFERENT
+        if self._ticket_writer is not None:
+            def membership(value: TraitMembership) -> str:
+                if isinstance(value, UnreadableImplementedTrait):
+                    return "unknown"
+                return "none" if isinstance(value, NoImplementedTrait) else "implemented"
+
+            status = _decision(self._ticket_writer, "search-membership", membership(left), membership(right))
+            if status != "imports":
+                return TraitIdentity(status)
+            assert isinstance(left, ImplementedTrait) and isinstance(right, ImplementedTrait)
+        else:
+            if isinstance(left, UnreadableImplementedTrait) or isinstance(right, UnreadableImplementedTrait):
+                return TraitIdentity.UNCERTAIN
+            if isinstance(left, NoImplementedTrait) or isinstance(right, NoImplementedTrait):
+                return TraitIdentity.SAME if left == right else TraitIdentity.DIFFERENT
         left_import = self._trait_import_path(left_commit, left_path, left.path, left.position)
         right_import = self._trait_import_path(right_commit, right_path, right.path, right.position)
+        if self._ticket_writer is not None:
+            left_words = () if isinstance(left_import, UnresolvedTraitPath) else left_import.path
+            right_words = () if isinstance(right_import, UnresolvedTraitPath) else right_import.path
+            result = _decision(self._ticket_writer, "search-traits", (left_words, right_words),
+                               (left.arguments, right.arguments))
+            if result != "modules":
+                return TraitIdentity(result)
+            left_home = self._trait_module(left_commit, left_path, left_words)
+            right_home = self._trait_module(right_commit, right_path, right_words)
+            return TraitIdentity(_decision(
+                self._ticket_writer, "search-modules",
+                (left_home.module, left_home.declarations) if isinstance(left_home, ResolvedTraitModule) else ("", -1),
+                (right_home.module, right_home.declarations) if isinstance(right_home, ResolvedTraitModule) else ("", -1)))
         if isinstance(left_import, UnresolvedTraitPath) or isinstance(right_import, UnresolvedTraitPath):
             return TraitIdentity.UNCERTAIN
         left_words, right_words = left_import.path, right_import.path
@@ -10088,7 +10146,7 @@ class Ledger:
 
     def _matches_declaration(self, item: DeclaredItem, declaration: Declaration, requirement: TraitRequirement,
                              commit: str, path: str) -> TraitIdentity:
-        if item.declaration != declaration:
+        if self._ticket_writer is None and item.declaration != declaration:
             return TraitIdentity.DIFFERENT
         if isinstance(requirement, UnrestrictedTraitMembership):
             return TraitIdentity.SAME
@@ -10098,7 +10156,12 @@ class Ledger:
     def _matching_items(self, finding: HeldFinding, declaration: Declaration, requirement: TraitRequirement,
                         commit: str, path: str) -> tuple[DeclaredItem, ...] | TraitIdentityUncertain:
         matches: list[DeclaredItem] = []
-        for item in self._file_items(commit, path):
+        items = self._file_items(commit, path)
+        if self._ticket_writer is not None:
+            indices = cast(list[int], _decision(self._ticket_writer, "search-declarations", asdict(declaration),
+                                                 [asdict(item.declaration) for item in items]))
+            items = tuple(items[index] for index in indices)
+        for item in items:
             identity = self._matches_declaration(item, declaration, requirement, commit, path)
             if identity == TraitIdentity.UNCERTAIN:
                 return TraitIdentityUncertain(finding, declaration)
@@ -10388,17 +10451,27 @@ class Ledger:
             if tip.crate(path) != crate:
                 continue
             prior: set[Declaration] | None = None
-            for number, item in enumerate(self._file_items(tip.commit, path)):
-                if item.declaration.keyword != target.keyword:
-                    continue
-                if item.declaration.owner not in (target.owner, old.declaration.owner):
-                    continue
-                if item.declaration.name == old.declaration.name:
-                    continue
+            items = self._file_items(tip.commit, path)
+            if self._ticket_writer is not None:
+                choices = cast(list[tuple[int, str]], _decision(self._ticket_writer, "search-candidates",
+                               asdict(target), asdict(old.declaration), [asdict(item.declaration) for item in items]))
+            else:
+                choices = []
+                for number, item in enumerate(items):
+                    if item.declaration.keyword != target.keyword:
+                        continue
+                    if item.declaration.owner not in (target.owner, old.declaration.owner):
+                        continue
+                    if item.declaration.name == old.declaration.name:
+                        continue
+                    step = "type" if target.owner == old.declaration.owner else "trait"
+                    choices.append((number, "wrong" if item.declaration.owner != target.owner else step))
+            for number, step in choices:
+                item = items[number]
                 checks: list[OutsideFailure] = []
-                if item.declaration.owner != target.owner:
+                if step == "wrong":
                     checks.append(OutsideFailure.WRONG_OWNER)
-                if not checks and target.owner == old.declaration.owner:
+                if step == "type":
                     owner_identity = self._outside_type_identity(old, read, finding.path, item, tip.commit, path)
                     if owner_identity != TraitIdentity.SAME:
                         checks.append(OutsideFailure.WRONG_OWNER)
@@ -10423,14 +10496,20 @@ class Ledger:
         examined.sort(key=lambda item: (item.path, item.declaration.keyword, item.declaration.name, item.line))
         candidates: NoOutsideCandidates | OutsideCandidates = (OutsideCandidates(tuple(examined)) if examined
                                                                else NoOutsideCandidates())
-        paths = {entry[0] for entry in passing}
-        if len(paths) > 1:
-            return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.SEVERAL_FILES,))
-        if len(passing) > 1:
-            return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.AMBIGUOUS_ITEMS,))
-        if not passing:
-            failures = tuple(dict.fromkeys(check for candidate in examined for check in candidate.checks))
-            return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.NO_PASSING_FILES, *failures))
+        if self._ticket_writer is not None:
+            refused = cast(list[str], _decision(self._ticket_writer, "search-outside", [path for path, _ in passing],
+                                                 [candidate.checks for candidate in examined]))
+            if refused:
+                return OutsideRenameNotProven(mapped, candidates, tuple(map(OutsideFailure, refused)))
+        else:
+            paths = {entry[0] for entry in passing}
+            if len(paths) > 1:
+                return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.SEVERAL_FILES,))
+            if len(passing) > 1:
+                return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.AMBIGUOUS_ITEMS,))
+            if not passing:
+                failures = tuple(dict.fromkeys(check for candidate in examined for check in candidate.checks))
+                return OutsideRenameNotProven(mapped, candidates, (OutsideFailure.NO_PASSING_FILES, *failures))
         path, item = passing[0]
         proof: MappedSiteProof | GainedFileProof
         if path == finding.path:
@@ -10517,9 +10596,14 @@ class Ledger:
             return self._outside_trait_rename(finding, read, old_file, old, tip, changed)
         owner: DeclaredItem | declarations.NoDeclarationAtLine = declarations.NoDeclarationAtLine()
         if isinstance(declaration.owner, ImplOrTraitItem):
-            owners = [item for item in old_file.declared_items
-                      if item.declaration.name == declaration.owner.name
-                      and item.declaration.keyword in ("struct", "enum", "union", "trait")]
+            if self._ticket_writer is not None:
+                selected = cast(int | None, _decision(self._ticket_writer, "search-owner", declaration.owner.name,
+                                [(item.declaration.keyword, item.declaration.name) for item in old_file.declared_items]))
+                owners = [] if selected is None else [old_file.declared_items[selected]]
+            else:
+                owners = [item for item in old_file.declared_items
+                          if item.declaration.name == declaration.owner.name
+                          and item.declaration.keyword in ("struct", "enum", "union", "trait")]
             if len(owners) == 1 and not self._crate_declares(tip, tip.crate(finding.path), declaration.owner.name):
                 owner = owners[0]
         if not isinstance(owner, DeclaredItem):
@@ -10581,9 +10665,16 @@ class Ledger:
             owners = [item for item in destination.declared_items if item.declaration == proof.declaration]
             bindings = [child for item in owners for child in declarations.local_bindings(destination, item)
                         if child.name == binding.name]
-            if (len(bindings) != 1 or len(owners) != 1 or bindings[0].closure != binding.closure
-                    or len(bindings[0].scope) != len(binding.scope)
-                    or old_file.binding_scope(old, binding) != destination.binding_scope(owners[0], bindings[0])):
+            if self._ticket_writer is not None:
+                original = (asdict(binding.closure), len(binding.scope), old_file.binding_scope(old, binding))
+                sites = [(asdict(child.closure), len(child.scope), destination.binding_scope(owners[0], child))
+                         for child in bindings] if len(owners) == 1 else []
+                retained = bool(_decision(self._ticket_writer, "search-binding", len(owners), original, sites))
+            else:
+                retained = (len(bindings) == 1 and len(owners) == 1 and bindings[0].closure == binding.closure
+                            and len(bindings[0].scope) == len(binding.scope)
+                            and old_file.binding_scope(old, binding) == destination.binding_scope(owners[0], bindings[0]))
+            if not retained:
                 return OutsideRenameNotProven(self._outside_mapping(read, tip.commit, finding.path, finding.line),
                                              NoOutsideCandidates(), (OutsideFailure.CHILD_UNPROVED,))
             return replace(proof, line=bindings[0].line)
