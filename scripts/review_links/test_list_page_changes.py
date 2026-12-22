@@ -2962,8 +2962,7 @@ class ListPageTests(ListPageFixture):
         exchange, = list_records.load(MORTY.id, item.id).filed_exchanges
         self.assertIs(exchange.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_question_refusals_stay_on_their_own_cards(self) -> None:
+    def two_question_item(self) -> list_records.ListItem:
         item = self.studio_team_question()
         first, = the_list.question_item_exchanges(item)
         assert isinstance(first.asked_at, datetime)
@@ -2982,6 +2981,90 @@ class ListPageTests(ListPageFixture):
             _ = the_list.file_exchanges(source, (exchange,), exchange.question,
                 linked=list_destination.ListDestination(MORTY.id, item.number), owner=OTHER.id, members=staff.snapshot())
 
+        return item
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the question dialog.")
+    def test_two_question_dialog(self) -> None:
+        _ = self.two_question_item()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ const item=row(1),buttons=item.querySelectorAll('[data-wait-answer]');
+ const fetchPage=window.fetch;
+ let release;
+ const loading=new Promise(resolve=>{release=resolve;});
+ window.fetch=async(url,options)=>{
+  if(new URL(url,location.href).searchParams.has('body')) await loading;
+  return fetchPage(url,options);
+ };
+ await openRow(item);
+ const cards=node=>[...node.querySelectorAll('[data-studio-question-card]')];
+ const ready=node=>cards(node).filter(c=>c.dataset.loaded==='ready').length===2;
+ const deadline=()=>new Promise(resolve=>setTimeout(()=>resolve('Question load failed.'),5000));
+ buttons[1].click();
+ release();
+ await until(()=>ready(recordDetails(item)),deadline());
+ await until(()=>ready(dialog),deadline());
+ check(document.activeElement.closest('[data-studio-question-card]')?.dataset.studioQuestionCard===buttons[1].dataset.waitAnswer,
+       'Focus the selected question in the dialog.');
+ close();
+ const posts=[];
+ window.fetch=(url,options)=>{
+  if(options?.method!=='POST') return fetchPage(url,options);
+  posts.push(new URLSearchParams(options.body).get('feedback'));
+  return Promise.resolve(new Response(JSON.stringify({reason:"Retry this answer."}),{status:400}));
+ };
+ for(const [index,button] of buttons.entries()){
+  button.click();
+  const card=cards(dialog).find(c=>c.dataset.studioQuestionCard===button.dataset.waitAnswer);
+  const field=card.querySelector('textarea');
+  field.value='Answer '+index;field.dispatchEvent(new Event('input',{bubbles:true}));
+  card.querySelector('[value="answer"]').click();await paint();
+  await until(()=>!item.hidden,deadline());
+  check(posts[index]==="Answer "+index,'Send the loaded question '+index);
+  close();
+ }
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks a saved dialog answer.")
+    def test_dialog_answer_hides_the_wait_at_the_press(self) -> None:
+        item = self.studio_team_question()
+        with (patch.object(serve.ReviewLinksHandler, "deliver_review", return_value=change_page.DeliveryConfirmed()),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.studio_review_check(r"""
+ const item=row(1);
+ item.querySelector('[data-wait-answer]').click();
+ const choice=()=>dialog.querySelectorAll('input[name=choice]')[1];
+ await until(choice);
+ const send=()=>dialog.querySelector('button[value=answer]').click();
+ choice().click();
+ const fetchPage=window.fetch;
+ let refuse=true;
+ window.fetch=(url,options)=>{
+  if(options?.method==='POST' && refuse){
+   refuse=false;
+   return Promise.resolve(new Response(JSON.stringify({reason:'Check the choice.'}),{status:400}));
+  }
+  return fetchPage(url,options);
+ };
+ send();
+ check(item.hidden,'Hide the source row before a refusal.');
+ await until(()=>!item.hidden && dialog.innerText.includes('Check the choice.'),
+  new Promise(resolve=>setTimeout(()=>resolve('Restore the refusal. '+dialog.innerText),5000)));
+ await until(()=>dialog.querySelector('button[value=answer]:enabled') && choice(),
+  new Promise(resolve=>setTimeout(()=>resolve('Restore the form.'),5000)));
+ if(!choice().checked) choice().click();
+ send();
+ check(item.hidden,'Hide the source row before the save.');
+ await until(()=>!dialog.open,new Promise(resolve=>setTimeout(()=>resolve('The dialog stayed open.'),5000)));
+""")
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual(saved.state, list_records.ItemState.CLOSED)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_question_refusals_stay_on_their_own_cards(self) -> None:
+        item = self.two_question_item()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         with (patch.object(review_page.ReviewSnapshotCache, "save",
                            side_effect=[ValueError("Keep the second answer."), ValueError("Keep the first answer.")]) as save,

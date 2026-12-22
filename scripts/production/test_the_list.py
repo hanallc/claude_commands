@@ -5570,6 +5570,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         args = ("ask", item.id, "--target", OWNER.id, "--what", "Merge.", "--why", "It needs nate.", "--kind")
         for kind, fields, reason in (
+            ("approval", ("--answer", "Keep"), "only a choice can use --answer or --then"),
+            ("go", ("--then", "We continue."), "only a choice can use --answer or --then"),
+            ("choice", ("--answer", "Keep"), "a choice needs 2 to 4 different answers"),
+            ("choice", ("--answer", "Keep", "--answer", "Keep"), "a choice needs 2 to 4 different answers"),
+            ("choice", ("--answer", "Keep", "--answer", "Undo"), "--then must have one nonempty line"),
+            ("choice", ("--answer", "A", "--answer", "B", "--answer", "C", "--answer", "D", "--answer", "E"),
+             "a choice needs 2 to 4 different answers"),
             ("approval", ("--team", RUNNER.id), "an approval cannot use --team, --stops or --command"),
             ("go", ("--team", RUNNER.id), "use --team and --stops together for a Go request"),
             ("go", ("--team", "unknown", "--stops", "The merge waits."), "--team must name a staff id"),
@@ -5583,6 +5590,47 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
             self.assertEqual(self.command(*args, "go", "--team", RUNNER.id, "--stops", "The merge waits."),
                              (0, f"{item.id} A1\n", ""))
+
+    def test_choice_state_in_table_and_owner_withdrawal(self) -> None:
+        item = self.add()
+        choice = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=RUNNER.id,
+            what="Which view?", why="The report has two views.", config=False, requester=MORTY.id, source=MORTY.name,
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        with self.subTest("state"):
+            self.assertIn("Which view? (Keep / Undo)", the_list.table(MORTY.id).splitlines()[-1].split("|")[5])
+        with self.subTest("current owner"):
+            the_list.withdraw_ask(MORTY.id, item.id, choice.ask_id, "The report changed.", caller=RUNNER)
+            self.assertNotIn("Which view?", the_list.table(MORTY.id))
+
+    def test_owner_names_answers_and_withdraws_the_choice(self) -> None:
+        item = self.add()
+        args = ("ask", item.id, "--kind", "choice", "--target", RUNNER.id, "--what", "Which view?",
+                "--why", "The report has two views.", "--then", "The team updates the report.",
+                "--answer", "Keep", "--answer", "Undo")
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command(*args), (0, f"{item.id} A1\n", ""))
+        ask, = list_records.load(MORTY.id, item.id).asks
+        self.assertEqual(ask.details, list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the report."))
+        with patch.object(staff, "runtime_id", return_value=RUNNER.current_session):
+            self.assertEqual(self.command("withdraw-ask", item.id, "--ask", "A1", "--reason", "The report changed."),
+                             (0, f"withdrew {item.id} A1\n", ""))
+        self.assertTrue(list_records.load(MORTY.id, item.id).asks[0].withdrawn)
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
+        lines = path.read_text().splitlines(keepends=True)
+        index = next(i for i, line in enumerate(lines) if line.startswith("asks: "))
+        original, = cast(list[dict[str, object]], json.loads(cast(str, json.loads(lines[index][6:]))))
+        for key, value in (("kind", "approval"), ("answer", "Keep"), ("answers", ["Only"]), ("then", "a\nb"),
+                           ("answers", ["A", "B\nC"]), ("answers", None), ("then", None)):
+            with self.subTest(key=key, value=value):
+                invalid = original.copy()
+                if value is None:
+                    del invalid[key]
+                else:
+                    invalid[key] = value
+                lines[index] = "asks: " + json.dumps(json.dumps([invalid])) + "\n"
+                _ = path.write_text("".join(lines))
+                with self.assertRaises(list_records.ListError):
+                    _ = list_records.load(MORTY.id, item.id)
 
     def test_old_go_requests_load_with_their_open_or_closed_state(self) -> None:
         item = self.add()
@@ -7739,6 +7787,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIsInstance(retry, the_list.UnchangedEdit)
         self.assertEqual(list_records.load(MORTY.id, item.id), read)
 
+        for state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED):
+            with self.subTest(state=state):
+                other = self.add(changes={"state": state, "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
+                current = self.page_read(other).item
+                self.assertIn(f"now {state.value}", the_list.feedback_requests(current)["read"].words)
+
     def test_page_mark_read_notice_command_writes_the_next_step_for_each_producer(self) -> None:
         for producer in (MORTY, BOB):
             with self.subTest(producer=producer.name):
@@ -7815,6 +7869,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn("Producers and the List producer must supply --keeper for a legacy item.", help_text)
         self.assertIn("Owner updates refuse --keeper. They try a unique legacy folder "
                       + "if the item is absent from the configured List folder.", help_text)
+
+        for command in ("add", "update"):
+            with self.subTest(command=command):
+                help_output = io.StringIO()
+                with redirect_stdout(help_output), self.assertRaises(SystemExit):
+                    _ = the_list.main([command, "--help"])
+                self.assertIn("ask --kind choice", " ".join(help_output.getvalue().split()))
 
     def test_update_without_keeper_edits_mortys_item(self) -> None:
         # bob's own legacy folder holds a copy with the same number, and update still edits morty's item.
