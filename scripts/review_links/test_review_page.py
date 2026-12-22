@@ -1309,7 +1309,8 @@ window.fetch=async(url,options)=>{
  const id=new Headers(options.headers).get('X-Undo-Request');
  (parent.ids ??= []).push(id);
  return new Promise(resolve=>{
-  window.completeSave=refuse=>resolve(refuse ? Response.json({reason:'Try another layout.'},{status:400}) :
+  window.completeSave=refuse=>resolve(refuse===true ? Response.json({reason:'Try another layout.'},{status:400}) :
+   refuse ? Response.json({answer:'saved',words_saved:false}) :
    Response.json({answer:'saved',words_saved:true,detail_closed:true}));
  });
 };
@@ -1344,7 +1345,8 @@ window.fetch=async(url,options)=>{
    await until(()=>form.elements.feedback.value.includes(words),'The refused words did not return.');
    if(form.elements.feedback.value!==(newer?newer+'\n\n':'')+words || send.disabled)
     failures.push('Keep both drafts in order.');
-   if(form.querySelector('[data-send-status]').textContent!=='Try another layout.') failures.push('Show the refusal.');
+   if(form.querySelector('[data-send-status]').textContent!==(refuse===true?'Try another layout.':'The server response is unreadable.'))
+    failures.push('Show the refusal.');
   }else if(newer){
    await until(()=>!JSON.stringify(sessionStorage).includes(words),'The sent words remain in storage.');
    await until(()=>send.isConnected && !send.disabled,'The edited card cannot send after recovery.');
@@ -1362,7 +1364,7 @@ window.fetch=async(url,options)=>{
  }catch(error){failures.push(String(error));}
  await originalFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
-        for newer, refuse in product(('', 'Send these new words.'), (False, True)):
+        for newer, refuse in (*product(('', 'Send these new words.'), (False, True)), ('', 'unsaved')):
             with self.subTest(newer=newer, refuse=refuse):
                 script = probe.replace('NEWER', json.dumps(newer)).replace('REFUSE', json.dumps(refuse))
                 self.assertEqual(firefox_probe_results(markup.replace('</body>', script+'</body>').encode()), [[]])

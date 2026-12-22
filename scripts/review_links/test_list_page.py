@@ -2167,10 +2167,10 @@ addEventListener('load',async()=>{
               patch.object(list_page, "SCRIPT", script),
               patch.object(list_page, "WORK_SCRIPT", list_page.WORK_SCRIPT.replace(
                   'const savedStudioTop=', setup + 'const savedStudioTop=', 1)), self.studio_review_server() as origin):
-            for action in ("agent", "schedule", "inline", "refused", "tell", "again", "other", "withdrawn"):
+            for action in ("agent", "schedule", "inline", "refused", "tell", "again", "late", "other", "withdrawn"):
                 with self.subTest(action=action):
                     setup = """
- const action='ACTION',number=action==='inline'?1:2,agent=['agent','withdrawn'].includes(action);
+ const action='ACTION',twice=['again','late'].includes(action),number=action==='inline'?1:2,agent=['agent','withdrawn'].includes(action);
  const selector=agent?'[data-agent-reply]':action==='inline'?'[data-studio-question-card] [data-review-form]':'[data-feedback-form]';
  const detail=await openRow(row(number));
  if(action==='inline') await until(()=>detail.querySelector(selector));
@@ -2193,7 +2193,7 @@ addEventListener('load',async()=>{
                     self.studio_review_check(setup + """
  const field=fieldOf(form);
  if(action==='schedule') edit(form.elements.until,'2030-11-30T09:00');
- edit(field,action==='again'?'First note across two reloads.':'Send this once.');
+ edit(field,twice?'First note across two reloads.':'Send this once.');
  form.querySelector(button).click();
  check(pending().length===1,'The browser stores the request.');
  sessionStorage.firstId=attempts[0].id;
@@ -2207,7 +2207,7 @@ addEventListener('load',async()=>{
                     if action == "withdrawn":
                         _ = the_list.withdraw_question(MORTY.id, item.id, OWNER, question.question_id, "We chose the layout.")
                     self.open_studio_review_fixture(origin, "?show=all")
-                    if action == "again":
+                    if action in ("again", "late"):
                         self.studio_review_check(setup + """
  check(!fieldOf(form).value,'The pending note is separate.');
  edit(fieldOf(form),'A newer note.');
@@ -2232,12 +2232,17 @@ addEventListener('load',async()=>{
  const target=action==='withdrawn'?'[data-feedback-form]':selector;
  const forms=[detail.querySelector(target),copy.querySelector(target)];
  if(action==='withdrawn') edit(forms[1].elements.words,'A newer note.');
- else if(action!=='schedule') check(fieldOf(form)?.value===(action==='again'?'A newer note.':''),'Do not restore submitted words.');
+ else if(action!=='schedule') check(fieldOf(form)?.value===(twice?'A newer note.':''),'Do not restore submitted words.');
  check(attempts.length===1 && attempts[0].id===sessionStorage.firstId,'Only the original request can run.');
- if(action==='again'){
+ if(twice){
   edit(forms[1].elements.words,'Send the newer note.');
   forms[1].querySelector(button).click();
   check(attempts.length===2 && attempts[1].id!==attempts[0].id,'The newer note has its own request.');
+  if(action==='late'){
+   attempts[0].finish(false);
+   await until(()=>pending().length===1);
+   await paint();
+  }
   attempts[1].finish(true);
  }
  attempts[0].finish(action==='tell' || action==='again');
@@ -2247,8 +2252,12 @@ addEventListener('load',async()=>{
  await paint();
  if(action==='again'){
   check(attempts.length===2,'Send each request once.');
+ }else if(action==='late'){
+  for(const current of forms) check(fieldOf(current).value.includes('First note across two reloads.'),
+   'A newer save keeps the refused words. '+fieldOf(current).value);
+  edit(fieldOf(forms[1]),'');
  }else if(action==='tell'){
-  check(!form.elements.words.value,'The saved words do not return.');
+  check(!fieldOf(recordDetails(row(number)).querySelector(target)).value,'The saved words do not return.');
  }else{
   const newer=action==='withdrawn';
   for(const current of forms){

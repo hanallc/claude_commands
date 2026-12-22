@@ -8659,8 +8659,8 @@ addEventListener('pagehide',()=>{
   review:edits(reviewDrafts),linked:edits(linkedReviewDrafts)}));}catch{}
 });
 function studioCopies(key){
- return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item])]
-  .filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
+ return [...new Set([rowIn(content,key),activeListCard()?.item,activeDialogCard?.returnEditor?.card.item,
+  activeDialogCard?.previousList?.card.item])].filter(item=>item?.dataset.key===key && recordDetails(item)?.querySelector('[data-list-item-content]'));
 }
 function returnStudioWords([id,sent,kind],message){
  const key=sent.itemKey ?? (kind==='agents' ? id.slice(0,id.lastIndexOf('/')) : id);
@@ -8687,7 +8687,11 @@ function returnStudioWords([id,sent,kind],message){
    draft.words??='';
    draft.schedule={...sent,...latest?.schedule,words:appendWords(latest?.schedule?.words,sent.words)};
    delete draft.schedule.requestId;
-  }else draft.words=appendWords(latest?.words,sent.words);
+  }else{
+   draft.words=appendWords(latest?.words,sent.words);
+   // A newer save must not discard the returned words.
+   delete draft.requestId;
+  }
   drafts.set(key,draft);
   for(const item of copies) recordDetails(item).querySelector('[data-feedback-form]')?.restoreWords?.(draft);
  }
@@ -10488,7 +10492,7 @@ function bindAgentReply(form,item,view){
    if(result.applied===false && !result.words_saved){pending.sending=false;form.hidden=false;return;}
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
-   agentDrafts.delete(key);
+   if(agentDrafts.get(key)===pending) agentDrafts.delete(key);
    queueMicrotask(releaseDraftRows);
    const visible=recordDetails(item)?.querySelector('[data-agent-reply="'+form.dataset.agentReply+'"]');
    if(!visible) return;

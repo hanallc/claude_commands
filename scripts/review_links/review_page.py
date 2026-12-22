@@ -4598,9 +4598,9 @@ function followSentWords(sent,settle){
   const response=await saveOutbox.resumeHold(entry[1].requestId);
   const result=await response.json().catch(()=>null);
   const undone=response.headers.get('X-Send-Hold-Outcome')==='undone' || result?.hold_state===reviewHeldUndone;
-  const saved=!undone && response.ok && (result?.applied!==false || result.words_saved);
+  const saved=!undone && response.ok && Boolean(result) && (result.words_saved ?? result.applied!==false);
   sent.splice(sent.indexOf(entry),1);
-  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || '',result);
+  settle(entry,saved ? null : undone ? new SendUndone().message : result?.reason || reviewUnreadableSave,result);
  })();
 }
 function returnReviewWords(map,key,sent,message){
