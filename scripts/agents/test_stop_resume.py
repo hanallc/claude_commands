@@ -5725,7 +5725,8 @@ class StopResumeTests(unittest.TestCase):
         shared = pane_record.launch("w1:p9", director.current_session, str(self.root),
                                     {"CLAUDE_CONFIG_DIR": str(self.root / ".claude3")}, ["claude", "--model", "opus"])
         pane_record.write(self.client.session, shared)
-        _ = shutil.copyfile(Path(__file__).parents[2] / "config" / "direct.conf", Path(os.environ["CONF_DIR"]) / "direct.conf")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf",
+                                 "worker_first_turn_text=Fixture first turn.\nworker_first_turn_seconds=1\n")
         _ = self.client.rows[0].pop("agent_session")
         self.client.rows[0]["tab_id"] = "w1:t2"
         self.client.rows.append({"pane_id": "w1:p9", "label": "director", "workspace_id": "w1", "tab_id": "w1:t2",
@@ -5786,7 +5787,7 @@ class StopResumeTests(unittest.TestCase):
                     assert isinstance(result, stop_resume.ProfileSwitchConfirmed), result
                     self.assertEqual([row["pane_id"] for row in self.client.rows], panes)
         closed.assert_called_once_with(old)
-        self.assertEqual(prompts, [conf.read("direct").text("worker_first_turn_text")])
+        self.assertEqual(prompts, ["Fixture first turn."])
         records = pane_record.read(self.client.session)
         self.assertNotIn(old, records)
         self.assertIn("w1:p9", records)
@@ -6141,6 +6142,7 @@ class StopResumeTests(unittest.TestCase):
               patch.object(herdr, "read_conversation", side_effect=conversation),
               patch.object(restart, "profile_switch_pane", side_effect=reserve),
               patch.object(restart, "start_profile_destination", side_effect=start),
+              patch("scripts.herdr.worker_panes.codex_start_session", return_value=failed_destination),
               patch.object(restart, "resume_profile_work", side_effect=accept_work),
               patch.object(staff, "fence_switch_owner", side_effect=fence),
               patch.object(stop_resume.ProfileSwitchJournal, "save", new=save_journal),
