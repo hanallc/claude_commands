@@ -431,6 +431,30 @@ class ChangeMoveTests(ListPageFixture):
                     with self.assertRaises(r.ListError):
                         move.verify(KEY, self.path, changed, item, staff.snapshot())
 
+    def test_slot_answer_with_other_words_in_the_log(self) -> None:
+        reply = replace(REPLY, words="Answer: Use the red switch.", feedback_request_id="answer:" + SLOT)
+        binding = exchange.ExchangeBinding(exchange.QuestionSlot(SLOT), exchange.ReplyWithoutEvent.SLOT)
+        filed = exchange.FiledExchange(exchange.Source.SCOPED_REPLY, KEY, "question:" + SLOT,
+                                       exchange.Direction.ANSWER_TO_NATE, QUESTION, ASKED, exchange.Nate.USER,
+                                       OWNER.id, exchange.ExchangeAnswer(ANSWER, ANSWERED, exchange.AnswerRead.UNKNOWN),
+                                       binding=binding)
+        for case, kind in (("question", ""), ("feedback", "feedback"), ("filed on the item", "")):
+            with self.subTest(case=case):
+                item = self.add("Keep both forms of an answer")
+                if case == "filed on the item":
+                    the_list.save_moved_history(MORTY.id, item.id, the_list.MovedQuestion((filed,)))
+                    item = r.load(MORTY.id, item.id)
+                ask = replace(ASK, words=(kind or "question") + ": " + QUESTION)
+                _ = self.path.write_text(table(row("C1", item, events=(ask, reply))))
+                question = {"question_id": SLOT, "text": QUESTION, "answer": ANSWER}
+                _ = self.delivery(question={**question, "kind": kind} if kind else question,
+                                  answered_at=ANSWERED.isoformat(), answered_by=OWNER.id)
+                saved = self.save(item, self.history(item))
+                self.assertEqual(saved.filed_exchanges, (filed,))
+                self.assertIn(reply.words, [entry.what for entry in saved.log])
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+
     def test_prompt_without_a_verified_reply(self) -> None:
         for label in ("feedback", "question", "followup"):
             with self.subTest(label=label):

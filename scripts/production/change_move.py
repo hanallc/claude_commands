@@ -319,8 +319,12 @@ def _direct_replies(events: tuple[review_events.ReviewLog, ...], prompts: dict[i
 
 
 def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[review_events.ReviewLog, ...],
-                  item: ListItem, members: staff.StaffSnapshot, prompts: dict[int, str]) -> dict[str, ex.FiledExchange]:
-    """Use the live reader for tagged replies and older pairs without a slot ID."""
+                  item: ListItem, members: staff.StaffSnapshot, prompts: dict[int, str],
+                  slots: dict[str, object]) -> dict[str, ex.FiledExchange]:
+    """Use the live reader for tagged replies and older pairs without a slot ID.
+
+    A slot answer can hold a rewritten form of the words in the log. The item then has the slot answer.
+    """
     if not any(map(review_events.is_staff_reply, events)):
         return {}
     assignment = change_routing.ChangeAssignment(change_routing.UnroutedChange(""), change_routing.UnavailableProduction(path))
@@ -331,6 +335,7 @@ def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[revie
                                     review_items.ReviewState.OPEN, times, events, (), source)
     prior = tuple(entry for entry in item.filed_exchanges if entry.source_key == key)
     verifier = answer_sources.ExchangeVerifier(review, ZoneInfo("UTC"), members, prior)
+    current = cast(dict[str, str], slots.get("question") or {})
     pairs: dict[str, ex.FiledExchange] = {}
     for accepted in verifier.resolve(key, ()).exchanges:
         pair = ex.FiledExchange.from_exchange(accepted)
@@ -344,6 +349,9 @@ def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[revie
             elif position in prompts:
                 prompts[position] = pair.exchange_id
         if pair.exchange_id not in prompts.values():
+            continue
+        if (pair.exchange_id == "question:" + current.get("question_id", "") and "answer" in current
+                and isinstance(pair.answer, ex.ExchangeAnswer) and pair.answer.text != current["answer"]):
             continue
         if pair.exchange_id in pairs and pairs[pair.exchange_id] != pair:
             raise ListError(f"{key}: conflicting exchange for {pair.exchange_id}.")
@@ -363,7 +371,7 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
             raise ListError(f"{key}: conflicting question for {active}.")
         questions[active] = current["text"]
     identities = _prompts(events, questions)
-    pairs = _logged_pairs(key, path, row, events, item, members, identities)
+    pairs = _logged_pairs(key, path, row, events, item, members, identities, slots)
     direct = _direct_replies(events, identities, pairs, slots)
     for index, identity in identities.items():
         event = events[index]
@@ -396,9 +404,8 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
                 author = ex.resolved_answerer(str(slots["answered_by"]), members)
             reply_origin = ex.ReplyWithoutEvent.SLOT
             for event in events:
-                if event.feedback_request_id in (tag, "answer:" + tag) and review_events.is_staff_reply(event):
-                    if event.words[8:] != current["answer"]:
-                        raise ListError(f"{key}: conflicting reply for {tag}.")
+                if (event.feedback_request_id in (tag, "answer:" + tag) and review_events.is_staff_reply(event)
+                        and event.words[8:] == current["answer"]):
                     reply_origin = ex.TaggedReply(event.feedback_request_id)
                     when = event.time
                     author = ex.resolved_answerer(event.who, members)
@@ -728,7 +735,7 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
     if current:
         questions[current["question_id"]] = current["text"]
     prompts = _prompts(events, questions)
-    logged = _logged_pairs(key, path, row, events, original, members, prompts)
+    logged = _logged_pairs(key, path, row, events, original, members, prompts, slots)
     direct = _direct_replies(events, prompts, logged, slots)
     expected = set(prompts.values()) | {"question:" + tag for tag in questions}
     if pairs.keys() != expected | old.keys():
