@@ -1867,24 +1867,28 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     def test_delivery_notices_color_staff_names_and_keep_the_recorded_words(self) -> None:
         item = self.add("Delivery notice")
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
-        for feedback in (
-            list_records.PageFeedback("request", "Words"),
-            list_records.PageFeedback("request", "Words", "sent"),
-            list_records.PageFeedback("request", "Words", action="read", recipient=DWIGHT.id),
-            list_records.PageFeedback("request", "Words", action="read", recipient=MORTY.id),
-            list_records.PageFeedback("request", "Words", "alerted", "sdlc"),
-            list_records.PageFeedback("request", "Words", "alerted", "<unknown>"),
-            list_records.PageFeedback("request", "Words", "alerted"),
-        ):
-            with (self.subTest(feedback=feedback),
+        cases: tuple[tuple[list_records.PageFeedback, str | None, tuple[str, ...]], ...] = (
+            (list_records.PageFeedback("request", "Words"), None, ()),
+            (list_records.PageFeedback("request", "Words", "sent"), None, ()),
+            (list_records.PageFeedback("request", "Words", action="read", recipient=DWIGHT.id), None, ()),
+            (list_records.PageFeedback("request", "Words", action="read", recipient=MORTY.id), None, ()),
+            (list_records.PageFeedback("request", "Words", "alerted", "sdlc"), "not sent to morty; sdlc told", ("morty", "sdlc")),
+            (list_records.PageFeedback("request", "Words", "alerted", "<unknown>"), "not sent to morty; <unknown> told", ("morty",)),
+            (list_records.PageFeedback("request", "Words", "alerted"), "not sent to morty; no showrunner for alert", ("morty",)),
+        )
+        for feedback, text, colored in cases:
+            with (self.subTest(state=feedback.state, action=feedback.action, alerted_to=feedback.alerted_to),
+                  patch.object(the_list, "feedback_notice_time", return_value=NOW),
                   patch.object(the_list, "feedback_requests", return_value={feedback.request: feedback})):
                 body = self.render_card_fixture(self.root / "reviews").decode()
                 cell = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
-                self.assertNotIn("data-feedback-notice", cell)
-                self.assertEqual(cell.count("data-choice-failure"), int(feedback.state == "alerted"))
-                if feedback.state == "alerted":
-                    self.assertIn("Not sent to morty.", cell)
-                    self.assertNotIn("Retry words", cell)
+                if text is None:
+                    self.assertNotIn('<small data-feedback-notice>', cell)
+                    continue
+                notice_html = cell.split('<small data-feedback-notice>', 1)[1].split('</small>', 1)[0]
+                notice = ElementTree.fromstring('<small>' + notice_html + '</small>')
+                self.assertEqual(''.join(notice.itertext()), text + ", 13:00 EST")
+                self.assertEqual(tuple(span.text for span in notice.findall('span')), colored)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the open card.")
     def test_saved_words_lookup_keeps_an_unconfirmed_unpause_on_the_card(self) -> None:
@@ -2008,6 +2012,25 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     attempts.clear()
                     retry()
                     self.assertEqual(attempts, [])
+
+    def test_timer_repeats_an_unconfirmed_park_or_unpause(self) -> None:
+        root = self.root / "reviews"
+        for action, words in (("park", "Wait for the parts."), ("unpause", ""), ("unpause", "Start the tests.")):
+            with self.subTest(action=action, words=words):
+                item = self.add("Check the layout")
+                extra = {"words": words} if words else {}
+                if action == "park":
+                    extra["until"] = "delivered"
+                else:
+                    item = the_list.update(MORTY.id, item.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="morty")
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as send:
+                    list_page.deliver(list_page.submit(root, urlencode(self.fields(item, action, **extra))))
+                    first = send.call_args
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                    list_page.recover_notices(root)
+                    self.assertEqual(send.call_args_list, [first])
+                    list_page.recover_notices(root)
+                    self.assertEqual(send.call_count, 1)
 
     def test_delivered_tell_names_who_has_the_words_until_the_producer_writes(self) -> None:
         # List 680: a Blocked item leaves Blocked for Answering, and the row says who has the words and since when.
