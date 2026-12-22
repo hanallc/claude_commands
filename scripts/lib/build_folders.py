@@ -5078,21 +5078,20 @@ def _removal_roots(path: Path, requested: Path | UseConfiguredValue) -> tuple[Pa
     if (gate := gate_root_for(path) or _standalone_gate_root(path)) is not None:
         return gate, gate, build
 
-    def removal_roots() -> tuple[Path, ...]:
-        return (inherited_temporary_parent(), Path.home(),
-                *folder_publication.configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
+    def removal_roots() -> list[Path]:
+        roots = (inherited_temporary_parent(), Path.home(),
+                 *folder_publication.configured_removal_roots("system", "scratch", "copies", "workspace", "session"))
+        return sorted({root.absolute() for root in roots}, key=lambda root: -len(root.parts))
 
     if isinstance(requested, Path):
         root = requested.absolute()
         real = root.resolve()
         if not path.is_relative_to(root):
             for alias in removal_roots():
-                alias = alias.absolute()
                 if alias in path.parents and alias.resolve() == real:
                     return alias, real, build
         return root, real, build
-    for alias in sorted(set(removal_roots()), key=lambda root: -len(root.parts)):
-        alias = alias.absolute()
+    for alias in removal_roots():
         if path.is_relative_to(alias) and path != alias:
             return alias, alias.resolve(), build
         real = alias.resolve()
