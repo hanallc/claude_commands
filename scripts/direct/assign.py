@@ -878,8 +878,10 @@ def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
             work=work, prompt_source=proposed.encode("utf-8"), record=record, new_pass_instance_id=instance)
         if isinstance(admission, staff_worker.ExitCode):
             return admission
-        if named:
-            chosen = staff.WorkerName.parse(named)
+        if named and isinstance(admission.action, pass_recorder.MatchedDispatch):
+            chosen = staff.WorkerName.parse(admission.action.worker_name)
+        elif named:
+            chosen = staff_worker.worker_for_name(parent.id, role, named, record, additional_runs=(run,))
         else:
             chosen = staff_worker.select_worker(parent.id, role, record, additional_runs=(run,))
         if not isinstance(chosen, staff.WorkerName):
@@ -953,10 +955,8 @@ def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRol
                "--session-dir", str(run), "--phase", phase, "--slot", slot, "--kind", "assign", "--reply", str(reply),
                "--lens", args.lens, "--fix-cause", args.fix_cause,
                "--fix-pass", str(args.pass_number if role == "fix" else 0)]
-    if worker_panes.WORKER_LAUNCH_BINDING_ENV in env:
+    if worker_panes.WORKER_LAUNCH_BINDING_ENV in env or args.to or args.new_worker:
         command += ["--name", slot]
-    elif args.to or args.new_worker:
-        command += ["--name", args.to or args.new_worker]
     if bound_settings is not None:
         if args.model:
             command += ["--model", bound_settings.model]

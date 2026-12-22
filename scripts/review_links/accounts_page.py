@@ -1186,6 +1186,12 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                 scheduled_targets.append(target)
         name = _account_name(row, cells["label"])
         fable_cell = _cell(fable_text, "right fable-positive" if fable is not None and fable > 0 else "right")
+        if isinstance(row.weekly_left_percent, accounts.WeeklyNotReadSince):
+            dot = html.escape(accounts.weekly_unread_text(row, row.weekly_left_percent, reading.zone, now,
+                                                          account_config=settings))
+            left = f'<span class="weekly-unread">{dot}</span>'
+            fable_cell = _cell("", "right")
+            rate_text = rate_title = empty_text = ""
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
@@ -2884,6 +2890,9 @@ tbody tr:hover td{background:var(--hover)}
 --reset-green:light-dark(color-mix(in srgb,var(--room) 60%,var(--ink)),
 color-mix(in srgb,var(--room) 75%,var(--ink)));
 --reset-orange:light-dark(color-mix(in srgb,var(--warning) 94%,var(--ink)),var(--warning))}
+/* Reserve space in the three empty columns even when all readings are missing. */
+.accounts-table:has(.weekly-unread) th:is(:nth-child(5),:nth-child(6),:nth-child(7)){min-width:7.5em}
+.weekly-unread{display:block;width:0;position:relative;text-align:left;white-space:nowrap;color:var(--ink)}
 .weekly-reset-ready{color:var(--reset-green)}
 .weekly-reset-exhausted{color:color-mix(in srgb,var(--reset-green),var(--reset-orange) var(--reset-orange-weight))}
 .inactive{color:var(--ink-3)}

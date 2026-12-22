@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from scripts.lib import conf, live_settings
 from scripts.list_copy import manifest
 from scripts.list_copy.box import HOME, INSTALLED, LIBRARY, REPORT
-from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox
+from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox, proof_roles
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import page_frame, send_hold, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox
@@ -483,7 +483,7 @@ def main() -> int:
     request = cast(Request, json.loads(sys.stdin.read()))
     settings = manifest.read_proof()
     checks = Checks()
-    producer, member = ScriptedRole.named(settings.producer), ScriptedRole.named(settings.member)
+    producer, member = proof_roles()
     operations = Operations(checks, request["marker"], producer, member)
     try:
         for group in (operations.tools, operations.scheduled, operations.pages):
