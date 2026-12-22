@@ -1,8 +1,10 @@
 """Test the move plan and the history that the List keeps."""
 from __future__ import annotations
 
+import io
 import json
 import os
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
@@ -10,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.list_stop import admission, list_stop
+from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.proof import Proof
 from scripts.production import family_move, family_move_proof, list_exchange, list_records, list_settings
 from scripts.production import record_store, staff, the_list, update_registration
@@ -120,14 +122,20 @@ class FamilyMoveTests(ListPageFixture):
         store = list_records.item_store(plan.keeper)
         stored, body = store.read(item.id)
         store.write(item.id, {**stored, "filed_exchanges": list_exchange.encode(opened)}, body)
+        receipts: set[Path] = set()
         for row in opened:
             with the_list.lock_exchange_source(row.source_key) as source:
                 digest = sha256(list_exchange.encode((row,)).encode()).hexdigest()
-                _ = source.reservation.with_suffix(".saved").write_text(f"{plan.keeper}/{item.id} {digest}\n")
+                receipt = source.reservation.with_suffix(".saved")
+                receipts.add(receipt)
+                _ = receipt.write_text(f"{plan.keeper}/{item.id} {digest}\n")
         plan = family_move.make_plan(family)
         family_move.write_plan(plan)
         _ = family_move.inventory_path(family).write_text(json.dumps(family_move.inventory(plan)))
-        family_move.missing_words(plan)[item.id].save()
+        writes = family_move.missing_words(plan)
+        allowed = family_move_proof.permitted(plan, writes, "first")
+        self.assertEqual({path for path in allowed.files if path.suffix == ".saved"}, receipts)
+        writes[item.id].save()
         list_settings.write_routes(store.folder(), {family: Route.MOVED})
         for line in family_move.check(family):
             self.assertTrue(line.passed, line)
@@ -222,6 +230,41 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual(family_move.main(["release", family]), 0)
         self.assertFalse(admission.is_stopped())
         self.assertTrue(list_settings.is_moved(family))
+
+    def test_move_proof_rejects_a_goal_write_even_when_recovery_restores_it(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
+        _ = write_config_fixture(self.root / "config/list_stop.conf", (
+            f"drain_limit_seconds=1\nwait_poll_seconds=0.02\nbackup_folder={self.root / 'backups'}\n"
+            f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
+        admission.prepare()
+        _ = self.add("Keep the goal")
+        goal = self.root / "state" / MORTY.id / "main-goal.json"
+        _ = goal.write_text("old")
+        family = Family.QUESTIONS
+        plan = family_move.make_plan(family)
+        approved = self.root / "approved.json"
+        family_move.write_map(plan, approved)
+        allowed = family_move_proof.permitted(plan, family_move.missing_words(plan), "switch")
+        before = {goal: backup.entry(goal)}
+        switch = list_stop.ListStop.switch
+
+        def wrong_write(stop: list_stop.ListStop) -> None:
+            _ = goal.write_text("wrong")
+            switch(stop)
+
+        with patch.object(list_stop.ListStop, "switch", wrong_write):
+            self.assertTrue(family_move.move(family, approved))
+        changed = {goal: backup.entry(goal)}
+        self.assertEqual(list_stop.main(["recover"]), 0)
+        restored = {goal: backup.entry(goal)}
+        self.assertEqual(restored, before)
+        proof = Proof()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            family_move_proof.compare(proof, family, "move", before, changed, restored, {goal}, allowed)
+        self.assertFalse(proof.passed, output.getvalue())
+        self.assertIn("FAIL move changes only permitted paths", output.getvalue())
+        self.assertIn("PASS move preserves all files outside the backup", output.getvalue())
 
     def test_shared_file_move_restores_then_keeps_both_rows_on_one_item(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "REVIEW_LINKS_HOST": "127.0.0.1"}))
