@@ -1213,7 +1213,7 @@ class SendTests(SendFixture):
         self.session("fixed-se", "Separate conversation")
         del self.staff_rows["fixed-se"]
         for prefix, destination in (("fixed-fi", "current-first"), ("current-se", "current-second"),
-                                    ("fixed-se", "fixed-se"), ("fixed-", ""), ("current-", ""), ("former", "")):
+                                    ("fixed-se", "fixed-se"), ("fixed-f", ""), ("fixed-", ""), ("current-", ""), ("former", "")):
             with self.subTest(prefix=prefix), mock.patch.object(review_hold, "start_kept_delivery") as start:
                 self.relayed.clear()
                 address = "session:" + prefix
@@ -1235,7 +1235,7 @@ class SendTests(SendFixture):
         self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         at = send.now() - timedelta(days=1)
         receipt = "producer-batch:" + "a" * 32
-        for target, body, key in (("original-member", "Old group.", receipt), ("replac", "Old direct.", None),
+        for target, body, key in (("original-member", "Old group.", receipt), ("replacem", "Old direct.", None),
                                   ("lost", "Missing report.", None)):
             mailbox = send.ConversationRecipient(send.machine(), target)
             message = send.Message(mailbox.address, "send.py", "", body, key, once_per_key=bool(key), review_batch=bool(key))

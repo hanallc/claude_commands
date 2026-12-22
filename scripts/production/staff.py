@@ -1506,6 +1506,8 @@ class StaffSnapshot:
             return None
         row = self.rows_by_id.get(StaffId(reference))
         if row is None:
+            if len(reference) < 8:
+                return None
             candidates = [member for member in self.rows if _current_staff_row(member)
                           and (member.id.startswith(reference) or member.current_session.startswith(reference))]
             if len(candidates) != 1:

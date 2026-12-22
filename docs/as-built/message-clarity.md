@@ -500,7 +500,7 @@ Claude keeps the launcher PID and owns `cc-socks/<pid>.sock`.
 The sender removes the identity file when the relay exits and retains the name.
 
 An exact current session ID, a live session ID or a registered socket selects one conversation.
-Otherwise, a local `session:<id>` selects the member with that staff ID or a unique prefix of a staff or current session ID.
+Otherwise, `session:<id>` selects a local member by staff ID or a unique staff or current session ID prefix of at least eight characters.
 A staff name or `staff:<id>` selects a staff member.
 For an ambiguous name, `send.py` exits with code 2. It sends and saves no message.
 For each matching staff row, it shows the path and `--to staff:<id>`.
