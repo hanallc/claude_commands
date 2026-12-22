@@ -70,6 +70,9 @@ LINE = re.compile(
     r"^- (?P<night>\d{4}-\d{2}-\d{2}(?:-[a-z]+)?) (?P<scope>[^:,]+)(?:, (?P<kind>also found|noted))?: (?P<body>.+)$"
 )
 OPEN_END = re.compile(r" — (?P<state>proposed|deferred)\s*$")
+OUTCOME_WORD = r"(?:proposed|deferred|accepted|declined|done|relayed|shown|superseded|no proposal)"
+# An outcome with more text after a dash. A title can also hold these words, so punctuation or a date must follow.
+FIRST_OUTCOME = OUTCOME_WORD + r"(?:[,:;.]| \(| (?:by )?\d{4}-| — |$)"
 TAG = re.compile(r"\s*\[gain/week: (?P<gain>[^\]]+)\]\s*$")
 BY = re.compile(r"\s*\[by: (?P<by>[^\]]+)\]\s*$")
 GAIN = re.compile(r"^(?P<number>\d[\d,]*(?:\.\d+)?)\s*(?:(?P<minutes>min(?:utes?)?\b)|(?P<hours>h(?:ours?)?\b)|(?P<percent>%))")
@@ -379,10 +382,10 @@ def report_candidates(night: str, lines: list[str]) -> list[Candidate]:
 
 
 def _recorded_index(candidate: Candidate, lines: list[str]) -> int | None:
-    """Find the line of this candidate, with any outcome words."""
-    complete = re.compile(re.escape(candidate.head) + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — .+")
-    # A longer title can start with this title and a dash.
-    return next((index for index, line in enumerate(lines) if complete.fullmatch(line)
+    """Find the line with this full title. A longer title can start with this title and a dash."""
+    stored = re.compile(re.escape(candidate.head) + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — "
+                        + rf"(?:{FIRST_OUTCOME}.*|{OUTCOME_WORD}\b(?:(?! — ).)*)")
+    return next((index for index, line in enumerate(lines) if stored.fullmatch(line)
                  and ((found := open_candidate(line)) is None or found.head == candidate.head)), None)
 
 

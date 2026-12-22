@@ -278,13 +278,19 @@ class EfficiencyMoveTests(ListPageFixture):
         _ = report.write_text("# Save tokens\n**Target:** menu\n**Gain per week:** 8 min\n")
         head = "- 2026-09-29 menu: Save tokens"
         for ending in ("accepted: the rule is live", "shown; on hold", "superseded by 2026-10-19 Save more", "declined. No use",
-                       "done (as 10-03)", "no proposal", "accepted 2026-10-01, applied (abc)"):
+                       "done (as 10-03)", "no proposal", "accepted 2026-10-01, applied (abc)", "done by hand",
+                       "accepted, applied (abc) — done 2026-10-04, already fixed", "accepted — relayed to the showrunner",
+                       "proposed; from Noted: Another finding — done, already fixed"):
             for tags in ("", " [gain/week: 8 min] [by: menu]"):
                 with self.subTest(ending=ending, tags=tags):
                     _ = self.ledger.write_text(f"{head}{tags} — {ending}\n")
                     self.assertEqual(self.command("record", str(report)), "nothing new to record")
                     self.assertEqual(self.items(), [])
-        _ = self.ledger.write_text(f"{head} again — shown; on hold\n{head} — proposed by the team — proposed\n")
+        longer = [f"{head} again — shown; on hold", f"{head} — proposed by the team — proposed"]
+        for title in ("cache responses", "done by the team", "accepted names only"):
+            for ending in ("accepted", "accepted 2026-10-01, applied (abc)", "declined", "done", "done 2026-10-04", "relayed 2026-10-04"):
+                longer.append(f"{head} — {title} — {ending}")
+        _ = self.ledger.write_text("\n".join(longer) + "\n")
         self.assertIn("menu: Save tokens", self.command("record", str(report)))
         self.assertEqual(len(self.items()), 1)
 
