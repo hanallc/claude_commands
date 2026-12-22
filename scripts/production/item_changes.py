@@ -1,8 +1,8 @@
 """Keep a change and its check on the List item that the change serves."""
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
-from contextlib import nullcontext
+from collections.abc import Callable, Collection, Generator, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
@@ -16,16 +16,20 @@ from uuid import uuid4
 from scripts.production import change_routing, list_exchange, list_records, list_settings, record_store, staff, unit_lookup
 from scripts.production.item_refs import ConflictingCheckpoints, InvalidFastTrackRange, NoWorkListItem, Visible, WorkListItem
 from scripts.production.list_records import ListItem, ListReport, ReportKind, ScannedListRow
-from scripts.production.new_records import ChangeDetails
-from scripts.review_links import image_store
+from scripts.production.new_records import ChangeDetails, ChangeValidation
+from scripts.review_links import image_store, review_events
 
 
 _NO_OWNER = staff.StaffId("")
 
 
 class _List(Protocol):
+    def change_holder(self, rows: Collection[ScannedListRow], key: str) -> ScannedListRow: ...
     def change_item_records(self) -> dict[str, ScannedListRow]: ...
     def save_item(self, store: record_store.NumberedRecords, item: ListItem) -> None: ...
+    def change_backfill_item_text(self, item: ListItem) -> str: ...
+    def moved_log_lines(self, entries: Collection[list_records.ItemChange]) -> str: ...
+    def save_change_text(self, store: record_store.NumberedRecords, item: ListItem, text: record_store.RecordText) -> None: ...
     def change_task(self, title: str, owner: staff.StaffId, requester: staff.StaffId | list_exchange.Nate,
                     key: Callable[[int], str], attach: Callable[[ListItem], ListItem], preview: int, *,
                     merge: str, check: str, live: bool) -> ScannedListRow: ...
@@ -33,6 +37,28 @@ class _List(Protocol):
 
 def _api() -> _List:
     return cast(_List, cast(object, import_module("scripts.production.the_list")))
+
+
+class _ReviewErrors(Protocol):
+    RowNotListed: type[Exception]
+    ChangeReviewError: type[Exception]
+
+
+def _errors() -> _ReviewErrors:
+    return cast(_ReviewErrors, cast(object, import_module("scripts.production.change_review")))
+
+
+class ChangeMapping(Protocol):
+    def exchanges(self, key: str, path: Path, row: dict[str, str], slots: dict[str, object],
+                  events: tuple[review_events.ReviewLog, ...], item: ListItem,
+                  members: staff.StaffSnapshot) -> tuple[list_exchange.FiledExchange, ...]: ...
+    def conversation(self, item: ListItem, pairs: tuple[list_exchange.FiledExchange, ...]) -> ListItem: ...
+    def event(self, key: str, event: review_events.ReviewLog) -> list_records.ItemChange: ...
+    def details(self, path: Path, row: dict[str, str], slots: dict[str, object]) -> ChangeDetails: ...
+
+
+def mapping() -> ChangeMapping:
+    return cast(ChangeMapping, cast(object, import_module("scripts.production.change_move")))
 
 
 def native(key: str) -> bool:
@@ -64,14 +90,35 @@ def task(owner: str, key: str) -> str:
     return f"row:{owner}-{key}"
 
 
+def _events(item: ListItem, key: str) -> Iterator[review_events.ReviewLog]:
+    for entry in item.log:
+        extra = dict(entry.extra_keys)
+        if extra.get("change") == key:
+            yield review_events.ReviewLog(entry.time, entry.source, str(extra.get("words", entry.what)),
+                                          str(extra.get("request", "")))
+
+
+def cells(item: ListItem, key: str) -> dict[str, str]:
+    """Read one change without using the verdict of another report on the item."""
+    report = next((r for r in list_records.item_reports(item) if r.kind is ReportKind.CHANGE and r.evidence_key == key), None)
+    if report is None or key not in item.record_details:
+        return {}
+    return _row(item, report, cast(ChangeDetails, item.record_details[key]))
+
+
 def _row(item: ListItem, report: ListReport, details: ChangeDetails) -> dict[str, str]:
-    merged = details["live"]
-    if details["merge"]:
-        merged += " · " + details["merge"][:8]
-    return {"#": report.evidence_key, "Item": item.id, "Change": report.words, "Merged": merged,
+    key = report.evidence_key
+    merged = details.get("merged", details["live"] + (" · " + details["merge"][:8] if details["merge"] else ""))
+    events = tuple(_events(item, key))
+    row = {"#": key if native(key) else key.partition("/")[2], "Change": report.words, "Merged": merged, "Item": item.id if key in item.reviews else "",
             "How to check": details["check"], "Image": details["image"], "Production": details["production"],
             "Producer": details["producer"], "Urgency": details["urgency"], "Add request": details["request"],
-            "On the Mac build": "not yet", "Kind": ""}
+            "On the Mac build": details.get("mac_build", "not yet"), "Kind": details.get("kind", ""),
+            "Review log": review_events.encode(events) if events else "",
+            "Saved blank fields": details.get("saved_blank_fields", "")}
+    if verdict := details.get("verdict"):
+        row.update(Verdict=verdict["words"], Date=verdict["date"])
+    return row
 
 
 class Index:
@@ -81,6 +128,7 @@ class Index:
         self.items: dict[str, ScannedListRow] = _api().change_item_records()
         self.entries: dict[str, dict[str, dict[str, str]]] = {}
         self.requests: dict[str, str] = {}
+        self.holders: dict[str, str] = {}
         self.proving: dict[str, dict[str, str]] = {}
         self.preview: int = 1
         for saved in self.items.values():
@@ -91,14 +139,21 @@ class Index:
         self.items[item.id] = saved
         for report in list_records.item_reports(item):
             key = report.evidence_key
-            if report.kind != ReportKind.CHANGE or not native(key) or key not in item.record_details:
+            if report.kind != ReportKind.CHANGE or key not in item.record_details:
                 continue
+            holder = self.holders.get(key)
+            if holder and holder != item.id:
+                other = self.items[holder]
+                if key in other.item.record_details and _api().change_holder((other, saved), key) is other:
+                    continue
             details = cast(ChangeDetails, item.record_details[key])
+            self.holders[key] = item.id
             self.entries.setdefault(details["listing"], {})[key] = _row(item, report, details)
-            if _proving(item, details["merge"], key):
+            if native(key) and not details.get("withdrawn") and _proving(item, details["merge"], key):
                 self.proving.setdefault(details["merge"], {})[item.id] = key
             if details["request"]:
-                self.requests[details["request"]] = key
+                for request in details["request"].split(", "):
+                    self.requests[request] = key
 
 
 class _Request:
@@ -146,7 +201,7 @@ def last_key(identity: str) -> str:
     saved = index().items.get(identity)
     if saved is not None:
         for report in reversed(list_records.item_reports(saved.item)):
-            if native(report.evidence_key) and report.evidence_key in saved.item.record_details:
+            if report.kind is ReportKind.CHANGE and report.evidence_key in saved.item.record_details:
                 return report.evidence_key
     return ""
 
@@ -156,13 +211,157 @@ def paths(folder: Path) -> list[Path]:
 
 
 def path_for(folder: Path, key: str) -> Path | None:
-    if native(key) and moved():
+    if moved():
         return next((folder / name for name, entries in index().entries.items() if key in entries), None)
     return None
 
 
 def rows(path: Path) -> list[dict[str, str]]:
     return [dict(row) for row in index().entries.get(path.name, {}).values()] if moved() else []
+
+
+def row_key(path: Path, row: str) -> str:
+    return qualified(path.stem.removeprefix(change_routing.PREFIX), row)
+
+
+def _text(store: record_store.NumberedRecords, before: ListItem, item: ListItem,
+          original: record_store.RecordText, lines: dict[int, str]) -> record_store.RecordText:
+    """Keep the original bytes of unrelated fields and log entries."""
+    api = _api()
+    old = store.parse_text(item.id, api.change_backfill_item_text(before)).fields
+    encoded = store.parse_text(item.id, api.change_backfill_item_text(item)).fields
+    fields = original.fields.copy()
+    for name in old.keys() | encoded.keys():
+        if old.get(name) != encoded.get(name):
+            if name in encoded:
+                fields[name] = encoded[name]
+            else:
+                _ = fields.pop(name, None)
+    _, log = list_records.item_sections(original.fields, original.body)
+    body = original.body.removesuffix(log)
+    body += "\n".join(lines.get(id(entry)) or api.moved_log_lines((entry,)) for entry in item.log)
+    if item.log and log.endswith("\n"):
+        body += "\n"
+    return record_store.RecordText(fields, body)
+
+
+@contextmanager
+def locked_items(identities: Collection[str]) -> Generator[dict[str, ListItem]]:
+    """Read under the store locks. Publish each changed item once after all edits succeed."""
+    with _locked_items(identities, rollback=True) as items:
+        yield items
+
+
+@contextmanager
+def _locked_items(identities: Collection[str], *, rollback: bool) -> Generator[dict[str, ListItem]]:
+    current = index()
+    keepers = {identity: current.items[identity].keeper for identity in identities}
+    stores = {keeper: list_records.item_store(keeper) for keeper in sorted(set(keepers.values()))}
+    with ExitStack() as locks:
+        for store in stores.values():
+            _ = locks.enter_context(store.locked())
+        originals: dict[str, record_store.RecordText] = {}
+        before: dict[str, ListItem] = {}
+        lines: dict[int, str] = {}
+        for identity, keeper in keepers.items():
+            store = stores[keeper]
+            text = originals[identity] = store.read(identity)
+            item = before[identity] = list_records.read_item(store, identity, text.fields, text.body)
+            _, log = list_records.item_sections(text.fields, text.body)
+            lines.update(zip(map(id, item.log), log.removesuffix("\n").split("\n") if log else (), strict=True))
+        items = before.copy()
+        yield items
+        updates = {name: _text(stores[keepers[name]], before[name], item, originals[name], lines)
+                   for name, item in items.items() if item != before[name]}
+        published: list[str] = []
+        try:
+            for name, text in updates.items():
+                _api().save_change_text(stores[keepers[name]], items[name], text)
+                published.append(name)
+        except Exception:
+            if not rollback:
+                drop_index()
+                raise
+            for name in reversed(published):
+                _api().save_change_text(stores[keepers[name]], before[name], originals[name])
+            raise
+        # Refresh the source before selecting the holder, even when the retry only removed the source copy.
+        for name in (updates if rollback else reversed(items)):
+            current.update(ScannedListRow(keepers[name], items[name]))
+
+
+@contextmanager
+def _locked_change(key: str, row: str, destination: str = "") -> Generator[tuple[str, dict[str, ListItem]]]:
+    with record_store.list_destination_lock():
+        for attempt in range(2):
+            if attempt:
+                drop_index()
+            current = index()
+            identity = current.holders.get(key)
+            if not identity or destination and destination not in current.items:
+                continue
+            if identity == destination:
+                # A stop can leave both copies. Finish the removal even if the index chose the destination.
+                identity = next((name for name, saved in current.items.items()
+                                 if name != destination and key in saved.item.record_details), identity)
+            names = (destination, identity) if destination else (identity,)
+            with _locked_items(names, rollback=not destination) as items:
+                if key in items[identity].record_details:
+                    yield identity, items
+                    break
+        else:
+            raise _errors().RowNotListed(f"{row} is not on the change review list")
+
+
+@session
+def edit_change(path: Path, row: str, edit: Callable[[ListItem, str], ListItem]) -> None:
+    key = row_key(path, row)
+    with _locked_change(key, row) as (identity, items):
+        items[identity] = edit(items[identity], key)
+
+
+def _with_events(item: ListItem, key: str, events: tuple[review_events.ReviewLog, ...]) -> ListItem:
+    change_move = mapping()
+
+    previous = tuple(_events(item, key))
+    if events == previous:
+        return item
+    positions = [i for i, entry in enumerate(item.log) if dict(entry.extra_keys).get("change") == key]
+    log = list(item.log)
+    # The writers append, correct one event, or insert before a saved event.
+    start = next((i for i, pair in enumerate(zip(previous, events)) if pair[0] != pair[1]), len(previous))
+    count = len(events) - len(previous)
+    if count:
+        at = positions[start] if start < len(positions) else len(log)
+        log[at:at] = [change_move.event(key, event) for event in events[start:start + count]]
+    else:
+        for i, event in enumerate(events):
+            if previous[i] != event:
+                log[positions[i]] = change_move.event(key, event)
+    return replace(item, log=tuple(log))
+
+
+def changed_cells(item: ListItem, key: str, row: dict[str, str]) -> ListItem:
+    """Apply the differences from one row callback. Keep the full merge and the original request."""
+    change_move = mapping()
+
+    before = cells(item, key)
+    if before == row:
+        return item
+    details = cast(ChangeDetails, item.record_details[key]).copy()
+    path = Path(details["listing"])
+    mapped = change_move.details(path, row, {})
+    original = change_move.details(path, before, {})
+    for field, value in mapped.items():
+        if value != original.get(field):
+            cast(dict[str, object], cast(object, details))[field] = value
+    if "verdict" not in mapped:
+        _ = details.pop("verdict", None)
+    if before["Change"] != row["Change"]:
+        report = next(r for r in list_records.item_reports(item) if r.kind is ReportKind.CHANGE and r.evidence_key == key)
+        item = list_records.with_report(item, replace(report, words=row["Change"]))
+    item = _with_events(item, key, review_events.decode(row.get("Review log", "")))
+    return replace(item, record_details={**item.record_details, key: details})
 
 
 def selection(binding: Visible, explicit: WorkListItem | NoWorkListItem, items: Collection[str],
@@ -226,8 +425,16 @@ def on_main(merge: str, moment: datetime, *, preview: bool) -> None:
             _edit(identity, deliver, preview)
 
 
+def pending_validation(details: ChangeDetails) -> ChangeValidation | None:
+    """Return the current attempt until the reviewer completes it."""
+    validation = details.get("validation")
+    if validation and validation.get("attempt") and validation.get("attempt") != validation.get("completed_validation"):
+        return validation
+    return None
+
+
 def _attach(item: ListItem, key: str, words: str, details: ChangeDetails) -> ListItem:
-    report = ListReport(ReportKind.CHANGE, key, words)
+    report = ListReport(ReportKind.CHANGE, key, words, details["request"] or list_records.NoReportScope.NATIVE_RECORD)
     return replace(list_records.with_report(item, report), record_details={**item.record_details, key: details},
                    reviews=tuple(dict.fromkeys((*item.reviews, key))))
 
@@ -246,15 +453,9 @@ def _edit(identity: str, edit: Callable[[ListItem], ListItem], preview: bool) ->
 @session
 def save(path: Path, identity: str, words: str, details: ChangeDetails, preview: bool, *,
          key: str = "", owner: staff.StaffId = _NO_OWNER, live: bool = True,
+         assign: Callable[[str], str] = str,
          requester: staff.StaffId | list_exchange.Nate = list_exchange.Nate.USER) -> dict[str, str]:
-    if identity and not key and details["merge"]:
-        item = index().items[identity].item
-        for report in list_records.item_reports(item):
-            prior_key = report.evidence_key
-            if report.words == words and native(prior_key) and prior_key in item.record_details:
-                prior = cast(ChangeDetails, item.record_details[prior_key])
-                if prior["merge"] == details["merge"] and prior["check"] == details["check"]:
-                    return index().entries[prior["listing"]][prior_key]
+    _ = details.setdefault("entry", 1)
     if not details["merge"] and not details["request"]:
         details["request"] = uuid4().hex
     suffix = (details["merge"] or details["request"])[:8]
@@ -272,9 +473,9 @@ def save(path: Path, identity: str, words: str, details: ChangeDetails, preview:
             while key in item.record_details:
                 count += 1
                 key = f"{base}-{count}"
-        if (identity and item.item_type is list_records.NoItemType.ABSENT and not list_records.item_reports(item)
-                and list_settings.read_model(list_records.folder(index().items[identity].keeper)) is list_settings.Model.NEW):
-            item = replace(item, item_type=list_records.item_type(item))
+        key = assign(key)
+        if identity:
+            item = preserve_type(item)
         return _attach(item, key, words, details)
 
     if identity:
@@ -291,17 +492,17 @@ def save(path: Path, identity: str, words: str, details: ChangeDetails, preview:
 
 def _publish(path: Path, item: Visible, production: Path, record: staff.StaffSnapshot,
             requester: staff.StaffId | list_exchange.Nate | None, details: ChangeDetails,
-            preview: bool, warn: Callable[[str], None], *, live: bool) -> dict[str, str]:
+            preview: bool, warn: Callable[[str], None], *, live: bool, assign: Callable[[str], str]) -> dict[str, str]:
     warnings: list[str] = []
     label = details["merge"] or details["request"] or item.change
     work = selection(item, item.work_item, index().items, label, warnings)
     if isinstance(work, WorkListItem):
-        row = save(path, work.identity, item.change, details, preview)
+        row = save(path, work.identity, item.change, details, preview, assign=assign)
     else:
         router = change_routing.StaffRouting(record, {}, sources=[])
         cells = {"Producer": details["producer"], "Production": details["production"], "Change": item.change}
         owner = owner_for(router, cells, path, production, record)
-        row = save(path, "", item.change, details, preview, owner=owner, requester=requester or owner, live=live)
+        row = save(path, "", item.change, details, preview, owner=owner, requester=requester or owner, live=live, assign=assign)
         warn_reason(item, row["#"], row["Item"], warnings)
     for warning in warnings:
         warn(warning)
@@ -309,14 +510,32 @@ def _publish(path: Path, item: Visible, production: Path, record: staff.StaffSna
 
 
 def enrich(path: Path, row: dict[str, str], item: Visible, image: str, preview: bool) -> dict[str, str]:
-    key = row["#"]
-    details = cast(ChangeDetails, index().items[row["Item"]].item.record_details[key]).copy()
-    details.update(check=item.how(), image=image)
-    return save(path, row["Item"], item.change, details, preview, key=key)
+    key = row_key(path, row["#"])
+    identity = index().holders[key]
+    def update(saved: ListItem) -> ListItem:
+        return changed_cells(saved, key, {**cells(saved, key), "Change": item.change,
+                                          "How to check": item.how(), "Image": image})
+    if preview:
+        _edit(identity, update, True)
+    else:
+        with locked_items((identity,)) as items:
+            items[identity] = update(items[identity])
+    return index().entries[path.name][key]
+
+
+def preserve_type(item: ListItem) -> ListItem:
+    if (item.item_type is list_records.NoItemType.ABSENT and not list_records.item_reports(item)
+            and list_settings.read_model(list_records.folder(index().items[item.id].keeper)) is list_settings.Model.NEW):
+        return replace(item, item_type=list_records.item_type(item))
+    return item
+
+
+def _change_report(report: ListReport, key: str) -> bool:
+    return report.evidence_key == key and report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION)
 
 
 def _remove(item: ListItem, key: str) -> ListItem:
-    reports = [report for report in list_records.item_reports(item) if report.evidence_key != key]
+    reports = [report for report in list_records.item_reports(item) if not _change_report(report, key)]
     details = item.record_details.copy()
     del details[key]
     return replace(item, report=reports[0] if reports else list_records.NoListReport.ABSENT,
@@ -324,34 +543,183 @@ def _remove(item: ListItem, key: str) -> ListItem:
                    reviews=tuple(link for link in item.reviews if link != key))
 
 
-def take_back(merge: str) -> list[str]:
-    removed: list[str] = []
+def _belongs(entry: list_records.ItemChange, key: str) -> bool:
+    what = entry.what
+    return (dict(entry.extra_keys).get("change") == key
+            or isinstance(what, list_records.ChangeVerdict) and what.evidence_key == key
+            or isinstance(what, list_records.ReturnedAnswer) and what.identity.source_key == key)
+
+
+def _split_messages(source: ListItem, key: str) -> tuple[ListItem, set[str]]:
+    thread = source.conversation
+    if not thread:
+        return source, set()
+    ids = {m.id for m in thread.messages if m.id.startswith(key + "/")}
+    for message in thread.messages:
+        if message.reply_to in ids:
+            ids.add(message.id)
+    if not ids:
+        return source, set()
+    remaining = tuple(m for m in thread.messages if m.id not in ids)
+    kept = None
+    if remaining:
+        kept = replace(thread, messages=remaining, cancelled=thread.cancelled - ids,
+                       first=remaining[0].id if thread.first in ids else thread.first)
+        kept = replace(kept, turn=kept.next_turn(end=thread.turn is list_exchange.ConversationTurn.CLOSED))
+    return replace(source, conversation=kept), ids
+
+
+def _move_messages(source: ListItem, target: ListItem, key: str) -> tuple[ListItem, ListItem]:
+    thread = source.conversation
+    source, ids = _split_messages(source, key)
+    if not thread or not ids:
+        return source, target
+    incoming = tuple(m for m in thread.messages if m.id in ids)
+    saved = target.conversation or replace(thread, messages=(), first=incoming[0].id, cancelled=frozenset())
+    messages = {m.id: m for m in saved.messages}
+    for message in incoming:
+        if key in target.record_details:
+            messages[message.id] = message
+        elif messages.setdefault(message.id, message) != message:
+            raise list_records.ListError(f"{target.id}: conflicting message for {message.id}.")
+    saved = replace(saved, messages=tuple(messages.values()), cancelled=saved.cancelled | (thread.cancelled & ids))
+    saved = replace(saved, turn=saved.next_turn(end=saved.turn is list_exchange.ConversationTurn.CLOSED
+                                               and thread.turn is list_exchange.ConversationTurn.CLOSED))
+    return source, replace(target, conversation=saved)
+
+
+@session
+def transfer(path: Path, row: str, destination: str, expected: str = "") -> None:
+    key = row_key(path, row)
+    with _locked_change(key, row, destination) as (identity, items):
+        if expected and identity not in (expected, destination):
+            raise _errors().ChangeReviewError(f"{key}: the Review Item must be {expected} or {destination}")
+        source, target = items[identity], items[destination]
+        target = replace(target, reviews=tuple(dict.fromkeys((*target.reviews, key))))
+        if identity == destination:
+            items[identity] = target
+            return
+        retry = key in target.record_details
+        keep_target = False
+        if retry:
+            rows = [replace(index().items[item.id], item=item) for item in (source, items[destination])]
+            keep_target = _api().change_holder(rows, key).item.id == destination
+        if keep_target:
+            source, _ = _split_messages(source, key)
+        else:
+            source, target = _move_messages(source, target, key)
+        pairs = tuple(pair for pair in source.filed_exchanges if pair.source_key == key)
+        reads = frozenset(mark for mark in source.legacy_read_replies
+                          if (mark.startswith(key + "/") if isinstance(mark, str) else mark.source_key == key))
+        receipts = {"change-verdict:" + event.feedback_request_id.removeprefix("list-verdict:")
+                    for event in _events(source, key) if event.feedback_request_id.startswith("list-verdict:")}
+
+        for previous, following in zip(source.log, source.log[1:]):
+            if (isinstance(previous.what, list_records.PageRequest) and previous.what.request.startswith("change-verdict:")
+                    and isinstance(following.what, list_records.ChangeVerdict) and following.what.evidence_key == key
+                    and previous.time == following.time):
+                receipts.add(previous.what.request)
+
+        def belongs(entry: list_records.ItemChange) -> bool:
+            return (_belongs(entry, key) or isinstance(entry.what, list_records.PageRequest)
+                    and entry.what.request in receipts)
+
+        entries = tuple(entry for entry in source.log if belongs(entry))
+        marks = [list_records.read_through(entry) for entry in source.log
+                 if isinstance(entry.what, list_records.MarkedRead)]
+        if marks:
+            events = tuple(_events(source, key))
+            through = max(marks)
+            if any(review_events.is_staff_reply(event) and event.time <= through for event in events):
+                change_move = mapping()
+                entries += (change_move.event(key, review_events.ReviewLog(through, "nate", "Marked read")),)
+        items[identity] = replace(_remove(source, key),
+            log=tuple(entry for entry in source.log if not belongs(entry)),
+            filed_exchanges=tuple(pair for pair in source.filed_exchanges if pair.source_key != key),
+            legacy_read_replies=source.legacy_read_replies - reads)
+        if keep_target:
+            return
+        target = preserve_type(target)
+        for report in list_records.item_reports(source):
+            if _change_report(report, key):
+                target = list_records.with_report(target, report)
+        if retry:
+            # Replace the first copy in order. Two real events can have the same words.
+            incoming = iter(entries)
+            log = tuple(next(incoming, entry) if belongs(entry) else entry for entry in target.log)
+            target = replace(target, log=log,
+                filed_exchanges=tuple(pair for pair in target.filed_exchanges if pair.source_key != key))
+            entries = tuple(incoming)
+        items[destination] = replace(target, log=target.log + entries,
+            record_details={**target.record_details, key: source.record_details[key]},
+            filed_exchanges=target.filed_exchanges + pairs, legacy_read_replies=target.legacy_read_replies | reads)
+
+
+_take_back_keys = ContextVar[dict[str, list[str]] | None]("take_back_keys", default=None)
+
+
+@contextmanager
+def take_back_batch(merges: Collection[str]) -> Generator[None]:
+    """Select all native entries under one lock. Each merge keeps its own error result."""
+    if not merges:
+        yield
+        return
     with record_store.list_destination_lock():
         drop_index()
-        for entries in index().entries.values():
-            for key, row in list(entries.items()):
-                identity = row["Item"]
-                details = cast(ChangeDetails, index().items[identity].item.record_details[key])
-                saved = details["merge"]
-                if details["from_record"] and (saved.startswith(merge) or merge.startswith(saved)):
-                    _edit(identity, lambda item: _remove(item, key), False)
-                    del entries[key]
-                    _ = index().requests.pop(details["request"], None)
-                    removed.append(key)
+        current = index()
+        selected = {merge: list[str]() for merge in merges if merge}
+        for key, identity in current.holders.items():
+            if not native(key):
+                continue
+            details = cast(ChangeDetails, current.items[identity].item.record_details[key])
+            saved = details["merge"]
+            if saved and details["from_record"]:
+                for merge, keys in selected.items():
+                    if saved.startswith(merge) or merge.startswith(saved):
+                        keys.append(key)
+        token = _take_back_keys.set(selected)
+        try:
+            yield
+        finally:
+            _take_back_keys.reset(token)
+
+
+@session
+def take_back(merge: str) -> list[str]:
+    selected = _take_back_keys.get()
+    if selected is None:
+        with take_back_batch([merge]):
+            return take_back(merge)
+    current = index()
+    removed: list[str] = []
+    for key in selected.get(merge, ()):
+        identity = current.holders.get(key)
+        if not identity:
+            continue
+        details = cast(ChangeDetails, current.items[identity].item.record_details[key])
+        with locked_items((identity,)) as items:
+            items[identity] = _remove(items[identity], key)
+        del current.holders[key]
+        del current.entries[details["listing"]][key]
+        _ = current.requests.pop(details["request"], None)
+        removed.append(key)
     return removed
 
 
 def publish_rows(path: Path, production: Path, record: staff.StaffSnapshot, items: list[Visible],
                  images: dict[int, str], identities: list[str], producers: list[str], merge: str,
-                 live: str, request: str, urgency: str, requester: staff.StaffId | list_exchange.Nate | None,
-                 preview: bool, warn: Callable[[str], None], *, before_push: bool) -> list[dict[str, str]]:
+                 live: str, requests: list[tuple[str, int]], urgency: str, requester: staff.StaffId | list_exchange.Nate | None,
+                 preview: bool, warn: Callable[[str], None], *, before_push: bool,
+                 assign: Callable[[int, str], str]) -> list[dict[str, str]]:
     saved: list[dict[str, str]] = []
     for position, image in images.items():
         item = items[position]
+        request, entry = requests[position]
         details: ChangeDetails = {
             "live": live, "merge": merge, "check": item.how(), "image": image,
             "production": identities[position], "producer": producers[position], "from_record": item.from_record,
-            "listing": path.name, "request": request, "urgency": urgency,
+            "listing": path.name, "request": request, "entry": entry, "urgency": urgency,
         }
-        saved.append(_publish(path, item, production, record, requester, details, preview, warn, live=not before_push))
+        saved.append(_publish(path, item, production, record, requester, details, preview, warn, live=not before_push,
+                              assign=lambda key, position=position: assign(position, key)))
     return saved

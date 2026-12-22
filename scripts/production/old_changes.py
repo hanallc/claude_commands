@@ -269,6 +269,8 @@ def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: dat
 
     A row with no finish time goes straight to Reviewed with OLD_VERDICT. A row with one goes to To review.
     """
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return []
     written: list[dict[str, str]] = []
 
     def write(lines: list[str]) -> bool:
@@ -313,6 +315,8 @@ def _add_to_review(path: Path, lines: list[str], cells: dict[str, str], row: Old
 
 def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
     """Put each written row on its List item, as a new change row is. Return the links made."""
+    if list_settings.is_moved(list_settings.Family.CHANGES):
+        return 0
     records = the_list.change_item_records()
     linked = 0
     for cells in written:

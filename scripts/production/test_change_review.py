@@ -4,7 +4,7 @@ Every test works in a temporary git repository and a temporary list; none reads 
 """
 from __future__ import annotations
 
-from scripts.production import list_destination
+from scripts.production import item_changes, list_destination, list_settings, new_records
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.production.staff_test_support import foreign_hostname
@@ -4537,6 +4537,151 @@ class ActionTest(unittest.TestCase):
         self.path = root / "change-review.md"
         _ = self.path.write_text(LIST, encoding="utf-8")
         self.fresh = root / "change-review" / "change-review - natedev.md"
+
+    def moved_work(self) -> list_records.ListItem:
+        list_settings.write_routes(list_records.folder(KEEPER_ID), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        original = self.path.read_bytes()
+        self.addCleanup(lambda: self.assertEqual(self.path.read_bytes(), original))
+        return the_list.add(KEEPER_ID, "Check the panel", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+
+    def test_resume_item_request(self) -> None:
+        from contextvars import Context
+
+        work = self.moved_work()
+        line = replace(GRID, image=fixture_image(), work_item=change_review.WorkListItem(work.id))
+        merge = "b" * 40
+        request = "a" * 32
+        def publish(request_id: str) -> list[str]:
+            return change_review.append_rows(self.path, [line, line], change_review.today(), merge, PRODUCTION,
+                producers=[staff.StaffId(DEMO_ID)] * 2, record=staff.snapshot(), request_id=request_id,
+                automatic_image="same-shot", bind_items=True)
+
+        save = the_list.save_item
+        def stop(store: record_store.NumberedRecords, item: list_records.ListItem) -> None:
+            if len(item.reviews) == 2:
+                raise OSError("second save")
+            save(store, item)
+
+        with mock.patch.object(the_list, "save_item", new=stop), self.assertRaisesRegex(OSError, "second save"):
+            _ = publish(request)
+        first, = list_records.load(KEEPER_ID, work.id).reviews
+        edited = replace(line, change="Use the blue panel")
+        _ = change_review.edit_row(self.path, first, edited, change_review.today(), PRODUCTION)
+        before = list_records.load(KEEPER_ID, work.id)
+        rows = Context().run(publish, "f" * 32)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(tuple(map(change_review.row_id, rows)), saved.reviews)
+        self.assertEqual(saved.reviews, (first, first + "-2"))
+        self.assertEqual(list_records.item_reports(saved), (before.report,
+            list_records.ListReport(list_records.ReportKind.CHANGE, first + "-2", line.change, request)))
+        for i, key in enumerate(saved.reviews, 1):
+            details = cast(new_records.ChangeDetails, saved.record_details[key])
+            self.assertEqual((details["merge"], details["request"], details.get("entry")), (merge, request, i))
+        self.assertEqual(replace(saved, reviews=before.reviews, later_reports=before.later_reports,
+                                 record_details=before.record_details), before)
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "already saved"):
+            _ = Context().run(publish, request)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+        self.assertEqual(run("clear-item", "--list", str(self.path), "--item", work.id, "--row", first)[0], 0)
+        self.assertEqual(change_review.unbound_rows([self.path], merge), [first])
+
+    def test_commit_entry_number(self) -> None:
+        work = self.moved_work()
+        image = fixture_image()
+        line = f"{SEE} | image {image}"
+        message = f"Test the panel\n\nChange-Review-Item: {work.id}\n{line}\n{line}"
+        commit = change_review.Commit("f" * 40, "Test the panel", message, (), 0)
+        record = staff.snapshot()
+        first, second = change_review.publication_changes([commit], PRODUCTION, record=record,
+            known_producer=staff.StaffId(DEMO_ID), recorded_producers={})
+        merge = "b" * 40
+        for selected in ([second], [first, second]):
+            _ = change_review.append_rows(self.path, selected, change_review.today(), merge, PRODUCTION,
+                record=record, bind_items=True, merge_changes=[first, second])
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual([(saved.record_details[key].get("entry"), saved.record_details[key].get("request"))
+                          for key in saved.reviews], [(2, commit.sha), (1, commit.sha)])
+        self.assertEqual([report.submission_scope for report in list_records.item_reports(saved)], [commit.sha] * 2)
+
+    def test_item_validation_retry(self) -> None:
+        work = self.moved_work()
+        attempt = "current"
+        validation: new_records.ChangeValidation = {"attempt": attempt, "feedback": "Check again.", "state": "sent",
+                                                   "recipients": [DEMO_ID]}
+        key = item_changes.save(self.path, work.id, "Check the light", {"request": "first", "listing": self.path.name,
+            "merge": "", "live": "2026-12-22", "check": "Check the light.", "image": "", "production": DEMO_ID,
+            "producer": DEMO_ID, "urgency": "", "from_record": False, "validation": validation}, False)["#"]
+        root = Path(os.environ["REVIEW_LINKS_ROOT"])
+        delivery = change_routing.delivery_path(root, self.path, key)
+        delivery.parent.mkdir(parents=True, exist_ok=True)
+        _ = delivery.write_text(json.dumps({"validation": {**validation, "attempt": "old"}}))
+        batch = self.path.parent / "batch.json"
+        entry = {"list": str(self.path), "production": DOC, "op": "verdict", "row": key, "verdict": "works"}
+        _ = batch.write_text(json.dumps([entry | {"validation": "old"}]))
+        before = list_records.load(KEEPER_ID, work.id)
+        self.assertIsInstance(change_review.save_verdict(self.path, key, "works", PRODUCTION, validation_id="old"),
+                              change_review.VerdictRefused)
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "does not match"):
+            _ = change_review.batch(batch)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), before)
+        _ = change_review.save_verdict(self.path, key, "not works: No light.", PRODUCTION, validation_id=attempt)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual(saved.record_details[key].get("validation"), {**validation, "completed_validation": attempt})
+        self.assertIsNone(item_changes.pending_validation(cast(new_records.ChangeDetails, saved.record_details[key])))
+        self.assertIn("No light.", item_changes.cells(saved, key)["Review log"])
+
+    def test_resume_batch_reports(self) -> None:
+        from contextvars import Context
+
+        work = self.moved_work()
+        line = replace(GRID, image=fixture_image(), work_item=change_review.WorkListItem(work.id))
+        rows = change_review.append_rows(self.path, [line, line, line, line], change_review.today(), "", PRODUCTION,
+            producers=[staff.StaffId(DEMO_ID)] * 4, record=staff.snapshot(), request_id="e" * 32, bind_items=True)
+        first, second, third, fourth = map(change_review.row_id, rows)
+        validation = {"attempt": "current", "state": "sent", "feedback": "Read.", "recipients": [DEMO_ID]}
+        def seed(item: list_records.ListItem, key: str) -> list_records.ListItem:
+            details = {**item.record_details[key], "validation": validation}
+            return replace(item, record_details={**item.record_details, key: details})
+        for key in (third, fourth):
+            item_changes.edit_change(self.path, key, seed)
+            review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
+        batch = self.path.parent / "batch.json"
+        entry = {"list": str(self.path), "production": DOC, "op": "verdict"}
+        _ = batch.write_text(json.dumps([entry | {"row": first, "verdict": "not works: Red."},
+                                        entry | {"row": second, "verdict": "not works: Blue."},
+                                        entry | {"row": third, "verdict": "works", "validation": "current"},
+                                        entry | {"row": fourth, "verdict": "works", "validation": "current"}]))
+        file_report = the_list.file_change_verdict_report
+        def stop(identity: str, key: str, words: str, *, title: str) -> list_destination.ListDestination | investigation.NoListDestination:
+            if key == first:
+                raise OSError("first report")
+            return file_report(identity, key, words, title=title)
+        clear = review_later.cleared
+
+        @contextmanager
+        def interrupt(key: str) -> Generator[None]:
+            if key == third:
+                raise OSError("validation stopped")
+            with clear(key):
+                yield
+
+        with (mock.patch.object(the_list, "file_change_verdict_report", new=stop),
+              mock.patch.object(review_later, "cleared", new=interrupt),
+              self.assertRaisesRegex(change_review.ChangeReviewError, "first report")):
+            _ = change_review.batch(batch)
+        partial = list_records.load(KEEPER_ID, work.id)
+        self.assertIn(list_records.ChangeVerdict(second, "Blue."), [event.what for event in partial.log])
+        self.assertIn(third, review_later.times())
+        self.assertNotIn(fourth, review_later.times())
+        self.assertEqual(partial.record_details[fourth].get("validation"), {**validation, "completed_validation": "current"})
+        _ = Context().run(change_review.batch, batch)
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertNotIn(third, review_later.times())
+        self.assertEqual(saved.record_details[third].get("validation"), {**validation, "completed_validation": "current"})
+        self.assertEqual([event.what for event in saved.log if isinstance(event.what, list_records.ChangeVerdict)],
+                         [list_records.ChangeVerdict(second, "Blue."), list_records.ChangeVerdict(first, "Red.")])
+        _ = Context().run(change_review.batch, batch)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
 
     def test_add_retry_keeps_the_original_staff_requester(self) -> None:
         caller = fixture_member("producer", name="change-caller")

@@ -39,7 +39,7 @@ def _stamp(path: Path) -> tuple[int, int, int]:
 
 @lru_cache(maxsize=32)
 def _table(path: Path, revision: tuple[int, int, int]) -> dict[str, ChangeRow]:
-    snapshot = tables.review_snapshot(path)
+    snapshot = tables.source_snapshot(path)
     owner = path.stem.removeprefix(tables.PREFIX)
     lines: dict[str, bytes] = {}
     for line in snapshot.text.encode().splitlines():
@@ -177,7 +177,7 @@ def _slots(path: Path, number: str) -> dict[str, object]:
     return _delivery(file, revision)
 
 
-def _details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_records.ChangeDetails:
+def details(path: Path, row: dict[str, str], slots: dict[str, object]) -> new_records.ChangeDetails:
     merged = row.get("Merged", "")
     live = merged.partition("·")[0].strip()
     details: new_records.ChangeDetails = {
@@ -256,7 +256,7 @@ def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[revie
     return pairs
 
 
-def _exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object],
+def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object],
                events: tuple[review_events.ReviewLog, ...], item: ListItem,
                members: staff.StaffSnapshot) -> tuple[ex.FiledExchange, ...]:
     earlier = cast(dict[str, str], slots.get("earlier_questions", {}))
@@ -316,7 +316,7 @@ def _exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, objec
     return tuple(pairs[identity] for identity in order)
 
 
-def _event(key: str, event: review_events.ReviewLog) -> lr.ItemChange:
+def event(key: str, event: review_events.ReviewLog) -> lr.ItemChange:
     extra: tuple[tuple[str, object], ...] = (("change", key), ("request", event.feedback_request_id))
     words = event.words
     if "\n" in words or "\r" in words:
@@ -331,9 +331,9 @@ def read(key: str, path: Path, item: ListItem, members: staff.StaffSnapshot) -> 
     slots = _slots(path, row["#"])
     report = lr.ListReport(lr.ReportKind.CHANGE, key, row["Change"], row.get("Add request") or lr.NoReportScope.NATIVE_RECORD)
     events = review_events.decode(row.get("Review log", ""))
-    log = tuple(_event(key, event) for event in events)
-    return ChangeHistory((Publication(report, _details(path, row, slots), log,
-                                      _exchanges(key, path, row, slots, events, item, members)),))
+    log = tuple(event(key, entry) for entry in events)
+    return ChangeHistory((Publication(report, details(path, row, slots), log,
+                                      exchanges(key, path, row, slots, events, item, members)),))
 
 
 def join(first: ChangeHistory, second: ChangeHistory) -> ChangeHistory:
@@ -347,7 +347,7 @@ def delivers(item: ListItem, history: ChangeHistory) -> bool:
                     for change in history.changes))
 
 
-def _conversation(item: ListItem, pairs: tuple[ex.FiledExchange, ...]) -> ListItem:
+def conversation(item: ListItem, pairs: tuple[ex.FiledExchange, ...]) -> ListItem:
     if not pairs:
         return item
     merged = the_list.MovedQuestion(pairs).merged(item)
@@ -408,7 +408,7 @@ def _attach(item: ListItem, change: Publication) -> ListItem:
         raise ListError(f"{item.id}: conflicting log for {key}.")
     item = replace(item, reviews=item.reviews if key in item.reviews else (*item.reviews, key),
                    record_details={**item.record_details, key: details}, log=item.log + change.events[len(previous):])
-    return _conversation(item, change.exchanges)
+    return conversation(item, change.exchanges)
 
 
 def missing(item: ListItem, history: ChangeHistory) -> ChangeHistory | HistoryPresent:

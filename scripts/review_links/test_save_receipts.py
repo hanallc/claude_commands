@@ -27,7 +27,7 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_move, change_review, list_exchange, list_records, list_settings, queue_order, staff, the_list, unrouted_alert, update_registration
 from scripts.production.staff_test_support import fixture_member
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -169,6 +169,37 @@ class ReceiptTests(ListPageFixture):
                         refusal=refusal, prepare=prepare, pending=pending)
         self.assertEqual(save_receipts.check(list_page.PAGE_PATH, {}, urlencode(fields).encode(), ""), result)
         return result
+
+    def test_moved_browser_receipt_uses_the_request(self) -> None:
+        item, page, status = self.linked_change_records()
+        page = replace(page, rows=("C1",))
+        words = "Which layout?"
+        key = "sdlc/C1"
+        request = send_hold.new_hold_id()
+        with patch.object(change_review, "_commit"):
+            change_review.record_review_log(page.review_list, "C1", "question: " + words, page.production,
+                                            feedback_request_id=request)
+        original = page.review_list.read_bytes()
+        history = change_move.read(key, page.review_list, item, staff.snapshot())
+        change_move.save(MORTY.id, item.id, history, NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        path = f"/{change_page.CONSOLE_FOLDER}/changes.html"
+        fields = {"row": key, "outcome": "question", "feedback": words}
+
+        def receipt(identity: str) -> save_receipts.Receipt:
+            return save_receipts.decide(status.root, path, fields, key, identity, "", 1.0).receipt
+
+        with status.locked():
+            _ = status.ask_locked(page, "C1", status.slots(page, "C1"), words, (OWNER.id,), "question",
+                                  question_id=request)
+        self.assertEqual(receipt(request), Partly("owner-message"))
+        self.assertIsInstance(receipt(send_hold.new_hold_id()), NotDone)
+        self.assertTrue(status.answer_question(page, "C1", request, "Desktop."))
+        self.assertEqual(receipt(request), Done({"answer": ""}))
+        saved = list_records.load(MORTY.id, item.id)
+        pair, = saved.filed_exchanges
+        self.assertEqual(pair.question, words)
+        self.assertEqual(page.review_list.read_bytes(), original)
 
     def test_list_saves_and_owner_messages(self) -> None:
         for action, words, count in (("tell", "Please check.", 1), ("edit-title", '["First","Second"]', 0),

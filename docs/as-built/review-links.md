@@ -4585,9 +4585,18 @@ scripts/lib/py scripts/review_links/change_page.py
 
 The page finds list paths through `change_review.lists_directory()` and the existing filename prefix.
 Each GET reads each list once through `change_review.review_snapshot`.
-The snapshot, pending-row reader, and saved-answer reader use one table reader.
-This reader checks each table row against its header's cell count.
-It refuses a malformed row instead of silently losing cells.
+With the changes route at `source`, the reader checks each row against the table header.
+With the route at `moved`, the page reads each change from its List item.
+A table row without a matching item supplies history only.
+The page keeps the full key of a native change.
+The page uses the list name and local number for an older change.
+The writer locks the item and saves the fields and events that the action changes.
+A batch saves all edits for one item together.
+Delivery files keep the recipients, attempts and receipts for retries.
+The item identifies the current validation attempt.
+A completed validation keeps its attempt, feedback and recipients.
+A batch continues the other reports and validation updates if one report fails.
+The page uses `feedback_ids` in the change details to identify feedback.
 The browser receives every waiting row in that response.
 It shows one row at a time.
 The page resolves production documents from the update timers, staff records, and the list's production references.

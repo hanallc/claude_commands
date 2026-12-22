@@ -30,8 +30,9 @@ from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, record_store
+from scripts.production import list_exchange, new_item_answer, new_records, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
+from scripts.production import item_changes as change_store
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
 from scripts.production.the_list import list_time
@@ -583,6 +584,7 @@ def _delivered_news_markup() -> str:
             + page_frame.icon_svg("sparkle") + '</span></template>')
 
 
+@change_store.session
 def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
     """Identify each unread update by its record and time."""
     scan = the_list.list_projections()
@@ -590,7 +592,8 @@ def waiting_updates(request: console.NewsRequest) -> frozenset[str]:
         raise list_records.IncompleteListScan("The List index is still refreshing.")
     rows = tuple(row.summary for row in scan.rows)
     keys = {key for row in rows if row.state is not list_records.ItemState.CLOSED
-            for key in row.reviews if change_review.split_row_key(key) is not None}
+            for key in row.reviews if change_review.split_row_key(key) is not None
+            or change_store.native(key) or re.fullmatch(r"hana/[AD]\d+", key)}
     changes: ReviewRecords = (review_page.read_linked_changes(request.root, keys, staff.snapshot(), zone=user_zone())
                               if keys else {})
     updates: set[str] = set()
@@ -3573,6 +3576,11 @@ def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, 
     for report in list_records.item_reports(item):
         if report.evidence_key in change_keys or (review := reviews.get(report.evidence_key)) is None:
             continue
+        if (isinstance(review.source, review_items.ChangeSource)
+                and report.evidence_key in item.record_details and change_store.moved()):
+            if result := linked_validation_result(item, review):
+                return result
+            continue
         words = review_items.list_reply(review)
         if isinstance(source := review.source, review_items.InvestigationSource) and words == source.record.answer:
             # The report already shows the native investigation answer.
@@ -3594,6 +3602,13 @@ def linked_validation_result(item: list_records.ListItem, change: review_items.R
     """Show the result of the latest check for this change."""
     source = change.source
     assert isinstance(source, review_items.ChangeSource)
+    if change.key in item.record_details and change_store.moved():
+        details = cast(new_records.ChangeDetails, item.record_details[change.key])
+        if change_store.pending_validation(details):
+            return ''
+        for report in list_records.item_reports(item):
+            if report.kind is list_records.ReportKind.VALIDATION and report.evidence_key == change.key:
+                return validation_result(report, item.number, change)
     log = review_events.decode(source.row.get('Review log', ''))
     for index in range(len(log) - 1, -1, -1):
         event = log[index]
@@ -3623,6 +3638,7 @@ def review_links(item: list_records.ListItem, reviews: ReviewDisplay, today: dat
 
 
 @record_store.shared_record_folders()
+@change_store.session
 def render_review_updates(root: Path, members: staff.StaffSnapshot, review_records: ImmediateReviewRecords, *,
                           disk_cache: LinkedReviewCache | None = None) -> str:
     """Render Review links and report details for items on the List."""
@@ -3942,6 +3958,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                         report_evidence=report_evidence(item, reviews), investigations=tuple(reports), definition=definition)
 
 
+@change_store.session
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
                        review_records: ImmediateReviewRecords, held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
     """Render the detail for a single List record."""
@@ -6316,6 +6333,7 @@ def closed_reviews(root: Path, closed: Sequence[the_list.ListProjection], member
     return changes, verdicts
 
 
+@change_store.session
 def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
     """Render the Closed rows that the page reads after its first paint."""
     definition = workflow.read()
@@ -6381,6 +6399,7 @@ class StudioRows(Enum):
 
 
 @record_store.shared_record_folders()
+@change_store.session
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False, defer_links: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",

@@ -143,7 +143,22 @@ A record from before item 941 reads Repaired as Delivered and Done as Closed at 
 **Not fixed** sets Working and sends the user's words to the owner and producer.
 A producer records Not fixed said outside the Studio with `the_list.py not-fixed`. The latest status quotes the user's words.
 
-Review files a Change when the user sends feedback or returns the change to a team.
+With the changes route at `moved`, a Change report holds the publication text.
+The item stores the link in `reviews` and the change details in `record_details` under the same key.
+The details include the check, picture ID, urgency, producer and verdict.
+Each new change stores the full merge hash, request ID and original entry number.
+The writer uses these values to resume a publication after an interruption.
+Reports from one request share a submission scope.
+The report kind and key identify each report.
+The item log keeps review events by key.
+A failed check can leave the change open with the fault in its log.
+The item keeps questions and replies in filed exchanges and the conversation.
+A transfer moves the report, details, link, events, exchanges and read marks together.
+A join or rename keeps the original key and list name for retries.
+A withdrawal keeps the history and destination.
+A take-back removes a native entry that never reached main.
+
+With the changes route at `source`, Review files a Change when the user sends feedback or returns the change to a team.
 **Ask showrunner to check** files a Validation with the showrunner as owner.
 The native record keeps the reply and the source log.
 Standalone change review links file the same reports.

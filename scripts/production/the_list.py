@@ -660,9 +660,10 @@ def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dial
 
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
-    if isinstance(item.report, ListReport):
+    if not item.log:
         return ""
-    return _original_question_link(iter(item.log))
+    key = _original_question_link(iter(item.log))
+    return key if key and not question_reports(item) else ""
 
 
 def _original_question_link(log: Iterator[ItemChange]) -> str:
@@ -1439,6 +1440,11 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
             finally:
                 if added_reviews:
                     writes.append(_PublishedListWrite(store, path, original, _list_record_bytes(path), added_reviews))
+
+
+def save_change_text(store: record_store.NumberedRecords, item: ListItem, text: record_store.RecordText) -> None:
+    """Publish the change while the caller holds the store lock."""
+    _publish_item(store, item, text)
 
 
 _load = list_records.load_from_store
@@ -2324,8 +2330,10 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
     stamps: dict[Path, record_store.FileStamp] = {}
     limit = _projection_cache_limit() if projection_limit is None else projection_limit
     projection, _ = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, limit, stamps)
-    # A display projection has the turn but omits the question that explains the wait.
+    # The projection omits the question, change details and verdict events.
     if (isinstance(projection, ListProjection)
+            and not (any(r.kind is ReportKind.CHANGE for r in list_records.item_reports(projection.studio.display))
+                     and _changes_moved())
             and (projection.studio.display.conversation is None
                  or isinstance(projection.studio.display.conversation.turn, list_exchange.ConversationTurn))):
         revision = stamps[path]
@@ -3323,13 +3331,47 @@ def _save_review_reservation(path: Path, destination: list_destination.ListDesti
 
 
 def _review_source_rows(rows: tuple[ScannedListRow, ...], key: str) -> tuple[list_destination.ListDestination, ...]:
+    if _moved_change_key(key):
+        copies = [row for row in rows if key in row.item.record_details and has_report(row.item, ReportKind.CHANGE, key)]
+        if len(copies) > 1:
+            return (change_holder(copies, key).destination,)
     return unique_destinations(row.destination for row in rows if _review_source_matches(row.item, key)
                                or key in row.item.reviews)
 
 
+def _changes_moved() -> bool:
+    from scripts.production import item_changes
+    return item_changes.moved()
+
+
+def has_report(item: ListItem, kind: ReportKind, key: str) -> bool:
+    """A publication and its validation can share an evidence key."""
+    return any(report.kind is kind and report.evidence_key == key for report in list_records.item_reports(item))
+
+
+def question_reports(item: ListItem) -> tuple[ListReport, ...]:
+    """Ignore publications when testing whether a question can use this item."""
+    reports = list_records.item_reports(item)
+    if any(report.kind is ReportKind.CHANGE for report in reports) and _changes_moved():
+        return tuple(report for report in reports if report.kind is not ReportKind.CHANGE)
+    return reports
+
+
+def _moved_change_key(key: str) -> bool:
+    return (key.startswith("change/") or re.fullmatch(r"[^/]+/[CAD][0-9]+", key) is not None) and _changes_moved()
+
+
+def _source_report_matches(item: ListItem, key: str) -> bool:
+    if not isinstance(list_records.report_with_key(item, key), ListReport):
+        return False
+    if _moved_change_key(key):
+        return has_report(item, ReportKind.CHANGE, key)
+    return True
+
+
 def _review_source_matches(item: ListItem, key: str) -> bool:
     return (original_question_link(item) == key
-            or isinstance(list_records.report_with_key(item, key), ListReport))
+            or _source_report_matches(item, key))
 
 
 def review_fallback_destination(key: str) -> list_destination.ListDestination | investigation.NoListDestination:
@@ -3794,8 +3836,8 @@ def project_question_migration(item: ListItem, exchanges: tuple[list_exchange.Fi
         item = _with_filed_exchanges(item, exchanges, QuestionFiling.HISTORY, submission_question, model=model)
     origin = item.native_question
     if origin is NoQuestionItem.ORDINARY:
-        if (item.report is NoListReport.ABSENT and item.keyless_question_kind is NoQuestionItem.ORDINARY
-                and isinstance(submission_question, NativeQuestionItem)
+        if (isinstance(submission_question, NativeQuestionItem) and item.keyless_question_kind is NoQuestionItem.ORDINARY
+                and not question_reports(item)
                 and submission_question in list_records.native_question_origins(item.filed_exchanges)):
             return _file_question_kind(item, item, QuestionFiling.HISTORY, submission_question, model=model)
         return item
@@ -4173,7 +4215,7 @@ def _exchange_list_destinations(key: str, rows: tuple[ScannedListRow, ...]) -> t
     return tuple(row.destination for row in rows if (
         any(exchange.source_key == key for exchange in row.item.filed_exchanges)
         or key in row.item.reviews
-        or isinstance(list_records.report_with_key(row.item, key), ListReport)
+        or _source_report_matches(row.item, key)
         or isinstance(row.item.native_question, NativeQuestionItem) and row.item.native_question.source_key == key
     ))
 
@@ -4230,9 +4272,11 @@ def scan_exchange_destinations(key: str, *, linked: list_destination.ListDestina
                     or fields.get("question_source_key") == key):
                 return False
             later = list_records.read_later_reports(fields)
-            if isinstance(report, ListReport) or later:
-                return not any(isinstance(entry, ListReport) and key in (entry.evidence_key, entry.original_evidence_key)
-                               for entry in (report, *later))
+            reports = tuple(entry for entry in (report, *later) if isinstance(entry, ListReport))
+            if any(key in (entry.evidence_key, entry.original_evidence_key) for entry in reports):
+                return False
+            if reports and (any(entry.kind is not ReportKind.CHANGE for entry in reports) or not _changes_moved()):
+                return True
             _, log = item_sections(fields, body)
             original = _original_question_link(_read_question_route_log(log, destination.number))
             origin = question_origin_from_link(original)
@@ -5098,14 +5142,35 @@ def _report_destination(rows: tuple[ScannedListRow, ...], evidence_key: str,
         if chosen := _change_key_holder(holders or candidates, evidence_key):
             return chosen
     if not candidates:
-        candidates = [row for row in rows if not list_records.item_reports(row.item)
-                      and row.item.state != ItemState.CLOSED and evidence_key in row.item.reviews]
+        candidates = [row for row in rows if evidence_key in row.item.reviews
+                      and row.item.state != ItemState.CLOSED and not question_reports(row.item)]
     if len(candidates) > 1:
         raise ListError("The report has two List destinations.")
     return candidates[0] if candidates else investigation.NoListDestination.ABSENT
 
 
+def _filing_destination(rows: tuple[ScannedListRow, ...], report: ListReport, *, requires_closed_link: bool = False
+                        ) -> ScannedListRow | investigation.NoListDestination:
+    key = report.evidence_key
+    if not _changes_moved():
+        return _report_destination(rows, key, report.submission_scope, requires_closed_link=requires_closed_link)
+    if report.kind in (ReportKind.CHANGE, ReportKind.VALIDATION):
+        linked = [row for row in rows if key in row.item.reviews and (
+            row.item.state is not ItemState.CLOSED or key in row.item.record_details)]
+        if holder := _change_key_holder(linked, key):
+            return holder
+        candidates = (row for row in rows if has_report(row.item, report.kind, key)
+                      and (not requires_closed_link or row.item.state is not ItemState.CLOSED))
+        return _change_key_holder(candidates, key) or investigation.NoListDestination.ABSENT
+    matches = tuple(row for row in rows if _holds_report(row.item, report))
+    if not matches:
+        matches = tuple(row for row in rows if key in row.item.reviews and not question_reports(row.item))
+    return _report_destination(matches, key, report.submission_scope, requires_closed_link=requires_closed_link)
+
+
 def _holds_report(item: ListItem, incoming: ListReport) -> bool:
+    if incoming.kind in (ReportKind.CHANGE, ReportKind.VALIDATION) and _changes_moved():
+        return has_report(item, incoming.kind, incoming.evidence_key)
     return any(saved.kind is incoming.kind and (saved.evidence_key == incoming.evidence_key
                or incoming.submission_scope and saved.submission_scope == incoming.submission_scope)
                for saved in list_records.item_reports(item))
@@ -5113,7 +5178,7 @@ def _holds_report(item: ListItem, incoming: ListReport) -> bool:
 
 def verify_report_destination(destination: list_destination.ListDestination, report: ListReport) -> None:
     with record_store.list_destination_lock():
-        row = _report_destination(list_records.scan_list_records(), report.evidence_key, report.submission_scope)
+        row = _filing_destination(list_records.scan_list_records(), report)
         if (not isinstance(row, ScannedListRow) or not same_destination(row.destination, destination)
                 or not _holds_report(row.item, report)):
             raise ListError(f"Cannot confirm the report source for L{destination.number}.")
@@ -5130,7 +5195,12 @@ def moved_report_candidate(keeper: staff.StaffId, evidence_key: str) -> list_des
     """Select a marker number without reserving it before the source check."""
     store = item_store(keeper)
     with record_store.list_destination_lock():
-        existing = _report_destination(list_records.scan_list_records(), evidence_key)
+        rows = list_records.scan_list_records()
+        if _moved_change_key(evidence_key):
+            existing = _change_key_holder((row for row in rows if evidence_key in row.item.reviews
+                                           or has_report(row.item, ReportKind.CHANGE, evidence_key)), evidence_key)
+        else:
+            existing = _report_destination(rows, evidence_key)
         if isinstance(existing, ScannedListRow):
             return existing.destination
         with store.locked(check=store.require_list_keeper):
@@ -5148,8 +5218,19 @@ def _with_change_verdict(item: ListItem, key: str, words: str) -> ListItem:
                    updated=moment)
 
 
+def change_holder(rows: Collection[ScannedListRow], key: str) -> ScannedListRow:
+    """Use the same holder as an old review link during an interrupted transfer."""
+    linked = [row for row in rows if key in row.item.reviews]
+    return item_links.select_old_item(frozenset({key}), linked or rows)
+
+
 def _change_key_holder(rows: Iterable[ScannedListRow], key: str) -> ScannedListRow | None:
-    """Prefer an existing report for this key, then an open item without a report."""
+    """Prefer the current link after the move. Keep the original report order on the source route."""
+    if _changes_moved():
+        candidates = tuple(rows)
+        copies = [row for row in candidates if has_report(row.item, ReportKind.CHANGE, key)]
+        return change_holder(copies or candidates, key) if candidates else None
+
     def priority(row: ScannedListRow) -> tuple[bool, bool, bool, int]:
         reports = list_records.item_reports(row.item)
         return (not any(report.evidence_key == key for report in reports),
@@ -5213,7 +5294,7 @@ def apply_linked_change_fault(keeper: staff.StaffId, identity: str, key: str, at
         log = (*changed.log, ItemChange(moment, receipt, PAGE_SOURCE))
         if words.strip():
             log += (ItemChange(moment, ChangeVerdict(key, words), CHANGE_VERDICT_SOURCE),)
-            if isinstance(item.report, ListReport) and item.report.evidence_key != key:
+            if not _changes_moved() and isinstance(item.report, ListReport) and item.report.evidence_key != key:
                 saved = list_records.report_with_key(item, key)
                 if isinstance(saved, ListReport):
                     changed = list_records.with_report(changed, replace(saved, words=words))
@@ -5241,8 +5322,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             reserved = verdict.target.destination
         else:
             rows = list_records.scan_list_records()
-            existing = _report_destination(rows, report.evidence_key, report.submission_scope,
-                                           requires_closed_link=requires_closed_link)
+            existing = _filing_destination(rows, report, requires_closed_link=requires_closed_link)
             reserved = NextNumber.AVAILABLE
         if isinstance(reservation, Path):
             links = tuple(row.destination for row in rows if report.evidence_key in row.item.reviews)
@@ -5287,13 +5367,26 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         reports = list_records.item_reports(previous) if previous is not None else ()
         saved = next((entry for entry in reports
                       if entry.kind is report.kind and entry.evidence_key == report.evidence_key), NoListReport.ABSENT)
+        moved = _changes_moved()
         if previous is not None and verdict is None and isinstance(saved, NoListReport):
-            saved = list_records.report_with_key(previous, report.evidence_key, report.submission_scope)
-        report_elsewhere = verdict is not None and _report_elsewhere(
+            if not moved:
+                saved = list_records.report_with_key(previous, report.evidence_key, report.submission_scope)
+            elif report.kind not in (ReportKind.CHANGE, ReportKind.VALIDATION) and report.submission_scope:
+                saved = next((entry for entry in reports if entry.kind is report.kind
+                              and entry.submission_scope == report.submission_scope), NoListReport.ABSENT)
+        report_elsewhere = verdict is not None and not moved and _report_elsewhere(
             rows, verdict.target.keeper, verdict.target.item.id, report.evidence_key)
         matching = isinstance(saved, ListReport)
         moment = now()
-        if previous is not None and isinstance(saved, ListReport):
+        if previous is not None and moved and report.kind is ReportKind.CHANGE:
+            # The publication owns the report words. A failed check has its own log entry.
+            item = previous
+            if verdict is None and retry is ReportRetry.UPDATE:
+                from scripts.production import change_review, item_changes
+                cells = item_changes.cells(item, report.evidence_key)
+                if change_review.current_verdict(cells).kind is change_review.ChangeVerdictKind.NOT_WORKS:
+                    item = _with_change_verdict(item, report.evidence_key, report.words)
+        elif previous is not None and isinstance(saved, ListReport):
             item = previous
             if (not report_elsewhere and retry is ReportRetry.UPDATE and saved.kind is report.kind
                     and saved.evidence_key == report.evidence_key):
@@ -5301,6 +5394,8 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 updated_report = replace(saved, words=words, validation_log=report.validation_log)
                 if updated_report != saved:
                     item = replace(list_records.with_report(item, updated_report), updated=moment)
+        elif previous is not None and moved and reports and report.evidence_key in previous.reviews:
+            item = replace(list_records.with_report(previous, report), updated=moment)
         elif previous is not None and verdict is not None and reports:
             item = previous if report_elsewhere else list_records.with_report(previous, report)
         elif (previous is not None and not reports and not report_elsewhere
@@ -8546,16 +8641,21 @@ def _refuse_change_move(identity: str, difference: str) -> Never:
 
 
 def _has_change_move_answer(item: ListItem, key: str) -> bool:
+    moved = _changes_moved()
+    if moved:
+        from scripts.production import change_review, item_changes
+        verdict = change_review.current_verdict(item_changes.cells(item, key))
+        if verdict.kind is not change_review.ChangeVerdictKind.NONE:
+            return True
     if (item.closing_words == WORKS_CLOSING_WORDS or _IMAGE_ANSWER_NEXT_STEP in item.next_step
-            or any(report.kind is ReportKind.CHANGE and report.evidence_key == key
-                   for report in list_records.item_reports(item))):
+            or not moved and has_report(item, ReportKind.CHANGE, key)):
         return True
     for entry in item.log:
         event = entry.what
         if (isinstance(entry, ImageAnswerChange)
                 or entry.source == IMAGE_ANSWER_SOURCE and not isinstance(event, MarkedRead)
-                or isinstance(event, ChangeVerdict)
-                or isinstance(event, (PageRequest, PageFeedback)) and event.action in (
+                or not moved and isinstance(event, ChangeVerdict)
+                or not moved and isinstance(event, (PageRequest, PageFeedback)) and event.action in (
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED)):
             return True
         if (entry.source == "nate" or is_page_source(entry.source)) and (
@@ -9924,6 +10024,20 @@ def _record_decision(edit: ListEdit) -> ListEdit:
     return edit
 
 
+def _other_open_change(item: ListItem, kind: ReportKind, evidence_key: str) -> bool:
+    from scripts.production import change_review, item_changes
+    for report in list_records.item_reports(item):
+        if report.kind is not ReportKind.CHANGE:
+            continue
+        key = report.evidence_key
+        if kind in (ReportKind.CHANGE, ReportKind.VALIDATION) and key == evidence_key:
+            continue
+        cells = item_changes.cells(item, key)
+        if cells and not cells.get("Verdict") and change_review.current_verdict(cells).kind is change_review.ChangeVerdictKind.NONE:
+            return True
+    return False
+
+
 def prepare_report_closure(kind: ReportKind, evidence_key: str, *, source: str) -> Callable[[str], None]:
     """Check the List before preparing to close the open items for a report."""
     destinations = tuple(entry.destination for entry in list_records.scan_list_records()
@@ -9933,7 +10047,14 @@ def prepare_report_closure(kind: ReportKind, evidence_key: str, *, source: str) 
 
     def close_items(words: str) -> None:
         for destination in destinations:
-            _ = close(destination.keeper, f"L{destination.number}", words, source=source)
+            identity = f"L{destination.number}"
+            moved = _changes_moved()
+            with record_store.list_destination_lock() if moved else nullcontext():
+                if moved:
+                    item = list_records.load(destination.keeper, identity)
+                    if not has_report(item, kind, evidence_key) or _other_open_change(item, kind, evidence_key):
+                        continue
+                _ = close(destination.keeper, identity, words, source=source)
 
     return close_items
 

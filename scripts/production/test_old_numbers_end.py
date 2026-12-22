@@ -609,7 +609,10 @@ class OldNumbersEndTests(unittest.TestCase):
         stopped_item = task.id
         with patch.object(the_list, "save_item", new=stop_write), self.assertRaises(list_records.ListError):
             _ = scan("3" * 40, left, right)
-        resumed, = scan("3" * 40, left, right)
+        first_saved = list_records.load(keeper, work.id)
+        prior, resumed = Context().run(scan, "3" * 40, left, right)
+        self.assertEqual(change_review.row_id(prior), f"change/{work.owner}/{work.id}/33333333")
+        self.assertEqual(list_records.load(keeper, work.id), first_saved)
         self.assertEqual(change_review.row_id(resumed), f"change/{task.owner}/{task.id}/33333333")
         self.assertEqual([row["Item"] for row in change_review.pending(path) if row["Change"] == left.item.change],
                          [work.id, task.id])
@@ -648,7 +651,7 @@ class OldNumbersEndTests(unittest.TestCase):
         store = list_records.item_store(keeper)
         with store.locked():
             the_list.save_item(store, replace(legacy, item_type=list_records.NoItemType.ABSENT))
-        _ = publish(replace(change, item=replace(line, change="Open the menu", work_item=change_review.WorkListItem(legacy.id))))
+        _ = publish(replace(change, entry=3, item=replace(line, change="Open the menu", work_item=change_review.WorkListItem(legacy.id))))
         self.assertEqual(list_records.load(keeper, legacy.id).item_type, list_records.ItemType.BUG)
 
         pending = replace(separate, checkpoint=source, item=replace(separate.item, change="Keep the draft", from_record=True))
@@ -667,15 +670,15 @@ class OldNumbersEndTests(unittest.TestCase):
                 self.assertEqual((delivered.state, delivered.eta, delivered.next_step, len(delivered.log)),
                                  (list_records.ItemState.DELIVERED, list_records.EtaStatus.DELIVERED,
                                   pending.item.how(), len(proving.log) + 1))
-        list_settings.write_routes(folder, {Family.CHANGES: Route.SOURCE})
-        source_row, = publish(change)
-        self.assertEqual(change_review.row_id(source_row), "C1")
-        list_settings.write_routes(folder, {Family.CHANGES: Route.MOVED})
+        closing, = publish(replace(change, checkpoint="8" * 40))
+        closing_key = change_review.row_id(closing)
+        self.assertIn(closing_key, list_records.load(keeper, work.id).reviews)
         follower = the_list.add(keeper, "Check the saved panel", owner=fixture.unit.id, source="test", changes={
             "item_type": list_records.ItemType.TASK,
             "blocked_by": (list_records.ItemDependency(work.number, the_list.AFTER_CONDITION),)})
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
             _ = the_list.close(keeper, work.id, "The panel works.", source="test")
         self.assertEqual(list_records.load(keeper, follower.id).state, list_records.ItemState.WORKING)
-        old_row, = change_review.review_snapshot(path).reviewed
-        self.assertEqual(change_review.current_verdict(old_row).kind, change_review.ChangeVerdictKind.WORKS)
+        closed = item_changes.cells(list_records.load(keeper, work.id), closing_key)
+        self.assertEqual(change_review.current_verdict(closed).kind, change_review.ChangeVerdictKind.WORKS)
+        self.assertEqual(path.read_bytes(), original)

@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import shown_time, user_zone
-from scripts.production import change_review, change_routing, list_exchange, next_item, staff, update_registration
+from scripts.production import change_review, change_routing, item_changes, list_exchange, next_item, staff, update_registration
 from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
 from scripts.production.issues import source_paths
@@ -200,6 +200,7 @@ def change_orders(grouped: dict[str, list[WaitingChange]], source: change_review
     return queues, orders
 
 
+@item_changes.session
 def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
             settings: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> PreparedReviews:
     if isinstance(settings, conf.UseConfiguredValue):
@@ -209,7 +210,8 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     folder = change_review.lists_directory()
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
     with review_items.guard_source(folder, sources, reports_load=True):
-        for path in source_paths(folder, change_review.PREFIX + '*.md', sources=sources):
+        paths = source_paths(folder, change_review.PREFIX + '*.md', sources=sources)
+        for path in dict.fromkeys([*paths, *item_changes.paths(folder)]):
             with review_items.guard_source(path, sources, reports_load=True):
                 snapshots[path] = review_items.read_change_list(path, sources)
     routing = change_page.list_routing(snapshots)
@@ -221,7 +223,7 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
             assignment = routing.owner_and_production(path, row)
             owner = assignment.owner
             tab = owner.tab
-            key = fallback + "/" + row["#"]
+            key = item_changes.qualified(fallback, row["#"])
             doc = assignment.production
             page = (change_page.AssignedReviewPage(path, doc, (row["#"],), row_token(browser, key), owner)
                     if isinstance(doc, Path) else doc)
@@ -834,11 +836,16 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
         source, separator, row_id = key.partition("/")
         paths = {path.stem.removeprefix(change_review.PREFIX): path
                  for path in change_review.lists_directory().glob(change_review.PREFIX + "*.md")}
-        if not separator or source not in paths or re.fullmatch(r"C\d+", row_id) is None:
+        if moved_path := item_changes.path_for(change_review.lists_directory(), key):
+            paths[source] = moved_path
+            if item_changes.native(key):
+                row_id = key
+        elif not separator or source not in paths or re.fullmatch(r"C\d+", row_id) is None:
             raise question_record.AnswerRefused("this change is not on the page")
         empty: dict[str, str] = {}
         row = next((row for row in change_review.review_rows(paths[source]) if row["#"] == row_id), empty)
-        if not row.get("Verdict"):
+        verdict = change_review.current_verdict(row).words if moved_path else row.get("Verdict")
+        if not verdict:
             raise question_record.AnswerRefused("this change is not on the page")
         routing = change_page.list_routing({paths[source]: change_review.review_snapshot(paths[source])})
         assignment = routing.owner_and_production(paths[source], row)
@@ -859,8 +866,8 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
                                   feedback_closes=feedback_closes)
     answer = ""
     if fields["outcome"] not in (["validate"], ["question"]):
-        answer = next(row.get("Verdict", "") for row in change_review.review_rows(found.page.review_list)
-                      if row["#"] == found.row["#"])
+        saved = next(row for row in change_review.review_rows(found.page.review_list) if row["#"] == found.row["#"])
+        answer = change_review.current_verdict(saved).words if item_changes.moved() else saved.get("Verdict", "")
     return delivery, answer
 
 

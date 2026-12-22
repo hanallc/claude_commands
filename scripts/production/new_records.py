@@ -66,6 +66,7 @@ class ChangeValidation(TypedDict, total=False):
 
 
 class ChangeDetails(TypedDict):
+    entry: NotRequired[int]
     merge: str
     live: str
     check: str
