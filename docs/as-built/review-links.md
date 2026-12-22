@@ -805,10 +805,7 @@ Review saves the delivery recipient with each pending follow-up.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
 When staff answer a question from Nate, Review shows the answer under Responses.
-The status line names waiting rebuilds and counts other open actions under `For you:`.
-`assignment.py` reads both for the shared rows of all sessions, which can be some seconds old (`docs/as-built/statusline.md`).
-The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
-The `for_you.host` setting in `console.conf` names the Tailscale peer that serves this data.
+The New item command uses `for_you.host` in `console.conf` to find the console peer.
 `tailscale ip -4` returns the peer address.
 
 A navigation entry shows the Lucide `sparkle` icon when its page holds an item added after the user last opened that page.
@@ -912,7 +909,7 @@ The question cards show at the top of the open item, above the fields (List 1087
 
 The For you Type chip follows All.
 It uses the same action reader as the Needs me rows that stop work now.
-That reader excludes cleared rebuild cards from the Review chip and status line counts.
+That reader excludes cleared rebuild cards from the Review chip count.
 It uses Open and keeps the Owner and Search controls.
 Review excludes Done and Withdrawn actions from all views and counts.
 The first row, **Asked at**, shows the original request time in the user's time zone.
@@ -992,7 +989,7 @@ A decision that still requires an action stays in Open after Mark read if Later 
 The List and Review keep their existing Later storage formats.
 Review keeps native Waiting and Validating states for records that still use the native reply path.
 The count readers and `/next` use this shared reader.
-Open items count in the status line.
+The count readers include open items.
 An open investigation and a deferred efficiency item do not count.
 Questions receive a stable, shared `Q<n>` ID in their registration records.
 The native writer assigns the ID under the question owner's lock.
@@ -1393,7 +1390,7 @@ If a refresh hides the focused Owner chip, focus moves to the selected Owner chi
 All types that wait on the user have the state Open.
 The Open view shows only Open records.
 Legacy For you Show values select Open.
-The records keep their actions and their totals in /next, footer counts and the status line.
+The records keep their actions and their totals in /next and footer counts.
 `ReviewItem.for_you` keeps its name for automation callers and selects Open records outside Later times.
 The text filter matches the ID and title with the fuzzy rule of the Studio filter.
 The address retains the filters, sort and open item.
@@ -2492,7 +2489,9 @@ The question and reply chips use the saved exchanges, asks, and answers (List 22
 3. Answered holds items with unread replies that Mark read clears. It includes replies from linked Changes.
 
 The Answered count and the New answer mark use the same unread reply check.
-New answer leaves the State label and its search and sort values unchanged.
+New answer leaves the State label and its sort value unchanged.
+A search for New answer finds each row that shows it, also beside a reply pill.
+The row and both searches read the shown marks from `row_marks` in Python and `rowMarks` in the script.
 The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
 For items without a saved conversation, an open approval puts the item under Needs me until an unread reply takes priority.
@@ -4514,11 +4513,8 @@ The page uses WebGL and loads three.js from cdnjs.
 ### Rebuilds page
 
 `/console/rebuilds.html` lists machines that require a rebuild and shows commit details.
-The status line names each waiting rebuild in the `For you:` row.
-The same row shows the count of other open actions or `Unavailable` when the count fails.
-Each render checks whether the rebuild cache needs a refresh.
-When the cache deadline has passed, the render starts one refresh and keeps the count of the last comparison.
-Its saved rows hold for `rebuild.interval` seconds or until the refresh writes the cache (List 2924).
+The status line on natedev starts the comparison refresh for Studio and the Rebuilds page.
+When the comparison expires, the shared read starts one refresh.
 The page combines the cached system comparison with open rebuild needs and completed requests.
 The server serves it only in a folder that holds the browser manifest.
 It has no navigation entry; `?page=rebuilds` opens it.

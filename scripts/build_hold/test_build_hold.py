@@ -902,7 +902,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
                 fields = cast(dict[str, object], json.loads(path.read_text()))
                 self.assertEqual(fields["holder"], "slot one")
                 self.assertEqual(fields["for"], "the focused test")
-                self.assertEqual(fields["release_eta"], "2099-12-31T23:59:00+00:00")
+                self.assertEqual(fields["release_eta"], FUTURE_RELEASE_ETA[1] + ":00+00:00")
                 self.assertIsNotNone(datetime.fromisoformat(cast(str, fields["since"])).tzinfo)
                 if action == "drain":
                     self.assertEqual(result.stdout.splitlines()[-1], "drained; natedev stays held until release")
@@ -1097,10 +1097,10 @@ class CommandTests(PrivateReleaseBroadcastTest):
             @classmethod
             @override
             def now(cls, tz: tzinfo | None = None) -> datetime:
-                return datetime.fromisoformat("2026-10-04T21:00:00-04:00")
+                return datetime.fromisoformat("2026-10-05T02:00:00-04:00")
 
         for action in ("clear", "drain"):
-            for eta, expected in (("22:00", "2026-10-04T22:00:00-07:00"),
+            for eta, expected in (("23:30", "2026-10-04T23:30:00-07:00"),
                                   ("2026-10-05T00:30", "2026-10-05T00:30:00-07:00")):
                 with self.subTest(action=action, eta=eta), tempfile.TemporaryDirectory() as scratch:
                     folder = Path(scratch)

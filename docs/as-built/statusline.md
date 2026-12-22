@@ -4,21 +4,30 @@
 
 One file holds the status line fields of every session: `~/.local/state/showrunner/counts/statusline/rows.json`.
 Each session reads this file, so 25 sessions cost one read of the sources and not 25 reads (List 5965).
-The file holds:
+The file holds these fields.
 
-- the assignment, the color role and the adhoc review count of each session;
-- the `For you` count and the waiting rebuilds, which are the same for every session;
+- the assignment, the color role and the adhoc review count of each session,
 - the account label of each Codex home.
 
+The status line shows no For you row.
+The status line on natedev starts the comparison refresh that Studio and the Rebuilds page read.
+The Mac status line refreshes the comparison cache for its local review server.
+Both machines check the comparison cache without reading the rebuild requests.
+
 `statusline.sh` starts one `jq` process for each draw.
-`statusline.jq` selects the fields of the session and tells how old the rows are:
+The shared file must contain objects for `sessions` and `codex_accounts`.
+Each session entry must contain exactly three strings in an array.
+If the file has the wrong format, the line waits for new rows.
+If the read fails, the line keeps the local fields.
+
+`statusline.jq` selects the session fields and checks the age of the rows.
 
 | Age of the rows | What the line does |
 | --- | --- |
 | Up to 5 seconds | It shows the rows. |
 | 5 to 15 seconds | It shows the rows once more. One session starts `assignment.py` in the background. |
 | More than 15 seconds, or no usable file | It waits for `assignment.py` to make new rows. |
-| No new rows after that wait | It shows no assignment and `For you: Unavailable`. |
+| No new rows after that wait | It omits the assignment and keeps the other local fields. |
 
 `shared_rows_seconds` in `statusline.jq` is the one value of the period. The limit of 15 seconds is three periods.
 

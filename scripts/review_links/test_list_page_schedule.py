@@ -388,6 +388,46 @@ check(!paused.hidden && working.hidden,'Answering shows the paused question.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_new_answer_search_finds_each_row_that_shows_it(self) -> None:
+        # List 6010: a reply pill or a reply with no saved mark kept the row out of the search.
+        question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
+        answer = question_record.Answer("The check passed.", NOW.isoformat())
+        waiting = question_record.Question("Q2", NOW.isoformat(), "Which cable?", recipient=MORTY.id)
+        base = self.add("Check the cable")
+        mark = frozenset({list_records.ItemMark.NEW_ANSWER})
+        asked = replace(base, item_type=list_records.ItemType.QUESTION, state=list_records.ItemState.NEW)
+        answered = (replace(question, answer=answer),)
+        items = (("a reply pill and the saved mark", asked, mark, (*answered, waiting)),
+                 ("a reply with no saved mark", base, list_records.NO_ITEM_MARKS, answered),
+                 ("no reply", base, list_records.NO_ITEM_MARKS, (question,)))
+        rows: list[list_page.ListRecord] = []
+        for number, (_, item, marks, questions) in enumerate(items, 1):
+            row = replace(item, number=number, marks=marks, questions=questions)
+            if questions[0].answer is not None:
+                reply = list_records.ItemChange(NOW, list_records.QuestionAnswered("Q1"), MORTY.name)
+                row = replace(row, unread_since=NOW, log=(*row.log, reply))
+            rows.append(list_page.ListRecord(MORTY.id, row))
+        with patch.object(list_page, "records", return_value=rows):
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False,
+                                              query=urlencode({"q": "New answer"})).decode()
+            shown: dict[str, tuple[bool, bool]] = {}
+            for number, (name, *_) in enumerate(items, 1):
+                body = markup.split(f'data-number="{number}"', 1)[1]
+                shown[name] = ("data-new-answer" in body.split("</tr>", 1)[0], not body.split(">", 1)[0].endswith(" hidden"))
+            self.assertEqual(shown, {"a reply pill and the saved mark": (True, True),
+                                     "a reply with no saved mark": (True, True), "no reply": (False, False)})
+            self.browser_row_expansion(r'''
+const input=document.querySelector('#list-search');
+const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
+input.value='New answer';input.dispatchEvent(new Event('input'));
+await changed;
+for(const row of rows) check(row.hidden===!row.querySelector('.list-row [data-new-answer]'),
+ 'The search shows row '+row.dataset.number+' only with New answer.');
+check(rows.filter(row=>!row.hidden).length===2,'The search finds two rows.');
+check(rows.some(row=>!row.hidden && row.dataset.replyPill),'One found row has a reply pill.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_state_sort_uses_paused_before_and_after_a_save(self) -> None:
         _ = self.add("Compare the colors", number=1)
         _ = self.add("Check the cable", number=2, marks=frozenset({list_records.ItemMark.PAUSED}))

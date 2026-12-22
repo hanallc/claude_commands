@@ -8,7 +8,8 @@ The `cargo-aws` target uses one CPU Spot box for one direct cargo-liner merge te
 The lane permits four simultaneous tests. The hourly Spot cap of 0.157 USD keeps 180 seconds of compute below 0.01 USD.
 If the price exceeds the cap or the box returns no verdict, the queue tries the next target.
 The queue accepts a failed test as final. It never retries this step on `cargo-aws`.
-The pinned `hana-gpu` target runs Hana GPU verify steps.
+The `hana-gpu` target runs Hana GPU verify steps.
+A pinned run uses it for any Hana step kind. A run with no pin uses it for check steps (List 132).
 The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
@@ -2339,6 +2340,12 @@ Then the member runs `verify.sh` from the Hana checkout.
 ```sh
 ~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants
 ```
+
+A Hana run with no pin also gets `hana-gpu` as the last place in the configured order (List 132).
+The queue gives this place to a waiting `check` step of the `hana_gpu_repository` repository.
+Lint steps, tests and other step kinds still need a producer's hana-gpu permission.
+A routed step that the box cannot run gets no `hana-gpu` place, so a later producer pin still finds the step's route.
+The run names no machine. Verify prints the `hana-gpu cost:` line when the step ran on the box.
 
 The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.
