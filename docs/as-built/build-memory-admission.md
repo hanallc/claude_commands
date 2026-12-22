@@ -648,7 +648,7 @@ The last step releases the hold when it ends.
 A caller can end its plan early. Later releases from the active reservation create no hold.
 The caller's exit also releases the hold.
 Requests from older callers use the 10-second gap. The run holds no CPU token during the gap.
-A younger run that fits in memory can start during the gap.
+A younger run that fits in memory can start during the gap when no step ahead of it waits.
 The service logs each such grant once with both run IDs, the earlier gate's repository, and the machine.
 When the run ends, waiting steps use their own arrival times for order again.
 The service persists run places with waiter places through the generic codec in `state.json`.
@@ -727,8 +727,8 @@ The display shows zero room for a shortfall. The cap explanation shows the short
 These readings never reduce a promise from history.
 
 Waiting steps follow priority, first run arrival, step arrival, and PID order.
-A younger run starts only when its need fits after the first run's need remains protected.
-The first run can start despite insufficient room when no admitted run or held slot remains.
+A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+The first step starts without sufficient room only when its need is above total memory less the safety reserve and nothing else runs.
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
 
@@ -1175,7 +1175,7 @@ It compares Cargo waits and pressure holds with and without overlapping gate int
 `head_policy` resolves the deployed head rule and ordered walk from one frozen snapshot.
 Admission, queue readers, blocker searches, and release searches use that result.
 The head keeps its accepted need while it waits.
-Younger runs can start only if they leave room for that need.
+While the head waits for memory, no later local step starts.
 The rule applies with and without queue priority.
 
 The Phase 20 calibration has insufficient evidence.
@@ -3250,7 +3250,13 @@ The admission walk uses signed room.
 The first two minutes use the same formula. Use and kept bytes never count the need twice.
 
 The first eligible step follows queue priority, first run arrival, step arrival, and PID.
-A younger run starts only if its need fits room minus the first run's need.
+The walk reads the steps in that order. Each step that starts reduces the room for the later steps.
+A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+Two cases differ:
+
+- The step of a process that holds a live Hana GPU claim does not wait in this line (List 1142).
+- A step whose queue client stopped keeps its place but holds back no later step (List 1188).
+
 Pressure or unreadable pressure holds new starts and extra memory only while it lasts.
 An unreadable pressure file shows `pressure unreadable: <path>` with a short error or `incomplete` when available.
 The client and the queue explanation retain the pressure failure reason.
@@ -3261,8 +3267,13 @@ The service measures the hold with its clock. A daemon thread sends the message 
 The sender reuses `scripts.message.session_send.session_send_argv` with sender `build-admission` and sends the text through stdin.
 The `build-admission-reading` claim prevents repeated delivery during the same unreadable stretch.
 Failed delivery releases the claim for retry. Restored readings clear the claim.
-The first run can start without sufficient room when no admission or held slot remains.
-It still needs readable host memory, clear pressure, a current estimate, and due spacing.
+The first step can start without sufficient room only when both conditions are true:
+
+- Its need is above total memory less the safety reserve, so it can never fit.
+- No other step of ours is admitted, and no other run holds a slot.
+
+Each other step waits until it fits.
+A step that starts without sufficient room still needs readable host memory, clear pressure, a current estimate, and due spacing.
 CI and ownerless scopes do not count as admitted runs for this exception.
 
 Each new start sets the next start time through `start_spacing_after`.
