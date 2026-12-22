@@ -1812,7 +1812,7 @@ class SendTests(SendFixture):
         owner = self.staff_rows["owner"]
         self.staff_rows["owner"] = replace(owner, duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
         producer = self.staff_rows.pop("recipient")
-        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused"):
+        for case in ("sender", "legacy", "already late", "shutdown", "removed sender", "refused", "accepted", "incomplete"):
             with self.subTest(case=case):
                 self.relayed.clear()
                 shown = "shutdown" if case == "shutdown" else "fixture · unit director"
@@ -1840,19 +1840,34 @@ class SendTests(SendFixture):
                         self.assertEqual(receipts.read_text(), "{")
                         self.assertEqual(self.relayed, [])
                         write_text_atomic(receipts, original)
+                    if case == "accepted":
+                        send.record_once("producer-batch:delivered")
+                        reserved = cast(dict[str, object], json.loads(saved))
+                        reserved["messages"] = []
+                        reserved["releasing"] = {"id": "delivered", "messages": [item]}
+                        write_text_atomic(key.state_path, json.dumps(reserved))
+                        send.report_overdue_messages(key)
+                        accepted, = self.relayed
+                        self.assertIn("missed the release time", accepted.text)
+                        continue
+                    if case == "incomplete":
+                        partial = staff.StaffSnapshot(tuple(self.staff_rows.values()),
+                                                      completeness=staff.StaffCompleteness.INCOMPLETE)
+                        with mock.patch.object(staff, "authority_snapshot", return_value=partial):
+                            send.report_overdue_messages(key)
+                        uncertain, = self.relayed
+                        self.assertIn("missed the release time", uncertain.text)
                     if case == "legacy":
                         legacy = replace(producer, id=staff.StaffId("previous"))
                         with mock.patch.dict(self.staff_rows, previous=legacy):
                             send.report_overdue_messages(key)
                         old, = self.relayed
                         self.assertIn("missed the release time", old.text)
-                        self.relayed.clear()
                     if case == "already late":
                         self.staff_rows["recipient"] = replace(producer, exited=staff.Exited(at.isoformat(), "test", "done"))
                         send.report_overdue_messages(key)
                         late, = self.relayed
                         self.assertIn("missed the release time", late.text)
-                        self.relayed.clear()
                         del self.staff_rows["recipient"]
                     if case == "shutdown":
                         incomplete = staff.StaffSnapshot(tuple(self.staff_rows.values()),
@@ -1889,11 +1904,15 @@ class SendTests(SendFixture):
                 notice, = self.relayed
                 reader = "owner" if case in ("shutdown", "removed sender") else "fixture"
                 self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
-                self.assertIn(shown, notice.text)
-                self.assertIn("recipient has no staff record", notice.text)
-                self.assertIn("not delivered", notice.text)
-                self.assertIn("stays saved", notice.text)
-                self.assertIn("returns", notice.text)
+                self.assertEqual(notice.key, f"group-delay:{case}")
+                if case in ("legacy", "already late", "incomplete"):
+                    self.assertIn("missed the release time", notice.text)
+                else:
+                    self.assertIn(shown, notice.text)
+                    self.assertIn("recipient has no staff record", notice.text)
+                    self.assertIn("not delivered", notice.text)
+                    self.assertIn("stays saved", notice.text)
+                    self.assertIn("returns", notice.text)
                 self.assertIn(str(item["text"]), notice.text)
                 self.staff_rows["recipient"] = producer
                 self.run_producer_callback(at + timedelta(minutes=6), timer)
