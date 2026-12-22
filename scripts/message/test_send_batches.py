@@ -1275,6 +1275,64 @@ class SendTests(SendFixture):
             self.assertEqual(sum(row.get("kept_id", "") in alert for alert in alerts), 1)
         self.assertTrue(send.once_accepted(receipt))
 
+    def test_concurrent_scan_retries_the_third_late_notice_after_lock_contention(self) -> None:
+        self.session("author", "author")
+        at = send.now() - timedelta(days=1)
+        missing = send.ConversationRecipient(send.machine(), "lost-direct")
+        for _index in range(3):
+            message = send.Message(missing.address, "author", "", "Same report.", None)
+            send.enqueue(message, f"no live session answers to {missing.address}, so it is kept under that name",
+                         at, mailbox=missing)
+        other = send.Message("staff:author", "fixture", "", "Concurrent report.", None)
+        send.enqueue(other, "busy", send.now(), recipient=send.StableRecipient(other.to), kept_after_busy=True)
+        third = Event()
+        held = Event()
+        attempted = Event()
+        submit = send.send_kept
+        order = send.new_queue_order
+        notices: list[str] = []
+        notify = send.send_delay_notice
+
+        def overlap(entry: send.QueuedMessage, receipt: str) -> send.Result:
+            if entry["to"] == other.to:
+                _ = third.wait()
+                with send.locked():
+                    held.set()
+                    _ = attempted.wait()
+            return submit(entry, receipt)
+
+        def count(address: str, receiver: str, text: str, key: str, *, succeeded: bool | None = None,
+                  shown_sender: str = "") -> None:
+            notices.append(key)
+            notify(address, receiver, text, key, succeeded=succeeded, shown_sender=shown_sender)
+
+        def collide() -> send.QueueOrder:
+            if len(notices) != 3 or third.is_set():
+                return order()
+            third.set()
+            _ = held.wait()
+            try:
+                return order()
+            finally:
+                attempted.set()
+
+        with (mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()),
+              mock.patch.object(send, "send_kept", new=overlap), mock.patch.object(send, "send_delay_notice", new=count),
+              mock.patch.object(send, "new_queue_order", new=collide)):
+            _ = send.release_waiting_batches()
+        self.assertTrue(attempted.is_set())
+        self.assertEqual(len(notices), 3)
+        key = notices[2]
+        self.assertNotIn(key, [item.key for item in self.relayed])
+        self.assertFalse(any(row["key"] == key for row in send.read_queue(send.queue_for(other.to))))
+        state = send.read_key_states().get(key)
+        self.assertFalse(state and send.delay_notice_attempted(state), state)
+        with mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()):
+            deadlines = send.release_waiting_batches()
+            _ = send.next_kept_notice(deadlines)
+        for notice in notices:
+            self.assertIn(notice, [item.key for item in self.relayed])
+
     def test_staff_address_keeps_the_waiting_group_with_its_owner(self) -> None:
         for action in ("send", "release", "live"):
             with self.subTest(action=action), mock.patch.object(review_hold, "start_kept_delivery"):
