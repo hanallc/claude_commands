@@ -391,6 +391,7 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- The optional `record_details` header holds a JSON object by record key. Each update keeps it.
 - A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
 - The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
 - The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
