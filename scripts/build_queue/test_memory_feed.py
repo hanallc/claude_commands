@@ -477,7 +477,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertIn("kill_ref", orphan)
             with mock.patch.object(kill_action, "outside_stop_route", return_value=kill_action.NoStopRoute()):
                 fallback = memory_feed.live_outside_kill_targets(kill_action.LiveReads())
-            self.assertEqual(set(fallback), set(targets))
+            self.assertEqual(set(fallback), {orphan.get("kill_ref")})
             self.assertTrue(all(isinstance(target, kill_action.ProcessTarget) for target in fallback.values()))
 
     def test_outside_kill_resolves_the_nested_codex_by_pid(self) -> None:
@@ -568,7 +568,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             unproved_command = next(row for row in rows if row["pid"] == 8200)
             self.assertIn("kill_ref", unproved_command)
 
-    def test_an_outside_row_below_a_test_run_keeps_its_own_kill(self) -> None:
+    def test_an_outside_row_below_a_test_run_shares_the_test_run_kill(self) -> None:
         members = write_outside_queue_fixture(self.root, siblings=(8200,))
         inputs = captured_reading().explanation.decided_from
         run = kill_action.GateRunCandidate(8102, "8102", "runner-session", "test affected")
@@ -578,11 +578,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         with (mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)),
               mock.patch.object(kill_action, "gate_targets", return_value={run.reference: target}) as targets):
             rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
-            self.assertEqual(rows[8102].get("kill_ref"),
-                             kill_action.OutsideKillCandidate(8102, "8102", rows[8102]["command"]).reference)
+            self.assertEqual(rows[8102].get("kill_ref"), run.reference)
             self.assertEqual(rows[8200].get("kill_ref"),
                              kill_action.OutsideKillCandidate(8200, "8200", rows[8200]["command"]).reference)
-            targets.assert_not_called()
+            targets.assert_called_once()
             stale = kill_action.GateRunCandidate(8102, "1", "runner-session", "test affected")
             targets.return_value = {stale.reference: replace(target, candidate=stale)}
             rows = {row["pid"]: row for row in memory_feed.outside_queue_processes(inputs, owners, for_table=True)}
@@ -1454,14 +1453,14 @@ document.getElementById("result").textContent =
         self.assertEqual((row.get("caller"), row.get("machine"), row["state"]),
                          ("phases", "mac-linux", "running"))
 
-    def test_gate_children_have_no_kill(self) -> None:
+    def test_verified_gate_children_keep_kill(self) -> None:
         rows = [row for row in kill_running_page()["walk"] if row.get("queued") or row.get("scaler_run")
                 or row.get("guest_unconfirmed")]
         self.assertEqual(len(rows), 3, rows)
-        self.assertTrue(all("kill_ref" not in row for row in rows))
+        self.assertEqual(len({ref for row in rows if (ref := row.get("kill_ref"))}), 3)
 
-    def test_a_test_run_row_has_no_kill(self) -> None:
-
+    def test_a_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010: the service names the copies.py run of a test run; Kill stops that run.
         now = 200_000.0
         step = GatePlacementStep("gate-session", "phases", "gate", "/fixture/claude_commands", 0,
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
@@ -1479,7 +1478,7 @@ document.getElementById("result").textContent =
         def no_route(*_: object) -> kill_action.NoStopRoute:
             return kill_action.NoStopRoute()
 
-        routes: tuple[tuple[Callable[..., object], str | None], ...] = ((target, None), (no_route, None))
+        routes: tuple[tuple[Callable[..., object], str | None], ...] = ((target, run.reference), (no_route, None))
         for route, expected in routes:
             with (self.subTest(expected=expected),
                   mock.patch.object(queue_snapshot, "read_view_snapshot",
@@ -1491,8 +1490,8 @@ document.getElementById("result").textContent =
             (row,) = (cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("guest_unconfirmed"))
             self.assertEqual(row.get("kill_ref"), expected)
 
-    def test_a_natedev_test_run_row_has_no_kill(self) -> None:
-
+    def test_a_natedev_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row c: a test run on natedev stops through its copies.py run, as a guest test run does.
         reservation = memory_tests.ProgressKeepAsideTests.reservation("gate")
         memory = admission_records.MeasuredMemory(2 * admission_records.GIB,
                                                   anonymous=admission_records.AnonymousRunUse(admission_records.GIB))
@@ -1511,7 +1510,7 @@ document.getElementById("result").textContent =
             return kill_action.NoStopRoute()
 
         routes: tuple[tuple[str, Callable[..., object], str | None], ...] = (
-            ("natedev", target, None), ("natedev", no_route, None), ("mac", target, None))
+            ("natedev", target, run.reference), ("natedev", no_route, None), ("mac", target, None))
         for machine, route, expected in routes:
             with (self.subTest(machine=machine, expected=expected),
                   mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
@@ -3269,14 +3268,14 @@ document.getElementById("result").textContent =
                     "done": 7, "total": 12, "percent": counter.percent})
                 self.assertTrue(row.get("queued"))
 
-    def test_mac_and_gpu_verify_rows_have_no_kill(self) -> None:
+    def test_remote_verify_rows_show_the_verified_kill(self) -> None:
         for target in ("hana-gpu", "mac"):
             for verified in (True, False):
                 with self.subTest(target=target, verified=verified):
-                    page, _ = self.remote_verify_kill_page(target, verified=verified)
+                    page, reference = self.remote_verify_kill_page(target, verified=verified)
                     row, = (row for row in page["walk"] if row.get("machine") == target
                             and (target != "mac" or row.get("kind") == "mac-build"))
-                    self.assertIsNone(row.get("kill_ref"))
+                    self.assertEqual(row.get("kill_ref"), reference if verified else None)
 
     def test_direct_cloud_gate_has_no_kill(self) -> None:
         page = self.cloud_owner_page("gate")

@@ -2168,16 +2168,15 @@ try {
           ];
           const below = readings.outside_gate.outside_queue.find(row => row.pid === 8102);
           assert.ok(below, 'The fixture needs an outside test command.');
-          for (const row of rows) assert.equal(row.kill_ref, undefined, row.key);
-          // Test the control with supplied offers before we test the references from the feed.
-          const controls = structuredClone(rows);
-          for (const [index, row] of controls.slice(0, 5).entries()) {
-            row.kill_ref = String(index + 1).repeat(64);
+          assert.equal(below.kill_ref, aws.kill_ref);
+          for (const row of [ciLinux, ciMac]) assert.equal(row.kill_ref, undefined);
+          for (const row of [local, aws, guest, gpu, mac]) {
+            assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
             everyRowOffers[row.kill_ref] = {...killOffer, step:row.title.step};
           }
           const outsideBelow = {...below, kill_ref:'f'.repeat(64)};
           everyRowOffers[outsideBelow.kill_ref] = killOffer;
-          servedReading = {...base, walk:controls, waiters:[], held_places:[], outside_queue:[outsideBelow],
+          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
             staff_names:{...reading.staff_names, ...remote.staff_names}};
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
@@ -2202,7 +2201,7 @@ try {
           assert.equal(direct.kill_ref, undefined);
           assert.equal(unplaced.kill_ref, undefined);
           assert.equal(readings.macroute_running.walk.find(row => row.kind === 'mac-build').kill_ref, undefined);
-          for (const row of [below, placed, unknown]) {
+          for (const row of [placed, unknown]) {
             assert.match(row.kill_ref ?? '', /^[a-f0-9]{64}$/);
             everyRowOffers[row.kill_ref] = {handle:'a'.repeat(64), pid:row.pid, started_by:row.ci_label || 'Unknown',
               recipient_name:'', step:row.command || row.title.step, message:''};
@@ -2215,12 +2214,12 @@ try {
           const withOffers = await readControls();
           assert.equal(withOffers.length, servedReading.walk.length + servedReading.outside_queue.length);
           for (const [name, button] of withOffers) {
-            const available = name === 'row:every-placed' || name.startsWith('outside:');
+            const available = !['row:every-ci-linux', 'row:every-ci-mac', 'row:every-unplaced', 'row:every-cloud'].includes(name);
             assert.equal(button, available ? 'Kill this run' : null, name);
           }
           const titles = await evaluate(`[...document.querySelectorAll('#walk tr[data-tip^="row:every-"] .kill')]
             .filter(cell => !cell.querySelector('.kill-run')).map(cell => cell.title)`);
-          assert.deepEqual(titles, Array(rows.length + 2).fill('Kill is not available for this run yet'));
+          assert.deepEqual(titles, Array(4).fill('Kill is not available for this run yet'));
           assert.equal(await evaluate(`(() => {
             document.querySelector('#walk tr[data-tip="row:every-placed"] .kill-run').click();
             const hidden = document.querySelector('#kill-dialog').open &&

@@ -4530,6 +4530,8 @@ class OutsideQueueScan:
         self.boot_now = time.clock_gettime(time.CLOCK_BOOTTIME)
         self.groups: dict[int, Path | None] = {}
         self.for_table = for_table
+        self.running = inputs.running
+        self.gate_runs: dict[tuple[int, str], str] | None = None
         self.commands: dict[int, tuple[str, ...]] = {}
         self.native_sessions: dict[int, str | OutsideThreadHost | OutsideIdentityUnreadable] = {}
         self.herdr_pids: set[int] = set()
@@ -4719,14 +4721,27 @@ class OutsideQueueScan:
             pid = row["pid"]
             if not command.over_limit:
                 continue
-            if self.for_table and pid > 1:
-                row["kill_ref"] = kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference
-            if (caller := self.agent_owner(pid)) is None:
-                continue
-            if (owner := self.staff_members.fixed_owner_labels(caller.id)) is not None:
+            caller = self.agent_owner(pid)
+            if caller is not None and (owner := self.staff_members.fixed_owner_labels(caller.id)) is not None:
                 row["unit"] = staff_unit(owner)
                 row["owner"] = public_queue_text(owner.session)
+            if self.for_table and pid > 1:
+                row["kill_ref"] = (self.gate_run_reference(pid)
+                                   or kill_action.OutsideKillCandidate(pid, row["start_time"], row["command"]).reference)
             rows[index] = replace(command, caller=caller)
+
+    def gate_run_reference(self, pid: int) -> str:
+        """A row below a test run with a stop route stops through that run, so both rows share one Kill (List 1010)."""
+        if self.gate_runs is None:
+            try:
+                targets = kill_action.gate_targets(self.running, host_name(), lambda: self.staff_members.members,
+                                                   lambda: gate.process_table(PROC))
+            except (OSError, ValueError):
+                targets = {}
+            self.gate_runs = {(target.candidate.row_pid, target.candidate.row_start): reference
+                              for reference, target in targets.items()}
+        return next((reference for ancestor in self.ancestors(pid)
+                     if (reference := self.gate_runs.get((ancestor, self.processes[ancestor].start)))), "")
 
     def has_queue_work(self, pids: Iterable[int], scopes: set[Path]) -> bool:
         return any(pid in self.queued or pid in self.queue_ancestors or (
@@ -4974,9 +4989,7 @@ def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_ac
             targets[candidate.reference] = kill_action.ProcessTarget(candidate, kill_action.RowProcess("natedev"), "Unknown")
             continue
         route = kill_action.outside_stop_route(candidate, caller.id)
-        if isinstance(route, kill_action.NoStopRoute):
-            targets[candidate.reference] = kill_action.ProcessTarget(candidate, kill_action.RowProcess("natedev"), row["owner"])
-        else:
+        if not isinstance(route, kill_action.NoStopRoute):
             targets[candidate.reference] = kill_action.OutsideKillTarget(
                 candidate, route, *kill_action.notice_recipient(members, caller))
     return targets
@@ -5448,7 +5461,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             target = kill_action.queued_target(run, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return "" if isinstance(target, (kill_action.NoStopRoute, kill_action.GateKillTarget)) else target.candidate.reference
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
 
     def verify_owner_kill_reference(run: LiveBuildRun, session: str) -> str:
         """Use the Verify owner when the step has no local holder."""
@@ -5461,7 +5474,26 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             target = kill_action.verify_owner_target(run, session, members.members, processes)
         except (OSError, ValueError):
             return ""
-        return "" if isinstance(target, (kill_action.NoStopRoute, kill_action.GateKillTarget)) else target.candidate.reference
+        return "" if isinstance(target, kill_action.NoStopRoute) else target.candidate.reference
+
+    def remote_verify_kill_reference(step: admission_records.RunningStep) -> str:
+        owner = kill_action.remote_verify_owner(step, machine)
+        return (verify_owner_kill_reference(owner.run, owner.session)
+                if isinstance(owner, kill_action.RemoteVerifyOwner) else "")
+
+    def gate_kill_reference(step: admission_records.RunningStep) -> str:
+        """A test run row gets Kill when its copies.py run has a checked gate.py child (List 1010)."""
+        nonlocal processes
+        run = kill_action.gate_candidate(step, machine, names)
+        if not isinstance(run, kill_action.GateRunCandidate):
+            return ""
+        try:
+            if processes is None:
+                processes = gate.process_table(PROC)
+            target = kill_action.gate_target(run, members.members, processes)
+        except (OSError, ValueError):
+            return ""
+        return target.candidate.reference if isinstance(target, kill_action.GateKillTarget) else ""
 
     def local_call_notes(step: admission_records.RunningStep | admission_records.WaitingStep) -> CallNotes:
         nonlocal processes
@@ -5616,6 +5648,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
+            # A test run on natedev stops through its copies.py run, as on AWS (List 1010 row c).
+            elif reference := gate_kill_reference(running[0]):
+                walk[-1]["kill_ref"] = reference
         elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
               and isinstance(held.identity, admission_records.EndedStepFacts)
               and isinstance(held.identity.staff_id, str)
@@ -5638,13 +5673,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     remote_groups: set[str] = set()
     hidden_hold_keys: set[str] = set()
 
-    def replace_hold_with_remote_row(run: LiveBuildRun | NoLiveBuildRun) -> None:
+    def replace_hold_with_remote_row(run: LiveBuildRun | NoLiveBuildRun, row: RunRow | MacBuildRow) -> None:
         if not isinstance(run, LiveBuildRun):
             return
         held = held_run_rows.get(admission_records.run_owner(run.pid, run.start_time))
         if held is None or (key := held.get("run_key")) is None:
             return
         hidden_hold_keys.add(key)
+        if "kill_ref" not in row and (reference := held.get("kill_ref")):
+            row["kill_ref"] = reference
 
     guest_placements: set[str] = set()
     guest_cleanup: list[str] = []
@@ -5749,7 +5786,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 guest_placements.add(step.mac_placement)
             if cleanup_unconfirmed:
                 guest_cleanup.append(f"{named.name} · {admission_state.GUEST_CLEANUP_UNCONFIRMED}")
-                replace_hold_with_remote_row(step.owner_run)
+                replace_hold_with_remote_row(step.owner_run, remote_row)
                 continue
             if guest:
                 remote_row["guest_run"] = {"target": placement.GUEST_GATE_REASON_LABEL, "attempt": guest.attempt}
@@ -5781,9 +5818,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 remote_row["assignment_target"] = step.assignment_target or step.assignment_host
                 if remote_row["machine"] == "hana-gpu" or remote_row["assignment_target"] == "hana-gpu":
                     remote_row = {**remote_row, **aws_prices.gpu(step, zone)}
+            if reference := gate_kill_reference(step) or remote_verify_kill_reference(step):
+                remote_row["kill_ref"] = reference
             if (remote_row.get("guest_run") or remote_row.get("guest_unconfirmed")
                     or remote_row.get("scaler_run") or remote_row.get("assignment_target")):
-                replace_hold_with_remote_row(step.owner_run)
+                replace_hold_with_remote_row(step.owner_run, remote_row)
             walk.append(remote_row)
             continue
         if isinstance(memory, admission_records.UnownedSliceMemory):
@@ -6021,12 +6060,15 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                                    source_folder=source.folder if source is not None else "",
                                    verify_source_missing=verify_source_missing,
                                    tooltip_owner=members.placement_tooltip_owner(placed) if placed is not None else None)
+            if (placed is not None and not kill_action.mac_ci(build)
+                    and (reference := remote_verify_kill_reference(placed))):
+                mac_row["kill_ref"] = reference
             work_rows.append(mac_row)
             if placed is not None:
                 merge_notes = step_merge_fields(placed)
                 if "merge_group" in merge_notes:
                     mac_row["merge_group"] = merge_notes["merge_group"]
-                replace_hold_with_remote_row(placed.owner_run)
+                replace_hold_with_remote_row(placed.owner_run, mac_row)
     # The held slot still contributes to memory totals (List 718).
     work_rows = [row for row in work_rows
                  if not row.get("between_steps") or row.get("run_key") not in hidden_hold_keys]

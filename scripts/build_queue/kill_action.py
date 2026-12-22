@@ -1101,7 +1101,7 @@ class LiveReads:
         return memory_admit.process_table(PROC)
 
 
-def live_gate_targets(_reads: LiveReads) -> dict[str, GateKillTarget | ProcessTarget]:
+def live_gate_targets(reads: LiveReads) -> dict[str, GateKillTarget | ProcessTarget]:
     machine = store.host_name()
     if machine != "natedev":
         return {}
@@ -1111,6 +1111,9 @@ def live_gate_targets(_reads: LiveReads) -> dict[str, GateKillTarget | ProcessTa
         for build in reading.builds:
             if target := mac_target(build):
                 targets[target.candidate.reference] = target
+    with suppress(OSError, ValueError, admission_wire.AdmissionUnavailable):
+        targets.update(gate_targets((entry.step for entry in reads.view.explanation.running), machine,
+                                    lambda: reads.members, lambda: reads.processes))
     return targets
 
 
