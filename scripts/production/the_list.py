@@ -47,7 +47,7 @@ from scripts.production import (
 )
 from scripts.production import list_destination, not_before
 from scripts.production.followers import FOLLOW_SOURCE as FOLLOW_SOURCE
-from scripts.production import list_records
+from scripts.production import list_records, new_records
 from scripts.production.list_records import (
     AFTER_CONDITION as AFTER_CONDITION, AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
     AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
@@ -1271,6 +1271,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
     if item.question_history:
         fields["question_history"] = item.question_history
+    if item.record_details:
+        fields["record_details"] = new_records.encode(item.record_details)
     if item.question_registration:
         fields["question_registration"] = item.question_registration
     if item.conversation is not None:
