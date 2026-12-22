@@ -354,12 +354,59 @@ A refresh clears a failed action notice when the saved row changes or leaves the
 ## Words of the List
 
 `config/workflow.conf` defines the words for states, marks and types.
-No page or tool uses the reader yet.
+Each List page reads the shown words once per build.
 `scripts/production/workflow.py` uses the common config reader once per pass.
 For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
 If the live file is missing, the reader uses the repository file.
 If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
+
+## Workflow scan
+
+No command or page uses the scan.
+`scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
+`scan(keeper)` takes no List lock and writes no files.
+It continues after a damaged record.
+It skips readable Closed records and records that disappear before the read.
+
+`workflow.read_rules()` reads the workflow for each type from `config/workflow.conf`.
+It reads each workflow, even if no type selects it.
+It applies local host overrides to marks and workflow rules.
+The start states, steps and end states form separate sets.
+`none` gives an empty set. A missing or blank end for Plan also gives an empty set.
+`findings(items, rules)` uses these rules without reading a file or the clock.
+It accepts Answered and Feature.
+
+Each finding gives the item number, kind and cause.
+The cause groups records with the same fault.
+It uses fixed keys and contains no title or item number.
+A change to a shown word leaves the cause unchanged.
+
+| Kind | Condition | Cause |
+| --- | --- | --- |
+| `UNREADABLE` | `list_records.load` cannot read the record, even if its state is Closed. | `unreadable/<error class>` |
+| `NO_TYPE` | `recorded_item_type` returns `NoItemType`. It ignores the title. | `no_type/none/none` |
+| `STATE` | The item is New or Scheduled and the workflow omits that start state. | `state/<workflow>/<state>` |
+| `STEP` | The workflow omits the step that `shown_step` returns. A Task also permits each code step. | `step/<workflow>/<step>` |
+| `STEP_MISSING` | A Working item has no current step and its workflow has steps. | `step_missing/<workflow>/none` |
+| `MARK` | The file omits the mark. An item without a type uses `none` for the workflow. | `mark/<workflow>/<mark>` |
+
+### Clean days
+
+`scripts/production/scan_days.py` uses dates in nate's time zone.
+`with_result` adds the findings from all scans on each date.
+A day counts once as clean if every scan that day finds zero faults.
+`clean_days` counts clean days after the last day with a finding.
+A day without a scan leaves the count unchanged.
+
+The caller supplies the dates and the limits from `config/the_list.conf`.
+`decide` applies the first rule that matches.
+
+1. Return `REMOVE` when the count reaches `workflow_scan.clean_days` (14).
+2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
+3. Return `CONTINUE` otherwise.
+
+After the question, the scan continues until the count reaches the clean day limit.
 
 ## Owner report
 
