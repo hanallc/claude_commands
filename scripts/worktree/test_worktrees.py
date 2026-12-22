@@ -1162,6 +1162,71 @@ for path in paths:
                 self.assertEqual((new_tasks / "task.output").read_text(), former.name)
         self.assertEqual(list(shown.parent.iterdir()), [shown])
 
+    def test_unit_rename_keeps_only_the_live_directors_project_folders(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.trees / "origin/fixture-unit/edit"
+        new = old.parent.with_name("renamed-unit") / old.name
+        sibling = old.with_name("test")
+        projects = self.home / ".claude/projects"
+        temp = self.root / f"session-root/fixture-unit/unit/tmp/claude-{os.getuid()}"
+        for checkout in (old, sibling):
+            _ = self.add_linked_tree(main, checkout, checkout.name)
+            for root in (projects, temp):
+                folder = root / worktree_links.project_folder(checkout)
+                folder.mkdir(parents=True)
+                _ = (folder / "data").write_text(checkout.name)
+        director = worktree_links.SessionStart("director", 102, (old,))
+        other = worktree_links.SessionStart("director", 103, (old,))
+        opened = temp / worktree_links.project_folder(old) / "data"
+        uses = tmp_sweep.ProcessUsesKnown([(str(opened), director.pid, tmp_sweep.HOLDS_FILE)])
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(tmp_sweep, "lsof_paths", return_value=uses),
+              patch.object(tmp_sweep, "process_paths", return_value=uses),
+              patch.object(worktree_links, "live_session_starts") as starts):
+            rename = worktrees.unit_folder_rename(old, new)
+            assert rename is not None
+            with rename.hold_copy_allocations(), rename.hold_outputs():
+                starts.return_value = worktree_links.SessionStarts((director, other), ())
+                with self.assertRaisesRegex(ValueError, "live session director"):
+                    rename.finish(director_pids=frozenset({director.pid}))
+                self.assertFalse(new.parent.exists())
+                for checkout in (old, sibling):
+                    self.assertEqual(self.git(checkout, "branch", "--show-current"), checkout.name)
+                    for root in (projects, temp):
+                        self.assertEqual((root / worktree_links.project_folder(checkout) / "data").read_text(), checkout.name)
+                starts.return_value = worktree_links.SessionStarts((director,), ())
+                rename.finish(director_pids=frozenset({director.pid}))
+        for checkout in (old, sibling):
+            current = new.with_name(checkout.name)
+            self.assertFalse(os.path.lexists(checkout))
+            self.assertEqual(self.git(current, "branch", "--show-current"), checkout.name)
+            for root in (projects, temp):
+                kept, absent = (checkout, current) if checkout == old else (current, checkout)
+                folder = root / worktree_links.project_folder(kept)
+                self.assertFalse(folder.is_symlink())
+                self.assertEqual((folder / "data").read_text(), checkout.name)
+                self.assertFalse(os.path.lexists(root / worktree_links.project_folder(absent)))
+
+        for root in (projects, temp):
+            folder = root / worktree_links.project_folder(new)
+            folder.mkdir()
+            _ = (folder / "data").write_text("new session")
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktree_links, "live_session_starts", return_value=worktree_links.SessionStarts((), ())),
+              patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
+            reverse = worktrees.unit_folder_rename(new, old)
+            assert reverse is not None
+            with reverse.hold_copy_allocations(), reverse.hold_outputs():
+                reverse.finish()
+        self.assertEqual(self.git(old, "branch", "--show-current"), old.name)
+        self.assertFalse(os.path.lexists(new))
+        for root in (projects, temp):
+            for checkout, content in ((old, old.name), (new, "new session")):
+                folder = root / worktree_links.project_folder(checkout)
+                self.assertFalse(folder.is_symlink())
+                self.assertEqual((folder / "data").read_text(), content)
+
     def test_unit_move_refuses_when_descendant_holds_move_lease(self) -> None:
         self.layout_fixture()
         old = self.make_layout("demo", "edit")
