@@ -376,6 +376,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         members = staff.StaffSnapshot((morty,))
         wire = Mock(side_effect=[stopped, sent, stopped, stopped, stopped, sent])
         with (patch.object(staff, "snapshot", return_value=members),
+              patch("scripts.message.send.review_copies", return_value=0),
               patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
             for count in range(1, 5):
@@ -1468,11 +1469,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         pending = list_question_delivery.ask_question(keeper, item.id, request, status)
         assert isinstance(pending, change_page.PageQuestionSend)
         refused = question_outcome("refused", "producer offline")
-        with (patch.object(change_page, "send_question", side_effect=[refused, refused, question_outcome()]) as send,
-              patch.object(status, "alert_studio_failure"), redirect_stderr(StringIO()),
+        ended = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("retry", "waiting", "", not_arrived="limit"))
+        with (patch.object(change_page, "send_question", side_effect=[(ended, "limit"), refused, refused, question_outcome()]) as send,
+              patch.object(status, "alert_studio_failure") as alert, redirect_stderr(StringIO()),
               patch.object(serve, "loaded_module_stamps", return_value={})):
             change_page.deliver(pending, status)
-            for _ in range(2):
+            alert.assert_not_called()
+            self.assertEqual(change_page.read_question_attempt(status.path(pending.page, pending.row)).state,
+                             delivery_state.QuestionSendState.UNKNOWN)
+            for _ in range(3):
                 self.server.next_code_check = 0
                 self.server.next_question_resend = 0
                 serve.ReviewLinksServer.service_actions(self.server)
@@ -1482,7 +1487,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertFalse(thread.is_alive())
         saved = change_page.read_question_attempt(status.path(pending.page, pending.row))
         self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
-        self.assertEqual([call.args for call in send.call_args_list], [(keeper, saved.message, saved.message_id)] * 3)
+        self.assertEqual([call.args for call in send.call_args_list], [(keeper, saved.message, saved.message_id)] * 4)
 
     def test_list_question_claim_failure_and_explicit_new_ask(self) -> None:
         keeper = self.configure_list_keeper().id

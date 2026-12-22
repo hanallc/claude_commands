@@ -5418,7 +5418,6 @@ def missing_recipients(recipients: tuple[staff.StaffId, ...], previous: tuple[st
 def unreported_failures(feedback: list_records.PageFeedback, previous: tuple[staff.StaffId, ...],
                         failures: list[change_page.DeliveryFailure]) -> list[change_page.DeliveryFailure]:
     """Alert once for each person, also when an alert for another person left."""
-    failures = [failure for failure in failures if failure.recipient not in feedback.stop_alerted]
     if feedback.state != "alerted" and not feedback.alerted_to:
         return failures
     return [failure for failure in failures if failure.recipient not in previous]
@@ -5426,29 +5425,41 @@ def unreported_failures(feedback: list_records.PageFeedback, previous: tuple[sta
 
 def record_timer_stops(keeper: staff.StaffId, item: list_records.ListItem, feedback: list_records.PageFeedback,
                        failures: list[change_page.DeliveryFailure], members: staff.StaffSnapshot,
-                       message: str) -> list_records.PageFeedback:
-    """Keep each recipient's stops until arrival. Only an accepted alert ends the alert retry."""
+                       message: str, key: str) -> list_records.PageFeedback:
+    """Only the List alerts for stops before the sender saves a copy."""
     stops = dict(feedback.stopped_sends)
-    alerted = list(feedback.stop_alerted)
-    for person in feedback.confirmed_recipients:
-        _ = stops.pop(person, None)
+    groups = dict(feedback.stop_groups)
+    alerted = set(feedback.stop_alerted)
     for failure in failures:
         person = failure.recipient
-        if not isinstance(failure, change_page.UnconfirmedDelivery) or not isinstance(person, str):
+        if not isinstance(person, str):
+            continue
+        if not isinstance(failure, change_page.UnconfirmedDelivery) or failure.not_arrived:
+            _ = stops.pop(person, None)
+            continue
+        if not failure.stopped and person not in stops:
+            continue
+        from scripts.message.send import delivery_copy_limit, review_copies
+
+        if review_copies(key, person) or review_copies(key, f"staff:{person}"):
+            _ = stops.pop(person, None)
             continue
         if failure.stopped:
             stops[person] = stops.get(person, 0) + 1
-        if person in alerted:
-            continue
-        tries = change_page.stop_alert_tries(stops.get(person, 0), failure.not_arrived)
-        if tries:
-            missed = [change_page.DeliveryFailure(person, failure.not_arrived or "The List timer stopped the send.")]
+        if person not in groups:
+            groups[person] = secrets.token_hex(16)
+        if person not in alerted and stops[person] >= delivery_copy_limit():
+            missed = [change_page.DeliveryFailure(person, "The List timer stopped the send.")]
             targets = delivery_alert_targets(keeper, item, members, missed)
-            if change_page.alert_delivery_failures(missed, tries, source=list_records.folder(keeper) / f"{item.id}.md",
-                    row=item.id, message=message, recipients=targets, attempt=feedback.request,
+            if change_page.alert_delivery_failures(missed, stops[person], source=list_records.folder(keeper) / f"{item.id}.md",
+                    row=item.id, message=message, recipients=targets, attempt=groups[person],
                     title="List feedback needs attention", allow_failed_recipient=True):
-                alerted.append(person)
-    return replace(feedback, stopped_sends=tuple(stops.items()), stop_alerted=tuple(alerted))
+                alerted.add(person)
+    for person in feedback.confirmed_recipients:
+        _ = stops.pop(person, None)
+    return replace(feedback, stopped_sends=tuple(stops.items()),
+                   stop_groups=tuple((person, groups[person]) for person in stops if person in groups),
+                   stop_alerted=tuple(person for person in stops if person in alerted))
 
 
 def send_start_notice(owner: staff.StaffId, words: str, key: str
@@ -5467,7 +5478,7 @@ def pending_start_notice(keeper: staff.StaffId, item: list_records.ListItem, sav
     if result.stopped or result.not_arrived:
         saved = saved.with_failures((owner,), members)
     failure = change_page.UnconfirmedDelivery(owner, "", stopped=result.stopped, not_arrived=result.not_arrived)
-    return record_timer_stops(keeper, item, saved, [failure], members, saved.words)
+    return record_timer_stops(keeper, item, saved, [failure], members, saved.words, saved.request)
 
 
 def deliver_studio_notice(keeper: staff.StaffId, identity: str, request: str) -> None:
@@ -5527,7 +5538,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         attempted = True
         members = staff.snapshot()
         previous = feedback.failed_recipients
-        if previous and not any(person in members.rows_by_id for person in recipients):
+        if previous and not any(person in members.rows_by_id or person in dict(feedback.stopped_sends)
+                                for person in recipients):
             outcome = change_page.FailedDelivery(feedback.request, source, item.id,
                                                  missing_names(previous, members, feedback.recipient_names))
             return feedback
@@ -5544,8 +5556,12 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         missing = missing_recipients(recipients, previous, failures)
         feedback = replace(feedback.with_failures(missing, members),
                            confirmed_recipients=feedback.confirmed_recipients + confirmed_now)
-        feedback = record_timer_stops(delivery.keeper, item, feedback, failures, members, message)
+        prior_groups = dict(feedback.stop_groups)
+        feedback = record_timer_stops(delivery.keeper, item, feedback, failures, members, message, key)
+        previous = tuple(person for person in previous if person not in prior_groups)
         failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+        alert_attempt = next((f"failure:{prior_groups[person]}" for person in recipients
+                              if person in prior_groups and any(f.recipient == person for f in failed)), feedback.request)
         if feedback.typed_words:
             if failed:
                 report_error = (isinstance(delivery, RepairFeedbackDelivery)
@@ -5557,7 +5573,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                     return feedback
                 targets = delivery_alert_targets(delivery.keeper, item, members, failed)
                 reached = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=message,
-                    recipients=targets, attempt=feedback.request, title="List feedback needs attention",
+                    recipients=targets, attempt=alert_attempt, title="List feedback needs attention",
                     allow_failed_recipient=True)
                 return replace(feedback, state="alerted" if reached else "pending",
                                alerted_to=missing_names(targets, members) if reached else "")
@@ -5581,7 +5597,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if isinstance(delivery, review_actions.StudioNoticeDelivery):
             row = f"{item.id}/Studio/{feedback.request}"
             page = change_page.ReviewPage(source, source.parent, (row,), "")
-            saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
+            saved = change_page.MessageDelivery(page, row, recipients, message, alert_attempt)
             status = delivery.alert_status
             if failures:
                 outcome = change_page.FailedDelivery(feedback.request, source, item.id, failures[-1].error)
@@ -5610,7 +5626,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         owners = (tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in feedback.failed_recipients)
                   if no else delivery_alert_targets(delivery.keeper, item, members, failures))
         reached = change_page.alert_delivery_failures(failures, 1, source=source, row=item.id, message=message,
-            recipients=owners, attempt=feedback.request, title="List No needs attention" if no else "List feedback needs attention",
+            recipients=owners, attempt=alert_attempt, title="List No needs attention" if no else "List feedback needs attention",
             allow_failed_recipient=not no)
         if reached:
             return replace(feedback, state="alerted", alerted_to=missing_names(owners, members))
@@ -5826,7 +5842,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         return change_page.DeliveryUnconfirmed() if words_unconfirmed else change_page.DeliveryConfirmed()
     keeper, item, ask = found
     members = staff.snapshot()
-    if all(entry["reported"].get(person) and person not in members.rows_by_id for person in recipients):
+    stops = entry.get("stopped_sends", {}).copy()
+    if all(entry["reported"].get(person) and person not in members.rows_by_id and person not in stops
+           for person in recipients):
         return go_words_status(ledger, go_id)
     target = members.by_id(ask.target)
     message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
@@ -5844,7 +5862,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
         failures = send_to_recipients(targets, text, key, members, confirm=ask.kind is list_records.AskKind.CHOICE,
                                       pending=pending_words)
         unconfirmed.update(failure.recipient for failure in failures
-                           if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str))
+                           if isinstance(failure, change_page.UnconfirmedDelivery) and isinstance(failure.recipient, str)
+                           and not failure.not_arrived and not failure.stopped)
         return [failure for failure in failures if failure.recipient not in unconfirmed]
 
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
@@ -5880,24 +5899,53 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     if failures and ask.kind is list_records.AskKind.CHOICE:
         missed_people = (failure.recipient for failure in failures if isinstance(failure.recipient, str))
         reason = missing_names(missed_people, members, ((ask.target, entry.get("target_name", staff.NAME_UNAVAILABLE)),)) + ": " + reason
-    if not new:
-        if failures:
-            return change_page.FailedDelivery(go_id, source, item.id, reason)
-        if unconfirmed:
-            return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
-        if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
-            return change_page.DeliveryUnconfirmed()
-        return change_page.DeliveryConfirmed()
-    owners = delivery_alert_targets(keeper, item, members, failures)
-    _ = change_page.alert_delivery_failures(new, 1, source=source, row=item.id, message=message,
-                                            recipients=owners, attempt=go_id, allow_failed_recipient=True,
-                                            title="List answer needs attention" if ask.kind is list_records.AskKind.CHOICE
-                                            else "List Go needs attention")
+    # Older records used one mark for both the log and the alert.
+    alerted = entry.get("alerted", entry["reported"]).copy()
+    missed = {failure.recipient: failure for failure in failures}
+    hard: list[change_page.DeliveryFailure] = []
+    title = "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
+    for person in recipients:
+        failure = missed.get(person)
+        stopped = isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped
+        if person in sent and person not in pending_words:
+            _ = stops.pop(person, None)
+            continue
+        if stopped or person in unconfirmed or person in pending_words:
+            if not stopped and person not in stops:
+                continue
+            from scripts.message.send import delivery_copy_limit, review_copies
+
+            if review_copies(key, person) or review_copies(key, f"staff:{person}"):
+                _ = stops.pop(person, None)
+                continue
+            tries = stops[person] = stops.get(person, 0) + int(stopped)
+            if tries >= delivery_copy_limit() and not alerted.get(person):
+                timeout = [change_page.DeliveryFailure(person, "The List timer stopped the send.")]
+                owners = delivery_alert_targets(keeper, item, members, failures or timeout)
+                if change_page.alert_delivery_failures(timeout, tries, source=source, row=item.id, message=message,
+                        recipients=owners, attempt=go_id, allow_failed_recipient=True, title=title):
+                    alerted[person] = True
+        elif failure is not None:
+            _ = stops.pop(person, None)
+            if not isinstance(failure, change_page.UnconfirmedDelivery) and not alerted.get(person):
+                hard.append(failure)
+    if hard:
+        owners = delivery_alert_targets(keeper, item, members, failures)
+        _ = change_page.alert_delivery_failures(hard, 1, source=source, row=item.id, message=message,
+                                               recipients=owners, attempt=go_id, allow_failed_recipient=True, title=title)
+        alerted.update(dict.fromkeys((str(f.recipient) for f in hard), True))
     reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
     for recipient in reported:
         _ = the_list.log_go_not_delivered(keeper, item.id, go_id, recipient)
-    go_ledger.mark_reported(ledger, go_id, reported)
-    return change_page.FailedDelivery(go_id, source, item.id, reason)
+    if reported or stops != entry.get("stopped_sends", {}) or alerted != entry.get("alerted", entry["reported"]):
+        go_ledger.mark_reported(ledger, go_id, reported, stops=stops, alerted=alerted)
+    if failures:
+        return change_page.FailedDelivery(go_id, source, item.id, reason)
+    if unconfirmed:
+        return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
+    if pending_words or not set((*pending, *words_unconfirmed)) <= set(sent):
+        return change_page.DeliveryUnconfirmed()
+    return change_page.DeliveryConfirmed()
 
 
 RECOVERY_ERRORS = (KeyError, OSError, ValueError, staff.StaffRefused, RuntimeError, subprocess.SubprocessError)

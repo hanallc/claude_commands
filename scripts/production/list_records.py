@@ -505,6 +505,7 @@ class PageFeedback:
     failed_recipients: tuple[staff.StaffId, ...] = ()
     stopped_sends: tuple[tuple[staff.StaffId, int], ...] = ()
     stop_alerted: tuple[staff.StaffId, ...] = ()
+    stop_groups: tuple[tuple[staff.StaffId, str], ...] = ()
 
     @property
     def has_user_words(self) -> bool:
@@ -3846,6 +3847,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     if not isinstance(names, dict):
         raise ListError("invalid feedback names")
     stops = cast(dict[str, int], fields.get("stopped_sends", {}))
+    groups = cast(dict[str, str], fields.get("stop_groups", {}))
     return PageFeedback(request, words, state, alerted_to,
                         UnreadUpdate(target) if target else NoUnreadUpdate.ABSENT,
                         ReportVerdict.NOT_FIXED if action == "not works" else action,
@@ -3861,5 +3863,6 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
                         failed_recipients=recipients("failed_recipients"),
                         stopped_sends=tuple((staff_id(person, "recipient"), count) for person, count in stops.items()),
                         stop_alerted=recipients("stop_alerted"),
+                        stop_groups=tuple((staff_id(person, "recipient"), group) for person, group in groups.items()),
                         carries_action_words=fields.get("carries_action_words") is True,
                         action_words_unconfirmed=fields.get("action_words_unconfirmed") is True, priority=priority)

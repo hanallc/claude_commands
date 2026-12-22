@@ -62,7 +62,8 @@ class ListPageDeliveryTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_not_fixed_shows_delivery_status_below_the_selected_chip(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=1\npage_request_timeout_seconds=4\npage_delivery_window_seconds=1\n")
         reason = "The owner cannot receive messages."
         outcomes = (
             (change_page.DeliveryUnconfirmed(held=True), "Saved. The sender has not confirmed delivery."),

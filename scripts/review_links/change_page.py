@@ -3443,18 +3443,6 @@ class UnconfirmedDelivery(DeliveryFailure):
     stopped: bool = False
 
 
-def stop_alert_tries(count: int, not_arrived: str) -> int:
-    """A queue drain sends its own alert. The List reports stops that have no queue row."""
-    if not count and not not_arrived:
-        return 0
-    from scripts.message.send import delivery_copy_limit
-
-    limit = delivery_copy_limit()
-    if not_arrived:
-        return limit if not_arrived == send_result.stopped_copies(limit) else 0
-    return count if count >= limit else 0
-
-
 def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str | OutboundReviewMessage, *,
               key: str, skipped: set[staff.StaffId] | None = None,
               pending_recipients: set[staff.StaffId] | None = None,
@@ -3469,16 +3457,18 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
         try:
             result = outbound.send(target, sender, key)
             if isinstance(result, DeliveryUnconfirmed):
-                if result.kept and kept_recipients is not None and (accept_kept_staff or not result.needs_staff_receipt):
+                if result.not_arrived or result.stopped:
+                    failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
+                                                        needs_staff_receipt=result.needs_staff_receipt, held=result.held,
+                                                        stopped=result.stopped, not_arrived=result.not_arrived))
+                elif result.kept and kept_recipients is not None and (accept_kept_staff or not result.needs_staff_receipt):
                     kept_recipients.add(target)
                 elif (confirm or result.needs_staff_receipt) and result.held:
                     ended.append(UnconfirmedDelivery(target, "The sender keeps the message for later delivery.",
-                                                     needs_staff_receipt=result.needs_staff_receipt, held=True,
-                                                     not_arrived=result.not_arrived))
+                                                     needs_staff_receipt=result.needs_staff_receipt, held=True))
                 elif confirm or result.needs_staff_receipt:
                     failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
-                                                        needs_staff_receipt=result.needs_staff_receipt, stopped=result.stopped,
-                                                        not_arrived=result.not_arrived))
+                                                        needs_staff_receipt=result.needs_staff_receipt))
                 elif pending_recipients is not None:
                     pending_recipients.add(target)
             if isinstance(result, DeliveryConfirmed):
@@ -4160,6 +4150,15 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         # A PENDING result lacks the handoff that KEPT and QUEUED prove.
         failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
+    # The sender already alerts for an ended group. Keep the reply open for a receipt.
+    remaining = [failure for failure in failures
+                 if not isinstance(failure, UnconfirmedDelivery) or not failure.not_arrived]
+    if failures and not remaining:
+        status.release_owned_claims((delivery.attempt,))
+        if studio:
+            status.defer_studio_notice(status.path(page, delivery.row), delivery)
+        return DeliveryUnconfirmed(held=True)
+    failures = remaining
     if failures and tracked_review and all(isinstance(failure, UnconfirmedDelivery) and failure.held for failure in failures):
         status.mark_review_held(delivery)
     if (all(isinstance(failure, UnconfirmedDelivery) for failure in failures)

@@ -18,10 +18,6 @@ HANDOFF_UNREAD = "the earlier copy has durable acceptance but its handoff is unr
 REPEAT_GUARD_DETAIL = "repeat guard: "
 
 
-def stopped_copies(limit: int) -> str:
-    return f"the sender stopped before it knew the result of {limit} copies"
-
-
 class HandoffWait(StrEnum):
     RESUME = "resume"
     BATCH = "batch"

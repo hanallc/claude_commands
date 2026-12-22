@@ -40,6 +40,8 @@ class GoRecord(TypedDict):
     used: bool
     sent: dict[str, bool]
     reported: dict[str, bool]
+    stopped_sends: NotRequired[dict[str, int]]
+    alerted: NotRequired[dict[str, bool]]
     tracks_request: NotRequired[Literal[True]]
     origin: NotRequired[Literal["Studio"]]
     feedback: NotRequired[str]
@@ -68,15 +70,20 @@ def _read(path: Path) -> GoRecord:
     value = cast(object, json.loads(path.read_text(encoding="utf-8")))
     fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
     states = [fields.get(name) for name in ("sent", "reported")]
-    optional = {"origin", "feedback", "target_name", "tracks_request", "words_unconfirmed", "copy_fallback"}
+    states.append(fields.get("alerted", {}))
+    stops = fields.get("stopped_sends", {})
+    optional = {"alerted", "stopped_sends", "origin", "feedback", "target_name", "tracks_request", "words_unconfirmed", "copy_fallback"}
     words_unconfirmed = fields.get("words_unconfirmed", [])
     if (fields.keys() - optional != GoRecord.__annotations__.keys() - optional
             or ("origin" in fields and fields["origin"] != "Studio") or not isinstance(fields["used"], bool)
              or ("tracks_request" in fields and fields["tracks_request"] is not True)
+            or not isinstance(stops, dict)
+            or not all(isinstance(name, str) and type(count) is int and count > 0
+                       for name, count in cast(dict[object, object], stops).items())
             or not isinstance(words_unconfirmed, list)
             or not all(isinstance(recipient, str) for recipient in cast(list[object], words_unconfirmed))
             or not all(isinstance(text, str) for name, text in fields.items()
-                       if name not in ("used", "sent", "reported", "tracks_request", "words_unconfirmed"))
+                       if name not in ("used", "sent", "reported", "alerted", "stopped_sends", "tracks_request", "words_unconfirmed"))
             or not all(isinstance(state, dict) and all(isinstance(name, str) and isinstance(done, bool)
                                                        for name, done in cast(dict[object, object], state).items())
                        for state in states)):
@@ -172,11 +179,17 @@ def mark_sent(root: Path, go_id: str, recipients: Iterable[staff.StaffId],
         atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
 
 
-def mark_reported(root: Path, go_id: str, recipients: Iterable[staff.StaffId]) -> None:
-    """Mark each recipient that the server reported to nate as not delivered."""
+def mark_reported(root: Path, go_id: str, recipients: Iterable[staff.StaffId], *,
+                  stops: dict[str, int], alerted: dict[str, bool]) -> None:
+    """Save the log and alert results separately for each recipient."""
     with locked(root):
         path = _path(root, go_id)
         entry = _read(path)
+        entry["alerted"] = alerted
+        if stops:
+            entry["stopped_sends"] = stops
+        else:
+            _ = entry.pop("stopped_sends", None)
         entry["reported"].update(dict.fromkeys(recipients, True))
         atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
 

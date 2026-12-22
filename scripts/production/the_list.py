@@ -1146,6 +1146,8 @@ def _log_content(content: LogContent) -> dict[str, object]:
                 fields["delivered_at"] = time_text(content.delivered_at)
         if content.recipient_names:
             fields["recipient_names"] = dict(content.recipient_names)
+        if content.stop_groups:
+            fields["stop_groups"] = dict(content.stop_groups)
         if content.stopped_sends:
             fields["stopped_sends"] = dict(content.stopped_sends)
         for name, recipients in (("additional_recipient", content.additional_recipients),
@@ -11905,7 +11907,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                 or (words_retry and feedback.action_words_unconfirmed)):
             return
         if _notice_replaced(item, feedback):
-            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="", stopped_sends=(), stop_alerted=())
+            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="", stopped_sends=(), stop_alerted=(), stop_groups=())
         else:
             result = send(item, feedback)
         if result == feedback:

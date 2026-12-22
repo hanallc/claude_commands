@@ -2911,6 +2911,14 @@ class ChangePageTests(unittest.TestCase):
                         stop.assert_not_called()
                 self.assert_record_cleared()
 
+        ended = subprocess.CompletedProcess([], 6, "RETRY: waiting\nSEND_NOT_ARRIVED: No receipt.", "")
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=ended) as run):
+            attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
+            delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt, (runner.id,))
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryUnconfirmed)
+            run.assert_called_once()
+
     def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
