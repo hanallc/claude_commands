@@ -1550,6 +1550,23 @@ def local_git_source(repo: Path, url: str) -> Path | RemoteHistory:
     return repo / url
 
 
+def shared_git_folder(checkout: git_files.Checkout) -> Path:
+    """Find the common Git folder that supplies the clone's only alternate object directory."""
+    alternates = checkout.common_dir / "objects/info/alternates"
+    fd = os.open(alternates, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(alternates)
+        objects = Path(os.fsdecode(stream.readline().removesuffix(b"\n")))
+        if stream.read(1) or not objects.is_absolute() or objects.name != "objects":
+            raise ValueError(alternates)
+    common = objects.parent
+    actual = checked_git(common, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")
+    if not common.samefile(actual):
+        raise ValueError(common)
+    return common
+
+
 def main_tip(refs: dict[str, str], prefix: str) -> str:
     """Give the main tip, or the master tip when main is absent."""
     return refs.get(prefix + "main", refs.get(prefix + "master", ""))
@@ -1557,7 +1574,8 @@ def main_tip(refs: dict[str, str], prefix: str) -> str:
 
 def repo_git_work(repo: Path) -> GitWork:
     """Check for a clean work tree, no stash, and all own commits on a remote main branch."""
-    head_path = git_files.at(repo).git_dir / "HEAD"
+    checkout = git_files.at(repo)
+    head_path = checkout.git_dir / "HEAD"
     try:
         fd = os.open(head_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -1591,8 +1609,13 @@ def repo_git_work(repo: Path) -> GitWork:
             if tip := main_tip(refs, f"refs/remotes/{remote}/"):
                 main.append(tip)
             continue
-        if checked_git(source, "rev-parse", "--show-prefix").strip():
-            return GitWork.UNREADABLE
+        try:
+            _ = source.lstat()
+        except FileNotFoundError:
+            source = shared_git_folder(checkout)
+        else:
+            if checked_git(source, "rev-parse", "--show-prefix").strip():
+                return GitWork.UNREADABLE
         source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")
         if tip := main_tip(source_refs, "refs/heads/"):
             main.append(tip)

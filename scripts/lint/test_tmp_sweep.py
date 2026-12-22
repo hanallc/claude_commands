@@ -30,7 +30,7 @@ from unittest import mock
 
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
-from scripts.lint import ended_work, sweep, tmp_sweep
+from scripts.lint import ended_work, session_sweep, sweep, tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import phase_reservation, recorder_state, work_record
 from scripts.copies.copies_test_support import copies_environment
@@ -3128,6 +3128,57 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         result = self.sweep()
         self.assert_reviewed(repo.parent)
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
+
+    def test_removed_worktree_requires_one_shared_object_source(self) -> None:
+        source = self.clone("base")
+        linked = self.tmp.parent / "linked"
+        common = source / ".git"
+        work = tmp_sweep.GitWork
+        for case, expected in (
+            ("saved", work.SAVED), ("own commit", work.UNSAVED), ("landed", work.SAVED),
+            ("missing", work.UNREADABLE), ("two", work.UNREADABLE), ("symlink", work.UNREADABLE),
+            ("relative", work.UNREADABLE), ("wrong name", work.UNREADABLE),
+            ("not common", work.UNREADABLE), ("existing", work.UNREADABLE),
+            ("lookup error", work.UNREADABLE), ("gone", work.UNREADABLE),
+        ):
+            with self.subTest(case=case):
+                repo = self.tmp.parent / case
+                self.git(source, "worktree", "add", "-q", "--detach", str(linked))
+                self.git(source, "clone", "-q", "--shared", str(linked), str(repo))
+                self.git(source, "worktree", "remove", str(linked))
+                alternate = repo / ".git/objects/info/alternates"
+                if case in ("own commit", "landed"):
+                    self.git(repo, "commit", "-qm", "local", "--allow-empty")
+                    if case == "landed":
+                        self.git(source, "fetch", "-q", str(repo), "HEAD")
+                        self.git(source, "merge", "-q", "--ff-only", "FETCH_HEAD")
+                if expected is work.UNREADABLE:
+                    # Keep the clone readable even when its shared objects disappear.
+                    self.git(repo, "repack", "-a", "-d", "-q")
+                if case == "missing":
+                    alternate.unlink()
+                elif case == "two":
+                    _ = alternate.write_bytes(alternate.read_bytes() * 2)
+                elif case == "symlink":
+                    alternate.symlink_to(alternate.rename(alternate.with_name("saved")))
+                elif case == "relative":
+                    _ = alternate.write_text(os.path.relpath(common / "objects") + "\n")
+                elif case == "wrong name":
+                    _ = alternate.write_text(str(common / "pack") + "\n")
+                elif case == "not common":
+                    (source / "objects").mkdir()
+                    _ = alternate.write_text(str(source / "objects") + "\n")
+                elif case == "existing":
+                    nested = source / "nested"
+                    nested.mkdir()
+                    self.git(repo, "remote", "set-url", "origin", str(nested))
+                elif case == "lookup error":
+                    self.git(repo, "remote", "set-url", "origin", str(source / "file/child"))
+                elif case == "gone":
+                    _ = common.rename(source / "moved")
+                self.assertIs(tmp_sweep.git_work(repo), expected)
+                if case == "landed":
+                    self.assertIsInstance(session_sweep.saved_repo_files(repo), session_sweep.SavedRepoFiles)
 
     def test_alternate_refs_without_a_remote_do_not_save_a_shared_clone(self) -> None:
         repo = self.clone("shared", "--shared")
