@@ -508,8 +508,11 @@ def seal_runtime(snapshot: Path) -> None:
 
 def restore_seed(snapshot: Path, root: Path) -> None:
     """Copy the private case files and keep the links to the sealed runtime."""
-    # save_fixture_seed excludes publication state at every depth.
     _ = subprocess.run([CP, "-a", "--", f"{snapshot}/.", str(root)], check=True)
+    # save_fixture_seed leaves out publication state, but an older seed can hold it.
+    publication = root / "config" / build_folders.FIXTURE_PUBLICATION_DIR
+    if publication.exists():
+        remove_tree(publication)
 
 
 def remove_tree(path: Path) -> None:
