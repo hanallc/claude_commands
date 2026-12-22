@@ -1,0 +1,126 @@
+"""Check the console once and send one urgent alert for each outage."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import Enum
+from http.client import HTTPConnection, HTTPException
+from pathlib import Path
+from typing import cast
+
+from scripts.alerts import switch
+from scripts.lib import atomic_file, conf, process_stop, user_zone
+from scripts.message import send_result, session_send
+from scripts.review_links.for_you import console_address
+
+CONSOLE_DOWN_ALERT = 81
+
+
+class Health(Enum):
+    ANSWERS = ""
+    NO_ANSWER = "The console does not answer."
+    NO_WRITES = "The disk refuses writes."
+
+
+def health() -> Health:
+    try:
+        address = console_address()
+        connection = HTTPConnection(address.host, address.port, timeout=2)
+        try:
+            connection.request("GET", "/console/health")
+            response = connection.getresponse()
+            # A server from before the health check answers with 404.
+            if response.status in (200, 404):
+                return Health.ANSWERS
+            if response.status == 503:
+                body = cast(object, json.loads(response.read()))
+                if isinstance(body, dict) and cast(dict[str, object], body).get("code") == "console_down":
+                    return Health.NO_WRITES
+        finally:
+            connection.close()
+    except (HTTPException, OSError, ValueError, subprocess.SubprocessError):
+        return Health.NO_ANSWER
+    return Health.NO_ANSWER
+
+
+@dataclass(frozen=True)
+class Outage:
+    since: datetime
+    sent: bool
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state = "sent" if self.sent else "pending"
+        atomic_file.write_text_atomic(path, f"{state} {self.since.isoformat()}\n")
+
+
+def outage(path: Path, now: datetime) -> Outage:
+    try:
+        state, stamp = path.read_text().strip().split()
+        since = datetime.fromisoformat(stamp)
+        if state in ("pending", "sent") and since.tzinfo is not None:
+            return Outage(since, state == "sent")
+    except (OSError, ValueError):
+        pass
+    first = Outage(now, False)
+    first.save(path)
+    return first
+
+
+def service_state() -> str:
+    try:
+        result = subprocess.run(["systemctl", "--user", "is-active", "review-links.service"],
+                                capture_output=True, text=True, timeout=2, check=False,
+                                env=process_stop.user_systemd_environment())
+        return result.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def send_alert(recipient: str, since: datetime, cause: Health, key: str) -> bool:
+    stamp = since.astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    text = f"The console has been down since {stamp}. {cause.value} The console service state is {service_state()}."
+    command = session_send.send_argv("--to", recipient, "--from", "Console watch", "--key", key, "--once-per-key",
+                                     "--text", text, urgent=True)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False,
+                                env=session_send.notice_environment())
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # A skip means that the sender already has this alert.
+    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+
+
+def check(now: datetime) -> None:
+    path = Path(process_stop.user_systemd_environment()["XDG_RUNTIME_DIR"]) / "alerts/console-down"
+    cause = health()
+    if cause is Health.ANSWERS:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"Cannot clear the console outage state. {error}", file=sys.stderr)
+        return
+    settings = conf.read("review_links")
+    try:
+        current = outage(path, now)
+    except OSError as error:
+        # The next tick cannot measure the delay without the first failure time.
+        print(f"Cannot save the console outage state. {error}", file=sys.stderr)
+        current = Outage(now, False)
+        key = f"console-down-unsaved-{now:%Y-%m-%d}"
+    else:
+        key = f"console-down-{int(current.since.timestamp())}"
+        if current.sent or now - current.since < timedelta(seconds=settings.whole("console_down.alert_after_seconds")):
+            return
+    if switch.allowed(CONSOLE_DOWN_ALERT) and send_alert(settings.text("console_down.alert_recipient"), current.since, cause, key):
+        try:
+            Outage(current.since, True).save(path)
+        except OSError as error:
+            print(f"Cannot save the console alert receipt. {error}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    check(datetime.now(UTC))

@@ -5527,3 +5527,23 @@ The admission service restores the anchor it saved for that move.
 The console and the admission socket reject fields outside the request type.
 The admission service commits the move on its loop and replays the reply for a repeated request ID.
 The console returns HTTP 409 with the current order when it detects a conflict.
+
+## Console outage alert
+
+The notifier starts `console_watch.py` every 15 seconds on the console machine.
+The watch reads `/console/health` with a two-second timeout.
+HTTP 200 clears the outage without a message.
+HTTP 404 also clears it because an older server has no health check.
+HTTP 503 with `code=console_down` means that the disk refuses writes.
+The watch treats other failures as no answer.
+
+The watch saves the first failure time and delivery state in `$XDG_RUNTIME_DIR/alerts/console-down`.
+The user runtime folder uses memory so a full disk does not block the watch.
+The default runtime folder is `/run/user/<uid>`.
+After `console_down.alert_after_seconds` (30 seconds), alert 81 sends one urgent message to `console_down.alert_recipient` (builds).
+The message gives the first failure time in the user zone, the cause and the state of the console service.
+The watch retries on each tick until the sender delivers or keeps the message.
+Each outage has one message key, so the sender accepts its alert one time.
+The Alerts page switch controls this alert.
+If the watch cannot save the first failure time, it prints the error and sends the alert immediately, one time each UTC day.
+If it cannot save the receipt, it prints the error. The message key prevents a second copy.

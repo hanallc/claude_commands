@@ -632,6 +632,11 @@ cmd_tick() {
     run_due "$name"
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
+    local console_host
+    if console_host=$(source "${SCRIPT:h:h}/lib/conf.sh" && conf_value console for_you.host) &&
+       [[ -n $console_host && $(hostname -s) == "$console_host" ]]; then
+      launch_job "console-watch" "$PY" "${SCRIPT:h:h}/review_links/console_watch.py"
+    fi
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi
   local job_staff_file=${STAFF_FILE:-$HOME/.local/state/staff/staff.json}
