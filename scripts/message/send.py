@@ -5699,6 +5699,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
+        paused_results: set[str] = set()
         if isinstance(hold, review_hold.DirectorPauseHold):
             held: list[review_hold.PauseHeldMessage] = []
             allowed: list[QueuedMessage] = []
@@ -5717,6 +5718,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             for entry in entries:
                 if result_transport(entry) and entry not in allowed:
                     confirm_result_transport_locked(entry)
+                    paused_results.add(entry["kept_id"])
             settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME,
                                       resume_key=hold.continuation_key, held=held)
             record_once_locked(entry["key"] for entry in entries
@@ -5745,7 +5747,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 kept = []
                 for row in consumed_rows:
                     if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") in removed:
-                        if result_transport(row.message) and outcomes.get(row.message["kept_id"], ("", ""))[0] == "paused":
+                        if row.message["kept_id"] in paused_results:
                             continue
                         if director_pending(row.message) or row.message.get("duty_due"):
                             if worker_result_unread(row.message):
@@ -13576,12 +13578,14 @@ def queue_stopped_notice(entry: QueuedMessage, key: str, membership: staff.Staff
     log = next((line for line in lines if line.startswith("Log: ")), "Log: unavailable")
     if result_transport(entry):
         director = entry["to"]
-        worker = entry["text"].partition("\n")[0].removeprefix("The pass for ").removesuffix(" stopped before this result was ready.")
+        heading = entry["text"].partition("\n")[0]
+        worker = (heading.removeprefix("The pass for ").removesuffix(" stopped before this result was ready.")
+                  if heading.startswith("The pass for ") else "unavailable")
     else:
         director = entry.get("director_id", "unavailable")
         worker = entry["to"]
     text = (f"{run}\nWorker: {worker}\nDirector: {director}\n"
-            f"The pass stopped. The director has not accepted the result by the deadline.\n{log}")
+            f"The pass stopped. The director did not accept the result by the deadline.\n{log}")
     notice = StoppedResultNotice(address, "send.py", "Delivery notice", text, key, once_per_key=True, result=entry)
     enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address), membership=membership,
             kept_after_busy=True, notice_targets=entry["to"])

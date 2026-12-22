@@ -2510,7 +2510,21 @@ class SendTests(SendFixture):
         options = local_options(["--to", target, "--from", "send.py", "--text", body,
                                  "--key", key, "--once-per-key"])._replace(peer_receipt=receipt,
                                      result_context=send.ResultContext(role="handoff", after_stop=True))
-        self.assertIsInstance(send.send(options), send.PauseHandoff)
+        message = send.Message(target, "send.py", "Result", body, key, once_per_key=True,
+                               result_context=options.result_context)
+
+        def peer(host: str, command: list[str], transport: object) -> tuple[int, str, str]:
+            args = shlex.split(command[0].removeprefix(send.REMOTE))
+            self.assertNotIn("--review-delivery", args)
+            with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "origin 1 receiver 2"}),
+                  mock.patch.object(sys, "stdin", io.StringIO(body)),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                code = send.main(args)
+            return code, output.getvalue(), errors.getvalue()
+
+        with mock.patch.object(send.peer_reach, "run", new=peer):
+            self.assertIsInstance(send.remote(message, "peer", options), send.PauseHandoff)
+        # Repeat the submission as if the sender lost the first reply.
         second = send.send(options)
         hold = review_hold.director_pause(row, directory=send.STATE)
         assert isinstance(hold, review_hold.DirectorPauseHold)
@@ -2521,6 +2535,7 @@ class SendTests(SendFixture):
         worker = self.stopped_source()
         del self.staff_rows["recipient"]
         send.deliver_kept(worker)
+        removed = self.staff_rows.pop(worker)
         source, = send.read_queue(send.queue_path("staff:worker"))
         at = datetime.fromtimestamp(source["kept_notice_at"] + 1, timezone.utc)
         with mock.patch.object(send, "now", return_value=at):
@@ -2534,6 +2549,7 @@ class SendTests(SendFixture):
             _ = send.next_kept_notice(send.restore_kept_notices())
             self.assertFalse(send.pending("staff:owner"))
             self.assertFalse(send.pending("staff:worker"))
+            self.staff_rows[worker] = removed
             self.session("recipient", "recipient")
             send.deliver_kept(worker)
             self.assertEqual(sum("Private output" in m.text for m in self.relayed), 1)
