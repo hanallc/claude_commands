@@ -23,7 +23,10 @@ Review Links writes capacity and the cleanup floor to `disks.json`. It
 refreshes the file when its age reaches `cache_seconds`. The `drives` setting
 selects the mount points for capacity.
 
-Each root shows its path and walk state. An error shows the cause from the report.
+Each root shows its path. A ready root has no state line.
+During a walk, the page says that the service measures folder sizes.
+If a measure fails, the page says whether it shows older sizes.
+It shows the cause if the report gives one.
 Each tracked folder shows its size and sample age. An unread sample shows
 “not measured yet”. A measured zero shows its age. During a walk, Review Links
 keeps the last complete sizes and sample times for that root.

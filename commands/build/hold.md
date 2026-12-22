@@ -10,7 +10,6 @@ Use `/build:mac block <why>` and `/build:mac unblock` for a Mac maintenance bloc
 Take a hold only when Nate requests it.
 Quote Nate's words in the reason for `--for`.
 The hold command does not verify those words.
-Only `/build:mac block` verifies the words for a Mac maintenance block.
 
 ## Clear existing work
 

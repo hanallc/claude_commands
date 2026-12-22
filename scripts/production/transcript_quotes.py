@@ -83,14 +83,14 @@ UNRECORDED_QUOTE = ("The session record has Nate's quote, but the prompt record 
               "The quote is older than the prompt record. Ask Nate to type the words again.")
 
 
-def unrecorded_quotes(path: Path, quotes: set[str], *, refresh_queued: bool = True) -> set[str]:
+def unrecorded_quotes(path: Path, quotes: set[str]) -> set[str]:
     """Select the refusal text after verified_times finds no match."""
     if transcripts.uncompressed_path(path).suffix != ".jsonl":
         return set()
     normalized = {quote: " ".join(quote.split()) for quote in quotes}
     found: set[str] = set()
     try:
-        for words, counts in _transcript_turns(path, refresh_queued=refresh_queued):
+        for words, counts in _transcript_turns(path, refresh_queued=True):
             if not counts:
                 found.update(complete_quotes(words.text, normalized))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):

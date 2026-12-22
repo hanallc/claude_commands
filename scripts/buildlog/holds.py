@@ -84,7 +84,8 @@ def now_lines(current: CurrentHolds) -> list[str]:
     else:
         for hold in current.mac.in_force:
             lines.append(f"Now: Mac blocked by {hold.holder} for {hold.reason} since {shown_time(hold.since)}")
-            lines.append(hold_words.words_line(hold.words))
+            if line := hold_words.saved_words(hold.words):
+                lines.append(line)
     if isinstance(current.natedev, HoldStateUnreadable):
         lines.append(f"Now: natedev state unreadable: {current.natedev.detail}")
     else:
