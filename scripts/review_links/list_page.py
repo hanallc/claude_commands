@@ -23,12 +23,12 @@ from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
-from scripts.production import list_records
+from scripts.production import list_design, list_records
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, record_store
+from scripts.production import list_exchange, list_settings, new_item_answer, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
@@ -1480,6 +1480,34 @@ FEEDBACK_FORM = '<form method="post" data-feedback-form onsubmit="return false"'
 CLOSE_ITEM_BUTTON = '<button name="action" value="remove">Close item</button>'
 
 
+def work_buttons(entry: ListRecord) -> str:
+    item = entry.item
+    if (item.state not in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+            or not the_list.allows_work_buttons(entry.keeper, item)):
+        return ""
+    buttons = ""
+    if not isinstance(item.owner, list_records.UnassignedOwner):
+        buttons = '<button name="action" value="work-on-now">Work on now</button>'
+        if item.state is list_records.ItemState.NEW:
+            buttons += '<button name="action" value="add-to-queue">Add to queue</button>'
+    return buttons
+
+
+def mockup_setting(entry: ListRecord) -> str:
+    item = entry.item
+    if (item.state is not list_records.ItemState.NEW
+            or not isinstance(item.design, (list_records.DesignNeeded, list_records.DesignStarted, list_records.DesignSkipped))
+            or not the_list.allows_work_buttons(entry.keeper, item)):
+        return ""
+    selected = "none" if isinstance(item.design, list_records.DesignSkipped) else "first"
+    chips = ""
+    for choice, label in (("first", "Mockup first"), ("none", "No mockup")):
+        action = 'type="button"' if choice == selected else 'name="action" value="choose-mockup"'
+        pressed = str(choice == selected).lower()
+        chips += f'<button {action} data-choice="{choice}" aria-pressed="{pressed}">{label}</button>'
+    return record_table.labelled_chip_row("Mockup", chips, chip_classes="mockup-setting")
+
+
 def unpause_button(item: list_records.ListItem) -> str:
     return ('<button name="action" value="unpause">Unpause</button>'
             if list_records.ItemMark.PAUSED in item.marks else "")
@@ -1571,10 +1599,12 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     read_receiver = f' data-read-receiver="{html.escape(recipient_name, quote=True)}"' if question else ''
     bug_verdicts = ' data-bug-verdicts' if bug else ''
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
-    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden + '<div class="list-composer">'
+    return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
+            + mockup_setting(entry) + '<div class="list-composer">'
             + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
-            + '<div class="list-composer-bar"><div class="list-actions">' + close + read + top + unpause_button(entry.item)
+            + '<div class="list-composer-bar"><div class="list-actions">' + work_buttons(entry)
+            + close + read + top + unpause_button(entry.item)
             + f'<div class="list-parking-actions"><p data-parked-detail{parked}>{note}</p>{start_now}'
             + f'<button name="action" value="unpark" id="unpark-{key}"{parked}>Unpark</button>'
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
@@ -3443,11 +3473,13 @@ def review_version(item: list_records.ListItem) -> str:
 def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, members: staff.StaffSnapshot, *, unread: bool,
                           mark: TopPriorityMark, menu: str, change_read: str = '') -> str:
     top = top_button(mark)
+    work = work_buttons(entry)
+    setting = mockup_setting(entry)
     unpause = unpause_button(entry.item)
     repair = repair_buttons(entry, members, repaired=False) if isinstance(entry.item.report, list_records.ListReport) else ''
     close = (CLOSE_ITEM_BUTTON if entry.item.state is not list_records.ItemState.CLOSED
              and the_list.is_refusal_question(entry.item) else '')
-    if not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
+    if not work and not setting and not parking_label and not unread and not top and not repair and not unpause and not close and not menu:
         return ""
     parked = '' if parking_label else ' hidden'
     unpark = parked if entry.item.state != list_records.ItemState.CLOSED else ' hidden'
@@ -3458,7 +3490,7 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
-            + '<div class="list-actions">' + close + read + top + unpause + menu
+            + setting + '<div class="list-actions">' + work + close + read + top + unpause + menu
             + '<div class="list-parking-actions">'
             + f'<button name="action" value="unpark" id="unpark-{key}"{unpark}>Unpark</button></div></div>'
             + repair + '<span role="status" data-send-status hidden></span></form>')
@@ -4036,6 +4068,11 @@ class PriorityWordsDelivery:
     outcome: Literal["saved", "unknown"]
 
 
+@dataclass(frozen=True)
+class PriorityWithStart(PriorityWordsDelivery):
+    start_notice: ListFeedbackDelivery
+
+
 class RefusedPriorityWords(Enum):
     NOT_SAVED = "not_saved"
 
@@ -4304,8 +4341,11 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
         secret = form_secret(reading.root)
         if linked_review_keys(item):
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
+        linked_items = ""
+        if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
+            linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret)
         body = details(entry, local_today, secret, reviews, names,
-                       visibility, replies, parking_label=parked_until,
+                       visibility, replies, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
                        routing=the_list.ListQuestionRouting(members), root=reading.root,
                        changes_html=changes_html, change_keys=changes.keys)
@@ -4493,6 +4533,25 @@ class ListActionRequest:
         return the_list.recover_priority_words(self.keeper, self.identity, self.request, unprepared=unprepared)
 
 
+def start(address: ListActionRequest, *, work_on_now: bool
+          ) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
+    """Start the item and save one message for the owner."""
+    keeper, identity = address.keeper, address.identity
+    if work_on_now:
+        started = the_list.work_on_now(keeper, identity, address.request)
+        feedback = the_list.action_words_notice(started, address.request)
+    else:
+        started = the_list.start_item(keeper, identity, {}, source=list_records.PAGE_SOURCE)
+        if isinstance(started.owner, list_records.UnassignedOwner):
+            return change_page.NoMessageDelivery()
+        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+            address.request, the_list.start_words(keeper, started), recipient=started.owner,
+            origin=list_records.PageNoticeOrigin.STUDIO))
+    if not isinstance(feedback, list_records.PageFeedback) or feedback.state != "pending":
+        return change_page.NoMessageDelivery()
+    return ListFeedbackDelivery(keeper, identity, feedback.request)
+
+
 def action_words_request(root: Path, fields: dict[str, list[str]]) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Read the delivery saved for a signed List action."""
     address = ListActionRequest.read(root, fields)
@@ -4528,6 +4587,8 @@ def words_preview_members() -> staff.StaffSnapshot:
 def list_words_preview(keeper: staff.StaffId, notice: list_records.PageFeedback,
                        members: staff.StaffSnapshot) -> WordsRetryPreview:
     words = notice.words.partition(new_item_dialog.ACTION_WORDS_HEADING)[2]
+    if notice.action == "action-words" and not words:
+        words = notice.form_words
     recipients = tuple(owner_name(members, recipient) for recipient in notice.recipient_ids(keeper))
     return WordsRetryPreview(words=words, recipients=recipients)
 
@@ -4762,6 +4823,15 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     elif action == "start-delay":
         changed_item = the_list.save_start_delay(keeper, identity, list_records.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
+    elif action == "work-on-now":
+        delivery = start(ListActionRequest(keeper, identity, request), work_on_now=True)
+    elif action == "add-to-queue":
+        page = list_records.PageRequest(request, "add-to-queue", "Add to queue")
+        changed_item = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE, page=page)
+        delivery = change_page.NoMessageDelivery()
+    elif action == "choose-mockup":
+        changed_item = the_list.choose_mockup(keeper, identity, list_design.MockupChoice(words), request)
+        delivery = change_page.NoMessageDelivery()
     elif action == "unpause":
         changed_item = the_list.unpause_item(keeper, identity, request, words)
         notice = _notice_delivery(keeper, changed_item, request, status or change_page.DeliveryStatus(root))
@@ -4783,6 +4853,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
                                       _notice_delivery(keeper, read_edit.item, request, status or change_page.DeliveryStatus(root)), words)
     else:
         delivery = _submit_action(root, keeper, identity, request, prefix, action, words, until, status, submitted)
+    if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
+        shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
     if not include_detail or action == "delete-picture":
         return delivery, None
@@ -4905,14 +4977,29 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
         notice = the_list.PageItemNotice(request, f"Studio: nate unparked item {item.number}.", "unpark", words)
         changed = the_list.unpark(keeper, identity, source=list_records.PAGE_SOURCE, notice=notice, action_words=words).item
     elif action == "top":
-        if not words:
-            _ = the_list.make_top_priority(keeper, identity, page_request=request)
-            return change_page.NoMessageDelivery()
-        saved = the_list.save_priority_words(keeper, identity, request, words)
+        start_key = the_list.priority_start_key(request)
+        starts = (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+                  and not isinstance(item.owner, list_records.UnassignedOwner) and the_list.allows_work_buttons(keeper, item))
+        retry = the_list.has_priority_start(item, request)
+        notice = (start(ListActionRequest(keeper, identity, start_key), work_on_now=True)
+                  if starts or retry else change_page.NoMessageDelivery())
+        try:
+            if not words:
+                _ = the_list.make_top_priority(keeper, identity, page_request=request)
+                return notice
+            saved = the_list.save_priority_words(keeper, identity, request, words)
+        except (ValueError, OSError) as error:
+            if not (starts or retry):
+                raise
+            deliver(notice)
+            raise list_records.ListError(f"{identity} started. The top priority save failed. {error}") from error
         if saved.notice.can_deliver():
             outcome = "saved" if isinstance(saved.notice.priority, list_records.PriorityWordsRequest) else "unknown"
-            return PriorityWordsDelivery(ListFeedbackDelivery(keeper, identity, saved.notice.request),
-                                         saved.new_request, outcome)
+            delivery = ListFeedbackDelivery(keeper, identity, saved.notice.request)
+            if isinstance(notice, ListFeedbackDelivery):
+                return PriorityWithStart(delivery, saved.new_request, outcome, notice)
+            return PriorityWordsDelivery(delivery, saved.new_request, outcome)
+        deliver(notice)
         return RefusedPriorityWords.NOT_SAVED
     elif action == "tell" and words and len(words) <= 10000:
         saved = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
@@ -4984,6 +5071,8 @@ def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
 def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
     if isinstance(submission, RefusedPriorityWords):
         return change_page.DeliveryUnconfirmed()
+    if isinstance(submission, PriorityWithStart):
+        _ = deliver_with_outcome(submission.start_notice)
     if isinstance(submission, PriorityWordsDelivery):
         if submission.send_pending:
             return deliver_with_outcome(submission.words)
@@ -6237,7 +6326,9 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
+    keeper_row = record_store.list_keeper(conf.read_or_repository("console"), members)
+    work = keeper_row is not None and list_settings.read_model(list_records.folder(keeper_row.id)) is list_settings.Model.NEW
+    content = (STYLE + studio_page.STYLE + (MOCKUP_STYLE if work else "") + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}" data-refresh-seconds="{seconds}"'
                + (f' data-delivery-seen-token="{html.escape(request_token, quote=True)}"' if request_token else '')
@@ -6259,7 +6350,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + search_url
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
-               + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
+               + page_frame.title(studio_page.TITLE, "studio", WORK_VERSION if work else SCRIPT_VERSION, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, selection.tags)
@@ -6284,7 +6375,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + LIST_COLUMNS
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
-               + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
+               + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + (WORK_SCRIPT if work else SCRIPT) + '</script>')
     page = page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
     return page_frame.complete_detail(page)
 
@@ -6906,6 +6997,17 @@ content:attr(data-label) ': ';color:var(--ink-3)}
 }
 </style>'''
 
+MOCKUP_STYLE = """<style>
+[data-feedback-form] .record-filter-row:has(.mockup-setting):not([hidden]){display:flex;align-items:center;gap:14px;margin:0 0 14px}
+[data-feedback-form] .record-filter-row:has(.mockup-setting)>span{text-transform:uppercase;font-size:11px}
+[data-feedback-form] .mockup-setting{gap:8px}
+[data-feedback-form] .mockup-setting button{font:inherit;font-size:14px;min-height:32px;padding:4px 14px;
+border-radius:999px;border:1px solid var(--line);color:var(--ink-2);background:transparent}
+[data-feedback-form] .mockup-setting button[aria-pressed=true]{background:var(--filter-selected-bg);
+border-color:var(--filter-selected-bg);color:var(--filter-selected-ink)}
+</style>"""
+
+
 TAG_SCRIPT = r"""
 const undoNotices=document.querySelector('#list-tag-notices');
 const tagDrafts=new Map(),tagErrors=new Map(),tagSaves=new Map(),undoItems=new Map();
@@ -7417,7 +7519,11 @@ async function saveListTag(key,edit,draft,undo){
 
 
 # Use the Python case-folding table for browser search.
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
+class WorkPreview(str):
+    """Include this script section only on the new page. Keep the old page bytes unchanged."""
+
+
+SCRIPT_PARTS = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
           + page_frame.LIST_ROW_TOGGLE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT
           + fuzzy_search.HIGHLIGHT_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
@@ -7974,7 +8080,8 @@ function syncPriorityRows(rows,topNumber){
    if(flag){
     flag.classList.add('list-top-mark');
     row.querySelector('[data-label="Item"] > :is([data-title-controls],strong)')?.before(flag);
-   }
+''', WorkPreview(r'''    row.querySelector('[data-label="Item"] > .list-type')?.before(flag);
+'''), r'''   }
   }
   syncPriorityButton(row,recordDetails(row)?.querySelector('[data-feedback-form]'));
  }
@@ -7982,7 +8089,16 @@ function syncPriorityRows(rows,topNumber){
 function beginPrioritySave(item,action){
  const {producer,number}=item.dataset;
  const previous=priorityBand(producer),oldNumber=priorityBandNumber(previous);
- const preview=action==='top' ? previewPriorityBand(item) : null;
+''', WorkPreview(r'''
+ const detail=recordDetails(item);
+ const starts=action==='top' && detail?.querySelector('[value="work-on-now"]');
+ const state=item.dataset.state,marks=item.dataset.marks;
+ const controls=starts ? detail.querySelectorAll('[value="work-on-now"],[value="add-to-queue"],[value="unpause"],.record-filter-row:has(.mockup-setting)') : [];
+ if(starts){
+  showListState(item,'Working',JSON.stringify(itemMarks(item.dataset).filter(mark=>mark!=='Paused')));
+  for(const control of controls) control.hidden=true;
+ }
+'''), r''' const preview=action==='top' ? previewPriorityBand(item) : null;
  const rows=priorityRows(producer,[number,oldNumber]);
  rows.add(item);
  const syncRows=()=>syncPriorityRows(rows,priorityBandNumber(priorityBand(producer)));
@@ -7990,7 +8106,8 @@ function beginPrioritySave(item,action){
  showPriorityBand(producer,preview);
  syncRows();
  return {
-  confirm(result){
+''', WorkPreview(r'''  starts, started:false,
+'''), r'''  confirm(result){
    if(action!=='top' || priorityBand(producer)!==preview || closedKeys.has(item.dataset.key) ||
       typeof result.top_band_html!=='string') return;
    const band=new DOMParser().parseFromString(result.top_band_html,'text/html').querySelector('[data-top-band]');
@@ -8004,7 +8121,12 @@ function beginPrioritySave(item,action){
    }
   },
   finish(saved){
-   prioritySaves.delete(producer);
+''', WorkPreview(r'''
+   if(starts && !saved && !this.started){
+    showListState(item,state,marks);
+    for(const control of controls) control.hidden=false;
+   }
+'''), r'''   prioritySaves.delete(producer);
    if(!saved && priorityBand(producer)===(preview ?? null)){
     const closed=[...rows].some(row=>row.dataset.number===oldNumber && closedKeys.has(row.dataset.key));
     if(!closed) showPriorityBand(producer,previous);
@@ -10076,7 +10198,9 @@ function bindFeedbackForm(form,view=tableView){
    }
    if(action==='schedule' && !scheduleEditor.applySeriesRepeat(schedule)) return;
    const scopedRemove=action==='remove' && Boolean(schedule?.scope);
-   const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : '';
+   const workAction=['work-on-now','add-to-queue','choose-mockup'].includes(action);
+   const choice=submitter?.dataset.choice ?? '';
+   const scheduleKey=scheduleWrite || schedule?.scope ? JSON.stringify(schedule) : choice;
    const clearsPriority=action==='clear-top';
    const changesPriority=clearsPriority || action==='top';
    const retry=changesPriority || (preset && !parkForDelivery) ? undefined : matching(action,scheduleKey);
@@ -10096,6 +10220,7 @@ function bindFeedbackForm(form,view=tableView){
    const attempt=retry ?? {...fresh,action,words:words.value,until:until.value,parkingTime,scheduleKey};
    identity(attempt);
    const data=new URLSearchParams(new FormData(form));data.set('action',parkForDelivery ? 'park' : action);
+   if(workAction) data.set('words',choice);
    const makesTask=action==='work-item-task';
    if(makesTask) data.set('assignee_id',submitter.closest('[data-task-assignment]').dataset.assignee);
    else data.delete('assignee_id');
@@ -10200,7 +10325,10 @@ function bindFeedbackForm(form,view=tableView){
     syncConfirmed(metadataOnly);
     showListState(item,confirmed.state,confirmed.marks);
    };
-   const startSubmission=()=>{
+''', WorkPreview(r'''
+   const chips=action==='choose-mockup' ? form.querySelectorAll('.mockup-setting button') : [];
+   for(const chip of chips) chip.setAttribute('aria-pressed',String(chip===submitter));
+'''), r'''   const startSubmission=()=>{
     setCardSubmitting(form,true,recordDetails(item));
     if(closesItem) closingListForms.add(form);
     else if(changesPriority) priority=beginPrioritySave(item,action);
@@ -10268,7 +10396,7 @@ function bindFeedbackForm(form,view=tableView){
     // Hide the submitted words but keep the priority action available.
     hold.preview(words);
    }else if(!unparking && !changesPriority && (view!==tableView || usesWords || makesWorkItem || scheduleWrite ||
-      action==='unpause' || action==='works')) hold.preview();
+      workAction || action==='unpause' || action==='works')) hold.preview();
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.
@@ -10570,7 +10698,18 @@ function bindFeedbackForm(form,view=tableView){
      });
      return;
     }
-    const wasHidden=item.hidden;
+''', WorkPreview(r'''
+    if(action==='top' && priority?.starts){
+     const current=await readSavedItem();
+     if(!latestRequest()) return;
+     stale=!currentRequest();
+     if(current?.item_state==='Working'){
+      priority.started=true;
+      applySavedState(current,{metadataOnly:true});
+      error.message='The item is Working. The top priority save failed.';
+     }
+    }
+'''), r'''    const wasHidden=item.hidden;
     let current;
     if((!refused || retried) && (parkingReceipt || action==='remove')){
      current=await readSavedItem();
@@ -10649,7 +10788,9 @@ function bindFeedbackForm(form,view=tableView){
     view.preserveRecordRowTop(()=>{
      closingListForms.delete(form);
      if(latestRequest() && removeConfirmedClosed) clearItemPriorityDisplay(item,data.get('keeper'));
-     priority?.finish(saved);
+''', WorkPreview(r'''
+     if(!saved) for(const chip of chips) chip.setAttribute('aria-pressed',String(chip!==submitter));
+'''), r'''     priority?.finish(saved);
      if(!clearsAwaitingSnapshot.has(key)){
       const closed=closedKeys.has(key) && item.dataset.replyChip!=='answered';
       const active=view.openItem?.dataset.key===key ? view.openItem : item;
@@ -12850,5 +12991,8 @@ void loadListCounts();
 if(!pendingStudioRows.size) watchClosedRowsEnd();
 loadClosedRowsWhenShown();
 ''' + studio_page.ORG_SCRIPT + '''})();''')
+SCRIPT = "".join(part for part in SCRIPT_PARTS if not isinstance(part, WorkPreview))
+WORK_SCRIPT = "".join(SCRIPT_PARTS)
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
+WORK_VERSION = page_version.script_version(*VERSION_PARTS[:-1], MOCKUP_STYLE, WORK_SCRIPT)

@@ -7,6 +7,19 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
+The live server serves pages while a background worker repairs the index.
+The Delivered page keeps drafts until the first complete scan.
+The fixture server repairs the index before it serves pages.
+
+The time zone and any allowance stamp must match.
+A version 7 entry with the current record stamp needs no record read.
+For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+Version 6 also requires a record header without `design` or `later_reports`.
+The reader caches the result until the record or the entry changes.
+For a stale row, the reader builds the display from the record.
+The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
+
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
 A List message save takes its question locks before the owner lock.
@@ -418,6 +431,43 @@ No command changes these settings in this release.
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
+
+## Design work on a New item
+
+The old model adds no design field and shows no new controls.
+The new model uses the mockup choice for a New Bug, Enhancement or Feature.
+The List reads the final mockup paragraph only for requests from nate in New item and `/new_item`.
+An agent’s own words cannot select a mockup.
+A New Plan needs a design unless the caller supplies an existing plan document.
+
+Each design change keeps the unread state and saves the log entry in the same write.
+The model setting does not affect later changes to a saved design.
+
+- **Mockup first** sets the design to needed. **No mockup** changes needed or started to skipped.
+- The owner uses `the_list.py design-take --id L42 --run R` to start a needed design.
+- Needs me, Waiting on question, Blocked and Paused prevent a take or restart.
+- A repeat by run R keeps the start time. A competing run receives the current run ID and start time.
+- After R ends without a result, the owner uses `the_list.py design-restart --id L42 --ended R --run R2`.
+- A new owner receives a needed design if the previous owner had started it. Other values stay the same.
+- `images.py register` accepts `--design-run R` with `--list-item`. It links the picture before it updates the design.
+- Only the current run can set ready and replace an earlier picture with the same title. A failed update keeps the picture and prints the `design-ready` command for a retry.
+- **Send Feedback** changes ready to needed on a New item. Approval and questions keep the design.
+
+With the new model, assigned New Bugs, Enhancements, Features, Investigations and Proposals show **Work on now** and **Add to queue**.
+Queued items of these types show **Work on now**.
+**Add to queue** puts the item last.
+**Make top priority** starts the same items as **Work on now** before it moves the flag.
+A refused start keeps the old flag. A failed flag save leaves the item Working.
+A retry of the same request reuses the start notice. The producer receives any words in the text box.
+A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
+The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
+**Work on now** removes only Paused. A priority start keeps **Mark read** available.
+The other page actions mark what nate saw as read.
+The List saves Working and one pending start message together without a readiness check.
+Both start buttons replace a retired ETA with No ETA yet.
+A retry keeps the first message and recipient and completes any missing queue update.
+The page saves each action in the background and shows errors on the item.
+Neither action changes the design.
 
 ## Work queue
 
