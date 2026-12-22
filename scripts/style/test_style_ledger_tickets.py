@@ -1856,6 +1856,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            with copy.selection_write(), copy.selection_effect():
+                for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
+                                           (True, style_ledger.DeclarationRenamed)):
+                    reading = copy.declaration_reading([identity], lambda _: approved)
+                    self.assertIsInstance(reading.outcomes[0], expected)
             outcome, = self.follow_approved(copy, [identity])
             self.assertIsInstance(outcome, style_ledger.DeclarationRenamed)
             first = self.built_time(copy, identity)

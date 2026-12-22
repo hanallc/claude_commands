@@ -10231,6 +10231,21 @@ class Ledger:
             old_body = self._follow_item_body((immutable[0], immutable[1]), read, old_path, old)
             body = self._follow_item_body((immutable[2], immutable[3]), commit, path, item)
         count = len(old_body.lines) if isinstance(old_body, declarations.ReadableBody) else 0
+        if self._ticket_writer is not None:
+            lines = body.lines if isinstance(body, declarations.ReadableBody) else ()
+            source: list[str] = []
+            if count and lines and isinstance(old_body, declarations.ReadableBody):
+                sites = self._old_name_sites(read, old_path, old, old_body)
+                if isinstance(sites, declarations.NameSites):
+                    fragments: list[str] = []
+                    cursor = 0
+                    for start, end in sites.sites:
+                        fragments.extend((sites.source[cursor:start], item.declaration.name))
+                        cursor = end
+                    fragments.append(sites.source[cursor:])
+                    source = "".join(fragments).splitlines()
+            unchanged, failure = cast(tuple[int, str], _decision(self._ticket_writer, "search-body", count, source, lines))
+            return unchanged, count, (OutsideFailure(failure),) if failure else ()
         if (not count or not isinstance(old_body, declarations.ReadableBody)
                 or not isinstance(body, declarations.ReadableBody) or not body.lines):
             return 0, count, (OutsideFailure.BODY_UNREADABLE,)
@@ -11192,7 +11207,7 @@ class Ledger:
         found: dict[str, tuple[DeclaredItem, ...]] = {}
         paths = self.files_naming(tip.commit, declaration.name)
         if self._ticket_writer is not None:
-            paths = tuple(cast(list[str], _decision(self._ticket_writer, "search-destinations", finding.path,
+            paths = tuple(cast(list[str], _decision(self._ticket_writer, "search-destinations", finding.path, False,
                                [(path, path in rust_files, path in changed) for path in paths])))
         else:
             paths = tuple(path for path in paths if path != finding.path and path in rust_files and path in changed)
@@ -11205,15 +11220,7 @@ class Ledger:
                 return items
             if items and not prior:
                 found[path] = items
-        if self._ticket_writer is not None:
-            gain = text(_decision(self._ticket_writer, "search-gained", isinstance(finding.state, Filed),
-                                  tip.crate(finding.path), [(tip.crate(path), len(items)) for path, items in found.items()]))
-        elif len(found) > 1 or any(len(items) != 1 for items in found.values()):
-            gain = "several"
-        elif isinstance(finding.state, Filed) and any(tip.crate(path) != tip.crate(finding.path) for path in found):
-            gain = "crate"
-        else:
-            gain = "moved" if found else "rename"
+        gain = self._declaration_gain(finding, tip, found)
         if gain == "several":
             return DeclaredInSeveralFiles(finding, declaration, tuple(sorted(found)),
                                           self._outside_refusal_evidence(finding, read, old_file, old, tip, changed, proof))
@@ -11338,6 +11345,19 @@ class Ledger:
             return DeclarationGoneFromFile(finding, declaration, outside)
         return DeclarationRemoved(finding, declaration, outside)
 
+    def _declaration_gain(self, finding: HeldFinding, tip: RepositoryTip,
+                          found: dict[str, tuple[DeclaredItem, ...]]) -> str:
+        if self._ticket_writer is not None:
+            gain = text(_decision(self._ticket_writer, "search-gained", isinstance(finding.state, Filed),
+                                  tip.crate(finding.path), [(tip.crate(path), len(items)) for path, items in found.items()]))
+        elif len(found) > 1 or any(len(items) != 1 for items in found.values()):
+            gain = "several"
+        elif isinstance(finding.state, Filed) and any(tip.crate(path) != tip.crate(finding.path) for path in found):
+            gain = "crate"
+        else:
+            gain = "moved" if found else "rename"
+        return gain
+
     def _renamed_site(self, finding: HeldFinding, read: str, old_file: DeclaredFile, old: DeclaredItem,
                       after_builds: BuiltRenaming, tip: RepositoryTip, rust_files: frozenset[str], changed: frozenset[str],
                       approved: Callable[[Path], bool],
@@ -11355,8 +11375,13 @@ class Ledger:
         old_name = finding.before.strip().split("::")[-1]
         new_name = finding.after.strip().split("::")[-1]
         # A variant or field line reads as its enum or struct, so its before name is not the declaration's name.
-        if (not isinstance(state, Filed) or finding.kind != "rename" or old_name != declaration.name
-                or new_name == old_name or not style_footprint.IDENTIFIER.fullmatch(new_name)):
+        if self._ticket_writer is not None:
+            if not _decision(self._ticket_writer, "search-filed", isinstance(state, Filed), finding.kind,
+                             old_name, new_name, declaration.name):
+                return NoRenamedSite()
+            assert isinstance(state, Filed)
+        elif (not isinstance(state, Filed) or finding.kind != "rename" or old_name != declaration.name
+              or new_name == old_name or not style_footprint.IDENTIFIER.fullmatch(new_name)):
             return NoRenamedSite()
         renamed = Declaration(declaration.keyword, new_name, declaration.owner)
         requirement = _trait_requirement(old, read, finding.path)
@@ -11372,13 +11397,14 @@ class Ledger:
             found = self._gaining_files(finding, read, renamed, after_builds.trait_requirement, tip, rust_files, changed)
             if isinstance(found, TraitIdentityUncertain):
                 return found
-        if len(found) > 1 or any(len(items) != 1 for items in found.values()):
+        gain = self._declaration_gain(finding, tip, found)
+        if gain == "several":
             return DeclaredInSeveralFiles(finding, renamed, tuple(sorted(found)))
-        if not found:
+        if gain == "rename":
             return NoRenamedSite()
         path, items = next(iter(found.items()))
         item, = items
-        if tip.crate(path) != tip.crate(finding.path):
+        if gain == "crate":
             return DeclaredInAnotherCrate(finding, renamed, path)
         if isinstance(applied_check(finding.kind, finding.before, finding.after, path,
                                     lambda read_path: self._commit_file(tip.commit, read_path)), RenameNotApplied):
@@ -11420,10 +11446,17 @@ class Ledger:
             if isinstance(own, ItemRename) and own.old == name:
                 return names
             while questions:
-                new = {built.rename.new for built in questions if approved(built.proposal)}
-                if not new or len(new) > 1 or not new.isdisjoint(names):
-                    return names
-                names = (*names, *new)
+                if self._ticket_writer is not None:
+                    proposals = [built.rename.new for built in questions if approved(built.proposal)]
+                    following = cast(str | None, _decision(self._ticket_writer, "search-chain", names, proposals))
+                    if following is None:
+                        return names
+                    names = (*names, following)
+                else:
+                    new = {built.rename.new for built in questions if approved(built.proposal)}
+                    if not new or len(new) > 1 or not new.isdisjoint(names):
+                        return names
+                    names = (*names, *new)
                 questions = tuple(built for built in in_crate if built.rename.old == names[-1])
                 questions = tuple(built for built in questions if holds_item(built))
                 examined.update(questions)
@@ -11431,6 +11464,9 @@ class Ledger:
 
         def module_item(built: BuiltRename) -> bool:
             scope = built.rename.scope
+            if self._ticket_writer is not None:
+                return bool(_decision(self._ticket_writer, "search-qualifier", type(scope).__name__,
+                                      scope.module if isinstance(scope, ModuleQualified) else "", module))
             return isinstance(scope, UnqualifiedName) or (isinstance(scope, ModuleQualified) and scope.module == module)
 
         owner = declaration.owner
@@ -11541,13 +11577,14 @@ class Ledger:
         found = self._gaining_files(finding, read, renamed, after_builds.trait_requirement, tip, rust_files, changed)
         if isinstance(found, TraitIdentityUncertain):
             return found
-        if len(found) > 1 or any(len(items) != 1 for items in found.values()):
+        gain = self._declaration_gain(finding, tip, found)
+        if gain == "several":
             return DeclaredInSeveralFiles(finding, renamed, tuple(sorted(found)))
-        if not found:
+        if gain == "rename":
             return NoRenamedSite()
         path, items = next(iter(found.items()))
         item, = items
-        if isinstance(finding.state, Filed) and tip.crate(path) != tip.crate(finding.path):
+        if gain == "crate":
             return DeclaredInAnotherCrate(finding, renamed, path)
         return self._moved_site(finding, old_file, old, renamed, tip, path, item)
 
@@ -11571,9 +11608,13 @@ class Ledger:
                        ) -> dict[str, tuple[DeclaredItem, ...]] | TraitIdentityUncertain:
         """Find gained members; an uncertain source or destination keeps the finding."""
         found: dict[str, tuple[DeclaredItem, ...]] = {}
-        for path in (finding.path, *self.files_naming(tip.commit, renamed.name)):
-            if path != finding.path and (path not in rust_files or path not in changed):
-                continue
+        paths = (finding.path, *self.files_naming(tip.commit, renamed.name))
+        if self._ticket_writer is not None:
+            paths = tuple(cast(list[str], _decision(self._ticket_writer, "search-destinations", finding.path, True,
+                               [(path, path in rust_files, path in changed) for path in paths])))
+        else:
+            paths = tuple(path for path in paths if path == finding.path or (path in rust_files and path in changed))
+        for path in paths:
             prior = self._matching_items(finding, renamed, requirement, read, path)
             current = self._matching_items(finding, renamed, requirement, tip.commit, path)
             if isinstance(prior, TraitIdentityUncertain):
