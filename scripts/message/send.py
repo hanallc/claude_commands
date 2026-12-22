@@ -2189,6 +2189,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         assert entry["key"] is not None
         entry["once_per_key"] = True
     with locked():
+        if isinstance(message, StoppedResultNotice) and not message.still_due_locked():
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         windowed = False
         window_states: KeyStates | None = None
@@ -5712,6 +5714,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 if "kept_id" in entry:
                     outcomes[entry["kept_id"]] = ("paused", "the pause file holds the message")
             hold.keep(tuple(held), now().timestamp())
+            for entry in entries:
+                if result_transport(entry) and entry not in allowed:
+                    confirm_result_transport_locked(entry)
             settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME,
                                       resume_key=hold.continuation_key, held=held)
             record_once_locked(entry["key"] for entry in entries
@@ -5740,6 +5745,8 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 kept = []
                 for row in consumed_rows:
                     if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") in removed:
+                        if result_transport(row.message) and outcomes.get(row.message["kept_id"], ("", ""))[0] == "paused":
+                            continue
                         if director_pending(row.message) or row.message.get("duty_due"):
                             if worker_result_unread(row.message):
                                 row.message["worker_delivery"] = "consumed"
@@ -8412,7 +8419,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
             return UncertainRelayDelivery("pending", f"ssh {host}: {why}", failure)
         return UncertainRelayDelivery("failed", f"ssh {host}: {why}", failure)
     parsed = outcome.header
-    if parsed.outcome == "sent" and peer_receipt.startswith("run-result-v1:"):
+    if peer_receipt.startswith("run-result-v1:") and (
+            parsed.outcome == "sent" or parsed.outcome == "kept" and parsed.wait in (HandoffWait.RESUME, HandoffWait.BATCH)):
         if "RESULT_RECEIVED " + peer_result_proof(target, peer_receipt, message.text) not in error_lines:
             return Result("retry", "The peer did not confirm the complete result.")
     if parsed.outcome == "absent" and not options.skip_closed:
@@ -9076,6 +9084,11 @@ def peer_result_proof(target: str, receipt: str, body: str) -> str:
     return text_hash(json.dumps([target, receipt, body]))
 
 
+def director_accepted(result: Result) -> bool:
+    return result.outcome == "sent" or (
+        result.outcome == "kept" and isinstance(result, (PauseHandoff, BatchHandoff)))
+
+
 def submit_peer_copy(options: Options) -> Result:
     """Keep the count on the submitting host even when SSH loses the reply."""
     if options.peer_receipt.startswith("run-result-v1:"):
@@ -9100,17 +9113,20 @@ def submit_peer_copy(options: Options) -> Result:
             if state.get("director_proof") == proof:
                 result = Result("sent", "The peer confirmed this result.")
             else:
-                attempt = "director-attempt:" + uuid.uuid4().hex
+                # Keep the source ID on a peer queue even when the attempt changes.
+                original = options.key or ""
+                prefix = original + ":" if original.startswith(RESULT_HANDOFF) else "director-attempt:"
+                attempt = prefix + uuid.uuid4().hex
                 policy = options.result_context
                 if isinstance(policy, dict) and policy["role"] == "source":
                     # The original worker queue owns the source. The peer carries only the message.
                     policy = OrdinaryMessage.ORDINARY
                 result = send(options._replace(peer_receipt="", text=body, key=attempt, delivery_id=attempt,
                                                prior_copies=0, result_context=policy))
-                if result.outcome == "sent":
+                if director_accepted(result):
                     with key_states(require_readable=True) as states:
                         states.setdefault(key, {"last": {}})["director_proof"] = proof
-            if options.report_recipient and result.outcome == "sent":
+            if options.report_recipient and director_accepted(result):
                 print("RESULT_RECEIVED " + proof, file=sys.stderr)
             return result
         if state.get("once_accepted"):
@@ -12741,7 +12757,7 @@ def send_director_handoff(address: str, heading: str, entry: QueuedMessage, rece
         print(f"director handoff for {receipt}: {error}", file=sys.stderr)
         return DirectorHandoff.RETRY
     if entry["reason"] == RUN_RESULT:
-        if result.outcome == "sent":
+        if director_accepted(result):
             return DirectorHandoff.ACCEPTED
         if result.outcome in ("queued", "kept") and queued_result_transport(entry):
             return DirectorHandoff.QUEUED
@@ -13019,29 +13035,34 @@ def director_transport_received(entry: QueuedMessage) -> bool:
 
 def confirm_result_transport(entry: QueuedMessage) -> None:
     """Persist the matching director receipt before the transport row leaves its queue."""
-    with key_states(require_readable=True) as states:
-        states.setdefault(kept_attempt_key(entry), {"last": {}})["director_proof"] = result_proof(entry)
-    source_id = (entry["key"] or "").removeprefix(RESULT_HANDOFF).partition(":")[0]
     with locked():
-        for path in (STATE / "queue").glob("*.jsonl"):
-            rows = _read_queue_rows(path)
-            for index, row in enumerate(rows):
-                if not isinstance(row, ReadableQueueRow):
-                    continue
-                source = row.message
-                if (source["reason"] != RUN_RESULT or source.get("kept_id") != source_id
-                        or source.get("director_id") != entry["to"].removeprefix(STAFF_PREFIX)
-                        or entry["text"] != director_text(source)):
-                    continue
-                source["result_director_accepted"] = True
-                source["director_delivery"] = "confirmed"
-                source["director_proof"] = result_proof(source)
-                if worker_result_unread(source) or source.get("duty_due"):
-                    rows[index] = _new_queue_row(source)
-                else:
-                    del rows[index]
-                _rewrite_queue(path, rows)
-                return
+        confirm_result_transport_locked(entry)
+
+
+def confirm_result_transport_locked(entry: QueuedMessage) -> None:
+    states = read_key_states(require_readable=True)
+    states.setdefault(kept_attempt_key(entry), {"last": {}})["director_proof"] = result_proof(entry)
+    write_key_states(states)
+    source_id = (entry["key"] or "").removeprefix(RESULT_HANDOFF).partition(":")[0]
+    for path in (STATE / "queue").glob("*.jsonl"):
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if not isinstance(row, ReadableQueueRow):
+                continue
+            source = row.message
+            if (source["reason"] != RUN_RESULT or source.get("kept_id") != source_id
+                    or source.get("director_id") != entry["to"].removeprefix(STAFF_PREFIX)
+                    or entry["text"] != director_text(source)):
+                continue
+            source["result_director_accepted"] = True
+            source["director_delivery"] = "confirmed"
+            source["director_proof"] = result_proof(source)
+            if worker_result_unread(source) or source.get("duty_due"):
+                rows[index] = _new_queue_row(source)
+            else:
+                del rows[index]
+            _rewrite_queue(path, rows)
+            return
 
 
 def record_notice_failure(key: str) -> int:
@@ -13179,7 +13200,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     park = False
     absent_session = ""
     if result_transport(entry):
-        if result.outcome != "sent":
+        if not director_accepted(result):
             result_fallback(entry, result.detail)
             return EXIT["failed"]
         confirm_result_transport(entry)
@@ -13417,7 +13438,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                         row.message["kept_receipt"] = receipt
                     else:
                         _ = row.message.pop("kept_receipt", None)
-                    _ = row.message.pop("kept_notice_at", None)
+                    if not row.message.get("after_stop") or not director_pending(row.message):
+                        _ = row.message.pop("kept_notice_at", None)
                     if row.message.get("duty_due") or (director_pending(row.message) and not director_requested):
                         pending_turns.add("turn:" + row.message["kept_id"])
                         pending_turns.add("retry:" + row.message["kept_id"])
@@ -13519,7 +13541,7 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
                 mailboxes.add(identity)
             if socket_mailboxes is not None and row.message.get("socket_reply"):
                 socket_mailboxes.add(identity)
-            if row.message.get("after_stop"):
+            if row.message.get("after_stop") and not director_pending(row.message):
                 continue
             deadline = row.message.get("kept_notice_at")
             if deadline is None or row.message.get("result_escalated") or is_delivery_notice(row.message["key"] or ""):
@@ -13528,10 +13550,49 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
     return notices
 
 
+@dataclass(frozen=True, kw_only=True)
+class StoppedResultNotice(Message):
+    result: QueuedMessage
+
+    def still_due_locked(self) -> bool:
+        # Check the current row and the receipt under the same lock as the notice write.
+        states = read_key_states(require_readable=True)
+        if delay_notice_attempted(states.get(self.key or "", {"last": {}})):
+            return False
+        path = queue_path(_saved_mailbox_key(self.result))
+        for row in result_rows_locked(path):
+            if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") == self.result["kept_id"]:
+                saved = row.message
+                proof = states.get(kept_attempt_key(saved), {"last": {}}).get("director_proof")
+                return director_pending(saved) and proof != result_proof(saved)
+        return False
+
+
+def queue_stopped_notice(entry: QueuedMessage, key: str, membership: staff.StaffSnapshot) -> None:
+    reader = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    address = staff_queue_key(reader.id)
+    lines = (entry.get("result_details", "") + "\n" + entry["text"]).splitlines()
+    run = next((line for line in lines if line.startswith("Detached run: ")), "Detached run: unavailable")
+    log = next((line for line in lines if line.startswith("Log: ")), "Log: unavailable")
+    if result_transport(entry):
+        director = entry["to"]
+        worker = entry["text"].partition("\n")[0].removeprefix("The pass for ").removesuffix(" stopped before this result was ready.")
+    else:
+        director = entry.get("director_id", "unavailable")
+        worker = entry["to"]
+    text = (f"{run}\nWorker: {worker}\nDirector: {director}\n"
+            f"The pass stopped. The director has not accepted the result by the deadline.\n{log}")
+    notice = StoppedResultNotice(address, "send.py", "Delivery notice", text, key, once_per_key=True, result=entry)
+    enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address), membership=membership,
+            kept_after_busy=True, notice_targets=entry["to"])
+    review_hold.request_kept_delivery(reader.id)
+
+
 def check_kept_notices(member: KeptMember) -> float | None:
     owner = kept_owner(member)
     entries = [row.message for path in (STATE / "queue").glob("*.jsonl") for row in _read_queue_rows(path)
-               if isinstance(row, ReadableQueueRow) and active_kept(row.message)
+               if isinstance(row, ReadableQueueRow) and (active_kept(row.message)
+                   or row.message.get("after_stop") and director_pending(row.message))
                and _saved_mailbox_key(row.message) == owner]
     return report_late_kept(member, entries)
 
@@ -13544,7 +13605,8 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
     due: list[float] = []
     states = read_key_states(require_readable=True)
     for entry in entries:
-        if entry.get("after_stop"):
+        stopped = bool(entry.get("after_stop"))
+        if stopped and not director_pending(entry) or isinstance(member, RemovedStaffMailbox) and not stopped:
             continue
         deadline = entry.get("kept_notice_at")
         if deadline is None or entry.get("result_escalated") or is_delivery_notice(entry["key"] or ""):
@@ -13556,6 +13618,8 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
             receipt = entry.get("kept_id") or entry.get("kept_receipt")
             if not receipt:
                 continue
+            if stopped and result_transport(entry) and (entry["key"] or "").startswith(RESULT_HANDOFF):
+                receipt = (entry["key"] or "").removeprefix(RESULT_HANDOFF).partition(":")[0]
             notice_key = "group-delay:" + receipt
             notice_keys = (notice_key,) if "initial_receipt" in entry else (notice_key, entry.get("kept_receipt", ""))
             if any((state := states.get(key)) and delay_notice_attempted(state) for key in notice_keys):
@@ -13568,6 +13632,9 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
             except staff.StaffUnreadable as error:
                 report_result_staff_error(entry, error)
                 raise
+            if stopped:
+                queue_stopped_notice(entry, notice_key, membership)
+                continue
             if "broadcast_notice" in entry:
                 queue_delivery_notice(entry, membership, "The retry deadline passed.")
                 record_once(notice_key)
@@ -16213,7 +16280,7 @@ def next_kept_notice(notices: dict[staff.StaffId, float], *, until: float = math
         try:
             with operation_deadline.within(until), recipient_release_budget():
                 member = kept_member(identity)
-                due = None if isinstance(member, RemovedStaffMailbox) else check_kept_notices(member)
+                due = check_kept_notices(member)
             if due is not None and due <= at and time.monotonic() < until:
                 due = at + review_hold.batch_retry_seconds()
             if due is None:
@@ -16644,7 +16711,7 @@ def main(argv: list[str]) -> int:
                 print(codex_daemon.ARRIVAL_REPORT + json.dumps(codex_daemon.encode_arrival(result.arrival)), file=sys.stderr)
             print(f"{outcome.upper()}: {result.detail}")
             if (isinstance(result, (PauseHandoff, BatchHandoff, QueuedHandoff))
-                    and (options.review_delivery or result.detail == ONE_COPY_WAITS)):
+                    and (options.review_delivery or isinstance(options.result_context, dict) or result.detail == ONE_COPY_WAITS)):
                 print(HANDOFF_HEADER + result.wait)
             if options.report_recipient and isinstance(result, RepeatGuardHeld):
                 print(REPEAT_GUARD_REPORT, file=sys.stderr)

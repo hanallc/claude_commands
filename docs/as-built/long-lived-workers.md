@@ -753,9 +753,11 @@ If staff data lacks the parent, the sender checks the original run owner.
 The worker and the director have separate delivery states.
 The sender saves the need for a director copy before a read or a release can remove an expired result.
 An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
-The sender keeps the full result until the director confirms receipt.
+The sender keeps the full result until the director accepts it.
+The director accepts a result on delivery or when the pause file or batch saves it.
+The pause file or batch then owns delivery.
 A queue entry, a worker read or a duty notice cannot confirm director delivery.
-After worker delivery, the worker queue keeps the consumed source until the director confirms delivery.
+After worker delivery, the worker queue keeps the consumed source until the director accepts it.
 A consumed result cannot open a pane or extend an interrupted reply.
 The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
 The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
@@ -771,12 +773,14 @@ Old rows with no valid turn number start at zero.
 The sender saves the result role and the stop policy with each result.
 A peer checks both fields before it checks a receipt or changes the key.
 The peer accepts the source role for a worker and requires the handoff role for a director.
-The peer reports a digest of the recipient, receipt and body it received.
-The sender checks this digest before it confirms delivery.
+The peer saves a digest of the recipient, receipt and body after delivery or a durable pause or batch save.
+The peer reports the digest and identifies the type of hold.
+The sender checks this digest before it confirms acceptance.
+If the reply is lost, the peer uses the digest to confirm acceptance without another copy.
 An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
 The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
-The duty reader receives the full message if the director cannot receive it.
+For an active pass, the duty reader receives the full message if the director cannot receive it.
 A failed duty request stays pending after director delivery. A duty error cannot stop a director retry.
 A result after a stop goes only to the director.
 
@@ -907,7 +911,10 @@ The queue keeps each `after_stop` result for the director. Neither the worker no
 The recorder keeps the stop across phase changes and failed launches until the worker accepts another assignment.
 The sender sends the result to the director immediately, even if another pass has started.
 If the director cannot accept the result, the sender retries on the usual schedule.
-The message-owner duty receives neither the result nor a late notice.
+If the director has not accepted the result by `kept_notice_at`, the message-owner duty receives one short notice.
+The notice identifies the run, worker, director, reason and log path. It omits the result body.
+The worker and director queues use the same notice key. A failed save leaves the notice due.
+The sender continues director retries after the notice.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
 After cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
