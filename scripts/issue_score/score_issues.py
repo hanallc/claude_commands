@@ -18,7 +18,6 @@ import json
 import math
 import os
 from pathlib import Path
-import stat
 import sys
 from threading import Event
 from tempfile import NamedTemporaryFile
@@ -30,7 +29,7 @@ from scripts.issue_score import client, decide, questions, vault
 from scripts.lib.conf import UseConfiguredValue
 from scripts.issue_score import experiment as wording
 from scripts.issue_score.blind import blind, blind_score
-from scripts.issue_score.evaluate import Split, compare, in_split, load_run
+from scripts.issue_score.evaluate import Split, compare, in_split, load_run, provisional_score, read_goals
 from scripts.issue_score.records import (AgentProposal, AgentProposals, AwaitingAgentProposals, FailedIssue,
                                         ReadyForBandRouting, Reassessment, RequestPayload, ReviewRow,
                                         ScoredIssue, ScoreRun, state_dir as configured_state_dir)
@@ -504,19 +503,8 @@ def _write_agent_proposals(path: Path, form: AgentProposals) -> None:
 
 def _provisional_score(values: Mapping[str, str], goals_path: Path, goals: dict[str, renumber.Goal]) -> float:
     if not goals:
-        content = goals_path.read_bytes()
-        metadata = goals_path.stat()
-        source = renumber.SourceFile(goals_path, content, stat.S_IMODE(metadata.st_mode),
-                                     (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns),
-                                     hashlib.sha256(content).hexdigest())
-        try:
-            goals.update({goal.value: goal for goal in renumber.parse_goals(source)})
-        except renumber.PlanningError as error:
-            raise ValueError(str(error)) from None
-    goal_label = values["backlog_goal"]
-    if goal_label not in goals:
-        raise ValueError(f"Unknown backlog_goal for provisional score: {goal_label}")
-    return float(renumber.calculate_score(goals[goal_label], {field: values[field].count("⭐") for field in vault.RATING_FIELDS}))
+        goals.update(read_goals(goals_path))
+    return provisional_score(values, goals)
 
 
 def reassess(run_id: str, *, issues_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT, state_dir: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
