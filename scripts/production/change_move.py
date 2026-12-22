@@ -245,7 +245,7 @@ def _prompts(events: tuple[review_events.ReviewLog, ...], questions: dict[str, s
     words: dict[int, str] = {}
     for index, event in enumerate(events):
         label, _, text = event.words.partition(": ")
-        if event.who == "nate" and label.lower() in ("question", "feedback", "followup") and text:
+        if event.who == "nate" and label.lower() in ("question", "feedback", "feedback sent", "followup") and text:
             words[index] = text
     result: dict[int, str] = {}
     for index, text in words.items():
@@ -255,6 +255,45 @@ def _prompts(events: tuple[review_events.ReviewLog, ...], questions: dict[str, s
             if len(matches) == 1:
                 tag = matches[0]
         result[index] = "question:" + tag if tag else f"log:{index}:{answer_sources.event_digest(events[index])}"
+    return result
+
+
+def _untagged_reply(events: tuple[review_events.ReviewLog, ...], prompts: dict[int, str], tag: str,
+                    slots: dict[str, object]) -> tuple[review_events.ReviewLog, ex.LoggedReply] | None:
+    """Find the event of a slot answer by its exact words, when one event has them and its prompt comes first."""
+    answer = cast(dict[str, str], slots["question"])["answer"]
+    asked = [index for index, name in prompts.items() if name == "question:" + tag]
+    replies = [(index, event) for index, event in enumerate(events)
+               if review_events.is_staff_reply(event) and event.words[8:] == answer]
+    if len(asked) != 1 or len(replies) != 1:
+        return None
+    position, event = replies[0]
+    if event.feedback_request_id or event.time <= events[asked[0]].time:
+        return None
+    if slots.get("answered_at") and datetime.fromisoformat(str(slots["answered_at"])) != event.time:
+        return None
+    return event, ex.LoggedReply(position, answer_sources.event_digest(event))
+
+
+def _direct_replies(events: tuple[review_events.ReviewLog, ...], prompts: dict[int, str], pairs: dict[str, ex.FiledExchange],
+                    slots: dict[str, object]) -> dict[str, tuple[review_events.ReviewLog, ex.LoggedReply]]:
+    """Pair a prompt without a request ID with the only staff reply before the next event of nate."""
+    used = {pair.binding.reply.position for pair in pairs.values()
+            if isinstance(pair.binding, ex.ExchangeBinding) and isinstance(pair.binding.reply, ex.LoggedReply)}
+    question = cast(dict[str, str], slots.get("question") or {})
+    if "answer" in question and (found := _untagged_reply(events, prompts, question["question_id"], slots)):
+        used.add(found[1].position)
+    result: dict[str, tuple[review_events.ReviewLog, ex.LoggedReply]] = {}
+    for index, identity in prompts.items():
+        if not identity.startswith("log:") or identity in pairs:
+            continue
+        end = next((later for later in range(index + 1, len(events)) if events[later].who == "nate"), len(events))
+        replies = [later for later in range(index + 1, end) if review_events.is_staff_reply(events[later])]
+        if len(replies) != 1 or replies[0] in used:
+            continue
+        event = events[replies[0]]
+        if not event.feedback_request_id and event.time > events[index].time:
+            result[identity] = event, ex.LoggedReply(replies[0], answer_sources.event_digest(event))
     return result
 
 
@@ -304,6 +343,7 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
         questions[active] = current["text"]
     identities = _prompts(events, questions)
     pairs = _logged_pairs(key, path, row, events, item, members, identities)
+    direct = _direct_replies(events, identities, pairs, slots)
     for index, identity in identities.items():
         event = events[index]
         text = event.words.partition(": ")[2]
@@ -312,10 +352,14 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
         if identity.removeprefix("question:") in questions or identity in pairs:
             continue
         origin = ex.QuestionSlot(event.feedback_request_id) if event.feedback_request_id else ex.QuestionEvent(index)
+        author, answer, reply_origin = ex.UNRECORDED_ANSWERER, ex.QuestionWithoutAnswer.CLOSED, ex.ReplyWithoutEvent.NO_ANSWER
+        if identity in direct:
+            reply, reply_origin = direct[identity]
+            author = ex.resolved_answerer(reply.who, members)
+            answer = ex.ExchangeAnswer(reply.words[8:], reply.time, ex.AnswerRead.UNKNOWN)
         pairs[identity] = ex.FiledExchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,
-                                           text, event.time, ex.Nate.USER, ex.UNRECORDED_ANSWERER,
-                                           ex.QuestionWithoutAnswer.CLOSED,
-                                           binding=ex.ExchangeBinding(origin, ex.ReplyWithoutEvent.NO_ANSWER))
+                                           text, event.time, ex.Nate.USER, author, answer,
+                                           binding=ex.ExchangeBinding(origin, reply_origin))
     for tag, words in questions.items():
         identity = "question:" + tag
         prompts = [events[index] for index, name in identities.items() if name == identity]
@@ -337,6 +381,10 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
                     reply_origin = ex.TaggedReply(event.feedback_request_id)
                     when = event.time
                     author = ex.resolved_answerer(event.who, members)
+            if reply_origin is ex.ReplyWithoutEvent.SLOT and (found := _untagged_reply(events, identities, tag, slots)):
+                event, reply_origin = found
+                when = event.time
+                author = ex.resolved_answerer(event.who, members)
             answer = ex.ExchangeAnswer(current["answer"], when, ex.AnswerRead.UNKNOWN)
         elif tag != active:
             answer = ex.QuestionWithoutAnswer.CLOSED
@@ -619,6 +667,7 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
         questions[current["question_id"]] = current["text"]
     prompts = _prompts(events, questions)
     logged = _logged_pairs(key, path, row, events, original, members, prompts)
+    direct = _direct_replies(events, prompts, logged, slots)
     expected = set(prompts.values()) | {"question:" + tag for tag in questions}
     if pairs.keys() != expected | old.keys():
         raise ListError(f"{key}: wrong exchange IDs.")
@@ -629,7 +678,13 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
             raise ListError(f"{key}: wrong prompt at event {index}.")
         if identity not in logged and identity not in old and identity.removeprefix("question:") not in questions:
             origin = ex.QuestionSlot(event.feedback_request_id) if event.feedback_request_id else ex.QuestionEvent(index)
-            if (pair.answer is not ex.QuestionWithoutAnswer.CLOSED
+            if identity in direct:
+                reply, reply_origin = direct[identity]
+                if (not isinstance(pair.answer, ex.ExchangeAnswer) or pair.answer.text != reply.words[8:]
+                        or pair.answer.time != reply.time or pair.answerer != ex.resolved_answerer(reply.who, members)
+                        or pair.binding != ex.ExchangeBinding(origin, reply_origin)):
+                    raise ListError(f"{key}: wrong or missing reply at event {index}.")
+            elif (pair.answer is not ex.QuestionWithoutAnswer.CLOSED
                     or pair.binding != ex.ExchangeBinding(origin, ex.ReplyWithoutEvent.NO_ANSWER)):
                 raise ListError(f"{key}: unverified reply at event {index}.")
     for identity in old.keys() - expected:
@@ -667,11 +722,16 @@ def _check_messages(key: str, item: ListItem, original: ListItem, slots: dict[st
                             or slots.get("answered_at") and answer.time != datetime.fromisoformat(str(slots["answered_at"]))
                             or slots.get("answered_by") and pair.answerer != ex.resolved_answerer(str(slots["answered_by"]), members)):
                         raise ListError(f"{key}: wrong answer for {tag}.")
+                    found = _untagged_reply(events, prompts, tag, slots)
+                    if found and (answer.time, pair.answerer) != (
+                            found[0].time, ex.resolved_answerer(found[0].who, members)):
+                        raise ListError(f"{key}: wrong time or author of the answer for {tag}.")
                 elif identity not in old and identity not in logged and answer is not ex.QuestionWithoutAnswer.OPEN:
                     raise ListError(f"{key}: the question closed.")
         if isinstance(answer, ex.ExchangeAnswer):
             if not (identity in old and isinstance(old[identity].answer, ex.ExchangeAnswer)
                     or identity in logged and isinstance(logged[identity].answer, ex.ExchangeAnswer)
+                    or identity in direct
                     or tag == current.get("question_id") and "answer" in current):
                 raise ListError(f"{key}: unexpected answer for {identity}.")
             reply = replies.get(message_id)

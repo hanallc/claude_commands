@@ -3159,8 +3159,14 @@ class NoMatchingVerdictAction(Enum):
 def linked_verdict_action(item: ReviewItem) -> page_frame.VerdictAction | NoMatchingVerdictAction:
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
-    words = (change_review.current_verdict(source.row).words if item_changes.moved()
-             else change_review.linked_verdict_words(source.row))
+    if item_changes.moved():
+        kind = change_review.current_verdict(source.row).kind
+        if kind is change_review.ChangeVerdictKind.WORKS:
+            return page_frame.VerdictAction.WORKS
+        if kind is change_review.ChangeVerdictKind.NOT_WORKS:
+            return page_frame.VerdictAction.NOT_FIXED
+        return NoMatchingVerdictAction.ABSENT
+    words = change_review.linked_verdict_words(source.row)
     if change_review.lands(words):
         return page_frame.VerdictAction.WORKS
     if re.match(r'^not works(?:\s|:|$)', words, re.IGNORECASE):

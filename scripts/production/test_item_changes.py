@@ -15,7 +15,7 @@ from scripts.production import list_records as records, list_settings, new_recor
 from scripts.production.item_refs import Visible
 from scripts.production.test_change_review import run
 from scripts.production.test_change_move import ANSWER, ASK, KEY, MOMENT, QUESTION, REPLY, SLOT, row, table
-from scripts.review_links import change_page, image_store, review_events
+from scripts.review_links import change_page, image_store, review_actions, review_events
 from scripts.review_links.list_page_test_support import MORTY, OWNER, ListPageFixture
 
 
@@ -282,6 +282,7 @@ class ItemWrites(ListPageFixture):
 
     def test_validation(self) -> None:
         native = self.native()
+        _ = review.mark_row(self.path, native, MOMENT, self.root)
         delivery = change_routing.delivery_path(self.root / "reviews", self.path, native)
         validation = {"attempt": SLOT, "state": "sent", "feedback": "Check blue.", "recipients": [OWNER.id]}
         _ = delivery.write_text(json.dumps({"validation": validation}))
@@ -296,9 +297,50 @@ class ItemWrites(ListPageFixture):
                 result = review.save_verdict(self.path, native, "works", self.root, validation_id=SLOT)
                 self.assertIsInstance(result, review.VerdictSaved)
         saved = self.saved()
-        self.assertEqual(saved.record_details[native].get("validation"), {**validation, "completed_validation": SLOT})
+        self.assertEqual(saved.record_details[native].get("validation"), {**validation, "completed_validation": SLOT, "result": "works"})
         self.assertEqual([event.words for event in review_events.decode(item_changes.cells(saved, native)["Review log"])],
                          ["works"])
+
+        first_day = item_changes.cells(saved, native)["Date"]
+        first_event, = review_events.decode(item_changes.cells(saved, native)["Review log"])
+        self.assertEqual(first_event.feedback_request_id, review.LIST_VERDICT_MARK + SLOT)
+
+        def repeat(stage: str) -> None:
+            with self.subTest(stage=stage):
+                before = self.saved()
+                data = delivery.read_bytes()
+                success = review.save_verdict(self.path, native, "works", self.root, validation_id=SLOT)
+                assert isinstance(success, review.VerdictSaved)
+                self.assertIn(f"already has this verdict ({first_day})", success.lines[0])
+                batch = self.root / "batch.json"
+                _ = batch.write_text(json.dumps([{"op": "verdict", "production": "Studio", "row": native,
+                                                  "list": str(self.path), "verdict": "works", "validation": SLOT}]))
+                with patch.object(review, "production_doc", return_value=self.root):
+                    self.assertEqual(review.batch(batch), success.lines)
+                conflict = review.save_verdict(self.path, native, "not works: Red.", self.root,
+                                               validation_id=SLOT, file_linked_report=True)
+                assert isinstance(conflict, review.VerdictRefused)
+                self.assertIn(f'has the verdict "works" from {first_day}', conflict.reason)
+                self.assertEqual(self.saved(), before)
+                self.assertEqual(delivery.read_bytes(), data)
+
+        self.assertTrue(review.withdraw_row(self.path, native, "Wrong switch.", MOMENT, self.root))
+        repeat("withdrawn")
+        review.reopen_row(self.path, native, "Try again.", MOMENT, self.root)
+        repeat("reopened")
+        next_slots: change_page.StoredDeliverySlots = {"validation": {
+            "attempt": "next", "state": "pending", "feedback": "Check red.", "recipients": [OWNER.id]}}
+        change_page.save_change_slots(self.path, native, next_slots)
+        _ = delivery.write_text(json.dumps(next_slots))
+        repeat("next attempt open")
+        with patch.object(review, "end_row_scratch", return_value=[]):
+            second = review.save_verdict(self.path, native, "Fine now.", self.root, validation_id="next")
+        self.assertIsInstance(second, review.VerdictSaved)
+        events = review_events.decode(item_changes.cells(self.saved(), native)["Review log"])
+        self.assertEqual([(entry.feedback_request_id, entry.words) for entry in events[-2:]],
+                         [("next", "validate: Check red."),
+                          (review.LIST_VERDICT_MARK + "next", "Fine now.")])
+        repeat("next attempt complete")
 
     def test_validation_history(self) -> None:
         native = self.native()
@@ -348,6 +390,43 @@ class ItemWrites(ListPageFixture):
         merged = replace(after, log=(*after.log, duplicate))
         self.assertEqual([event.words for event in review_events.decode(item_changes.cells(merged, KEY)["Review log"])],
                          [ASK.words, "not works: Still red."])
+
+        for form in ("item", "standalone", "Review page"):
+            for words in ("Works on the Mac, but fails on Linux.", "Fine at first, then crashes."):
+                with self.subTest(form=form, words=words):
+                    item = self.add("Keep the shared report open")
+                    bug = records.ListReport(records.ReportKind.BUG, "investigation/" + item.id, "A fault.")
+                    store = records.item_store(MORTY.id)
+                    with store.locked():
+                        the_list.save_item(store, records.with_report(item, bug))
+                    key = item_changes.save(self.path, item.id, "The switch is blue.", {
+                        "request": SLOT, "producer": OWNER.id, "merge": "", "listing": self.path.name,
+                        "check": "Press it.", "live": "2026-12-21", "image": "", "production": "Studio",
+                        "from_record": True, "urgency": ""}, False)["#"]
+                    published = records.load(MORTY.id, item.id)
+                    expected = words if form == "item" else "not works: " + words
+                    for _ in range(2):
+                        if form == "item":
+                            the_list.apply_linked_change_fault(MORTY.id, item.id, key, attempt, words)
+                        else:
+                            if form == "Review page":
+                                page = change_page.ReviewPage(self.path, self.root, (key,), "")
+                                assignment = change_routing.ChangeAssignment(change_routing.UnroutedChange(""), self.root)
+                                current = item_changes.cells(records.load(MORTY.id, item.id), key)
+                                _ = review_actions.file_change_work(page, current, assignment, "not works", words)
+                            _ = review.record_verdict(self.path, key, expected, MOMENT.date(), self.root,
+                                                      file_linked_report=form == "standalone")
+                    saved = records.load(MORTY.id, item.id)
+                    projected = item_changes.cells(saved, key)
+                    self.assertEqual(review.current_verdict(projected),
+                                     review.CurrentChangeVerdict(review.ChangeVerdictKind.NOT_WORKS, expected))
+                    entry, = review_events.decode(projected["Review log"])
+                    self.assertEqual(entry.words, expected)
+                    self.assertEqual(len(records.change_verdicts(saved, key)), int(form == "item"))
+                    self.assertEqual(records.item_reports(saved), records.item_reports(published))
+                    self.assertEqual((saved.reviews, saved.producer), (published.reviews, published.producer))
+                    the_list.close_reports(bug.kind, bug.evidence_key, "Fixed.", source="nate")
+                    self.assertEqual(records.load(MORTY.id, item.id), saved)
 
     def test_fault(self) -> None:
         native = self.native()

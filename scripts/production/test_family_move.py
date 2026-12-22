@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.agents import remote
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.proof import Proof
@@ -20,7 +21,7 @@ from scripts.production.item_refs import Visible
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
 from scripts.production.test_change_move import ANSWER, ASK, PICTURE, QUESTION, SLOT, row, table
-from scripts.review_links import change_page, image_store, list_page, review_events
+from scripts.review_links import change_page, image_store, list_page, moved_saves, review_events
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, OWNER, ListPageFixture
 
 
@@ -32,6 +33,7 @@ class FamilyMoveTests(ListPageFixture):
             f"store.list={self.root / 'state'}\nleave_out.list=*.lock list-stop.json\n"))
         admission.prepare()
         shared = self.add("Keep both changes")
+        withdrawn = self.add("Keep the original withdrawn change")
         task = self.add("Check the switch", list_records.ItemState.NEW, marks=frozenset({list_records.ItemMark.PAUSED}))
         keys = ("sdlc/C1", "sdlc/C2")
         _ = the_list.link(MORTY.id, shared.id, keys, source="nate")
@@ -42,8 +44,9 @@ class FamilyMoveTests(ListPageFixture):
         event = review_events.ReviewLog(NOW, "nate", "The first check passed.")
         _ = source.write_text(table({**row("C1", shared, events=(event,), check=delivery_store.ENTRY_CHECK),
                                      "Producer": MORTY.id}, row("C2", shared, verdict="works"),
-                                    {**row("C3", task, events=(ASK,)), "Image": PICTURE}, {"#": "C4", "Change": "Old layout", "Verdict": "withdrawn",
-                                                      "Date": "2026-11-14"}))
+                                    {**row("C3", task, events=(ASK,)), "Image": PICTURE},
+                                    {"#": "C4", "Change": "Old layout", "Verdict": "withdrawn", "Date": "2026-11-14"},
+                                    row("C5", withdrawn, verdict="withdrawn")))
         root = self.root / "reviews"
         folder = root / image_store.CHANGE_FOLDER / PICTURE
         folder.mkdir(parents=True)
@@ -75,10 +78,11 @@ class FamilyMoveTests(ListPageFixture):
         self.assertEqual(plan.delivered, (task.id,))
         self.assertEqual(plan.logs[shared.id]["count"], 1)
         self.assertEqual({entry["key"]: entry["item"] for entry in plan.records},
-                         {keys[0]: shared.id, keys[1]: shared.id, "sdlc/C3": task.id, "sdlc/C4": family_move.STORED})
+                         {keys[0]: shared.id, keys[1]: shared.id, "sdlc/C3": task.id, "sdlc/C4": family_move.STORED,
+                          "sdlc/C5": withdrawn.id})
         approved = self.root / "approved.json"
         store = list_records.item_store(MORTY.id)
-        originals = {identity: store.path(identity).read_bytes() for identity in (shared.id, task.id)}
+        originals = {identity: store.path(identity).read_bytes() for identity in (shared.id, task.id, withdrawn.id)}
         for field, wrong in (("delivered", replace(plan, delivered=())), ("logs", replace(plan, logs={}))):
             with self.subTest(field=field):
                 family_move.write_map(wrong, approved)
@@ -211,6 +215,30 @@ class FamilyMoveTests(ListPageFixture):
         archived = change_move.read("sdlc/C4", source, list_records.load(MORTY.id, task.id), staff.snapshot())
         change_move.save(MORTY.id, task.id, archived, NOW)
         passes("a stored change now has an item")
+        original_table = source.read_bytes()
+        fields, body = store.read(shared.id)
+        item_changes.transfer(source, "C5", shared.id)
+        passes("transfer of a withdrawn change with the original Item cell")
+        self.assertEqual(source.read_bytes(), original_table)
+        target = moved_saves.destination("sdlc/C5")
+        assert isinstance(target, list_records.ScannedListRow)
+        self.assertEqual(target.item.id, shared.id)
+        store.write(shared.id, fields, body)
+        checks = {line.name: line for line in family_move.check(family)}
+        self.assertIn("sdlc/C5:", "\n".join(checks["route check"].faults))
+
+    def test_partial_publication_after_item_save(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        _ = self.add("Keep this item unchanged")
+        list_settings.write_routes(list_records.folder(MORTY.id), {Family.CHANGES: Route.MOVED})
+        source = self.root / "change-reviews/change-review - sdlc.md"
+        source.parent.mkdir(exist_ok=True)
+        _ = source.write_text(table())
+        production = self.root / "sdlc.md"
+        owner = replace(OWNER, doc=staff.LiveDoc(remote.local_machine(), production))
+        proof = Proof()
+        family_move_proof.retry_saved_publication(MORTY.id, source, production, staff.StaffSnapshot((owner, MORTY)), proof)
+        self.assertTrue(proof.passed)
 
     def test_picture_evidence_and_item_verdict(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))

@@ -4733,6 +4733,8 @@ class ActionTest(unittest.TestCase):
                          {**validation, "completed_validation": attempt, "result": words})
         self.assertIsNone(item_changes.pending_validation(cast(new_records.ChangeDetails, saved.record_details[key])))
         self.assertIn("No light.", item_changes.cells(saved, key)["Review log"])
+        event, = review_events.decode(item_changes.cells(saved, key)["Review log"])
+        self.assertEqual(event.feedback_request_id, change_review.LIST_VERDICT_MARK + attempt)
 
         result = check()
         self.assertIsInstance(result, change_review.VerdictSaved)
@@ -4786,10 +4788,11 @@ class ActionTest(unittest.TestCase):
                                         entry | {"row": third, "verdict": "works", "validation": "current"},
                                         entry | {"row": fourth, "verdict": "works", "validation": "current"}]))
         file_report = the_list.file_change_verdict_report
-        def stop(identity: str, key: str, words: str, *, title: str) -> list_destination.ListDestination | investigation.NoListDestination:
+        def stop(identity: str, key: str, words: str, *, title: str, keyed_verdict: bool = False
+                 ) -> list_destination.ListDestination | investigation.NoListDestination:
             if key == first:
                 raise OSError("first report")
-            return file_report(identity, key, words, title=title)
+            return file_report(identity, key, words, title=title, keyed_verdict=keyed_verdict)
         clear = review_later.cleared
 
         @contextmanager
@@ -4804,16 +4807,26 @@ class ActionTest(unittest.TestCase):
               self.assertRaisesRegex(change_review.ChangeReviewError, "first report")):
             _ = change_review.batch(batch)
         partial = list_records.load(KEEPER_ID, work.id)
-        self.assertIn(list_records.ChangeVerdict(second, "Blue."), [event.what for event in partial.log])
+
+        def check_faults(item: list_records.ListItem) -> None:
+            for key, words in ((first, "not works: Red."), (second, "not works: Blue.")):
+                event, = review_events.decode(item_changes.cells(item, key)["Review log"])
+                self.assertEqual(event.words, words)
+                self.assertTrue(event.feedback_request_id.startswith(change_review.LIST_VERDICT_MARK))
+                self.assertEqual(list_records.change_verdicts(item, key), ())
+
+        check_faults(partial)
         self.assertIn(third, review_later.times())
         self.assertNotIn(fourth, review_later.times())
-        self.assertEqual(partial.record_details[fourth].get("validation"), {**validation, "completed_validation": "current"})
+        completed = {**validation, "completed_validation": "current", "result": "works"}
+        for key in (third, fourth):
+            self.assertEqual(partial.record_details[key].get("validation"), completed)
+            self.assertEqual(change_review.linked_verdict_for_attempt(item_changes.cells(partial, key), "current"), "works")
         _ = Context().run(change_review.batch, batch)
         saved = list_records.load(KEEPER_ID, work.id)
         self.assertNotIn(third, review_later.times())
-        self.assertEqual(saved.record_details[third].get("validation"), {**validation, "completed_validation": "current"})
-        self.assertEqual([event.what for event in saved.log if isinstance(event.what, list_records.ChangeVerdict)],
-                         [list_records.ChangeVerdict(second, "Blue."), list_records.ChangeVerdict(first, "Red.")])
+        self.assertEqual(saved.record_details[third].get("validation"), completed)
+        check_faults(saved)
         _ = Context().run(change_review.batch, batch)
         self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
 

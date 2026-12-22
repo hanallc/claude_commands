@@ -112,7 +112,7 @@ def _events(item: ListItem) -> dict[str, dict[int, review_events.ReviewLog]]:
         if isinstance(what, list_records.ChangeVerdict):
             key = what.evidence_key
             attempt = _receipt(item, position) or "item-" + entry.time.isoformat()
-            event = review_events.ReviewLog(entry.time, "nate", what.words, mark + attempt)
+            event = review_events.ReviewLog(entry.time, "nate", what.words, mark + attempt, explicit_fault=True)
         elif isinstance(name := extra.get("change"), str):
             key = name
             event = review_events.ReviewLog(entry.time, entry.source, str(extra.get("words", what)),

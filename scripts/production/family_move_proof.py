@@ -1133,6 +1133,80 @@ def _interrupted_publication(plan: family_move.Plan, proof: Proof) -> None:
                 == [(key, line.change) for key, line in zip(keys, lines, strict=True)], 0)
 
 
+def retry_saved_publication(keeper: staff.StaffId, path: Path, production: Path, record: staff.StaffSnapshot,
+                            proof: Proof) -> None:
+    """Save one entry, retry the third entry, then finish the original publication."""
+    target = the_list.add(keeper, "Check three published entries", owner=keeper, source="proof", changes={})
+    request, merge = secrets.token_hex(20), secrets.token_hex(20)
+    words = ("Show the first control.", "Show the second control.", "Show the third control.")
+    # Pair entries use the source commit and the original entry number for every selection.
+    changes = [change_review.PublicationChange(
+        Visible(text, "Open the panel", "Three controls.", work_item=WorkListItem(target.id), from_record=True),
+        change_review.UnresolvedSource(), keeper, request, "", pair_source=request, entry=number)
+        for number, text in enumerate(words, 1)]
+    journal = change_review.publication_intent(path, production, merge, [change.item for change in changes], "",
+                                               automatic_image="", requested_item=NoWorkListItem.UNNAMED).path
+    base = f"change/{keeper}/{target.id}/{merge[:8]}"
+    keys = {1: base, 3: base + "-2", 2: base + "-3"}
+
+    def publish(selection: list[change_review.PublicationChange]) -> list[str]:
+        rows = change_review.append_rows(path, selection, change_review.today(), merge, production,
+                                         record=record, bind_items=True, merge_changes=changes)
+        return [change_review.row_id(row) for row in rows]
+
+    def other_items() -> dict[Path, backup.Entry]:
+        return {file: backup.entry(file) for file in list_records.folder(keeper).glob("L*.md") if file.stem != target.id}
+
+    before = other_items()
+    journals = {file: backup.entry(file) for file in journal.parent.glob("*.json")}
+
+    def matches(entries: tuple[int, ...]) -> bool:
+        item = list_records.load(keeper, target.id)
+        expected = [keys[number] for number in entries]
+        if (other_items() != before or set(item.record_details) != set(expected)
+                or Counter(item.reviews) != Counter(expected)):
+            return False
+        reports = [(report.kind, report.evidence_key, report.words, report.submission_scope)
+                   for report in list_records.item_reports(item)]
+        if reports != [(list_records.ReportKind.CHANGE, keys[n], words[n - 1], request) for n in entries]:
+            return False
+        for number in entries:
+            details = item.record_details[keys[number]]
+            if (details.get("request"), details.get("entry"), details.get("merge")) != (request, number, merge):
+                return False
+        if {file: backup.entry(file) for file in journal.parent.glob("*.json") if file != journal} != journals:
+            return False
+        if len(entries) == len(changes):
+            return not journal.exists()
+        return journal.is_file() and _bindings(journal) == [
+            {"request": request, "entry": n, "merged": merge, "row": keys[n] if n in entries else "", "image": ""}
+            for n in (1, 2, 3)]
+
+    class AfterItemSave(Exception):
+        pass
+
+    save = the_list.save_item
+
+    def interrupt(store: record_store.NumberedRecords, item: list_records.ListItem) -> None:
+        save(store, item)
+        raise AfterItemSave
+
+    try:
+        with patch.object(the_list, "save_item", interrupt):
+            _ = publish(changes)
+    except AfterItemSave:
+        proof.check("the first save keeps entry 1 and the journal for all three entries", matches((1,)), 0)
+    else:
+        proof.check("the publication stops after the first item save", False, 0)
+        return
+    partial = publish([changes[2]])
+    proof.check("the partial retry gives entry 3 the suffix -2 and keeps entry 2 pending",
+                partial == [keys[3]] and matches((1, 3)), 0)
+    full = publish(changes)
+    proof.check("the full retry gives entry 2 the suffix -3 and removes the journal",
+                full == [keys[1], keys[2], keys[3]] and matches((1, 3, 2)), 0)
+
+
 @list_records.held_list_items()
 def _close_efficiencies(plan: family_move.Plan, proof: Proof) -> None:
     """Finish each ledger line through the same writer that closes its List item."""
@@ -1544,6 +1618,9 @@ def main() -> int:
         recover_verdict(plan.keeper, verdict, proof)
         _withdrawn_retry(plan, proof, restored=False)
         _interrupted_publication(plan, proof)
+        path = next(Path(row["path"]) for row in plan.records if row["key"] == "linus/C4136")
+        record = staff.snapshot()
+        retry_saved_publication(plan.keeper, path, change_review.production_doc("linus", record=record), record, proof)
         _close_efficiencies(plan, proof)
         _change_forms(plan, proof)
         _released_history(plan, proof)

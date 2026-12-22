@@ -326,6 +326,38 @@ class ChangeMoveTests(ListPageFixture):
                 changed = replace(merged, record_details={KEY: {**details, "feedback_ids": ids}})
                 move.verify(KEY, self.path, changed, original, staff.snapshot())
 
+    def test_slot_answer_takes_its_author_and_time_from_the_log(self) -> None:
+        feedback = review_events.ReviewLog(ASKED, "nate", "feedback: " + QUESTION)
+        reply = replace(REPLY, feedback_request_id="")
+        earlier = review_events.ReviewLog(ASKED - timedelta(minutes=2), "nate", "feedback: Show the labels.")
+        known, unknown = (OWNER.id, ANSWERED), (exchange.UNRECORDED_ANSWERER, exchange.TimeNotRecorded.ABSENT)
+        for case, events, expected in (
+                ("feedback", (feedback, reply), known),
+                ("question after feedback", (earlier, replace(ASK, feedback_request_id=""), reply), known),
+                ("no reply event", (feedback,), unknown),
+                ("other words", (feedback, replace(reply, words="Answer: Use red.")), unknown),
+                ("two equal replies", (feedback, reply, replace(reply, time=ANSWERED + timedelta(minutes=1))), unknown),
+                ("reply before the prompt", (replace(reply, time=ASKED - timedelta(minutes=1)), feedback), unknown)):
+            with self.subTest(case=case):
+                item = self.add("Keep the author of the answer")
+                _ = self.path.write_text(table(row("C1", item, events=events)))
+                _ = self.delivery(question={"kind": "feedback", "question_id": SLOT, "text": QUESTION, "answer": ANSWER})
+                saved = self.save(item, self.history(item))
+                pair = next(pair for pair in saved.filed_exchanges if pair.exchange_id == "question:" + SLOT)
+                assert isinstance(pair.answer, exchange.ExchangeAnswer)
+                self.assertEqual((pair.answerer, pair.answer.time), expected)
+                assert saved.conversation is not None
+                message, = (message for message in saved.conversation.messages if message.reply_to == KEY + "/question:" + SLOT)
+                self.assertEqual((message.sender, message.time), expected)
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+                if expected == known:
+                    lost = replace(pair, answerer=exchange.UNRECORDED_ANSWERER,
+                                   answer=replace(pair.answer, time=exchange.TimeNotRecorded.ABSENT))
+                    changed = replace(saved, filed_exchanges=tuple(lost if entry == pair else entry for entry in saved.filed_exchanges))
+                    with self.assertRaises(r.ListError):
+                        move.verify(KEY, self.path, changed, item, staff.snapshot())
+
     def test_prompt_without_a_verified_reply(self) -> None:
         for label in ("feedback", "question", "followup"):
             with self.subTest(label=label):
@@ -345,9 +377,13 @@ class ChangeMoveTests(ListPageFixture):
                 assert conversation is not None
                 self.assertCountEqual([(m.words, m.time) for m in conversation.messages if m.sender == exchange.Nate.USER],
                                       [("Check both.", first.time), ("Check both.", second.time), (QUESTION, last.time)])
-                self.assertEqual([m.words for m in conversation.messages if m.reply_to], [ANSWER])
+                replied = label == "feedback"
+                self.assertCountEqual([m.words for m in conversation.messages if m.reply_to],
+                                      [ANSWER, *["Both work."] * (2 if replied else 0)])
                 closed = [p for p in saved.filed_exchanges if p.question == "Check both."]
-                self.assertEqual([p.answer for p in closed], [exchange.QuestionWithoutAnswer.CLOSED] * 2)
+                self.assertEqual([p.answer for p in closed], [
+                    exchange.ExchangeAnswer("Both work.", entry.time + timedelta(minutes=1), exchange.AnswerRead.UNKNOWN)
+                    if replied else exchange.QuestionWithoutAnswer.CLOSED for entry in (first, second)])
                 self.assertEqual([(dict(e.extra_keys)["change"], e.what) for e in saved.log[len(item.log):]],
                                  [(KEY, e.words) for e in events])
                 move.verify(KEY, self.path, saved, item, staff.snapshot())
@@ -358,6 +394,39 @@ class ChangeMoveTests(ListPageFixture):
                 bad = replace(closed[0], question="Use red.")
                 with self.assertRaises(r.ListError):
                     _ = move.missing(replace(item, filed_exchanges=(bad,)), self.history(item))
+
+    def test_feedback_takes_the_only_reply_before_the_next_entry(self) -> None:
+        def log(minutes: int, who: str, words: str, tag: str = "") -> review_events.ReviewLog:
+            return review_events.ReviewLog(ASKED + timedelta(minutes=minutes), who, words, tag)
+
+        feedback, reply = log(0, "nate", "feedback: Show the labels."), log(2, OWNER.name, "Answer: The labels show.")
+        answered = (OWNER.id, exchange.ExchangeAnswer("The labels show.", reply.time, exchange.AnswerRead.UNKNOWN))
+        closed = (exchange.UNRECORDED_ANSWERER, exchange.QuestionWithoutAnswer.CLOSED)
+        slot = {"question_id": SLOT, "text": QUESTION, "answer": "The labels show."}
+        cases: tuple[tuple[str, tuple[review_events.ReviewLog, ...], dict[str, str], object], ...] = (
+            ("one reply", (feedback, reply), {}, answered),
+            ("sent feedback", (replace(feedback, words="feedback sent: Show the labels."), reply), {}, answered),
+            ("sent feedback without a reply", (replace(feedback, words="feedback sent: Show the labels."),), {}, closed),
+            ("staff note before the reply", (feedback, log(1, OWNER.name, "Checked."), reply), {}, answered),
+            ("two replies", (feedback, log(1, OWNER.name, "Answer: Wait."), reply), {}, closed),
+            ("next entry of nate", (feedback, log(1, "nate", "works"), reply), {}, closed),
+            ("reply with a request", (feedback, replace(reply, feedback_request_id="answer:other")), {}, closed),
+            ("reply of the slot", (log(-1, "nate", "question: " + QUESTION), feedback, reply), slot, closed))
+        for case, events, question, expected in cases:
+            with self.subTest(case=case):
+                item = self.add("Keep the direct reply")
+                _ = self.path.write_text(table(row("C1", item, events=events)))
+                _ = self.delivery(question=question) if question else self.delivery()
+                saved = self.save(item, self.history(item))
+                pair, = (pair for pair in saved.filed_exchanges if pair.question == "Show the labels.")
+                self.assertEqual((pair.answerer, pair.answer), expected)
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+                self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+                other = answered if expected == closed else closed
+                changed = replace(pair, answerer=other[0], answer=other[1])
+                pairs = tuple(changed if entry == pair else entry for entry in saved.filed_exchanges)
+                with self.assertRaises(r.ListError):
+                    move.verify(KEY, self.path, replace(saved, filed_exchanges=pairs), item, staff.snapshot())
 
     def test_moves_leave_the_saved_answer_for_release(self) -> None:
         item = self.add("Keep the saved answer")

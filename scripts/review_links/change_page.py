@@ -3075,7 +3075,8 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                                             message_page.production)
 
     # A saved Works verdict ends an older check even if its slot remains.
-    if linked is not None and change_review.lands(row.get('Verdict', '')):
+    if linked is not None and (change_review.current_verdict(row).kind is change_review.ChangeVerdictKind.WORKS
+                               if item_changes.moved() else change_review.lands(row.get('Verdict', ''))):
         with status.locked():
             slots = status.slots(page, row_id)
             if slots.validation_requested:
@@ -3215,9 +3216,14 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
         production = change_review.production_doc(production_name)
         with change_review.checked_review_write(page.review_list, status.root, lambda: None):
             current = answer_row(page, row_id)
-            recorded = (change_review.current_verdict(current).words if item_changes.moved()
-                        else change_review.linked_verdict_words(current) if linked is not None else current.get('Verdict'))
-            if recorded == verdict and (linked is None or outcome != 'not works'):
+            if item_changes.moved():
+                saved = change_review.current_verdict(current)
+                recorded = saved.words
+                same = saved.kind.value == outcome and recorded == verdict
+            else:
+                recorded = change_review.linked_verdict_words(current) if linked is not None else current.get('Verdict')
+                same = recorded == verdict
+            if same and (linked is None or outcome != 'not works'):
                 cancel_preparation()
                 return repeated_verdict_delivery(status, message_page, row_id, show_delivery_result)
             if recorded and (linked is None or recorded.startswith(change_review.WITHDRAWN)):

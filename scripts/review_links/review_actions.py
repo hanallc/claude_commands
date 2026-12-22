@@ -198,7 +198,7 @@ def file_change_work(page: change_page.ReviewPage, row: dict[str, str],
     try:
         with change_review.item_link_write(page.review_list) if outcome == 'not works' else nullcontext():
             if outcome == 'not works':
-                linked = the_list.file_change_verdict_report(identity, key, words, title=title)
+                linked = the_list.file_change_verdict_report(identity, key, words, title=title, keyed_verdict=item_changes.moved())
                 if isinstance(linked, list_destination.ListDestination):
                     item_id = f'L{linked.number}'
                     if item_id != identity and isinstance(assignment.production, Path):

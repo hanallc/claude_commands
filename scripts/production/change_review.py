@@ -1183,7 +1183,8 @@ def _item_write(path: Path, key: str, item: list_records.ListItem, write: Callab
 def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], Result],
           what: Callable[[Result], str], *, report_warning: Callable[[str], None] = _print_warning,
           publish: Callable[[Path, str], None] | None = None,
-          defer_commit: Callable[[Path, str, Result], None] | None = None, row: str = "", feedback: str = "") -> Result:
+          defer_commit: Callable[[Path, str, Result], None] | None = None, row: str = "", feedback: str = "",
+          validation: tuple[str, str] = ("", "")) -> Result:
     """Change the list's lines under the lock, then write and commit them.
 
     A change that raises an error writes nothing. The lock is the list's directory.
@@ -1197,6 +1198,8 @@ def _edit(path: Path, production: Path, day: date, write: Callable[[list[str]], 
         def edit(item: list_records.ListItem, key: str) -> list_records.ListItem:
             changed, result = _item_write(path, key, item, write, feedback)
             results.append(result)
+            if validation[0] and not isinstance(result, VerdictConflict):
+                return item_changes.finish_validation(changed, key, *validation)
             return changed
 
         with _image_reference_lock():
@@ -4053,7 +4056,7 @@ class _ListItemsAPI(Protocol):
 
     def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> StrEnum: ...
 
-    def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
+    def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str, keyed_verdict: bool = False
                                    ) -> list_destination.ListDestination | investigation.NoListDestination: ...
 
     def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
@@ -5312,8 +5315,14 @@ def current_verdict(row: Mapping[str, str]) -> CurrentChangeVerdict:
     cell_is_logged = False
     for event in review_events.decode(row.get('Review log', '')):
         if _is_linked_verdict(event):
-            verdict = _checked_verdict(_linked_words(event))
-            cell_is_logged |= cell == verdict.words
+            if event.explicit_fault:
+                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words)
+                cell_is_logged = True
+            elif event.words.startswith(VALIDATION_FAULT_PREFIX) and item_changes.moved():
+                verdict = CurrentChangeVerdict(ChangeVerdictKind.NOT_WORKS, event.words.removeprefix(VALIDATION_FAULT_PREFIX))
+            else:
+                verdict = _checked_verdict(_linked_words(event))
+                cell_is_logged |= cell == verdict.words
         elif event.words.startswith(WITHDRAWAL_PREFIX):
             verdict = NO_CHANGE_VERDICT
             cell_is_logged = False
@@ -5349,7 +5358,11 @@ def linked_verdict_words(row: Mapping[str, str]) -> str:
 def linked_reviewed_fault(row: Mapping[str, str]) -> bool:
     """Check if a linked row has a failed verdict in the Reviewed table."""
     verdict = row.get('Verdict', '')
-    return bool(row.get(ITEM) and verdict and verdict != WITHDRAWN and not lands(verdict))
+    if not row.get(ITEM) or not verdict or verdict == WITHDRAWN:
+        return False
+    if item_changes.moved():
+        return current_verdict(row).kind is ChangeVerdictKind.NOT_WORKS
+    return not lands(verdict)
 
 
 def _retain_reviewed_fault(cells: dict[str, str], verdict: str, stamp: datetime) -> None:
@@ -5400,7 +5413,8 @@ def _write_linked_verdict(path: Path, lines: list[str], row: str, verdict: str,
         _retain_reviewed_fault(cells, verdict, stamp)
     else:
         append_row_review_log(cells, review_events.ReviewLog(stamp, 'nate', verdict, LIST_VERDICT_MARK + attempt))
-    target = REVIEWED if lands(verdict) else SECTION
+    reopening = attempt is None and item_changes.moved()
+    target = REVIEWED if not reopening and lands(verdict) else SECTION
     if target == REVIEWED:
         if not any(line.strip() == REVIEWED for line in lines):
             _insert(lines, len(lines), list[str](("\n" + BODY[BODY.index(REVIEWED):]).splitlines()))
@@ -5420,8 +5434,9 @@ def reopen_linked_fault(path: Path, row: Mapping[str, str], production: Path) ->
     """Move a linked fault to To review before the next check or question."""
     day = today()
     local_row = row['#']
+    words = current_verdict(row).words if item_changes.moved() else linked_verdict_words(row)
     _ = _edit(path, production, day,
-              lambda lines: _write_linked_verdict(path, lines, local_row, linked_verdict_words(row), day, None),
+              lambda lines: _write_linked_verdict(path, lines, local_row, words, day, None),
               lambda _: f'reopen {local_row}', row=local_row)
 
 
@@ -5460,7 +5475,7 @@ def _move_to_reviewed(path: Path, lines: list[str], cells: dict[str, str], verdi
 
 def _verdict_write(
     path: Path, row: str, verdict: str, day: date, *, superseded: str = '', file_linked_report: bool = False,
-    defer_report: Callable[[Callable[[], None]], None] | None = None,
+    defer_report: Callable[[Callable[[], None]], None] | None = None, validation_id: str = "",
 ) -> RowWrite[VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict]:
     """Record a verdict once. Retain its merge and the result of an earlier write."""
     removed_image = ""
@@ -5472,7 +5487,7 @@ def _verdict_write(
                 title = " ".join(_plain(cells.get("Change", "")).split())
                 saved = _plain(cells.get(ITEM, ""))
                 destination = _list_items_api().file_change_verdict_report(
-                    saved, item_changes.row_key(path, row), words.strip(), title=title)
+                    saved, item_changes.row_key(path, row), words.strip(), title=title, keyed_verdict=item_changes.moved())
                 identity = f"L{destination.number}" if isinstance(destination, list_destination.ListDestination) else ""
                 if identity == saved:
                     return
@@ -5508,9 +5523,13 @@ def _verdict_write(
             cells[IMAGE] = ""
         if superseded:
             append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), "nate", superseded))
-        if cells.get(ITEM) and (item_changes.moved() or cells.get("Review log")):
+        if item_changes.moved():
+            marker = LIST_VERDICT_MARK + (validation_id or "standalone-" + uuid4().hex)
+            stamp = now().replace(year=day.year, month=day.month, day=day.day)
+            append_row_review_log(cells, review_events.ReviewLog(stamp, _caller_name(), verdict, marker))
+        elif cells.get(ITEM) and cells.get("Review log"):
             previous = current_verdict({"Review log": _plain(cells.get("Review log", ""))})
-            if item_changes.moved() or previous.kind is not ChangeVerdictKind.NONE:
+            if previous.kind is not ChangeVerdictKind.NONE:
                 marker = LIST_VERDICT_MARK + "standalone-" + uuid4().hex
                 append_row_review_log(cells, review_events.ReviewLog(datetime.now(user_zone()), _caller_name(), verdict, marker))
         _move_to_reviewed(path, lines, cells, verdict, day)
@@ -5528,14 +5547,14 @@ def record_verdict(
     path: Path, row: str, verdict: str, day: date, production: Path, *,
     report_warning: Callable[[str], None] = _print_warning,
     publish: Callable[[Path, str], None] | None = None, superseded: str = '',
-    file_linked_report: bool = False,
+    file_linked_report: bool = False, validation_id: str = "",
 ) -> VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict:
     """Record a verdict once. Remove unused images from unlinked rows."""
     reports: list[Callable[[], None]] = []
     change = _verdict_write(path, row, verdict, day, superseded=superseded, file_linked_report=file_linked_report,
-                            defer_report=reports.append if item_changes.moved() else None)
+                            defer_report=reports.append if item_changes.moved() else None, validation_id=validation_id)
     result = _edit(path, production, day, change.write, lambda _: f"verdict {row}",
-                   report_warning=report_warning, publish=publish, row=row)
+                   report_warning=report_warning, publish=publish, row=row, validation=(validation_id, verdict))
     for report in reports:
         report()
     try:
@@ -6821,13 +6840,13 @@ def _save_validation(path: Path, row: str, delivery: Path, cleared: str) -> None
 
 
 @dataclass(frozen=True)
-class SavedValidationFault:
+class SavedValidationResult(VerdictAlreadyRecorded):
     clear_delivery: bool
 
 
 def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots, validation_id: str,
                             path: Path, row: str, verdict: str, *, lines: list[str] | None = None
-                            ) -> VerdictAlreadyRecorded | VerdictConflict | SavedValidationFault | None:
+                            ) -> VerdictAlreadyRecorded | VerdictConflict | None:
     """Read the result of this attempt even if another check has started."""
     if not validation_id or (slots.validation_requested and not item_changes.moved()):
         return None
@@ -6840,16 +6859,21 @@ def _saved_validation_retry(delivery: Path, slots: delivery_state.DeliverySlots,
         if not attempt or attempt.get("completed_validation") != validation_id:
             return None
         if result := attempt.get("result"):
+            cells = item_changes.cells(item, key)
+            events = review_events.decode(cells["Review log"])
+            day = next((event.time.date().isoformat() for event in reversed(events)
+                        if event.feedback_request_id == LIST_VERDICT_MARK + validation_id
+                        or event.feedback_request_id == validation_id and event.words.startswith(VALIDATION_FAULT_PREFIX)),
+                       "date unavailable")
             if result != verdict:
-                events = review_events.decode(item_changes.cells(item, key)["Review log"])
-                day = next((event.time.date().isoformat() for event in reversed(events)
-                            if event.feedback_request_id == validation_id), validation_id)
                 return VerdictConflict(result, day)
-            current = attempt is details.get("validation")
-            if not current:
-                return SavedValidationFault(clear_delivery=False)
-            fields = delivery_state.read_fields(delivery) if delivery.exists() else {}
-            return SavedValidationFault(clear_delivery=fields.get(COMPLETED_VALIDATION) != validation_id)
+            clear_delivery = False
+            if attempt is details.get("validation"):
+                fields = delivery_state.read_fields(delivery) if delivery.exists() else {}
+                pending = delivery_state.decode_validation(fields.get("validation"))
+                newer = isinstance(pending, delivery_state.DeliveryIntent) and pending.attempt != validation_id
+                clear_delivery = not newer and fields.get(COMPLETED_VALIDATION) != validation_id
+            return SavedValidationResult(result, day, row_merge(cells), clear_delivery)
         completed = attempt.get("completed_validation")
     else:
         try:
@@ -6905,16 +6929,15 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                         item_changes.drop_index()
         slots = _verdict_slots(path, local_row, delivery)
         retry = _saved_validation_retry(delivery, slots, validation_id, path, local_row, verdict)
-        if isinstance(retry, SavedValidationFault):
+        if isinstance(retry, SavedValidationResult):
             if retry.clear_delivery:
                 with clear_change_later(path, local_row):
                     write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True, completed_attempt=validation_id))
-            return VerdictSaved(_validation_fault_output(shown))
+            if not lands(retry.verdict):
+                return VerdictSaved(_validation_fault_output(shown))
         if retry is not None:
-            if (item_changes.moved() and isinstance(retry, VerdictAlreadyRecorded)
-                    and file_linked_report and not lands(verdict)):
-                _ = record_verdict(path, local_row, verdict, today(), production, file_linked_report=True)
-            return _verdict_output(path, local_row, shown, verdict, retry, warnings, cleanup=cleanup)
+            return _verdict_output(path, local_row, shown, verdict, retry, warnings, cleanup=cleanup,
+                                   validation_retry=item_changes.moved())
         if isinstance(cleanup, PendingVerdictCleanup) and (superseded or cleanup.list_target is not None):
             slots = replace(slots, validation=delivery_state.NoDelivery(), question=delivery_state.NoQuestion())
         try:
@@ -6928,7 +6951,7 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
             cleared = _cleared_validation(delivery, slots, linked=linked)
             event = _validation_fault_event(production, verdict)
             if item_changes.moved():
-                event = replace(event, feedback_request_id=validation_id)
+                event = replace(event, feedback_request_id=LIST_VERDICT_MARK + validation_id)
 
                 def save_fault(item: list_records.ListItem, key: str) -> list_records.ListItem:
                     changed, _ = _item_write(path, key, item, lambda lines: _append_review_log(path, lines, local_row, event))
@@ -6962,10 +6985,11 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                            report_warning=warnings.append)
         elif isinstance(cleanup, NoVerdictCleanup):
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    file_linked_report=file_linked_report)
+                                    file_linked_report=file_linked_report, validation_id=validation_id)
         else:
             result = record_verdict(path, local_row, verdict, today(), production, report_warning=warnings.append,
-                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report)
+                                    publish=publish, superseded=superseded, file_linked_report=file_linked_report,
+                                    validation_id=validation_id)
         if not isinstance(result, VerdictConflict) and any(isinstance(w, ListCommitDeferred) for w in warnings):
             pending = cleanup
             if isinstance(pending, NoVerdictCleanup):
@@ -6975,9 +6999,9 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
                     pending.save()
             with _commit_lock:
                 _verdict_commits.add(pending.intent)
-        if linked and not isinstance(result, VerdictConflict):
+        if (linked or validation_id and item_changes.moved()) and not isinstance(result, VerdictConflict):
             with clear_change_later(path, local_row):
-                _save_validation(path, local_row, delivery, _cleared_validation(delivery, slots, linked=True,
+                write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True,
                                                                completed_attempt=validation_id if lands(verdict) else ''))
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
@@ -7040,17 +7064,20 @@ def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequenc
 def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
                     result: VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict,
                     warnings: list[str], *,
-                    cleanup: PendingVerdictCleanup | NoVerdictCleanup = NO_VERDICT_CLEANUP) -> VerdictSaved | VerdictRefused:
+                    cleanup: PendingVerdictCleanup | NoVerdictCleanup = NO_VERDICT_CLEANUP,
+                    validation_retry: bool = False) -> VerdictSaved | VerdictRefused:
     """Make verdict output and end the row's scratch folders after its write."""
     lines: list[str] = []
     if isinstance(result, VerdictConflict):
         reason = (f'change review: {shown} has the verdict "{result.recorded}" from {result.day}; '
                   + 'this verdict is not recorded')
-        return VerdictRefused(end_row_scratch(path, local_row), reason, warnings)
+        return VerdictRefused([] if validation_retry else end_row_scratch(path, local_row), reason, warnings)
     if isinstance(result, VerdictAlreadyRecorded):
         lines.append(f"{shown} already has this verdict ({result.day}); the list is unchanged")
     merged = result.merged.text if isinstance(result.merged, RecordedMerge) else "not recorded"
     lines.append(f"{shown} landed" if lands(verdict) else f"{shown} returns to its unit (merged {merged})")
+    if validation_retry:
+        return VerdictSaved(lines, warnings)
     if isinstance(cleanup, PendingVerdictCleanup):
         return VerdictSaved(lines, warnings, cleanup)
     try:
@@ -8096,7 +8123,7 @@ class BatchWrite:
 
 def _batch_item(value: object, index: int, day: date, review_root: Path,
                 cleared_validations: dict[ReviewRowTarget, str], reports: dict[int, Callable[[], None]],
-                faults: dict[ReviewRowTarget, tuple[str, str]]) -> BatchWrite:
+                completions: dict[ReviewRowTarget, tuple[str, str]]) -> BatchWrite:
     if not isinstance(value, dict):
         raise ChangeReviewError("expected an object")
     fields = cast(dict[str, object], value)
@@ -8156,7 +8183,8 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
         def defer_report(file_report: Callable[[], None]) -> None:
             reports[index] = file_report
 
-        change_verdict = _verdict_write(path, target.row, verdict, day, file_linked_report=True, defer_report=defer_report)
+        change_verdict = _verdict_write(path, target.row, verdict, day, file_linked_report=True,
+                                         defer_report=defer_report, validation_id=validation_id)
         shown = row_display_id(path, target.row)
 
         def record(lines: list[str]) -> Callable[[], list[str]]:
@@ -8165,14 +8193,13 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
             retry = _saved_validation_retry(delivery, slots, validation_id, path, target.row, verdict, lines=lines)
             if isinstance(retry, VerdictConflict):
                 raise ChangeReviewError(f'{target.row} has the verdict "{retry.recorded}" from {retry.day}')
-            if isinstance(retry, SavedValidationFault):
+            if isinstance(retry, SavedValidationResult):
                 if retry.clear_delivery:
                     cleared_validations[target] = _cleared_validation(delivery, slots, linked=True, completed_attempt=validation_id)
-                return lambda: _validation_fault_output(shown)
+                if not lands(retry.verdict):
+                    return lambda: _validation_fault_output(shown)
             if retry is not None:
-                if item_changes.moved() and not lands(verdict):
-                    _ = change_verdict.write(lines)
-                return lambda: _verdict_output(path, target.row, shown, verdict, retry, []).lines
+                return lambda: _verdict_output(path, target.row, shown, verdict, retry, [], validation_retry=item_changes.moved()).lines
             _require_verdict_exchange(slots, verdict, validation_id)
             linked = False
             if slots.validation_requested:
@@ -8184,15 +8211,17 @@ def _batch_item(value: object, index: int, day: date, review_root: Path,
                     cleared_validations[target] = _cleared_validation(delivery, slots, linked=linked)
                     event = _validation_fault_event(doc, verdict)
                     if item_changes.moved():
-                        faults[target] = validation_id, verdict
-                        event = replace(event, feedback_request_id=validation_id)
+                        completions[target] = validation_id, verdict
+                        event = replace(event, feedback_request_id=LIST_VERDICT_MARK + validation_id)
                     _append_review_log(path, lines, target.row, event)
                     return lambda: _validation_fault_output(shown)
             result = change_verdict.write(lines)
             if isinstance(result, VerdictConflict):
                 raise ChangeReviewError(f'{target.row} has the verdict "{result.recorded}" from {result.day}')
 
-            if linked:
+            if validation_id and item_changes.moved():
+                completions[target] = validation_id, verdict
+            if linked or validation_id and item_changes.moved():
                 cleared_validations[target] = _cleared_validation(delivery, slots, linked=True,
                                                                   completed_attempt=validation_id)
 
@@ -8220,12 +8249,12 @@ def batch(file: Path) -> list[str]:
     items: list[BatchWrite] = []
     rows: dict[tuple[Path, str], int] = {}
     errors: list[str] = []
-    faults: dict[ReviewRowTarget, tuple[str, str]] = {}
+    completions: dict[ReviewRowTarget, tuple[str, str]] = {}
     cleared_validations: dict[ReviewRowTarget, str] = {}
     reports: dict[int, Callable[[], None]] = {}
     for index, value in enumerate(cast(list[object], values)):
         try:
-            item = _batch_item(value, index, day, root, cleared_validations, reports, faults)
+            item = _batch_item(value, index, day, root, cleared_validations, reports, completions)
             key = (item.path, item.row)
             if key in rows:
                 raise ChangeReviewError(f"row {item.row} is already item {rows[key]}")
@@ -8261,8 +8290,8 @@ def batch(file: Path) -> list[str]:
                     identity = holders[key]
                     try:
                         changes[identity], finish = _item_write(item.path, key, changes[identity], item.write)
-                        if fault := faults.get(ReviewRowTarget(item.path, item.row)):
-                            changes[identity] = item_changes.finish_validation(changes[identity], key, *fault)
+                        if completion := completions.get(ReviewRowTarget(item.path, item.row)):
+                            changes[identity] = item_changes.finish_validation(changes[identity], key, *completion)
                     except (ChangeReviewError, OSError) as error:
                         raise ChangeReviewError(f"batch item {item.index}: {error}") from error
                     finishes.append(finish)
@@ -8275,10 +8304,7 @@ def batch(file: Path) -> list[str]:
                 delivery = change_routing.delivery_path(root, target.path, target.row)
                 try:
                     with clear_change_later(target.path, target.row):
-                        if target in faults:
-                            write_text_atomic(delivery, cleared)
-                        else:
-                            _save_validation(target.path, target.row, delivery, cleared)
+                        write_text_atomic(delivery, cleared)
                 except (ChangeReviewError, OSError, ValueError) as error:
                     errors.append(f"batch item {rows[target.path, target.row]}: {error}")
             if errors:

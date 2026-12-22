@@ -22,11 +22,13 @@ import sqlite3
 import sys
 from typing import TypedDict, cast
 
+from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file
 from scripts.production import change_move, change_review as tables
 from scripts.production import investigation, issues, list_records, proposal_issue, record_store, staff, the_list
 from scripts.production import update_registration
+from scripts.production import list_settings
 from scripts.production.list_destination import ListDestination
 from scripts.review_links import item_links, new_item_dialog, review_page
 
@@ -621,7 +623,14 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
             aliases.append((origin.source_key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
                 metadata.owner, str(metadata.fields.get("review_id", "")), request)))
     targets = item_links.old_item_targets(rows.values(), aliases, destinations)
+    family = list_settings.Family.CHANGES
+    moved = list_settings.is_moved(family)
+    stop = admission.read() if moved else None
+    released = moved and not (stop and stop.name == f"move of the {family}" and stop.state is not admission.StopState.RELEASED)
     for key, path, _ in changes:
+        # After release, a transfer takes precedence over the original Item cell.
+        if released and key in targets:
+            continue
         destination = change_move.withdrawn_item(key, path, key in targets)
         if destination == "stored":
             sources[key] = OldSource("change", path, stored=True)

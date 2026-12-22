@@ -5299,9 +5299,10 @@ class _ChangeVerdictFiling:
     target: ScannedListRow
     words: str
     rows: tuple[ScannedListRow, ...]
+    keyed_verdict: bool
 
 
-def file_change_verdict_report(saved_identity: str, key: str, words: str, *, title: str
+def file_change_verdict_report(saved_identity: str, key: str, words: str, *, title: str, keyed_verdict: bool = False
                                ) -> list_destination.ListDestination | investigation.NoListDestination:
     """File a failed verdict on the link holder or the saved open item."""
     report = ListReport(ReportKind.CHANGE, key, words if words.strip() else title)
@@ -5319,7 +5320,7 @@ def file_change_verdict_report(saved_identity: str, key: str, words: str, *, tit
                 return investigation.NoListDestination.ABSENT
         return file_report(row.keeper, report, title, owner=row.item.owner, producer=row.item.producer,
                            unit=row.item.unit, source=CHANGE_VERDICT_SOURCE, retry=ReportRetry.UPDATE,
-                           reservation=_ChangeVerdictFiling(row, words, rows))
+                           reservation=_ChangeVerdictFiling(row, words, rows, keyed_verdict))
 
 
 def _report_elsewhere(rows: Iterable[ScannedListRow], keeper: staff.StaffId, identity: str, key: str) -> bool:
@@ -5434,7 +5435,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
         if previous is not None and moved and report.kind is ReportKind.CHANGE:
             # The publication owns the report words. A failed check has its own log entry.
             item = previous
-            if verdict is None and retry is ReportRetry.UPDATE:
+            if verdict is None and retry is ReportRetry.UPDATE and not requires_closed_link:
                 from scripts.production import change_review, item_changes
                 cells = item_changes.cells(item, report.evidence_key)
                 if change_review.current_verdict(cells).kind is change_review.ChangeVerdictKind.NOT_WORKS:
@@ -5507,7 +5508,9 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
                 store.reserve_number(chosen)
         if verdict is not None:
             reviews = tuple(dict.fromkeys((*item.reviews, report.evidence_key)))
-            item = _with_change_verdict(replace(item, reviews=reviews), report.evidence_key, verdict.words)
+            item = replace(item, reviews=reviews)
+            if not (moved and verdict.keyed_verdict and report.evidence_key in item.record_details):
+                item = _with_change_verdict(item, report.evidence_key, verdict.words)
         destination = list_destination.ListDestination(keeper, item.number)
         if isinstance(reservation, Path):
             destination = _save_review_reservation(reservation, destination)
