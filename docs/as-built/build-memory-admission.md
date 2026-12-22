@@ -728,6 +728,7 @@ These readings never reduce a promise from history.
 
 Waiting steps follow priority, first run arrival, step arrival, and PID order.
 A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+A step that also waits for a GPU test slot holds back only its repository.
 The first step starts without sufficient room only when its need is above total memory less the safety reserve and nothing else runs.
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
@@ -1147,7 +1148,7 @@ Each passed row has one cause. The first cause in this list that applies is the 
 1. `run_limit`: the row waits for its repository run limit, or waits behind such a row (rule 8).
 2. `cargo_token`: the row left to wait for the Cargo token.
 3. `other_machine`: the row is not routed to natedev, or a remote start is pending for it.
-4. `gpu`: the row waits for a GPU test slot, or waits behind a row that waits only for that slot (List 5996).
+4. `gpu`: the row waits for a GPU test slot, or waits behind a row that waits for that slot (List 5996).
 5. `folder`: the row waits for a busy Cargo folder.
 6. `memory`: any other held local row.
 
@@ -2228,8 +2229,9 @@ A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits for its repository limit holds back no step of another repository.
 This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
-A step that has its run place and waits only for a GPU test slot also holds back only the later steps of its repository.
-A step that waits for memory holds back all later steps.
+A step that has its run place and waits for a GPU test slot also holds back only the later steps of its repository.
+This also applies when the step does not fit in memory.
+A step that waits for memory while a GPU test slot is free, or that needs no slot, holds back all later steps.
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
@@ -3299,9 +3301,10 @@ The first two minutes use the same formula. Use and kept bytes never count the n
 The first eligible step follows queue priority, first run arrival, step arrival, and PID.
 The walk reads the steps in that order. Each step that starts reduces the room for the later steps.
 A step that waits for memory holds back all later local steps, also a later step that fits in the room.
-Two cases differ:
+Three cases differ:
 
 - The step of a process that holds a live Hana GPU claim does not wait in this line (List 1142).
+- A step that also waits for a GPU test slot holds back only the later steps of its repository (List 5996).
 - A step whose queue client stopped keeps its place but holds back no later step (List 1188).
 
 Pressure or unreadable pressure holds new starts and extra memory only while it lasts.
