@@ -8985,7 +8985,8 @@ def submit_peer_copy(options: Options) -> Result:
     """Keep the count on the submitting host even when SSH loses the reply."""
     if options.peer_receipt.startswith("run-result-v1:"):
         try:
-            _ = read_result_context(options.result_context)
+            if read_result_context(options.result_context)["role"] != "handoff":
+                return Result("retry", "The director needs a handoff.")
         except ValueError as error:
             return Result("retry", str(error))
     key = "peer-copy:" + options.peer_receipt
@@ -8997,6 +8998,7 @@ def submit_peer_copy(options: Options) -> Result:
         state = records.get(key, {"last": {}})
         previous = records.get("peer-results", {"last": {}}).get("peer_results", {}).get(options.peer_receipt)
         if options.peer_receipt.startswith("run-result-v1:"):
+            options = options._replace(text=body_text(options))
             proof = text_hash(json.dumps([target, options.peer_receipt, options.text]))
             if state.get("director_proof") == proof:
                 return Result("sent", "The peer confirmed this director result.")
@@ -11607,11 +11609,10 @@ def request_result_delivery(identity: staff.StaffId, *, timer: bool = False) -> 
     if callbacks := _after_kept_turn.get():
         _ = callbacks.callback(recover_result_wake, identity, timer)
         return False
-    recover_result_wake(identity, timer)
-    return True
+    return recover_result_wake(identity, timer)
 
 
-def recover_result_wake(identity: staff.StaffId, timer: bool) -> None:
+def recover_result_wake(identity: staff.StaffId, timer: bool) -> bool:
     if not timer:
         with suppress(OSError):
             _ = take_kept_request(identity)
@@ -11620,15 +11621,21 @@ def recover_result_wake(identity: staff.StaffId, timer: bool) -> None:
     if identity in retries:
         with suppress(OSError):
             if review_hold.start_kept_delivery(identity, timer=True):
-                return
+                return True
+        # Publish before testing the lock. The owner checks the inbox after unlock.
+        request, payload = review_hold.release_request([*review_hold.kept_command(identity), "timer"])
+        try:
+            _ = restore_release_request(request, payload)
+        except OSError:
+            return review_hold.arm_kept_timer(identity, retries[identity])
     folder = review_hold.release_inbox()
     with (folder / "owner").open("a") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return
-        if retries or any(release_requests(folder, None)):
-            _ = run_release_worker(folder, owner.fileno(), recovery=retries)
+            return True
+        # Even an empty inbox needs the release loop's check after unlock.
+        return run_release_worker(folder, owner.fileno(), recovery=retries) == 0
 
 
 def request_queued_run_result(identity: staff.StaffId, run_id: str) -> None:
@@ -12283,6 +12290,16 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
     return recovery, states
 
 
+@dataclass
+class ResultRetrySchedule:
+    owner: str
+    next_attempt: float
+    earliest_deferred: float = math.inf
+
+
+_result_retries: ContextVar[ResultRetrySchedule | None] = ContextVar("result_retries", default=None)
+
+
 def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tuple[list[Path], list[QueuedMessage], str]:
     owner = kept_owner(member)
     folder = queue_path(owner).parent
@@ -12306,6 +12323,10 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             states = read_key_states(require_readable=True)
         sent: list[QueuedMessage] = []
         saved = kept_claim(owner)
+        schedule = _result_retries.get()
+        if schedule and schedule.owner != owner:
+            schedule = None
+        at = now().timestamp()
         other_claims: dict[str, str] = {}
         pending_receipts: set[str] = set()
         for path, rows in queues.items():
@@ -12318,6 +12339,15 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 ticket_key = "turn:" + entry["kept_id"]
                 if ticket_key in saved:
                     other_claims[ticket_key] = saved[ticket_key]
+                retry_key = "retry:" + entry["kept_id"]
+                if schedule and retry_key in saved and (result_transport(entry) or not active_kept(entry) or entry.get("after_stop")):
+                    deadline = float(saved[retry_key])
+                    if deadline > at:
+                        schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
+                        other_claims[retry_key] = saved[retry_key]
+                        if entry["kept_id"] in saved:
+                            other_claims[entry["kept_id"]] = saved[entry["kept_id"]]
+                        continue
                 if (entry.get("kept_id") in recovery) != use_recovery:
                     if "kept_id" in entry and entry["kept_id"] in saved:
                         other_claims[entry["kept_id"]] = saved[entry["kept_id"]]
@@ -12400,6 +12430,8 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             ticket = str(next_queue_order_locked().value)
             for item in entries:
                 claim["turn:" + item["kept_id"]] = ticket
+                if schedule and result_message(item):
+                    claim["retry:" + item["kept_id"]] = str(schedule.next_attempt)
         if claim and claim != saved:
             path = kept_claim_path(owner)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -13123,6 +13155,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     _ = row.message.pop("kept_notice_at", None)
                     if needs_release(row.message):
                         pending_turns.add("turn:" + row.message["kept_id"])
+                        pending_turns.add("retry:" + row.message["kept_id"])
                     remaining.append(_new_queue_row(row.message))
                 elif not accepted:
                     row.message["delivered_unconfirmed"] = True
@@ -13133,7 +13166,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 log_kept_locked(item, "parked" if park and not worker_result else event if accepted else "delivered-unconfirmed", result.detail)
         sync_folder(paths[0].parent)
         remaining_claims = {key: value for key, value in kept_claim(owner).items()
-                            if key in pending_turns or key.removeprefix("turn:") not in ids}
+                            if key in pending_turns or key.removeprefix("turn:").removeprefix("retry:") not in ids}
         if remaining_claims:
             write_atomic(kept_claim_path(owner), json.dumps(remaining_claims))
         else:
@@ -15002,12 +15035,22 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         elif parked:
             finished = transfer_parked_peer(identity)
         else:
-            delivery = deliver_kept(identity)
+            # A new arrival can wake the mailbox before an older result is due.
+            delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
+            schedule = ResultRetrySchedule(staff_queue_key(identity), at + delay)
+            token = _result_retries.set(schedule)
+            try:
+                delivery = deliver_kept(identity)
+            finally:
+                _result_retries.reset(token)
             if isinstance(delivery, KeptBatchRetry):
                 first_delay = min(first_delay, review_hold.batch_retry_seconds())
                 finished = False
             else:
                 finished = not delivery and not review_hold.kept_marker(identity).exists()
+            if schedule.earliest_deferred < math.inf:
+                finished = False
+                expiry = schedule.earliest_deferred
             if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 for entry in read_queue(queue_path(staff_queue_key(identity))):
                     if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
