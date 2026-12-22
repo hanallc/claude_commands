@@ -277,7 +277,7 @@ def _require_no_admission(name: str) -> None:
 
 
 def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], bool], *, journal_reference: str) -> int:
-    """Move the document folder and the conversation to the new name, then rename the row.
+    """Move the document folder and the conversation to the new name, rename the row, and correct the vault paths.
 
     The journal keeps each step, so a rerun after an interruption continues from the first step not done.
     """
@@ -341,6 +341,9 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
             if not hand_off:
                 row = _move_and_rename(row, path, saved, destination, repair_displays)
                 _notify_rename(row, path, saved, previous, destination)
+                if destination != folder:
+                    _require_no_old_path(folder, destination, f"agents rename {old} {new}")
+                    print(f"{new}: {saved.get('rewritten', 0)} vault lines have the new folder path")
                 path.unlink(missing_ok=True)
     if hand_off:
         # The locks are free now, so the detached process can take them.
@@ -360,7 +363,10 @@ def _runs_in(row: staff.StaffRow) -> bool:
 
 def _move_and_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], destination: Path,
                      repair_displays: Callable[[staff.StaffRow, str], bool]) -> staff.StaffRow:
-    """Stop the session, move its folders, publish the paths, rename, and start the same conversation."""
+    """Stop the session, move its folders, publish the paths, rename, and start the same conversation.
+
+    The vault lines change while the session is stopped, so it starts with the new paths.
+    """
     folder = Path(_text(saved, "folder"))
     previous = _text(saved, "old")
     client = herdr.Herdr(herdr.shared_session())
@@ -384,6 +390,10 @@ def _move_and_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], 
     if row.name != _text(saved, "name"):
         row = staff.rename(row.id, _text(saved, "name"))
     _ = repair_displays(row, previous)
+    if destination != folder and (lines := rewrite_old_paths(folder, destination)):
+        earlier = saved.get("rewritten")
+        saved["rewritten"] = lines + (earlier if isinstance(earlier, int) else 0)
+        _write(path, saved)
     if saved.get("live") is True and not restart.live_members([row], staff.snapshot()):
         _ = restart.start_row(row, staff.snapshot(), client)
     return row
@@ -405,25 +415,82 @@ def old_name_files(name: str) -> tuple[str, ...]:
     return tuple(result.stdout.splitlines())
 
 
-def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
-    """List the tracked vault files that link to the old document folder, by its full or vault path."""
+_ERE_SPECIAL = re.compile(r"[.\[\]()*+?{}|^$\\]")
+
+
+def _vault(destination: Path) -> Path | None:
     top = subprocess.run(["git", "-C", str(destination.parent), "rev-parse", "--show-toplevel"],
                          check=False, capture_output=True, text=True)
-    if top.returncode:
-        return ()
-    vault = Path(top.stdout.strip())
-    paths = [str(folder)]
-    if folder.is_relative_to(vault):
-        paths.append(folder.relative_to(vault).as_posix())
-    patterns = [arg for text in paths for arg in ("-e", r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text) + "/")]
-    result = subprocess.run(["git", "-C", str(vault), "grep", "-l", "-E", *patterns],
+    return None if top.returncode else Path(top.stdout.strip())
+
+
+def _vault_files(vault: Path, text: str, *options: str) -> tuple[Path, ...]:
+    """List the vault files that hold the text at the start of a path part."""
+    pattern = r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text)
+    result = subprocess.run(["git", "-C", str(vault), "grep", "-l", "-z", "-I", *options, "-E", "-e", pattern],
                             check=False, capture_output=True, text=True)
     if result.returncode not in (0, 1):
         raise ValueError(f"{vault}: git grep failed: {result.stderr.strip()}")
-    return tuple(str(vault / line) for line in result.stdout.splitlines())
+    return tuple(vault / name for name in result.stdout.split("\0") if name)
 
 
-_ERE_SPECIAL = re.compile(r"[.\[\]()*+?{}|^$\\]")
+def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
+    """List the tracked vault files that link to the old document folder by its vault path."""
+    vault = _vault(destination)
+    if vault is None or not folder.is_relative_to(vault):
+        return ()
+    return tuple(map(str, _vault_files(vault, folder.relative_to(vault).as_posix() + "/")))
+
+
+def _full_path_text(folder: Path) -> str:
+    """Give the part that each full spelling of the folder path has, for example hanadocs/NAME/."""
+    return f"{folder.parent.name}/{folder.name}/"
+
+
+def _old_path_files(folder: Path, destination: Path) -> tuple[Path, ...]:
+    vault = _vault(destination)
+    return () if vault is None else _vault_files(vault, _full_path_text(folder), "--untracked")
+
+
+class _FileChanged(Exception):
+    """Another program wrote the file after this program read it."""
+
+
+def _rewrite_file(path: Path, pattern: re.Pattern[bytes], new: bytes) -> int:
+    """Replace the old path in one file, and return the number of changed lines."""
+    while True:
+        before = path.read_bytes()
+        lines = before.splitlines(keepends=True)
+        after = [pattern.sub(lambda _match: new, line) for line in lines]
+
+        def require_unchanged(expected: bytes = before) -> None:
+            if path.read_bytes() != expected:
+                raise _FileChanged
+
+        try:
+            atomic_file.write_bytes_atomic(path, b"".join(after), before_replace=require_unchanged)
+        except _FileChanged:
+            continue
+        return sum(old_line != new_line for old_line, new_line in zip(lines, after, strict=True))
+
+
+def rewrite_old_paths(folder: Path, destination: Path) -> int:
+    """Change each vault line that has the full path of the old folder. Never change the bare name."""
+    pattern = re.compile(rb"(?<![\w.-])" + re.escape(_full_path_text(folder).encode()))
+    changed = 0
+    for path in _old_path_files(folder, destination):
+        try:
+            changed += _rewrite_file(path, pattern, _full_path_text(destination).encode())
+        except OSError as error:
+            # The producer must start again. The check at the end of the rename reports this file.
+            print(f"{path}: the old folder path stays: {error}", file=sys.stderr)
+    return changed
+
+
+def _require_no_old_path(folder: Path, destination: Path, command: str) -> None:
+    if remaining := _old_path_files(folder, destination):
+        raise ValueError("\n".join((f"These vault files still have {_full_path_text(folder)}:", *map(str, remaining),
+                                    f"Run {command} again.")))
 
 
 def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], previous: str, destination: Path) -> None:

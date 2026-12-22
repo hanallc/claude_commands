@@ -1627,6 +1627,8 @@ class KeptFenceHolds:
     """
     first_seen: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime]
     fence_missing_since: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime] = field(default_factory=dict)
+    # The last printed reason why each saved lost claim stays.
+    lost_claim_reasons: dict[Path, str] = field(default_factory=dict)
 
 
 def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceHolds | None = None) -> bool:
@@ -1650,7 +1652,7 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceH
             elif "remote_host" in fence.record:
                 fences.append(fence)
         claims = tuple(claim for claim in claims if claim.path not in staged and run_is_live(claim.record))
-    watched = (bool(fences) and watch_lost_mac_fences(paths, tuple(fences))) or bool(staged)
+    watched = (bool(fences) and watch_lost_mac_fences(paths, tuple(fences), holds)) or bool(staged)
     if paths.platform == "macos":
         # The Mac activity probe cannot see guest work. The guest holder releases its claim.
         claims = tuple(claim for claim in claims
@@ -1702,8 +1704,11 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceH
     return watched
 
 
-def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...]) -> bool:
-    """Reconcile each saved fence under the lease for its original mirror."""
+def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...], holds: KeptFenceHolds) -> bool:
+    """Reconcile each saved fence under the lease for its original mirror.
+
+    Print why a saved lost claim stays, once for each change of the reason.
+    """
     from scripts.copies import copies
     from scripts.mac_test import offload
 
@@ -1717,10 +1722,21 @@ def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...]) -> b
             with offload.mac_cleanup_lease(saved, run["remote_host"], paths.target, mirror_root=root):
                 result = release_exact_claims(paths, run["pid"], claim_state.claim_identity(run), "",
                                               watched_claim=claim, watched_idle=True)
-        except (OSError, ValueError, copies.CopyError):
+        except (OSError, ValueError, copies.CopyError) as error:
+            result = ClaimReleaseRefused(str(error) or type(error).__name__)
+        name = (f"claim_id={mirror_diagnostic_text(run['claim_id'], 64)} "
+                f"what={json.dumps(mirror_diagnostic_text(run['what'], 64), ensure_ascii=False)}")
+        if isinstance(result, ClaimReleaseRefused):
             pending = True
+            reason = mirror_diagnostic_text(result.reason, 600)
+            if not reason.startswith("claim_id="):
+                reason = f"{name} reason: {reason}"
+            if holds.lost_claim_reasons.get(claim.path) != reason:
+                holds.lost_claim_reasons[claim.path] = reason
+                print(f"Lost Mac claim stays: {reason}", flush=True)
         else:
-            pending = pending or isinstance(result, ClaimReleaseRefused)
+            _ = holds.lost_claim_reasons.pop(claim.path, None)
+            print(f"Lost Mac claim released: {name}", flush=True)
     return pending
 
 

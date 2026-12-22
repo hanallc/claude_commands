@@ -175,6 +175,16 @@ class UsageStoreTests(unittest.TestCase):
         self.assertIsInstance(usage_store.recent_timer_usage("selection", READ + timedelta(minutes=2), timedelta(minutes=10)),
                               usage_store.TimerUsageDue)
 
+        login = "spare@example.invalid"
+        claim = usage_store.claim_read(login, READ)
+        assert isinstance(claim, agent_accounts.UsageReadClaim)
+        reset = READ + timedelta(seconds=30)
+        usage_store.finish_read(login, claim, Report("Claude", email=login, quotas=[Quota("Weekly", 20, reset)]))
+        for seconds, expected in ((29, agent_accounts.UsageReadHeld), (30, agent_accounts.UsageReadClaim),
+                                  (31, agent_accounts.UsageReadHeld)):
+            with self.subTest(seconds=seconds):
+                self.assertIsInstance(usage_store.claim_read(login, READ + timedelta(seconds=seconds)), expected)
+
     def test_save_keeps_both_windows_under_the_login_in_lower_case(self) -> None:
         usage_store.save([Report(
             "Claude", email="Main@Example.invalid",

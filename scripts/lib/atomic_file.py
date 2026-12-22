@@ -141,9 +141,10 @@ def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None
     _write_atomic(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
 
 
-def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
+def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
+                       before_replace: Callable[[], None] | None = None) -> None:
     """Publish exact bytes with the same durability guarantees as text publication."""
-    _write_atomic(path, data, mode=mode)
+    _write_atomic(path, data, mode=mode, before_replace=before_replace)
 
 
 def write_locked_atomic(path: Path, content: str | bytes, *, mode: int | None = None) -> None:
