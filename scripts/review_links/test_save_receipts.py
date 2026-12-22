@@ -595,11 +595,11 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             status, reply = self.post(review_page.PAGE_PATH, form, headers=headers)
             self.assertEqual(status, 202, reply)
             self.release_pending_response(request)
-            with patch.object(self.server, "review_attempts", serve.ReviewSaveAttempts(self.server.review_attempts.folder)):
-                self.finish_response(request)
-                for _ in range(2):
-                    self.assertFalse(self.server.send_holds.send_now(request))
-                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")[0], 200)
+            self.restart_response(request)
+            for _ in range(2):
+                self.assertFalse(self.server.send_holds.send_now(request))
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")[0], 200)
+                self.assertNotIn(form.encode(), self.server.send_holds.active_bodies(review_page.PAGE_PATH))
         self.assertEqual(calls, [calls[0], calls[0]])
         alert, recovery = self.save_alerts
         self.assertIn("save failed", alert)
