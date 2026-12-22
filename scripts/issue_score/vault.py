@@ -254,7 +254,8 @@ def load_open_issues(issues_dir: Path | UseConfiguredValue = UseConfiguredValue.
     scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
     issues_dir = issue_directory(scoring_config=scoring_config) if isinstance(issues_dir, UseConfiguredValue) else issues_dir
     return [document.issue() for document in _documents(issues_dir)
-            if plain(document.value("status")).casefold() == "open" and not document.is_style]
+            if plain(document.value("status")).casefold() == "open" and not document.is_style
+            and document.value("record_type") != "question"]
 
 
 def _finding_count(document: VaultDocument) -> int:
