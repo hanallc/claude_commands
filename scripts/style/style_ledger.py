@@ -304,18 +304,13 @@ class RuleCounts:
     awaiting_merge: int
     held: int
     input_scope: InputScope
-    _progress: tuple[int, bool] | None = field(default=None, compare=False, repr=False)
 
     @property
     def total(self) -> int:
-        if self._progress is not None:
-            return self._progress[0]
         return self.current + self.stale + self.open + self.awaiting_merge
 
     @property
     def complete(self) -> bool:
-        if self._progress is not None:
-            return self._progress[1]
         return self.current == self.total
 
 
@@ -14842,18 +14837,12 @@ class Ledger:
         crate = _crate_filter(scope)
         if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
             report = self._coverage_report(rule_id, crate, cells=False)
-            rows = tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
+            return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
                                     style_reader.json_integer(row["open"]), style_reader.json_integer(row["awaiting_merge"]),
                                     style_reader.json_integer(row["held"]), input_scope=cast(InputScope, row["input_scope"]))
                          for row in cast(list[dict[str, object]], report["rules"]))
-        else:
-            rows = self._count_rows(self._coverage(rule_id, crate))
-        if self._ticket_writer is None:
-            return rows
-        totals = cast(list[tuple[int, bool]], _decision(self._ticket_writer, "coverage",
-                                                      {"progress": [asdict(row) for row in rows]}))
-        return tuple(replace(row, _progress=tuple(progress)) for row, progress in zip(rows, totals, strict=True))
+        return self._count_rows(self._coverage(rule_id, crate))
 
     def _count_rows(self, coverage: Iterable[tuple[Cell, str]]) -> tuple[RuleCounts, ...]:
         if self._ticket_writer is not None:
@@ -14890,15 +14879,13 @@ class Ledger:
             rows = self._rule_counts(scope, rule)
             # A component needs the parent rule's completion state in the same scope.
             repository_rows = self.rule_counts(scope) if rule else rows
-            parent = (text(_decision(self._ticket_writer, "coverage", {"status": rule}))
-                      if self._ticket_writer is not None and rule else base_rule(rule) if rule else "")
             complete = {row.rule_id: row.complete for row in repository_rows}
             unclassified = self._unclassified_rules()
             if unclassified:
                 print(f"unclassified: {len(unclassified)} rules — pull nate_style")
             print("rule\tcurrent\tstale\topen\tawaiting merge\theld\tdone")
             for row in rows:
-                if rule and row.rule_id != parent:
+                if rule and row.rule_id != base_rule(rule):
                     continue
                 counts = [str(count) for count in (row.current, row.stale, row.open, row.awaiting_merge, row.held)]
                 print("\t".join([row.rule_id, *counts, str(complete[row.rule_id]).lower()]))

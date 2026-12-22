@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
-from functools import cached_property, lru_cache
+from functools import cached_property
 from itertools import accumulate
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -3871,20 +3871,8 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
-@lru_cache(maxsize=1)
-def _plan_writer() -> style_reader.TicketWriter:
-    """Check a plan before the command opens a ledger."""
-    connection = sqlite3.connect(":memory:", check_same_thread=False)
-    try:
-        return style_reader.TicketWriter(connection)
-    except BaseException:
-        connection.close()
-        raise
-
-
-def _plan_read(operation: str, inputs: object, ledger: style_ledger.Ledger | None = None) -> object:
-    writer = (_plan_writer() if ledger is None
-              else cast(style_reader.TicketWriter, getattr(ledger, "_ticket_writer")))
+def _plan_read(operation: str, inputs: object, ledger: style_ledger.Ledger) -> object:
+    writer = cast(style_reader.TicketWriter, getattr(ledger, "_ticket_writer"))
     reply = writer.write("decide-plan", {operation: inputs})
     if "refused" in reply:
         raise style_ledger.LedgerError(str(reply["refused"]))
@@ -3897,15 +3885,10 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
     config = style_config.config_for_unit(unit, resolver.record)
     doc = config.route.doc
     row = next((row for row in unit_worktrees(doc, resolver=resolver) if row.unit == unit), None)
-    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
-    if rust:
-        _ = _plan_read("staff", [unit, str(doc), row is not None])
     if row is None:
         raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
     expected = unit_plan_path(unit, row.worktree).resolve()
-    if rust:
-        _ = _plan_read("plan_path", [str(plan), str(expected)])
-    elif plan != expected:
+    if plan != expected:
         raise style_ledger.LedgerError(f"--plan must be the unit worktree's own copy: {expected}")
     original = plan.read_text()
     settings = unit_plan_settings(original, repo)
@@ -3922,15 +3905,8 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
             times.call("proposals", style_proposals.complete, ledger)
             text = times.call("publication", _discard_finished_phases, ledger, plan, original)
         opened = ledger.ticket_open(unit)
+        assigned = tuple(ticket for ticket in opened if ticket["state"] == "assigned")
         limit = config.assignment(row.unit).open_tickets
-        if rust:
-            ids, at_capacity = cast(tuple[list[str], bool], _plan_read(
-                "assigned", [[(ticket["id"], ticket["state"]) for ticket in opened], limit], ledger))
-            by_id = {ticket["id"]: ticket for ticket in opened}
-            assigned = tuple(by_id[identity] for identity in ids)
-        else:
-            assigned = tuple(ticket for ticket in opened if ticket["state"] == "assigned")
-            at_capacity = len(assigned) >= limit
         for ticket in assigned:
             try:
                 ledger.check_ticket_pipeline(ticket["id"])
@@ -3956,7 +3932,7 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
         return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
-                                resolver.record, at_capacity=at_capacity)
+                                resolver.record, at_capacity=len(assigned) >= limit)
 
 
 @dataclass(frozen=True)
@@ -4351,11 +4327,7 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
 def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch = _NO_WORKER_DISPATCH) -> NextPhase:
     style_config.require_rust_selection()
     original = plan.expanduser().read_text()
-    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
-    if rust:
-        if _plan_read("repair", original.splitlines()):
-            return RepairFirst()
-    elif any("repair" in line.lower() and re.search(r"status:\s*todo", line)
+    if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
            for line in original.splitlines() if line.startswith("### Phase ")):
         return RepairFirst()
     resolver = session_staff.RowResolver(staff.snapshot())
@@ -4366,15 +4338,11 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
         resumed = ledger.assigned_ticket_ids(unit_id)
     written: list[str] = []
-    issued: list[int] = []
     unclassified = 0
     result = _next_phase(unit, plan, repo, run)
     while isinstance(result, PhaseWritten):
         written.append(result.ticket_id)
-        if rust:
-            issued.append(result.unclassified)
-        else:
-            unclassified = max(unclassified, result.unclassified)
+        unclassified = max(unclassified, result.unclassified)
         with style_ledger.open_ledger(repo) as ledger:
             if isinstance(run, Path):
                 ticket = ledger.ticket_get(result.ticket_id)
@@ -4385,21 +4353,9 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
                 else:
                     times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
             assigned = len(ledger.assigned_ticket_ids(unit_id))
-            full = bool(_plan_read("capacity", (assigned, limit), ledger)) if rust else assigned >= limit
-        if full:
+        if assigned >= limit:
             break
         result = _next_phase(unit, plan, repo, run)
-    if rust:
-        remaining = result.unclassified if isinstance(
-            result, PhaseWritten | PhasesReady | WaitingForSync | WaitingForStructure) else 0
-        answer, unclassified = cast(tuple[str, int], _plan_read("result", {
-            "limit": limit, "resumed": len(resumed), "issued": issued,
-            "last": type(result).__name__, "remaining": remaining}))
-        if answer == "single":
-            return PhaseWritten(written[0], unclassified)
-        if answer == "last":
-            return result
-        return PhasesReady(tuple(written), resumed, unclassified)
     if limit == 1 and len(resumed) <= 1:
         return PhaseWritten(written[0], unclassified) if written else result
     if written or resumed and isinstance(result, Resumed):
@@ -4656,19 +4612,14 @@ def measure_split(unit: str, repo: Path, database: Path, measured_at: str,
                   deadline: SplitDeadline) -> style_ledger.RecordedSplit:
     style_ledger.require_split_table(database)
     _ = deadline.remaining_seconds()
-    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     doc = style_document(repo, unit)
     row = next((row for row in unit_worktrees(doc) if row.unit == unit), None)
-    if rust:
-        _ = _plan_read("staff", [unit, str(doc), row is not None])
     if row is None:
         raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
     plan = unit_plan_path(unit, row.worktree)
     scope = unit_plan_settings(plan.read_text(), repo).pilot_scope
     _ = deadline.remaining_seconds()
     board = berth_board.read_board(repo)
-    if rust:
-        _ = _plan_read("board", board.reason if isinstance(board, berth_board.BoardUnavailable) else None)
     if isinstance(board, berth_board.BoardUnavailable):
         raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
     _ = deadline.remaining_seconds()
