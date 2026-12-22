@@ -64,6 +64,8 @@ if command == "systemd-run":
         sys.exit(1)
     (root / (unit + ".timer")).write_text(" ".join(args))
     start = next(index for index, arg in enumerate(args) if not arg.startswith("--"))
+    if args[start] == "ssh":
+        args[start] = "/run/current-system/sw/bin/ssh"
     (root / (unit + ".service")).write_text(" ".join(args[start:]))
     settings = [arg.removeprefix("--setenv=") for arg in args if arg.startswith("--setenv=")]
     (root / (unit + ".environment")).write_text(" ".join(settings))
@@ -74,11 +76,15 @@ else:
     if timer.name.startswith("director-group-recovery-") and (root / "unknown-state").exists() and "stop" not in args:
         sys.exit(1)
     if "stop" in args:
+        if (root / "stop-failed").exists():
+            sys.exit(1)
         timer.unlink(missing_ok=True)
     elif "is-active" in args:
         print("active" if timer.is_file() else "inactive")
         sys.exit(0 if timer.is_file() else 3)
     elif "show" in args:
+        if (root / "read-failed").exists():
+            sys.exit(1)
         if timer.suffix == ".timer":
             print("ActiveState=" + ("active" if timer.exists() else "inactive"))
             sys.exit(0)
@@ -519,6 +525,36 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertIn("director-group-retry-linux.service", call)
         self.assertIn("ExecStart", call)
         self.assertIn("Environment", call)
+
+    def test_mac_retry_keeps_the_resolved_ssh_command_after_a_race(self) -> None:
+        self.director_config(4096)
+        with (mock.patch.object(review_hold.sys, "platform", "darwin"),
+              mock.patch.object(review_hold, "_timer_command", side_effect=lambda command: command)):
+            (self.root / "other-caller-won").touch()
+            review_hold.arm_director_group_retry()
+            review_hold.arm_director_group_retry()
+        calls = (self.root / "producer-timers").read_text().splitlines()
+        self.assertEqual(sum("systemd-run" in call for call in calls), 1)
+
+    def test_director_retry_starts_after_a_failed_read(self) -> None:
+        self.director_config(4096)
+        (self.root / "read-failed").touch()
+        review_hold.arm_director_group_retry()
+        callback, = FakeProducerTimers(self.root).active_callbacks(include_scan=True)
+        self.assertEqual(callback.callback, ["_retry-director-groups"])
+
+    def test_direct_release_survives_a_failed_timer_stop(self) -> None:
+        self.director_config(4096)
+        review_hold.arm_director_group_retry()
+        service = self.root / "director-group-retry-linux.service"
+        _ = service.write_text("old")
+        (self.root / "stop-failed").touch()
+        with (mock.patch.object(review_hold, "_start_release") as launch, redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(OSError, "cannot stop")):
+            review_hold.start_director_batch_release(staff.StaffId("director"))
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0][-2:], ["_release-director-groups", "director"])
+        self.assertTrue(service.with_suffix(".timer").exists())
 
     def test_director_retry_replaces_the_old_command_after_it_exits(self) -> None:
         self.director_config(4096)
