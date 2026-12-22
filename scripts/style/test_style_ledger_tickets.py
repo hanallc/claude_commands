@@ -1176,6 +1176,23 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 counts = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
                 self.assertEqual((counts.current, counts.stale), (len(self.sources) - 1, 1))
 
+            db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+            calls: list[str] = []
+            with copy.selection_write():
+                _ = db.execute("DELETE FROM refill_cells")
+                db.set_trace_callback(calls.append)
+                try:
+                    for scan in range(2):
+                        calls.clear()
+                        locked = next(row for row in copy.rule_counts(style_ledger.WholeRepository()) if row.rule_id == rule)
+                        self.assertEqual(locked, counts)
+                        self.assertEqual((locked.total, locked.complete), (len(self.sources), False))
+                        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                            for action, expected in (("lookup-lint", 1), ("lookup-versions", 1 - scan), ("save-lint", 1 - scan)):
+                                self.assertEqual(sum(action in sql for sql in calls), expected)
+                finally:
+                    db.set_trace_callback(None)
+
         self.compare_ticket_writers(seed, ("lint",) * 3, exercise, coverage=True)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -1308,6 +1325,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     def test_ticket_writer_locked_history(self) -> None:
         rule = self.rule("locked")
         path = self.sources[0]
+        partial = self.rule("partial", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
+                            + "  kind: regex\n  pattern: absent_marker\n  surface: partial\n  uncovered: other names\n")
         self.set_tip(self.initial_tip)
         self.record(rule, path, self.initial_tip)
         self.write(path, "pub fn later() {}\n")
@@ -1330,6 +1349,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                             self.assertTrue(all(c.state == "open" for c in copy.cells(rule)))
                             raise RuntimeError("undo")
                         self.assertEqual(tuple(copy.cells(rule)), cells)
+                        component = partial + "#uncovered"
+                        self.assertEqual({row.rule for row in copy.cells(component)}, {component})
+                        with self.assertRaisesRegex(style_ledger.LedgerError, "unknown rule"):
+                            _ = tuple(copy.cells(rule + "#uncovered"))
+                        parent = self.cli("status", "--rule", component)
+                        replies[-1].append((parent.returncode, parent.stdout, parent.stderr))
                         result = self.cli("status", "--json")
                         replies[-1].append((result.returncode, result.stdout, result.stderr))
 

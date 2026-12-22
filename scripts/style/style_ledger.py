@@ -304,13 +304,18 @@ class RuleCounts:
     awaiting_merge: int
     held: int
     input_scope: InputScope
+    _progress: tuple[int, bool] | None = field(default=None, compare=False, repr=False)
 
     @property
     def total(self) -> int:
+        if self._progress is not None:
+            return self._progress[0]
         return self.current + self.stale + self.open + self.awaiting_merge
 
     @property
     def complete(self) -> bool:
+        if self._progress is not None:
+            return self._progress[1]
         return self.current == self.total
 
 
@@ -14639,45 +14644,79 @@ class Ledger:
             # A coverage read inside a selection commits its cells now; the declaration stage does not hold them.
             self._flush_refill_writes()
 
-    def _locked_judgments(self, writer: style_reader.TicketWriter, cells: JudgmentCells, component: Rule,
-                          tip: RepositoryTip, paths: list[tuple[str, str]]) -> Iterator[tuple[Cell, str]]:
-        """Read each component on the connection that owns the selection."""
-        if not paths:
-            return
-        keys = [(component.rule_id, path) for path, _ in paths]
+    def _locked_judgments(self, writer: style_reader.TicketWriter, cells: JudgmentCells, tip: RepositoryTip,
+                          members: list[tuple[Rule, str, str, str]]) -> dict[tuple[str, str], tuple[Cell, str]]:
+        if not members:
+            return {}
+        keys = [(component.rule_id, path) for component, path, _, _ in members]
         history = cast(dict[str, object], _decision(writer, "coverage", {"history": keys}))
         result = self._ticket_coverage(history={"history": history, "query": "states"})
         states = cast(list[tuple[CellState, str | None]], result["states"])
         rows = cast(list[dict[str, object]], history["cells"])
         publications: list[dict[str, object]] = []
-        for (path, member), (state, verdict), row in zip(paths, states, rows, strict=True):
-            cell = Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state)
-            cells.used.add((cell.rule, path))
-            base = self._cell_inputs(cells, _judgment_rule(component, path), path, tip, member)
+        answers: dict[tuple[str, str], tuple[Cell, str]] = {}
+        for (component, path, owner, scope), (state, verdict), row in zip(members, states, rows, strict=True):
+            cell = Cell(component.rule_id, path, owner, cast(Tier, component.tier), component.family, state)
+            answers[cell.rule, path] = cell, verdict or ""
             publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or "",
-                                 "base": cell_identity(base)})
+                                 "scope": scope, "blob": tip.blobs.get(path), "pin": component.blob,
+                                 "judgment": component.judgment_identity})
         if cells.facts.rust:
             _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
                                  cells.facts.catalog, publications)
-        for (path, member), (state, verdict) in zip(paths, states, strict=True):
-            yield Cell(component.rule_id, path, member, cast(Tier, component.tier), component.family, state), verdict or ""
+        return answers
 
     def _locked_members(self, writer: style_reader.TicketWriter, tip: RepositoryTip, rule: str | None,
-                        crate: str | None) -> Iterator[tuple[Rule, list[tuple[str, str]]]]:
-        components: list[Rule] = []
-        for definition in self._catalog:
-            if definition.tier in ("E", "unclassified") or (rule and definition.rule_id != base_rule(rule)):
-                continue
-            if not rule or not rule.endswith("#uncovered"):
-                components.append(definition)
-            if definition.tier == "B" and definition.candidates is not None and definition.candidates.surface == "partial":
-                components.append(replace(definition, rule_id=definition.rule_id + "#uncovered", tier="C"))
-        rules = [{"id": item.rule_id, "tier": item.tier, "manifest": item.input_scope == "manifest",
+                        crate: str | None) -> list[tuple[Rule, bool, list[tuple[str, str, str]]]]:
+        catalog = self._catalog
+        rules = [{"id": item.rule_id, "tier": item.tier, "scope": item.input_scope,
+                  "surface": item.candidates.surface if item.candidates else "",
                   "reach": item.reach.crate_dir.as_posix() if isinstance(item.reach, MemberReach) else "."}
-                 for item in components]
-        groups = cast(list[list[tuple[str, str]]], _decision(writer, "coverage", {"members": {
-            "tip": tip.commit, "member": crate, "rust": tip.rust_files, "crates": tip.crate_dirs, "rules": rules}}))
-        yield from zip(components, groups, strict=True)
+                 for item in catalog]
+        groups = cast(list[tuple[int, str, Tier, bool, list[tuple[str, str, str]]]],
+                      _decision(writer, "coverage", {"members": {
+                          "requested": rule, "tip": tip.commit, "member": crate, "rust": tip.rust_files,
+                          "crates": tip.crate_dirs, "rules": rules}}))
+        return [(replace(catalog[index], rule_id=name, tier=tier), lint, paths)
+                for index, name, tier, lint, paths in groups]
+
+    def _locked_coverage(self, writer: style_reader.TicketWriter, cells: JudgmentCells, tip: RepositoryTip,
+                         rule: str | None, crate: str | None) -> Iterator[tuple[Cell, str]]:
+        groups = self._locked_members(writer, tip, rule, crate)
+        judgments = [(item, path, owner, scope) for item, lint, paths in groups if not lint
+                     for path, owner, scope in paths]
+        answers = self._locked_judgments(writer, cells, tip, judgments)
+        lint_groups = [(item, paths) for item, lint, paths in groups if lint]
+        if lint_groups:
+            mechanisms = [style_rules.parse_frontmatter(item.path)["mechanism"] for item, _ in lint_groups]
+            tools = cast(list[LintTool], _decision(writer, "coverage", {"tools": mechanisms}))
+            runs = {tool: self._lint_coverage(tool, tip) for tool in dict.fromkeys(tools)}
+            publications: list[dict[str, object]] = []
+            for (item, paths), tool in zip(lint_groups, tools, strict=True):
+                run = runs[tool]
+                states = self._ticket_coverage(lint_states={"rule": item.rule_id, "paths": [p for p, _, _ in paths],
+                                                           "has_runs": run.has_runs, "passed": run.passed,
+                                                           "diagnostics": run.diagnostics, "pins": run.rule_blobs})
+                for (path, owner, _), state in zip(paths, cast(list[CellState], states["lint_states"]), strict=True):
+                    cell = Cell(item.rule_id, path, owner, cast(Tier, item.tier), item.family, state)
+                    answers[item.rule_id, path] = cell, ""
+                    publications.append({"cell": asdict(cell), "tool": tool, "run": run.run, "pin": item.blob,
+                                         "judgment": item.judgment_identity, "blob": tip.blobs.get(path)})
+            facts = cells.facts
+            request = facts.rust
+            if self._maintain_judgments and request and publications:
+                misses = request("lookup-lint", facts.catalog, facts.object_store, publications)
+                if misses:
+                    versions = facts.source_versions()
+                    def save() -> None:
+                        _ = request("save-lint", versions, misses)
+                    facts.publish(save)
+        cells.used.update(answers)
+        for item, _, paths in groups:
+            for path, _, _ in paths:
+                yield answers[item.rule_id, path]
+        if self._maintain_judgments:
+            cells.finish((item.rule_id for item, _, _ in groups), crate, all_rules=rule is None)
 
     def _coverage_rows(self, rule_id: str | None = None, crate: str | None = None) -> Iterator[tuple[Cell, str]]:
         self._catalog = self._load_rules()
@@ -14701,6 +14740,10 @@ class Ledger:
             facts.observe_sources()
             objects = cast(list[tuple[str]], self._connection.execute(SYNCED_CELL_OBJECTS, (facts.catalog,)).fetchall())
             _ = self._judgment_objects_available(tuple(name for (name,) in objects))
+        if self._ticket_writer is not None:
+            with _rule_request.session(_requirements(self._ticket_writer)):
+                yield from self._locked_coverage(self._ticket_writer, maintained, tip, rule_id, crate)
+            return
         style_branch = self._style_branch()
         branch = ""
         if isinstance(style_branch, StoredStyleBranch):
@@ -14715,35 +14758,6 @@ class Ledger:
                 _ = self._component_rule(rule_id)
             elif not any(rule.rule_id == rule_id for rule in self._catalog):
                 raise LedgerError(f"unknown rule {rule_id}")
-        if self._ticket_writer is not None and self._connection.in_transaction:
-            for component, members in self._locked_members(self._ticket_writer, tip, rule_id, crate):
-                observed_rules.append(component.rule_id)
-                if component.tier != "A":
-                    yield from self._locked_judgments(self._ticket_writer, maintained, component, tip, members)
-                    continue
-                tool = cast(LintTool, style_rules.parse_frontmatter(component.path)["mechanism"][0])
-                if tool not in lint_tools:
-                    lint_tools[tool] = self._lint_coverage(tool, tip)
-                lint = lint_tools[tool]
-                states = self._ticket_coverage(lint_states={"rule": component.rule_id, "paths": [path for path, _ in members],
-                                                           "has_runs": lint.has_runs, "passed": lint.passed,
-                                                           "diagnostics": lint.diagnostics, "pins": lint.rule_blobs})
-                for (path, owner), state in zip(members, cast(list[CellState], states["lint_states"]), strict=True):
-                    verdict = ""
-                    if self._maintain_judgments:
-                        lint_identity = cell_identity((tool, lint.run, state, component.blob, component.judgment_identity,
-                                                  facts.object_store, tip.blobs.get(path), owner, component.family))
-                        state, verdict = maintained.result(
-                            component.rule_id, path, lambda _: lint_identity, self._judgment_objects_available,
-                            lambda: (state, verdict), lambda: CellDependencies((("lint_tool", tool, ""),)),
-                            crate=owner, family=component.family, tier=component.tier)
-                    yield Cell(component.rule_id, path, owner, "A", component.family, state), verdict
-            if self._maintain_judgments:
-                maintained.finish(observed_rules, crate, all_rules=rule_id is None)
-            return
-        listed_rules = [item.rule_id for item in self._catalog if item.tier in ("B", "D")
-                        and (rule_id is None or item.rule_id == base_rule(rule_id))]
-        groups = self._rust_site_groups(listed_rules, tip) if listed_rules and self._ticket_snapshot_available() else None
         for definition in self._catalog:
             if rule_id is not None and definition.rule_id != base_rule(rule_id):
                 continue
@@ -14751,10 +14765,7 @@ class Ledger:
                 continue
             files = [path for path in tip.rust_files if not isinstance(definition.reach, MemberReach)
                      or _under(path, definition.reach.crate_dir.as_posix())]
-            if groups is not None:
-                sites = tuple(groups.get(definition.rule_id, ()))
-            else:
-                sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
+            sites = self._listed_sites(definition.rule_id, tip) if definition.tier in ("B", "D") else ()
             if definition.tier == "B":
                 paths = sorted({site.path for site in sites})
             elif definition.tier == "D":
@@ -14831,14 +14842,26 @@ class Ledger:
         crate = _crate_filter(scope)
         if self._ticket_source is style_config.ReaderSource.RUST and not self._connection.in_transaction:
             report = self._coverage_report(rule_id, crate, cells=False)
-            return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
+            rows = tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
                                     style_reader.json_integer(row["open"]), style_reader.json_integer(row["awaiting_merge"]),
                                     style_reader.json_integer(row["held"]), input_scope=cast(InputScope, row["input_scope"]))
                          for row in cast(list[dict[str, object]], report["rules"]))
-        return self._count_rows(self._coverage(rule_id, crate))
+        else:
+            rows = self._count_rows(self._coverage(rule_id, crate))
+        if self._ticket_writer is None:
+            return rows
+        totals = cast(list[tuple[int, bool]], _decision(self._ticket_writer, "coverage",
+                                                      {"progress": [asdict(row) for row in rows]}))
+        return tuple(replace(row, _progress=tuple(progress)) for row, progress in zip(rows, totals, strict=True))
 
     def _count_rows(self, coverage: Iterable[tuple[Cell, str]]) -> tuple[RuleCounts, ...]:
+        if self._ticket_writer is not None:
+            records = [(cell.rule, cell.state, verdict) for cell, verdict in coverage]
+            rules = [(rule.rule_id, rule.tier, rule.input_scope) for rule in self._catalog]
+            result = _decision(self._ticket_writer, "coverage", {"counts": (rules, records)})
+            return tuple(RuleCounts(*row) for row in cast(
+                list[tuple[str, Tier, int, int, int, int, int, InputScope]], result))
         states: dict[str, Counter[CellState]] = {}
         held: Counter[str] = Counter()
         for cell, verdict in coverage:
@@ -14867,13 +14890,15 @@ class Ledger:
             rows = self._rule_counts(scope, rule)
             # A component needs the parent rule's completion state in the same scope.
             repository_rows = self.rule_counts(scope) if rule else rows
+            parent = (text(_decision(self._ticket_writer, "coverage", {"status": rule}))
+                      if self._ticket_writer is not None and rule else base_rule(rule) if rule else "")
             complete = {row.rule_id: row.complete for row in repository_rows}
             unclassified = self._unclassified_rules()
             if unclassified:
                 print(f"unclassified: {len(unclassified)} rules — pull nate_style")
             print("rule\tcurrent\tstale\topen\tawaiting merge\theld\tdone")
             for row in rows:
-                if rule and row.rule_id != base_rule(rule):
+                if rule and row.rule_id != parent:
                     continue
                 counts = [str(count) for count in (row.current, row.stale, row.open, row.awaiting_merge, row.held)]
                 print("\t".join([row.rule_id, *counts, str(complete[row.rule_id]).lower()]))
