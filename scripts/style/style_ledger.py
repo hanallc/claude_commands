@@ -8213,6 +8213,8 @@ class Ledger:
                         "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
                         + "WHERE c.released=0 OR t.state IS NULL OR t.state NOT IN ('merged','dropped')").fetchall())
                 for value, path, state in exact:
+                    if isinstance(value, list):
+                        value = bytes(cast(list[int], value))
                     reservation = self._claim_id(value, "saved ticket claim")
                     if writer is not None:
                         _ = _decision(writer, "claim-release-ticket", reservation, state)
