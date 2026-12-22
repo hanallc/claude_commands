@@ -2748,6 +2748,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with self.assertRaisesRegex(style_ledger.LedgerError, "unknown held finding") as error:
                 _ = decline("missing")
             replies[-1].append(str(error.exception))
+            with self.assertRaisesRegex(style_ledger.LedgerError, "unknown held finding first"):
+                _ = copy.decline_findings((ids[0], "first", "second"), "Keep", style_ledger.WaiveByLedger())
+            with self.assertRaisesRegex(style_ledger.LedgerError, "held waive --person requires a name"):
+                _ = copy.decline_findings(ids, "Keep", style_ledger.WaiveByPerson(" "))
+            self.assertEqual(copy.latest_held_judgments(), {(rule, "crates/alpha"): self.initial_tip})
             self.assertIsInstance(decline(ids[0]), style_ledger.CellStillHeld)
             self._check_writer_rollback(copy, "UPDATE ON judgments", lambda: decline(ids[1]))
             for expected in (style_ledger.CellWaived, style_ledger.NoHeldJudgment):

@@ -9083,8 +9083,8 @@ class Ledger:
         definition = self._component_rule(rule)
         tip = self._tip(commit)
         if self._ticket_writer is not None:
-            crates = tip.crate_dirs if definition.tier == "D" and definition.input_scope == "manifest" else None
-            selected = cast(list[tuple[str, HeldStateName]], _decision(self._ticket_writer, "finding-cell", rule, path, crates, live))
+            selected = cast(list[tuple[str, HeldStateName]], _decision(self._ticket_writer, "finding-cell", rule, path,
+                            tip.crate_dirs, live, definition.tier, definition.input_scope))
             return tuple((identity, state) for identity, state in selected)
         rows = cast(list[tuple[str, str, HeldStateName]], self._connection.execute(
             "SELECT finding_id,path,state FROM held_findings WHERE rule=? ORDER BY created_at,finding_id", (rule,),
@@ -9103,8 +9103,7 @@ class Ledger:
     def _holding_inputs(self, writer: style_reader.TicketWriter, definition: Rule, path: str,
                         tip: RepositoryTip, rule_blob: str) -> tuple[str, ...]:
         rule = definition.rule_id
-        crates = tip.crate_dirs if definition.tier == "D" and definition.input_scope == "manifest" else None
-        findings = _decision(writer, "finding-inputs", rule, path, crates, rule_blob, definition.blob,
+        findings = _decision(writer, "finding-inputs", rule, path, tip.crate_dirs, rule_blob, definition.blob,
                              bool(definition.judgment_identity), definition.input_scope, definition.tier, tip.blobs.get(path))
         if isinstance(findings, dict):
             return tuple(cast(list[str], cast(dict[str, object], findings)["conflicts"]))
@@ -9289,6 +9288,21 @@ class Ledger:
         ).fetchall())
         return tuple(RuleCandidate(*row) for row in rows)
 
+    @staticmethod
+    def _actor_inputs(writer: style_reader.TicketWriter, actor: WaiveActor,
+                      names: Iterable[str], *, decline: bool) -> tuple[WaiveProvenance, str, tuple[str, ...]]:
+        match cast(object, actor):
+            case WaiveByPerson(person):
+                kind, by = "person", person
+            case WaiveByUnit(ticket):
+                kind, by = "unit", ticket
+            case WaiveByLedger():
+                kind, by = "ledger", ""
+            case _:
+                kind, by = "", ""
+        source, author, ids = json_list(_decision(writer, "finding-actor", kind, by, decline, tuple(names)))
+        return WaiveProvenance(text(source)), text(author), tuple(cast(list[str], ids))
+
     def _rust_decline(self, writer: style_reader.TicketWriter, ids: tuple[str, ...], words: str,
                       provenance: WaiveProvenance, by: str) -> dict[str, DeclineOutcome]:
         if not ids:
@@ -9301,34 +9315,26 @@ class Ledger:
 
         revision = self.revision()
         findings = selected()
-        if len(findings) != len(ids):
-            found = {row[0] for row in findings}
-            missing = next(identity for identity in ids if identity not in found)
-            raise LedgerError(f"unknown held finding {missing}")
-        current = _decision(writer, "finding-decline", ids)
+        current = _decision(writer, "finding-decline", ids, [row[0] for row in findings])
         commit = self.synced_commit()
         with _rule_request.session(_requirements(writer)):
             result = self._ticket_coverage(decline={"commit": commit, "current": current})
         groups = cast(list[tuple[str, str, list[str], str]], result["decisions"])
-        cells = [(rule, path) for rule, path, _, _ in groups]
         outcomes: dict[str, DeclineOutcome] = {identity: InputChangedSinceJudged()
                                               for identity in cast(list[str], result["unknown"])}
         with self._write_transaction(immediate=True):
-            if (self.revision() != revision or self.synced_commit() != commit
-                    or selected() != findings):
-                raise ChangedBeforeLock("the findings or their judgments changed while they were declined; rerun")
-            rows = cast(list[object], _decision(writer, "finding-decline-cells", cells))
-            judgments: list[tuple[int, str]] = []
+            plan = json_object(_decision(writer, "finding-decline-cells", groups, ids, result["unknown"],
+                                         revision, commit, findings))
+            if "retry" in plan:
+                raise ChangedBeforeLock(text(plan["retry"]))
+            rows = json_list(plan["rows"])
             now = _now()
+            judgments = [(number(identity), _now()) for identity in json_list(plan["updates"])]
             for (_, _, members, answer), row in zip(groups, rows, strict=True):
                 read = self._held_row(row)
                 outcome = self._decline_result(read, answer)
-                if isinstance(read, NewestHeldJudgment) and isinstance(outcome, CellWaived):
-                    judgments.append((read.judgment_id, _now()))
                 for identity in members:
                     outcomes[identity] = outcome
-            if outcomes.keys() != set(ids):
-                raise ChangedBeforeLock("the findings changed during decline")
             self._apply_rust_ticket("waive-held", {
                 "revision": revision, "identities": ids, "recorded_at": now,
                 "provenance": provenance, "actor": by, "detail": words, "judgments": judgments,
@@ -9341,12 +9347,15 @@ class Ledger:
         The catalog, the synced tip and each cell's decision come before the write lock; if the rows they
         rest on change before the lock, the decline starts again.
         """
-        ids = tuple(dict.fromkeys(finding_ids))
-        match cast(object, actor):
-            case (WaiveByPerson() | WaiveByLedger()) as decline_actor:
-                provenance, by = _waive_actor_record(decline_actor)
-            case _:
-                raise LedgerError("decline requires a person or the ledger")
+        if self._ticket_writer is not None:
+            provenance, by, ids = self._actor_inputs(self._ticket_writer, actor, finding_ids, decline=True)
+        else:
+            ids = tuple(dict.fromkeys(finding_ids))
+            match cast(object, actor):
+                case (WaiveByPerson() | WaiveByLedger()) as decline_actor:
+                    provenance, by = _waive_actor_record(decline_actor)
+                case _:
+                    raise LedgerError("decline requires a person or the ledger")
 
         def attempt() -> dict[str, DeclineOutcome]:
             if self._ticket_writer is not None:
@@ -12965,6 +12974,11 @@ class Ledger:
 
     def _restore_cells(self, findings: tuple[HeldFinding, ...]) -> list[tuple[str, str]]:
         tip = self._synced_tip()
+        if self._ticket_writer is not None:
+            definitions = self._ticket_definitions(list(dict.fromkeys(item.rule for item in findings)))
+            rows = [(item.rule, item.path, definitions[item.rule].tier, definitions[item.rule].input_scope) for item in findings]
+            return [(rule, path) for rule, path in cast(list[tuple[str, str]], _decision(
+                self._ticket_writer, "finding-restore-cells", rows, tip.crate_dirs))]
         return sorted({(item.rule, _finding_cell(self._component_rule(item.rule), item.path, tip)) for item in findings})
 
     def _restore_held_findings(self, findings: tuple[HeldFinding, ...], detail: str) -> None:
@@ -13032,24 +13046,28 @@ class Ledger:
             findings = self.named_held(names)
             self._catalog = self._load_rules()
             definitions = {rule.rule_id: rule for rule in self._catalog}
-            for finding in findings:
-                if self._ticket_writer is not None:
-                    _ = _decision(self._ticket_writer, "finding-unwaive", finding.finding_id)
-                elif not isinstance(finding.state, Waived):
-                    raise LedgerError(f"{finding.finding_id}: cannot unwaive a {held_state_name(finding.state)} finding")
-                # Filing skips such a finding, so it would stay unfiled.
-                if rule_changed_since_judged(finding, definitions):
-                    raise LedgerError(f"{finding.finding_id}: rule changed since judged")
-                if self._ticket_writer is not None:
-                    _ = _decision(self._ticket_writer, "finding-release", finding.finding_id)
-                    continue
-                self._refuse_open_build_ticket(finding)
-                # An unfiled finding of an open ticket waits for that ticket, and a yield of its file deletes it.
-                judging = cast(list[tuple[str]], self._connection.execute(
-                    "SELECT state FROM tickets WHERE id=? AND state IN ('assigned','checkpointed')", (finding.ticket,),
-                ).fetchall())
-                if judging:
-                    raise LedgerError(f"{finding.finding_id}: {judging[0][0]} ticket {finding.ticket} still holds the finding")
+            if self._ticket_writer is not None:
+                pins: dict[str, set[str]] = defaultdict(set)
+                for item in findings:
+                    pins[base_rule(item.rule)].add(item.rule_blob)
+                history = {key: (definition.blob, rule_catalog.historical_identities({definition.blob, *pins[key]}, definition))
+                           for key, definition in definitions.items() if key in pins}
+                _ = _decision(self._ticket_writer, "finding-restore-check",
+                              [(item.finding_id, item.rule, item.rule_blob) for item in findings], history)
+            else:
+                for finding in findings:
+                    if not isinstance(finding.state, Waived):
+                        raise LedgerError(f"{finding.finding_id}: cannot unwaive a {held_state_name(finding.state)} finding")
+                    # Filing skips such a finding, so it would stay unfiled.
+                    if rule_changed_since_judged(finding, definitions):
+                        raise LedgerError(f"{finding.finding_id}: rule changed since judged")
+                    self._refuse_open_build_ticket(finding)
+                    # An unfiled finding of an open ticket waits for that ticket, and a yield of its file deletes it.
+                    judging = cast(list[tuple[str]], self._connection.execute(
+                        "SELECT state FROM tickets WHERE id=? AND state IN ('assigned','checkpointed')", (finding.ticket,),
+                    ).fetchall())
+                    if judging:
+                        raise LedgerError(f"{finding.finding_id}: {judging[0][0]} ticket {finding.ticket} still holds the finding")
             identities = tuple(finding.finding_id for finding in findings)
             detail = f"unwaived by {person.by}"
             if self._ticket_source is style_config.ReaderSource.RUST:
@@ -13112,11 +13130,12 @@ class Ledger:
         with self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             finding = self._held(finding_id)
-            provenance, by = _waive_actor_record(actor)
             if self._ticket_writer is not None:
+                provenance, by, _ = self._actor_inputs(self._ticket_writer, actor, (), decline=False)
                 if not _decision(self._ticket_writer, "finding-waive", finding_id, provenance, by):
                     return
             else:
+                provenance, by = _waive_actor_record(actor)
                 if isinstance(actor, WaiveByUnit) and actor.ticket != finding.ticket:
                     raise LedgerError(f"{finding_id}: ticket {actor.ticket} did not judge this finding; expected {finding.ticket}")
                 # A unit cannot relabel an existing waive. A person's explicit waive protects it from replacement.
