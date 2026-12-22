@@ -5289,9 +5289,11 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
                 assert plan is not None
                 if not moved:
                     running = {entry.run for entry in live.values()}
-                    for run in merge_bisect.search_runs(plan):
-                        cancellation.check()
-                        if run not in running:
+                    waiting = [run for run in merge_bisect.search_runs(plan) if run not in running]
+                    # The group returns the row when the live runs end, and tests the other rows together.
+                    if waiting and _requested_return(group) is None:
+                        for run in waiting:
+                            cancellation.check()
                             start(run, 1)
                 if not live:
                     break
