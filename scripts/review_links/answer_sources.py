@@ -2285,6 +2285,49 @@ def conversation_source(
     return ConversationSource(destination, exchanges, conversation)
 
 
+def moved_question(record: update_registration.QuestionRecord, item: list_records.ListItem,
+                   destination: list_destination.ListDestination, members: staff.StaffSnapshot, *, was_open: bool
+                   ) -> the_list.MovedQuestion:
+    """Read the history of an old question for its item. A question that was open and still waits gets its registration."""
+    origin = _native_question_origin(record)
+    saved = tuple(row for row in item.filed_exchanges if row.source_key == origin.source_key)
+    verified = ExchangeVerifier(record, user_zone(), members, saved).resolve(origin.source_key, (destination,))
+    held = {row.exchange_id: row.asked_at for row in saved}
+    current = tuple(_with_source_zone(list_exchange.FiledExchange.from_exchange(exchange), record, held.get(exchange.exchange_id))
+                    for exchange in verified)
+    words = {entry.answer.text for entry in (*saved, *current) if isinstance(entry.answer, ExchangeAnswer)}
+    if lost := [entry for entry in review_events.decode(record.item.get("review_log", ""))
+                if _answer_event(entry) and entry.words.partition(": ")[2] not in words]:
+        raise list_records.ListError(f"{origin.source_key}: {len(lost)} replies have no question.")
+    return the_list.MovedQuestion(current, _moved_registration(record, origin, item, destination, current) if was_open else None)
+
+
+def _with_source_zone(entry: list_exchange.FiledExchange, record: update_registration.QuestionRecord,
+                      held: datetime | list_exchange.TimeNotRecorded | None) -> list_exchange.FiledExchange:
+    """An old question saved its first time with no zone. Read it in the zone of that day, not in the zone of now."""
+    since = datetime.fromisoformat(record.item["since"])
+    if since.tzinfo is not None or not isinstance(entry.asked_at, datetime) or entry.asked_at.replace(tzinfo=None) != since:
+        return entry
+    if isinstance(held, datetime) and held.replace(tzinfo=None) == since:
+        return replace(entry, asked_at=held)
+    first = next(iter(review_events.decode(record.item.get("review_log", ""))), None)
+    if first is None or first.time.tzinfo is None:
+        return replace(entry, asked_at=TimeNotRecorded.ABSENT)
+    return replace(entry, asked_at=since.replace(tzinfo=first.time.tzinfo))
+
+
+def _moved_registration(record: update_registration.QuestionRecord, origin: list_records.NativeQuestionItem,
+                        item: list_records.ListItem, destination: list_destination.ListDestination,
+                        current: tuple[list_exchange.FiledExchange, ...]) -> the_list.MovedRegistration | None:
+    if (item.native_question != origin or item.state is list_records.ItemState.CLOSED or list_records.work_type(item)):
+        return None
+    exchanges = the_list.combine_exchange_history(the_list.question_item_exchanges(item), current)
+    conversation = the_list.message_conversation(item, destination.keeper, source=exchanges)
+    if conversation is None:
+        raise list_records.ListError(f"{origin.source_key}: the order of the messages is not clear.")
+    return the_list.MovedRegistration(record, conversation)
+
+
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                       words: str, question_id: str, prompt: str, allow_import: bool = True,
                       allow_create: bool = True) -> bool | None:

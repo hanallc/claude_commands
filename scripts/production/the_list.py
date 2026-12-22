@@ -4175,6 +4175,36 @@ def save_registered_reply(record: update_registration.QuestionRecord, origin: Na
         return None if saved is None else not saved.repeated
 
 
+@dataclass(frozen=True)
+class MovedRegistration:
+    """The full registration of an old question that still waits."""
+    record: update_registration.QuestionRecord
+    conversation: list_exchange.Conversation
+
+
+@dataclass(frozen=True)
+class MovedQuestion:
+    exchanges: tuple[list_exchange.FiledExchange, ...]
+    registration: MovedRegistration | None = None
+
+
+def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestion) -> None:
+    """Add the history of an old record to its item. Each other field of the item stays as it is."""
+    store = item_store(keeper)
+    with _item_question_lock(store, identity), store.locked():
+        item = list_records.load(keeper, identity)
+        added = {(entry.source_key, entry.exchange_id): entry for entry in (*item.filed_exchanges, *moved.exchanges)}
+        changed = replace(item, filed_exchanges=tuple(added.values()))
+        if (registration := moved.registration) is not None:
+            link = update_registration.question_link(registration.record)
+            if not link.name.startswith("Q") or record_store.saved_path_exists(link):
+                raise ListError(f"{identity}: the question has no free number for its link.")
+            changed = replace(changed, conversation=registration.conversation,
+                              question_registration=update_registration.question_metadata(registration.record))
+            write_text_atomic(link, f"{keeper}/{identity}.md\n", new_file_mode=0o600)
+        _save(store, changed)
+
+
 def save_question_registration(record: update_registration.QuestionRecord) -> None:
     keeper = staff.StaffId(record.path.parent.parent.name)
     with (_question_owner_lock(record.path.stem, record.owner),
