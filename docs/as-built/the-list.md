@@ -17,8 +17,9 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 7 entry with the current record stamp needs no record read.
-For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+A version 8 entry with the current record stamp needs no record read.
+For version 6, version 7 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+The reader can reuse a matching version 6 or 7 entry if the item is not a Plan and the record contains no `part_of:`, `Step started` or `Plan approved`.
 Version 6 also requires a record header without `design` or `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
@@ -413,6 +414,7 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- The optional `record_details` header holds a JSON object by record key. Each update keeps it.
 - A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
 - The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
 - The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
@@ -700,7 +702,21 @@ The operation skips items that already name the Plan and have no After link to i
 It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
 Closing the Plan leaves its items unchanged.
 
+The index stores the shown step, the parent Plan number, the delivery history flag and the Plan approval flag.
+The delivery flag is true only if the item names a Plan and reached Delivered at least once.
+The approval flag records whether the log contains a Plan approval.
+`plan_state.counted` can use these summaries without reading the item logs.
+
 ## Plan approval
+
+`plan_document.save_document` stores the document path in `record_details["plan"]["document"]`.
+It uses `~/` for paths under the home folder and an absolute path elsewhere.
+The same write sets the design to ready only if the design still names the run.
+`plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
+
+The signed List action `approve-plan` uses the Undo hold and the List stop.
+The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
+The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
 
 The caller holds List admission while `plan_approval.approve` applies one button to a revision.
 The SHA-256 of the document text identifies the revision.
@@ -729,6 +745,13 @@ After a failure, repeat the request to finish the approval.
 The first log entry identifies items that this revision created.
 A retry keeps the saved start notice and repairs the queue order.
 After approval, a retry leaves the After links as they are.
+
+The reply gives `plan_approved` and a `plan_lines` entry for each numbered result, including failures.
+Each entry gives the number, title, creation flag, result and reason.
+The action sends each pending start notice to its item owner.
+It saves one message on the Plan for all lines that need a correction and sends it to the producer.
+A retry uses the first message for that request and skips notices that the sender confirmed.
+Delivery continues after a failure and reports the first result without confirmation.
 
 ## Work queue
 

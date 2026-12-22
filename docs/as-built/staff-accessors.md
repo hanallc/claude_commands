@@ -491,6 +491,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
 | `scripts/production/plan_write.py` | read | `snapshot`, `rows_by_id` and `active` check that a producer started the job, and find the recipient of a message. |
 | `scripts/production/plan_approval.py` | read | `snapshot` and `resolve_member_reference` find the owner that a plan line names. |
+| `scripts/production/plan_document.py` | read | Only the `StaffId` type is used, for the producer of the Plan. |
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
 | `scripts/production/owner_report.py` | read | snapshot, by_id, page_name, qualified_name and the row types find what the Unit value of each open item means |

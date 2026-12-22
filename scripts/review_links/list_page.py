@@ -28,7 +28,7 @@ from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, record_store
+from scripts.production import list_exchange, new_item_answer, plan_approval, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
@@ -4271,7 +4271,12 @@ class RefusedPriorityWords(Enum):
     NOT_SAVED = "not_saved"
 
 
-ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords
+@dataclass(frozen=True)
+class PlanApprovalDelivery:
+    notices: tuple[ListFeedbackDelivery, ...]
+
+
+ListActionSubmission = ListActionNotice | ListActionWithWords | PriorityWordsDelivery | RefusedPriorityWords | PlanApprovalDelivery
 
 
 class NotFixedReceiptState(StrEnum):
@@ -4328,7 +4333,17 @@ class TaskRowAssignment(TypedDict):
     producer_sort: str
 
 
+class SavedPlanLine(TypedDict):
+    number: int
+    title: str
+    made: bool
+    result: Literal["started", "queued", "unchanged", "failed"]
+    reason: str
+
+
 class SavedActionState(TypedDict):
+    plan_lines: NotRequired[list[SavedPlanLine]]
+    plan_approved: NotRequired[bool]
     task_assignment: NotRequired[TaskRowAssignment]
     late_reason: str
     unread: str
@@ -4871,6 +4886,8 @@ _SCHEDULE_FORM_FIELDS = {"scope", "run", "schedule_words", "repeat", "schedule_r
 def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {"keeper", "id", "request", "token", "action", "words", "until"}
+    if fields.get("action") == ["approve-plan"]:
+        required.add("revision")
     if fields.get("action") == ["question"] and "question_id" in fields:
         required.add("question_id")
     if fields.get("action") == ["answer-question"]:
@@ -4887,6 +4904,10 @@ def list_action_fields(body: str, *, accepted_hold: bool = False) -> dict[str, l
             or fields.keys() - required - _SCHEDULE_FORM_FIELDS - {"change_read"} - joined_sources
             or ("change_read" in fields and fields.get("action") != ["read"])
             or any(len(values) != 1 for name, values in fields.items() if name not in joined_sources)):
+        raise question_record.AnswerRefused("use the form on this page")
+    if fields["action"] == ["approve-plan"] and (
+            not re.fullmatch(r"[0-9a-f]{64}", fields["revision"][0])
+            or fields["words"][0] not in ("Work on now", "Add to queue")):
         raise question_record.AnswerRefused("use the form on this page")
     return fields
 
@@ -4953,6 +4974,48 @@ def delete_picture_from_sources(root: Path, picture: str, sources: Iterable[str]
     raise refusal
 
 
+def _saved_plan_line(line: plan_approval.LineResult) -> SavedPlanLine:
+    match line.result:
+        case plan_approval.Started():
+            result, reason = "started", ""
+        case plan_approval.Moved():
+            result, reason = "queued", ""
+        case plan_approval.Unchanged(reason):
+            result = "unchanged"
+        case plan_approval.Failed(reason):
+            result = "failed"
+    return SavedPlanLine(number=line.number, title=line.title, made=line.made, result=result, reason=reason)
+
+
+def _approve_plan(keeper: staff.StaffId, identity: str, revision: str, button: plan_approval.ApprovalButton,
+                  request: str, status: change_page.DeliveryStatus
+                  ) -> tuple[plan_approval.PlanApprovalResult, PlanApprovalDelivery | change_page.NoMessageDelivery]:
+    text = plan_approval.approved_text(keeper, revision).read_bytes().decode("utf-8")
+    result = plan_approval.approve(keeper, identity, text, button, request)
+    producer = plan_approval.save_producer_notice(keeper, identity, result.for_producer, request)
+    notices: list[ListFeedbackDelivery] = []
+
+    def pending(item_id: str, key: str) -> None:
+        try:
+            item = list_records.load(keeper, item_id)
+        except (OSError, ValueError) as error:
+            print(f"review-links Plan notice {item_id}: retry the read at delivery. {error!r}", file=sys.stderr)
+            notices.append(ListFeedbackDelivery(keeper, item_id, key))
+            return
+        notice = _notice_delivery(keeper, item, key, status)
+        if isinstance(notice, ListFeedbackDelivery):
+            notices.append(notice)
+
+    for line in result.lines:
+        if isinstance(line.result, plan_approval.Started):
+            pending(f"L{line.number}", line.result.notice)
+    if isinstance(producer, list_records.PageFeedback):
+        pending(identity, producer.request)
+    if not notices:
+        return result, change_page.NoMessageDelivery()
+    return result, PlanApprovalDelivery(tuple(notices))
+
+
 def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None = None, *,
                 review_records: ImmediateReviewRecords = LinkedReviewRead.FROM_DISK,
                 include_detail: bool = False, accepted_hold: bool = False,
@@ -4984,10 +5047,17 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if fields.keys() & _SCHEDULE_FORM_FIELDS:
             raise question_record.AnswerRefused("use the form on this page")
         submitted = SchedulePageAction(the_list.ScheduleScope.UNSPECIFIED, 0, "", KeepRepeat.UNCHANGED)
+    approval = None
     # Each page action except Mark read marks what nate saw as read. Mark read reads with its own checks.
     shown = _shown_item(keeper, identity, prefix.seen_update) if action != "read" else None
     delivery: ListActionSubmission
-    if action == "delete-picture":
+    if action == "approve-plan":
+        if shown is not None and not new_model(keeper):
+            shown = None
+        status = status or change_page.DeliveryStatus(root)
+        approval, delivery = _approve_plan(keeper, identity, fields["revision"][0],
+                                           cast(plan_approval.ApprovalButton, words), request, status)
+    elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
     elif edits_tags:
@@ -5102,17 +5172,20 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     if action == "top" and shown is not None and the_list.has_priority_start(list_records.load(keeper, identity), request):
         shown = None
     changed_item = _mark_read_after_action(keeper, identity, shown) or changed_item
-    if not include_detail or action == "delete-picture":
+    if (not include_detail and approval is None) or action == "delete-picture":
         return delivery, None
     try:
         item = changed_item if changed_item is not None else list_records.load(keeper, identity)
         definition = workflow.read()
         state = action_state(keeper, item, status=status, review_records=review_records,
                              not_fixed_request=request if action == list_records.ReportVerdict.NOT_FIXED else "",
-                             include_detail=not (edits_tags or edits_links or edits_title or edits_description),
+                             include_detail=include_detail and not (edits_tags or edits_links or edits_title or edits_description),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED,
                              read_closed_detail=action == "read", definition=definition)
+        if approval is not None:
+            state["plan_lines"] = [_saved_plan_line(line) for line in approval.lines]
+            state["plan_approved"] = approval.approved
         if edits_tags:
             state["tags"] = [tag.text for tag in item.tags]
             state["removed_tags"] = removed_tags
@@ -5307,6 +5380,17 @@ def deliver_scheduled_assignee_copy(keeper: staff.StaffId, identity: str,
 
 
 def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+    if isinstance(submission, PlanApprovalDelivery):
+        first: change_page.DeliveryOutcome = change_page.DeliveryConfirmed()
+        for notice in submission.notices:
+            try:
+                sent = deliver_with_outcome(notice)
+            except (OSError, ValueError) as error:
+                print(f"review-links Plan notice {notice.identity}: {error}", file=sys.stderr)
+                sent = change_page.DeliveryUnconfirmed()
+            if isinstance(first, change_page.DeliveryConfirmed):
+                first = sent
+        return first
     if isinstance(submission, RefusedPriorityWords):
         return change_page.DeliveryUnconfirmed()
     if isinstance(submission, PriorityWithStart):

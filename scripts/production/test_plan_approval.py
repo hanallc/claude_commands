@@ -16,7 +16,8 @@ from scripts.production.list_records import (
 )
 from scripts.production.plan_approval import ApprovalButton, Failed, Moved, Started, Unchanged
 from scripts.production.staff_rows_test_support import OWNER, RUNNER
-from scripts.production.test_the_list import MORTY, START
+from scripts.production.test_the_list import BOB, MORTY, START
+from scripts.review_links import list_page
 
 KEEPER = MORTY.id
 REQUEST = "a" * 32
@@ -168,6 +169,38 @@ class PlanApprovalTests(unittest.TestCase):
             self.assertEqual(queue_order.read(OWNER.id), ("L2", "L3", "L5"))
             self.assertEqual(queued("Next item").number, 6)
             self.assertEqual(set(saved_items()), {1, 2, 3, 5, 6})
+
+    def test_saved_producer_notice(self) -> None:
+        draft = plan_approval.ProducerLine("Draft\nMore text", "No item number.")
+        review = plan_approval.ProducerLine("Review", "The owner is unknown.")
+        for lines, expected in (
+            ((draft,), "1 line needs a change.\n- Draft: No item number."),
+            ((draft, review), "2 lines need a change.\n- Draft: No item number.\n- Review: The owner is unknown."),
+        ):
+            with self.subTest(lines=lines), private_plan() as plan:
+                marked = the_list.update(KEEPER, plan.id, {"producer": BOB.id, "marks": frozenset({ItemMark.NEEDS_ME})},
+                                         source="nate")
+                path = list_records.item_store(KEEPER).path(plan.id)
+                before = record_store.file_stamp(path)
+                empty = plan_approval.save_producer_notice(KEEPER, plan.id, (), REQUEST)
+                self.assertIs(empty, the_list.NoPageRequest.ABSENT)
+                self.assertEqual(record_store.file_stamp(path), before)
+                notice = plan_approval.save_producer_notice(KEEPER, plan.id, lines, REQUEST)
+                saved = load(plan.number)
+                self.assertEqual((saved.state, saved.marks), (marked.state, marked.marks))
+                message, = [entry.what for entry in saved.log if isinstance(entry.what, PageFeedback)]
+                self.assertEqual(message, notice)
+                self.assertEqual((message.request, message.action, message.origin, message.recipient),
+                                 (REQUEST + "-words", "action-words", list_records.PageNoticeOrigin.STUDIO, BOB.id))
+                self.assertEqual(message.words, f"Plan item {plan.number}: {expected}\n"
+                                 + "Correct the plan, then save it with plan_tool.py save.")
+                self.assertEqual(message.form_words, message.words)
+                self.assertEqual(the_list.action_words_notice(saved, REQUEST), message)
+                self.assertEqual(list(list_page.unconfirmed_list_words(saved)), [(REQUEST, message)])
+                stamp = record_store.file_stamp(path)
+                retry = plan_approval.save_producer_notice(KEEPER, plan.id, (review,), REQUEST)
+                self.assertEqual(retry, message)
+                self.assertEqual(record_store.file_stamp(path), stamp)
 
     def test_producer_lines(self) -> None:
         for button in BUTTONS:
