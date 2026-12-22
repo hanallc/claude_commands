@@ -2080,7 +2080,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_follow(self) -> None:
-        _ = self.enterContext(mock.patch.object(style_config, "finding_source", return_value=style_config.ReaderSource.PYTHON))
+        sources = (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST)
         ledger = self.ledger()
         identity = self.renamed_parent(ledger)
         initial = ledger.synced_commit()
@@ -2100,13 +2100,18 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     reading = copy.declaration_reading([identity], lambda _: approved)
                     self.assertIsInstance(reading.outcomes[0], expected)
                     comparisons[-1].append(reading)
-                    saved, = cast(list[tuple[str, str, str]], cache.execute(
+                    rows = cast(list[tuple[str, str, str]], cache.execute(
                         "SELECT result,objects,approvals FROM refill_findings WHERE finding_id=? AND view='synced'",
                         (identity,)).fetchall())
-                    finding = reading.outcomes[0].finding
-                    assert isinstance(finding.state, style_ledger.Filed)
-                    self.assertEqual(saved[2], json.dumps([[str(finding.state.proposal), approved]], ensure_ascii=False))
-                    refills[-1].append(saved)
+                    if style_config.finding_source() == style_config.ReaderSource.RUST:
+                        # The Rust finding reader bypasses the maintained refill.
+                        self.assertEqual(rows, [])
+                    else:
+                        saved, = rows
+                        finding = reading.outcomes[0].finding
+                        assert isinstance(finding.state, style_ledger.Filed)
+                        self.assertEqual(saved[2], json.dumps([[str(finding.state.proposal), approved]], ensure_ascii=False))
+                        refills[-1].append(saved)
                     self.assertEqual(copy.declaration_reading([identity], lambda _: approved), reading)
             stale = style_next_adapter.StaleSelection
             context = style_next_adapter.EffectContext(copy, self.repo)
@@ -2124,6 +2129,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                      "declaration": {"status": "declaration_renamed", "path": PARENT_FILE, "line": 2,
                                      "declaration": {"keyword": "struct", "name": "Parent", "owner": {"kind": "module_item"}},
                                      "renamed": {"keyword": "struct", "name": "Renamed", "owner": {"kind": "module_item"}}}}
+            with self.assertRaisesRegex(stale, "candidate IDs"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": renamed,
+                                                          "finding_ids": [identity, identity], "outcomes": [claim, claim]})
+            with self.assertRaisesRegex(stale, "synced tip moved"):
+                style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": initial,
+                                                          "finding_ids": [identity], "outcomes": [claim]})
             with mock.patch.object(style_proposals, "approved_decision", return_value=True), self.assertRaisesRegex(stale, "follow proof"):
                 style_next_adapter.apply_effect(context, {"kind": "follow_declarations", "tip": renamed,
                                                           "finding_ids": [identity], "outcomes": [claim]})
@@ -2160,9 +2171,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = self.follow_approved(copy, [identity])
             self.assertEqual(self.built_time(copy, identity), first)
 
-        self.compare_ticket_writers(ledger, ("follow",), exercise)
-        self.assertEqual(comparisons[0], comparisons[1])
-        self.assertEqual(refills[0], refills[1])
+        for source in sources:
+            with self.subTest(finding_source=source), mock.patch.object(style_config, "finding_source", return_value=source):
+                comparisons.clear()
+                refills.clear()
+                self.compare_ticket_writers(ledger, ("follow",), exercise)
+                self.assertEqual(comparisons[0], comparisons[1])
+                self.assertEqual(refills[0], refills[1])
 
         missing = "crates/alpha/src/z.rs"
         tip = self.commit_tip(ledger, {missing: "fn unrelated_to_the_rename() {}\n",
@@ -2183,10 +2198,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
         held_blob = blob.rename(self.root / "unrelated-blob")
         try:
-            self.compare_ticket_writers(ledger, ("tip-done",), without_blob)
+            for source in sources:
+                with self.subTest(finding_source=source), mock.patch.object(style_config, "finding_source", return_value=source):
+                    readings.clear()
+                    self.compare_ticket_writers(ledger, ("tip-done",), without_blob)
+                    self.assertEqual(readings[0], readings[1])
         finally:
             _ = held_blob.rename(blob)
-        self.assertEqual(readings[0], readings[1])
 
     def _held_output(self, copy: style_ledger.Ledger) -> tuple[int, str, str]:
         location = style_ledger.LedgerLocation(self.repo, copy.database)
