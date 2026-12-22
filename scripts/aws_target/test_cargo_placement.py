@@ -36,6 +36,14 @@ REGISTRY = 'targets=cargo-aws,natedev\nenabled.cargo-aws=on\nlanes.cargo-aws.car
 
 
 class CargoPlacementTests(unittest.TestCase):
+    def test_merge_accepts_the_verify_package_list(self) -> None:
+        command = ('cargo', 'nextest', 'run', '--no-fail-fast', '--workspace', '--lib', '-E',
+                   '(package(=tui_pane) | package(=cargo-tile) | package(=cargo-port))', '--no-tests=warn')
+        with TemporaryDirectory() as directory, mock.patch.dict(environ, CONF_DIR=directory, BUILD_TARGETS_STATE_DIR=directory):
+            _ = write_config_fixture(Path(directory) / 'build_targets.conf', REGISTRY)
+            self.assertEqual(cargo_placement.cargo_policy(eligibility.KnownRepository('cargo-liner'), 'test',
+                                                         command, merge_test=True), placement.AllowedHost())
+
     def test_candidates(self) -> None:
         with TemporaryDirectory() as directory, mock.patch.dict(environ, CONF_DIR=directory, BUILD_TARGETS_STATE_DIR=directory):
             root = Path(directory)

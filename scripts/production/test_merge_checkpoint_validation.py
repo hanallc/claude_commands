@@ -477,7 +477,7 @@ with (state / "refreshed-test-locks").open("a") as output:
         self.assertIn("known flake crate-a", self.log.read_text(encoding="utf-8"))
         self.assertIn("known flake crate-b", self.log.read_text(encoding="utf-8"))
         self.assertEqual(self.events("verify.sh"), [
-            ["test", "crate-a", "+", "test", "crate-b"], ["test", "crate-b"],
+            ["test", "crate-a,crate-b"],
             ["test", "crate-a"], ["test", "crate-b"],
         ])
     def test_known_flaky_tests_rerun_alone_and_an_unlisted_failure_stays_red(self) -> None:
