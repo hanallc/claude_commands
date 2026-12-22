@@ -152,12 +152,16 @@ It reports the path of the document folder.
 
 Use `agents retire NAME [--to PRODUCER]` to retire a producer.
 Close the producer's open questions before you retire it.
-Provide `handoff.md` for a producer with no clone source.
+Provide `handoff.md` for a real producer with no clone source.
+The command retires a test producer in one run without a handoff request.
 If the command requests the file, repeat the command after the file exists.
 The command stops the conversation and closes its tab before it moves any open List items.
 Open List items move to the selected producer or to the List producer by default.
 Use `--to` only with a producer whose conversation is live.
-The command removes the staff record and the saved pane records. It keeps the conversation files and document folder.
+The command removes the staff record and the saved pane records. It keeps the conversation files.
+A real producer keeps its document folder.
+The command removes a test producer's private document folder only if each entry is a regular file named `README.md`, `.gitignore`, or `handoff.md`.
+It keeps unsafe or shared folders and prints the path and the reason.
 You cannot rename or retire the List producer.
 
 Pause and exit record the time, caller, and reason. The board shows `paused` or `exited`.

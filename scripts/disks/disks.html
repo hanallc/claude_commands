@@ -58,9 +58,10 @@ __STEP_TIP_STYLE__
 @media (prefers-reduced-motion: no-preference) {
   #measure-now[aria-busy="true"] svg { animation: measure-spin 1.2s linear infinite; }
 }
-.report-fault { margin: 0 0 16px; border-inline-start: 3px solid var(--error); padding: 13px 16px; }
+.report-note { margin: 0 0 16px; padding: 13px 16px; }
+.report-fault { border-inline-start: 3px solid var(--error); }
 .report-fault h2 { color: var(--error); }
-.report-fault p { margin: 4px 0; color: var(--ink-2); }
+.report-note p { margin: 4px 0; color: var(--ink-2); }
 .report-fault ol { margin: 8px 0 0; padding-inline-start: 1.4em; }
 h2 { font-size: 1.05rem; margin: 0; }
 h2 .path { font-size: 0.86rem; font-weight: 400; color: var(--ink-3); margin-left: 6px; }
@@ -155,7 +156,13 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 <main>
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
-  <section class="card report-fault" id="disks-repair" aria-labelledby="report-fault-title" hidden>
+  <section class="card report-note" id="disks-not-on" aria-labelledby="report-not-on-title" hidden>
+    <h2 id="report-not-on-title">Folder sizes are not on yet</h2>
+    <p>The program that measures folder sizes is not installed as a service on __REPORT_HOST__.</p>
+    <p>This is not a fault. You have nothing to repair.</p>
+    <p>The drive totals are correct. Folder sizes below, if any, come from an earlier measure.</p>
+  </section>
+  <section class="card report-note report-fault" id="disks-repair" aria-labelledby="report-fault-title" hidden>
     <h2 id="report-fault-title">Size report missing on __REPORT_HOST__</h2>
     <p>Disks cannot read a valid report. Disks keeps the last folder sizes when available.</p>
     <ol>
@@ -850,19 +857,24 @@ async function loadDisks(supersede = false, current = () => true) {
   const reply = response.ok ? await readSizeReply(response) :
     [404, 503].includes(response.status) ? await readSizeReply(response).catch(() => null) : null;
   if (!current()) return;
-  if (!response.ok && response.status !== 404 && typeof reply?.size_report_fault !== "boolean")
+  const state = reply?.size_report_state;
+  if (!response.ok && response.status !== 404 && state !== "fault")
     throw new Error(`HTTP ${response.status}`);
   if (response.ok && reply?.version !== 2) throw new Error("Expected a version 2 size report.");
   const report = response.ok ? reply : null;
-  const capacityOnly = reply?.size_report_fault === false;
-  document.getElementById("measure-now").hidden = capacityOnly;
-  if (capacityOnly && measuring) setMeasuring(null);
-  const shown = capacityOnly ? null : report ?? (data?.version === 2 ? data : reply?.last_report);
+  const capacityOnly = state === "no_setting";
+  const notOn = state === "not_on_yet";
+  document.getElementById("disks-not-on").hidden = !notOn;
+  document.getElementById("measure-now").hidden = capacityOnly || notOn;
+  if ((capacityOnly || notOn) && measuring) setMeasuring(null);
+  const previous = data?.version === 2 ? data : null;
+  const fallback = notOn ? reply.last_report ?? previous : previous ?? reply?.last_report;
+  const shown = capacityOnly ? null : report ?? fallback;
   capacity = drives;
   show(shown);
   const fault = document.getElementById("disks-repair");
-  const reveal = fault.hidden && reply?.size_report_fault === true;
-  fault.hidden = reply?.size_report_fault !== true;
+  const reveal = fault.hidden && state === "fault";
+  fault.hidden = state !== "fault";
   if (reveal && location.hash === "#disks-repair") fault.scrollIntoView();
   finishMeasure(report);
   if (report && !measuring && Date.now() / 1000 - report.updated_at >= settings.cache_seconds) {
