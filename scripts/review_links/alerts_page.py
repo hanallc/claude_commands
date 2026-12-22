@@ -457,7 +457,7 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
                             "--receiver-tip-bg:#e4eaf4;--receiver-tip-ink:#10151e",
                             "--receiver-tip-bg:#fff;--receiver-tip-ink:#000") + setting_controls.SWITCH_STYLE + '</style>'
 
-SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
+SCRIPT = (page_frame.HELD_SEND_SCRIPT + page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
           + latest_save.SCRIPT) + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';
 const FOLD={expand:''' + repr(EXPAND_ALL + "Expand all") + ",collapse:" + repr(COLLAPSE_ALL + "Collapse all") + r'''};
@@ -549,7 +549,7 @@ async function saveAlert(values){
  saving++;generation++;active=false;pageRefresh.abandon();
  let saved=false;
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),body:new URLSearchParams(values)});
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),body:new URLSearchParams(values)});
   const reply=await pageSaveReply(response);
   saved=true;noteSaveSuccess('Alerts');
   return reply;

@@ -844,7 +844,10 @@ OWNER_OPTIONS_PROBE = r"""
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
   } else {
    dialog.querySelector('[data-kind="enhancement"] input').click();
-   words.value = 'Show the next check in the row.';
+   words.value = '   ';
+   words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+   check(send.disabled, 'Blank words disable Send.');
+   words.value = __WIDTH__ === 1440 ? 'Show the next check in the row. '.padEnd(319, 'x') : 'Show the next check in the row.';
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const saved = new Promise(resolve => document.addEventListener('review-item-saved', resolve, {once:true}));
    send.click();
@@ -2283,6 +2286,9 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 self.response(404, "text/plain", b"Unknown fixture path")
 
         def do_POST(self) -> None:
+            if self.path.startswith("/send-hold/") and self.path.endswith("/confirm"):
+                self.response(204, "text/plain", b"")
+                return
             if self.path == "/restart":
                 self.fixture().token = RESTARTED_TOKEN
                 self.response(204, "text/plain", b"")
@@ -3936,10 +3942,13 @@ window.fetch = async (path, options = {}) => {
             with self.subTest(width=width), patch.dict(os.environ, fixture.environment()):
                 self.assertEqual(fixture.results, [])
                 post, = fixture.wire_posts
+                title = "Show the next check in the row."
+                words = (title + " ").ljust(319, "x") if width == 1440 else title
                 self.assertEqual((post["kind"], post["recipient_id"], post["words"], post["mockup_first"]),
-                                 ("enhancement", OTHER_RECIPIENT, "Show the next check in the row.", True))
+                                 ("enhancement", OTHER_RECIPIENT, words, True))
                 record, = investigation.records(OTHER_RECIPIENT)
-                self.assertEqual(record.title, "Enhancement: Show the next check in the row.")
+                self.assertEqual(record.title, "Enhancement: " + title + ("…" if width == 1440 else ""))
+                self.assertIn(words, record.question)
                 self.assertIn(new_item_dialog.MOCKUP_FIRST, record.question)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")

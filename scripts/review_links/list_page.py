@@ -1437,7 +1437,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         words = schedule.words
     return (f'<div class="list-schedule-fields" data-schedule-fields{attributes}>'
             + f'<label for="schedule-words-{key}">At that time, do this</label>'
-            + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words {pasted_image.ATTRIBUTE}>'
+            + f'<textarea id="schedule-words-{key}" rows="3" data-schedule-words {pasted_image.ATTRIBUTE}>'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
             + f'<label data-repeat-field for="repeat-{key}" hidden>Repeat</label>'
@@ -1631,7 +1631,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + signed_form_fields(entry, secret, ask_signature=route.signature, change_read=change_read,
                                      words_recipient=words_recipient)
                 + '<input type="hidden" name="until" value="">'
-                + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
+                + review_page.words_field(field, "words", 4).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
                 + ask + mark_read_button(suggestion, tooltip=tooltip) + tell
                 + (CLOSE_ITEM_BUTTON if the_list.is_refusal_question(entry.item) else '')
@@ -1695,7 +1695,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     # List 1088: the text box and every button of the item are one box; the buttons sit in its bottom bar.
     return (FEEDBACK_FORM + studio_question + read_receiver + bug_verdicts + '>' + hidden
             + mockup_setting(entry) + '<div class="list-composer">'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
+            + f'<textarea name="words" id="words-{key}" rows="4" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + '<div class="list-composer-bar"><div class="list-actions">' + work_buttons(entry)
             + close + read + top + unpause_button(entry.item)
@@ -2197,7 +2197,7 @@ def agent_question_box(entry: ListRecord, question: list_records.AgentQuestion, 
             + signed_form_fields(entry, secret, ask_signature=signature)
             + f'<input type="hidden" name="question_id" value="{question.question_id}">'
             + '<input type="hidden" name="until" value="">'
-            + f'<textarea class="list-composer" name="words" rows="3" maxlength="10000" placeholder="Your words" '
+            + f'<textarea class="list-composer" name="words" rows="3" placeholder="Your words" '
             + f'aria-label="Your words for {question.question_id}"></textarea>'
             + buttons + '<span role="alert" hidden></span></form></section>')
 
@@ -4655,8 +4655,6 @@ class SchedulePageAction:
         if re.fullmatch(r"[0-9]{1,10}", number) is None:
             raise question_record.AnswerRefused("use the run shown on the List page")
         words = fields.get("schedule_words", [""])[0].strip()
-        if len(words) > 10000:
-            raise question_record.AnswerRefused("Use at most 10000 characters for the instruction.")
         revision = fields.get("schedule_revision", [""])[0]
         if revision and re.fullmatch(r"[0-9a-f]{64}", revision) is None:
             raise question_record.AnswerRefused("Use the schedule shown on the List page.")
@@ -5244,7 +5242,7 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             return PriorityWordsDelivery(delivery, saved.new_request, outcome)
         deliver(notice)
         return RefusedPriorityWords.NOT_SAVED
-    elif action == "tell" and words and len(words) <= 10000:
+    elif action == "tell" and words:
         saved = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
             request, words, read_update=prefix.seen_update, recipient=prefix.recipient,
             origin=list_records.PageNoticeOrigin.STUDIO))
@@ -7765,8 +7763,12 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  });
  return queue.tail;
 }
+function listItemName(key){
+ return rowIn(content,key)?.querySelector('[data-label="Item"] strong')?.textContent.trim() || key;
+}
 async function readTagResult(response){
  const result=await response.json();
+ if(result.applied===false) return result;
  if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
@@ -7783,7 +7785,9 @@ async function saveListTag(key,edit,draft,undo){
   const {token}=signed;
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
-  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
+  result=await readTagResult(await heldFetch(location.pathname,{method:'POST',body,allowUndo:false,
+   itemName:listItemName(key),buttonName:action,requestTimeoutSeconds:listRequestSeconds()}));
+  if(result.applied===false) return false;
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
    return true;
@@ -7845,7 +7849,6 @@ def list_script_parts(definition: workflow.Definition) -> tuple[str, ...]:
     def quoted_text(member: workflow.Member) -> str:
         return json.dumps(definition.word(member))[1:-1].replace("'", r"\u0027").replace("<", r"\u003c")
 
-    retry_label = quoted_text(list_records.ItemState.DELIVERED)
     working_label = quoted_text(list_records.ItemState.WORKING)
     # Type labels in the HTML also need a new script version when an open tab refreshes.
     types = {kind.name: definition.word(kind) for kind in list_records.ItemType if definition.word(kind) != kind.value}
@@ -8687,7 +8690,7 @@ const repairRequests=(()=>{
     update(key,id,{hold:holdId,undoEndsRequest,finished:false});
    }
    const response=await hold.post(url,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),
-    allowUndo:!accepted,onPending:pending},record.payload.receiver,holdId);
+    itemName:listItemName(key),buttonName:'Not fixed',allowUndo:!accepted,onPending:pending},record.payload.receiver,holdId);
    return await reply(response);
   }
   const delivery=submit().catch(error=>{
@@ -9417,7 +9420,7 @@ function bindStudioQuestion(item,card,form,view){
   startListSave();
   showNotice('');
   const refuse=async reason=>{
-   const message='Not saved: '+reason;
+   const message=reason;
    tableView.showActionResult(resultItem,undefined,'Item '+item.dataset.number,{kind:'failure',message,questionKey});
    if(view!==tableView){
     showNotice(message);
@@ -9434,7 +9437,7 @@ function bindStudioQuestion(item,card,form,view){
    },
    saved:()=>closes ? undefined : loadStudioQuestion(item,card,view),
    refused:()=>{},
-   failed:refuse,unconfirmed:reason=>showNotice('Not saved: '+reason),
+   failed:refuse,unconfirmed:showNotice,
    undone:message=>{
     showNotice(message);form.elements.feedback.focus({preventScroll:true});
    },
@@ -9843,18 +9846,17 @@ async function markDeliveredSeen(){
   const keys=[...pendingDeliveries];
   try{
    const body=JSON.stringify({token:content.dataset.deliverySeenToken,keys});
-   const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
-    method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:body.length<60000,
-    signal:listRequestSignal(),
+   const response=await heldFetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
+    method:'POST',headers:{'Content-Type':'application/json'},body,allowUndo:false,
+    itemName:document.title,buttonName:'Delivered',requestTimeoutSeconds:listRequestSeconds(),
    });
-   if(!response.ok) throw Error();
+   if(!response.ok) throw new Error((await response.json()).reason);
    for(const key of keys){
     seenDeliveries.add(key);
     deliverySaveFailures.delete(key);
    }
   }catch(error){
-   const message=(saveTimeoutWords(error) || saveFailureMessage)+' Click ''' + retry_label + r''' to retry.';
-   for(const key of keys) deliverySaveFailures.set(key,message);
+   for(const key of keys) deliverySaveFailures.set(key,error.message);
   }
   for(const key of keys) pendingDeliveries.delete(key);
   drawDeliveredMark();
@@ -10287,8 +10289,10 @@ function bindAgentReply(form,item,view){
   startListSave();
   let saved=false;
   try{
-   const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
+   const response=await heldFetch(actionPath,{method:'POST',body:data,allowUndo:false,
+    itemName:listItemName(item.dataset.key),buttonName:button.textContent.trim(),requestTimeoutSeconds:listRequestSeconds()});
    const result=await response.json();
+   if(result.applied===false){pending.sending=false;form.hidden=false;return;}
    if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
    saved=true;
    agentDrafts.delete(key);
@@ -10582,8 +10586,10 @@ function bindFeedbackForm(form,view=tableView){
    const priority=beginPrioritySave(item,'top');
    let saved=false;
    try{
-    const response=await fetch(actionPath,{method:'POST',body:data,signal:listRequestSignal()});
+    const response=await heldFetch(actionPath,{method:'POST',body:data,allowUndo:false,
+     itemName:listItemName(item.dataset.key),buttonName:'Top',requestTimeoutSeconds:listRequestSeconds()});
     const result=await response.json();
+    if(result.applied===false){return;}
     if(!response.ok || result.state!=='saved') throw new Error(result.reason || 'The server has not confirmed the priority save.');
     saved=true;
     priority.confirm(result);
@@ -10983,7 +10989,7 @@ function bindFeedbackForm(form,view=tableView){
      failure_attempt:saveAttempt,reason:error.message});
     const edit={draft:{feedback:data.get('words')}};
     if(latestRequest()){
-     const draft={edit,failureAttempt:saveAttempt,message:reviewSaveUnknown,listRead:true,request,
+     const draft={edit,failureAttempt:saveAttempt,message:'',listRead:true,request,
       settle(result){
        if(!latestRequest()) return;
        const card=activeListCard()?.item?.dataset.key===key ? activeListCard() : null;
@@ -10997,7 +11003,7 @@ function bindFeedbackForm(form,view=tableView){
        const currentForm=recordDetails(row)?.querySelector('[data-feedback-form]');
        if(!reviewReceiptSavedWords(result)){
         if(result.outcome==='missing' || result.outcome==='refused'){
-         draft.message=saveFailureMessage;
+         draft.message=result.reason || '';
          const message=draft.saveFault || draft.message;
          showResult({kind:'failure',message,hiddenMessage:label+': '+message});
         }
@@ -11029,9 +11035,9 @@ function bindFeedbackForm(form,view=tableView){
     const options={method:'POST',body:data};
     if(saveAttempt) options.headers={[reviewSaveAttemptHeader]:saveAttempt};
     const requestTimeoutSeconds=listRequestSeconds();
-    const response=await (action==='works' || usesWords || heldSave
-     ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
-     : fetch(actionPath,{...options,signal:listRequestSignal()}));
+    const response=await hold.post(actionPath,{...options,requestTimeoutSeconds,
+     itemName:listItemName(key),buttonName:submitter?.textContent.trim() || action,
+     allowUndo:Boolean(action==='works' || usesWords || heldSave)},saveAction || asksQuestion ? null : receiver);
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -11041,6 +11047,7 @@ function bindFeedbackForm(form,view=tableView){
      if(questionRead) throw new Error(reviewUnreadableSave);
      throw error;
     });
+    if(result?.applied===false){saved=false;refused=true;return result;}
     const holdRefused=response.headers?.get('X-Send-Hold')==='refused';
     if(holdRefused) refused=true;
     if(listHoldMissing(response,result)) refused=false;
@@ -11102,6 +11109,13 @@ function bindFeedbackForm(form,view=tableView){
      result=await post();
     }
     if(!latestRequest()) return;
+    if(result?.applied===false){
+     delete item.dataset.undoPending;
+     restoreAnswering();
+     restoreLink?.();
+     refreshRefusal=true;
+     return;
+    }
     saved=true;
     if(makesWorkItem){
      closedKeys.delete(key);
@@ -11307,14 +11321,9 @@ function bindFeedbackForm(form,view=tableView){
       const refusedWords=data.get('words') || data.get('schedule_words');
       if(!refreshQuestionUpdate || linkedAnswerChanged || refusedWords?.trim() ||
        error.message===''' + json.dumps(the_list.QUESTION_CHANGED_REFUSAL) + r'''){
-       const prefix=refused ? 'Not saved: ' : repairRequests.get(key)?.accepted && rejectsRepair
-        ? 'Delivery not confirmed: ' : 'Save not confirmed: ';
+       const prefix=repairRequests.get(key)?.accepted && rejectsRepair && !refused ? 'Delivery not confirmed: ' : '';
        const label='Item '+item.dataset.number;
-       if(unknownRead){
-        // Keep the message with the item so a save receipt can clear it.
-        view.showActionResult(item,undefined,label,
-         {kind:'failure',message:reviewSaveUnknown,hiddenMessage:label+': '+reviewSaveUnknown});
-       }else{
+       if(!unknownRead){
         const reason=refused ? unsentListWords(error.message,refusedWords) : error.message;
         const message=undone ? error.message : prefix+reason;
         view.showActionResult(item,submission,label,{kind:undone ? 'undone' : 'failure',message});
@@ -11564,7 +11573,8 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  }
  let result={},error='';
  try{
-  const response=await fetch(path,options);
+  const response=options.method==='POST' ? await heldFetch(path,{...options,allowUndo:false,
+   itemName:listItemName(key),buttonName:retry ? 'Retry' : data.get('answer')}) : await fetch(path,options);
   const payload=await response.json();
   if(!payload || typeof payload!=='object' || Array.isArray(payload))
    throw new Error('The saved words status is unavailable.');
@@ -11586,7 +11596,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  const prioritySaved=priorityProof && result.priority_outcome==='saved' && result.words_receipt===true;
  const priorityDelivered=prioritySaved && result.words_delivery==='delivered';
  const saveUnconfirmed=priority && !prioritySaved && !priorityRefused;
- const message=priorityRefused ? 'Not saved. The priority request did not apply.' :
+ const message=priorityRefused ? 'The priority request did not apply.' :
   saveUnconfirmed ? 'The server has not confirmed the priority save.' :
   prioritySaved && !priorityDelivered ? (result.send_failure || 'The sender has not confirmed delivery.') :
   (unknown && !priority ? 'The action result is unknown. ' : '')+
@@ -11735,8 +11745,9 @@ document.addEventListener('submit',async event=>{
    });
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
-  },message=>answerNotice(key,message));
+  },message=>answerNotice(key,message),listItemName(key),pressed?.textContent.trim() || data.get('answer'));
   if(!result) return;
+  if(result.applied===false){finish(false);tableView.applyAction();return;}
   const state=finish(true);
   if(result.saved_answer && !result.send_failure) answerNotice(key,'You answered '+result.saved_answer+'.',false);
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery});
@@ -12736,6 +12747,12 @@ function reachTitleEditor(form){
  form.style.setProperty('--title-reach',reach+'px');
 }
 addEventListener('resize',()=>document.querySelectorAll('[data-title-editor]:not([hidden])').forEach(reachTitleEditor));
+function syncEditorSave(field){
+ field.form.querySelector('button[type=submit]').disabled=!field.value.trim();
+}
+document.addEventListener('input',event=>{
+ if(event.target.matches?.('[data-title-editor] input,[data-description-editor] textarea')) syncEditorSave(event.target);
+});
 function showTitleEditor(button){
  const item=recordFromDetail(button),line=button.closest('[data-title-line]');
  if(!recordIsOpen(item) || titleSaves.has(item.dataset.key)) return;
@@ -12749,6 +12766,7 @@ function showTitleEditor(button){
  };
  const failed=failedTitles.get(item.dataset.key);
  input.value=failed?.draft ?? line.querySelector('strong').textContent;
+ syncEditorSave(input);
  if(failed){
   form.nextElementSibling.textContent=failed.message;
   form.nextElementSibling.hidden=false;
@@ -12950,6 +12968,7 @@ function showDescriptionEditor(button){
  if(activeDialogCard?.returnEditor || descriptionSaves.has(recordFromDetail(button).dataset.key)) return;
  const section=button.closest('[data-description]'),form=section.querySelector('[data-description-editor]');
  form.elements.description.value=section.dataset.description;
+ syncEditorSave(form.elements.description);
  section.querySelector('[data-description-text]').hidden=true;
  button.hidden=true;form.hidden=false;
  form.elements.description.focus();
@@ -13039,12 +13058,10 @@ function signedSequence(section){
  return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
 }
 async function postListEdit(body,failure,refused){
- const post=async()=>{
-  const response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
-  return {response,result:await response.json()};
- };
- // The request receipt makes a retry safe when the reply is lost.
- const {response,result}=await post().catch(post);
+ const key=body.get('keeper')+'/'+body.get('id');
+ const response=await heldFetch(actionPath,{method:'POST',body,allowUndo:false,
+  itemName:listItemName(key),buttonName:'Save',requestTimeoutSeconds:listRequestSeconds()});
+ const result=await response.json();
  if(!response.ok){
   const reason=result.reason || failure;
   await refused?.(reason);
@@ -13112,7 +13129,7 @@ function deleteListPicture(button){
  const body=new URLSearchParams({keeper,id,request:freshListRequest(request),token,
   action:'delete-picture',words:picture,until:''});
  void finishPictureDelete(picture,onUndo=>heldFetch(actionPath,{onUndo,method:'POST',body,
-  headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
+  itemName:listItemName(key),buttonName:button.textContent.trim(),headers:{'X-Undo-Hold':'picture-delete'},requestTimeoutSeconds:listRequestSeconds(),
   releaseOnPageHide:false,undoText:seconds=>{
    const remaining=Math.ceil(seconds);
    return `Picture deleted. ${remaining} second${remaining===1 ? '' : 's'} left.`;
@@ -13260,7 +13277,7 @@ async function unlinkListItem(button){
   showSequenceHoldFailure(group,pendingSequenceRemovals.get(group)?.id,message,failed);
  },async body=>{
   const response=await heldFetch(actionPath,{method:'POST',body,requestTimeoutSeconds:listRequestSeconds(),releaseOnPageHide:false,
-   joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
+   itemName:listItemName(key),buttonName:button.textContent.trim(),joinHold:true,undoText:seconds=>sequenceUndoText(number,seconds),undoLabel:sequenceUndoLabel(number)},null,
    hold=>pendingSequenceRemovals.set(group,{number,id:hold}),id);
   return readSequenceHold(response);
  });

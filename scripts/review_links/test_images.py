@@ -661,7 +661,7 @@ class ImagesTests(ImagesFixture):
  }
  const restored = list().querySelector('form');
  check(restored.elements.feedback.value === 'Please retry.', 'failed feedback keeps its draft');
- check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('The owner is unavailable.'),
        'failed feedback keeps its status');
  const fetchPage = window.fetch.bind(window);
  let failedRefresh = false, holdNextRefresh = false, oldRefreshReady = false, oldRefreshReleased = false;
@@ -689,7 +689,7 @@ class ImagesTests(ImagesFixture):
  for (let step = 0; step < 100 && !failedRefresh; step++) await wait(20);
  check(failedRefresh, 'the refresh after refused feedback fails');
  check(restored.elements.feedback.value === 'Retry after refresh fails.', 'both failures keep the draft');
- check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('The owner is unavailable.'),
        'both failures keep the POST error');
  holdNextRefresh = true;
  submitFeedback('Keep until next feedback.');
@@ -778,7 +778,7 @@ class ImagesTests(ImagesFixture):
                     self.send_response(204)
                     self.end_headers()
                     return
-                if probe_complete.is_set():
+                if self.path.endswith("/confirm") or probe_complete.is_set():
                     # The shared Firefox closes the tab after the checks; the page then sends its held feedback.
                     self.send_response(204)
                     self.end_headers()
@@ -796,7 +796,7 @@ class ImagesTests(ImagesFixture):
                 refused = words in ("Please retry.", "Retry after refresh fails.", "Keep until next feedback.")
                 if words == "Routine feedback.":
                     fixture.submit(payload)
-                self.send_response(503 if refused else 200)
+                self.send_response(400 if refused else 200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 receipt = {"reason": "The owner is unavailable."} if refused else {"state": "done"}
@@ -808,7 +808,7 @@ class ImagesTests(ImagesFixture):
 
         self.run_firefox(BrowserProbe, probe_complete, release=probe_complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
-        self.assertIn("failed", reports, "A failed feedback save sends its fault report (List 587).")
+        self.assertEqual(reports, [], "A refusal shows its reason without a second report.")
         self.assertEqual(len(gets), 12, "Load, update, reload, update, one refresh per POST, and the later update.")
         self.assertEqual([(post["action"], post["feedback"]) for post in posts], [
             (["approved"], [""]), (["feedback"], ["Too dark."]),
@@ -865,8 +865,9 @@ class ImagesTests(ImagesFixture):
  };
  window.fetch = async (path, options = {}) => {
   if (String(path).endsWith('/undo')) return Response.json({outcome: 'undone'});
+  if (String(path).endsWith('/confirm')) return Response.json({});
   if (String(path).startsWith('/send-hold/'))
-   return Response.json({reason: 'The image send failed.'}, {status: 503});
+   return Response.json({reason: 'The image send failed.'}, {status: 400});
   if (options.method !== 'POST') return new Promise(() => {});
   posts.push(new URLSearchParams(options.body));
   return Response.json({hold: 'a'.repeat(24), seconds: 30}, {status: 202, headers: {'X-Send-Hold': 'held'}});
@@ -909,7 +910,7 @@ class ImagesTests(ImagesFixture):
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(() => host.querySelector('[data-send-undo] button'), 'The next Undo toast did not show.');
   host.querySelector('[data-send-undo]').getAnimations()[0].finish();
-  await until(() => status.textContent.startsWith('Not saved: The image send failed.'), 'The card did not show the failure.');
+  await until(() => status.textContent.startsWith('The image send failed.'), 'The card did not show the failure.');
   check(card.getClientRects().length && group() && form.elements.feedback.value === 'Too dark.',
         'A failed send restores the card, its group and its words.');
  } catch (error) {
@@ -985,8 +986,13 @@ class ImagesTests(ImagesFixture):
  const staleRead=Promise.withResolvers(),releaseRead=Promise.withResolvers();
  let posts=0,reads=0,request='';
  window.fetch=async(path,options={})=>{
+  if(path.endsWith('/confirm')) return Response.json({});
   if(options.method==='POST'){
    posts++;
+   if(posts>1){
+    if(request!==options.headers.get('X-Undo-Request')) failures.push('The retry changed the request ID.');
+    return Response.json({reason:'Missing'},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   }
    request=options.headers.get('X-Undo-Request');
    options.signal.throwIfAborted();
    return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));
@@ -1008,7 +1014,7 @@ class ImagesTests(ImagesFixture):
   if(card()?.getClientRects().length || approval()?.disabled===false)
    failures.push('A snapshot made before approval admission shows or enables the card.');
   approval()?.click();
-  if(posts!==1) failures.push('The old snapshot allows a second approval.');
+  if(posts!==2) failures.push('Only the original and its retry can send.');
   document.dispatchEvent(new Event('visibilitychange'));
   await releaseRead.promise;
   await frames();
@@ -1044,15 +1050,25 @@ class ImagesTests(ImagesFixture):
   observer.observe(previous.parentElement,{childList:true});
  });
  const checking=Promise.withResolvers(),snapshot=Promise.withResolvers();
- let reads=0,posts=0,request='';
+ const cardVisible=()=>list().querySelector('article').getClientRects().length;
+ let reads=0,posts=0,results=0,request='';
  window.fetch=async(path,options={})=>{
+  if(path.endsWith('/confirm')) return Response.json({});
   if(String(path).startsWith('/send-hold/')){
+   if(++results===2){
+    check(!cardVisible() && document.querySelector('[value=approved]').disabled,'Keep the card hidden until the result arrives.');
+    return Response.json({reason:'Returned'},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   }
    const {signal}=options;
    signal.throwIfAborted();
    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
   }
   if(options.method==='POST'){
    posts++;
+   if(posts===2){
+    check(new Headers(options.headers).get('X-Undo-Request')===request,'A missing hold keeps its request ID.');
+    return Response.json({reason:'Returned'},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+   }
    request=options.headers.get('X-Undo-Request');
    return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
@@ -1076,7 +1092,7 @@ class ImagesTests(ImagesFixture):
   if(card.getClientRects().length || !approval.disabled)
    throw new Error('The timeout shows or enables the old card while the snapshot is pending.');
   approval.click();
-  check(posts===1,'The old button cannot start a second send.');
+  check(posts===2 && results===2,'Only the missing hold repeats the POST.');
   const during=changed(first);
   snapshot.resolve(new Response(HELD_PAGE));
   await during;
@@ -1920,7 +1936,7 @@ window.fetch = async (url, options) => {
       posts.push(options.body.toString());
       if (posts.length === 1) {
         await new Promise(resolve => { release = resolve; });
-        return new Response(JSON.stringify({reason:'The producer is offline.'}), {status:503});
+        return new Response(JSON.stringify({reason:'The producer is offline.'}), {status:400});
       }
       return new Response(JSON.stringify({state:'done', notice:'This picture was removed.'}));
     }
@@ -2072,11 +2088,11 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
    for (let step = 0; step < 80 && !error()?.includes('offline'); step++) {
      await new Promise(resolve => setTimeout(resolve, 25));
    }
-   check(error()?.startsWith('Not saved: The owner is offline.'), 'The failed submission shows the error.');
+   check(error()?.startsWith('The owner is offline.'), 'The failed submission shows the error.');
    sessionStorage.setItem('draft-probe', JSON.stringify(failures));
    location.reload();
  } else {
-   check(error()?.startsWith('Not saved: The owner is offline.'), 'The reload restores the error from the failed submission.');
+   check(error()?.startsWith('The owner is offline.'), 'The reload restores the error from the failed submission.');
    await fetch('/results', {method:'POST',body:JSON.stringify([...JSON.parse(phase), ...failures])});
  }
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
@@ -2085,7 +2101,7 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
         self.assertIn(b'Earlier questions', ordinary.split(b'</article>', 1)[0])
         page = images.render(self.status, linked_image=saved["id"]).replace(b"<head>", b"<head>" + seed)
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
-                                               post_page=lambda _: (503, b'{"reason":"The owner is offline."}')), [[]])
+                                               post_page=lambda _: (400, b'{"reason":"The owner is offline."}')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
     def test_grouped_feedback_keeps_the_older_saved_words_when_refresh_fails(self) -> None:
@@ -2165,14 +2181,14 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  submit(second.querySelector('button[value=feedback]'));
  check(posts.length === 2, 'Another picture can submit.');
  for (const [index, post] of posts.entries()) {
-   post.resolve(new Response(JSON.stringify({reason:'Fixture failure ' + index}), {status:503}));
+   post.resolve(new Response(JSON.stringify({reason:'Fixture failure ' + index}), {status:400}));
  }
  for (let step = 0; step < 80 && first.isConnected; step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
- check(form('FIRST').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 0'),
+ check(form('FIRST').querySelector('[data-image-status]').textContent.startsWith('Fixture failure 0'),
        'The first card keeps its error.');
- check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 1'),
+ check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Fixture failure 1'),
        'The second card keeps its error.');
  check(form('FIRST').elements.feedback.value === 'Keep the title.', 'The first card keeps its draft.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
@@ -2203,14 +2219,14 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
  }
  check(posts.length === 3, 'Each press sends its answer.');
- for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:503}));
+ for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:400}));
  for (let step = 0; step < 80 && !Object.values(IDS).every(shown); step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
  for (const [action, id] of Object.entries(IDS)) {
    check(shown(id), 'The ' + action + ' card returns after the failure.');
    check(form(id).elements.feedback.value === 'Keep the title.', 'The ' + action + ' card keeps its words.');
-   check(form(id).querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure'),
+   check(form(id).querySelector('[data-image-status]').textContent.startsWith('Fixture failure'),
          'The ' + action + ' card shows the failure.');
  }
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});

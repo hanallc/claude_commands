@@ -66,7 +66,7 @@ from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyPro
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
-from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
+from scripts.review_links import for_you_page, org_chart, pause_actions, record_table, refusal_answer_index, save_log, settings_zone
 from scripts.whoami import agent_accounts, usage_store
 
 # A restart passes the listening socket to the new process in this variable.
@@ -230,9 +230,10 @@ LIST_ACTION_PATHS = frozenset((list_page.PAGE_PATH, studio_page.PAGE_PATH))
 CONSOLE_NEWS_PATH = f"/{change_page.CONSOLE_FOLDER}/{console.NEWS_NAME}"
 FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
+SETTING_PATHS = frozenset((settings_page.PAGE_PATH, accounts_page.PAGE_PATH, alerts_page.PAGE_PATH))
 OTHER_POST_PATHS = ATTACHMENT_PATHS | frozenset((
-    kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, console_tune.PAGE_PATH, settings_page.PAGE_PATH, accounts_page.PAGE_PATH,
-    alerts_page.PAGE_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH))
+    kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH))
+OUTSIDE_LIST = OTHER_POST_PATHS | SETTING_PATHS | {pause_actions.PATH, console_tune.PAGE_PATH}
 LIST_STOP_WAIT = "The server saved your action. It applies when the List is released."
 LEGACY_DELIVERED_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
 LEGACY_DELIVERED_ITEM_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered-item/"
@@ -2678,7 +2679,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path.startswith(send_hold.HOLD_PATH + "/"):
             self.undo_post(route)
             return
-        if route.path in OTHER_POST_PATHS:
+        if route.path in SETTING_PATHS:
+            if self.headers.get(send_hold.REPLAY_HEADER) == "1" or not self.hold_request_id():
+                self.apply_post(route)
+            else:
+                self.store_direct(route, lambda: self.apply_post(route))
+            return
+        if route.path in OUTSIDE_LIST:
             self._send_or_save(route, stopped=False)
             return
         with list_admission.operation(wait=False) as entered:
@@ -4183,7 +4190,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(raw) != length:
                 raise ValueError("The pause request is incomplete.")
             request = pause_actions.Request.read(cast(object, json.loads(raw)))
+            key = self.hold_request_id()
+            if send_hold.valid_hold_id(key):
+                held = server.send_holds.hold(pause_actions.PATH, dict(self.headers.items()), raw, 0,
+                                              request_id=key, immediate=True)
+                self.json_response(202, held, hold=send_hold.HoldHeader.HELD)
+                return
             identity = server.pause_actions.start(request)
+        except send_hold.StoreError:
+            self.hold_admission_refusal(pause_actions.PATH, 503, "The server could not record the hold.")
         except pause_actions.PauseBusy as error:
             self.json_response(409, {"reason": str(error)})
         except ValueError as error:
@@ -6096,7 +6111,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if action == "confirm":
             try:
                 with server.list_store_access(wait=True):
-                    server.send_holds.confirm(hold_id)
+                    # A direct reply can reach the browser before the handler writes its result.
+                    if server.send_holds.result(hold_id, wait=0.25) is send_hold.HoldState.PENDING:
+                        self.json_response(202, {"pending": True}, hold=send_hold.HoldHeader.PENDING)
+                        return
+                    delay = save_log.BrowserDelay.read(self.headers.get("X-Save-Pressed-Ms", ""),
+                                                       self.headers.get("X-Save-Delay-Ms", ""))
+                    server.send_holds.confirm(hold_id, delay)
             except OSError as error:
                 self.browser_failure(503, "The server could not confirm the result.", error)
                 return
@@ -6205,6 +6226,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             limit = conf.read_or_repository("review_links").whole("kill.request_bytes")
         elif route.path == QUEUE_MOVE_PATH:
             limit = conf.read_or_repository("build_queue").whole("move_request_bytes")
+        elif route.path in SETTING_PATHS:
+            limit = 512 if route.path == alerts_page.PAGE_PATH else 4096
         elif route.path in LIST_ACTION_PATHS and not route.query:
             limit = the_list.LIST_POST_MAX_BYTES
         elif route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
@@ -6222,6 +6245,19 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 apply()
                 return
             token = self.json_token(body)
+            if route.path in SETTING_PATHS:
+                fields = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
+                if (route.query or self.headers.get_content_type() != "application/x-www-form-urlencoded"
+                        or not self.same_origin(required=True)
+                        or route.path == accounts_page.PAGE_PATH and not accounts_page.is_setting(fields)):
+                    apply()
+                    return
+                if route.path == settings_page.PAGE_PATH:
+                    tokens = fields.get("token", [])
+                    if len(tokens) != 1:
+                        apply()
+                        return
+                    token = tokens[0]
             if route.path == kill_action.PATH:
                 token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
             if token is not None and not self.valid_request_token(token):
@@ -6552,6 +6588,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             result = server.send_holds.result(hold_id, wait=wait)
         if result is send_hold.HoldState.PENDING:
             saved = server.saved_repair(hold_id) if preview else {}
+            if preview and (progress := server.pause_actions.status(hold_id)):
+                saved = dict(progress)
             self.json_response(202, {"pending": True, **saved}, hold=send_hold.HoldHeader.PENDING)
         elif result is send_hold.HoldState.UNDONE:
             self.json_response(404, {"reason": "This send was undone.", "hold_state": result.value},
@@ -6560,6 +6598,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(404, {"reason": "This send was undone or its result expired.", "hold_state": result.value},
                                hold_outcome="missing")
         else:
+            if server.pause_actions.status(hold_id):
+                server.reset_accounts_cache()
+                server.clear_staff_snapshot()
             self.held_response(hold_id, result)
 
     def held_response(self, hold_id: str, result: send_hold.HeldResponse) -> None:
@@ -6685,7 +6726,7 @@ class StudioSendHolds(send_hold.Holds):
             return receipt
 
         super().__init__(folder, replay, record_replay=record_replay, tracked_paths=tracked_paths,
-                         other_paths=OTHER_POST_PATHS, check=check)
+                         other_paths=OUTSIDE_LIST, check=check)
         self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
         self.admission_lock: threading.Lock = threading.Lock()
 
@@ -6694,6 +6735,8 @@ class StudioSendHolds(send_hold.Holds):
         path = urlsplit(saved["path"]).path
         if path == QUEUE_MOVE_PATH:
             return frozenset(("build-queue",))
+        if path in SETTING_PATHS or path == pause_actions.PATH:
+            return frozenset((path,))
         if path not in LIST_ACTION_PATHS and path != console_tune.PAGE_PATH:
             return frozenset()
         fields = dict(parse_qsl(base64.b64decode(saved["body"]).decode(errors="replace")))
@@ -7040,7 +7083,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.send_holds = FixtureSendHolds(self, replay)
         else:
             self.send_holds = StudioSendHolds(
-                self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
+                self.root / send_hold.HOLD_FOLDER, self.pause_actions.replay_with_progress(replay),
+                record_replay=self.review_attempts.record_hold_replay,
                 tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,
                                          console_tune.PAGE_PATH)))
         self._image_request_lock: threading.Lock = threading.Lock()

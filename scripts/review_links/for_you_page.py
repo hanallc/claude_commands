@@ -540,11 +540,11 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 
 # Studio sends each Go and No answer through this function.
 GO_SCRIPT = r'''
-async function sendGoAnswer(path,data,hide,restore,notice){
+async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName){
  hide();
  let response,result;
  try{
-  response=await fetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'}});
+  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,headers:{'X-Review-Delivery-Result':'go'}});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
@@ -676,12 +676,13 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   try{
    const response=await heldFetch(section.dataset.clearPath,{
     method:'POST',body:new URLSearchParams({token:cards.dataset.clearToken ?? '',card:id}),
-    requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
+    itemName:title,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds(),undoText:closing ? 'Closed.' : 'Cleared.',
    },null);
    if(!response.ok){
     const reply=await response.json().catch(()=>null);
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
+   if((await response.json().catch(()=>null))?.applied===false) return;
    cleared.add(id);
    void refresh();
   }catch(error){
@@ -722,9 +723,10 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    const receiver=sendReceiver(choice);
    if(receiver!==undefined) data.set('receiver',receiver ?? '');
    const answer=await heldFetch(reviewPath,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'studio-answer'},
-    requestTimeoutSeconds:pageRequestSeconds()},null);
+    itemName:card.querySelector('h2').textContent,buttonName:button.textContent.trim(),requestTimeoutSeconds:pageRequestSeconds()},null);
    const result=await answer.json().catch(()=>null);
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
+   if(result?.applied===false){void refresh();return;}
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
    card.setAttribute('data-refusal-delivery','sending');
@@ -777,7 +779,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    failure.setAttribute('role','alert');
    card.querySelector('.stop-main').append(failure);
    report(failure,'Not sent: '+reason);
-  },message=>report(notice,message));
+  },message=>report(notice,message),card.querySelector('h2').textContent,form.querySelector('button').textContent);
   pending.delete(key);
   if(result && result.applied!==false){
    cleared.add(key);

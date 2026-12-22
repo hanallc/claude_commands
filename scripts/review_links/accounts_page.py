@@ -211,6 +211,12 @@ def nav_quota(root: Path) -> NavQuota:
     return {"level": alert.level, "name": alert.name}
 
 
+def is_setting(fields: Mapping[str, list[str]]) -> bool:
+    """Keep move commands, login reads and profile actions on their own routes."""
+    return set(fields) in ({"context_role", "context_tokens"}, {"key", "value"},
+                           {"credit_account", "credit_use"}, {"quota_account", "quota_level", "quota_reset"})
+
+
 def clear_quota(root: Path, label: str, level: str, reset: str) -> Saved | Refused | SaveFailed:
     """Clear the alert if the request names the current level and window."""
     from scripts.review_links.console_tune import Refused, SaveFailed, Saved
@@ -3133,7 +3139,8 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
                + '<button type="button" data-quota-clear>Clear</button></div>')
 
 SCRIPT = (
-    page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
+    page_frame.HELD_SEND_SCRIPT + page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT
+    + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
     + latest_save.SCRIPT + page_frame.COPY_SCRIPT + "(() => {\n"
     + f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
@@ -3189,7 +3196,7 @@ function saveContext(editor,tokens){
     try{
      const body=new URLSearchParams({context_role:role,
       context_tokens:window==='' ? contextAuto : String(Number(window)-contextReserve)});
-     const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+     const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
       headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
      const result=await pageSaveReply(response);
      if(result.state!=='saved' || !Number.isInteger(result.window)){
@@ -3846,21 +3853,16 @@ popup.addEventListener('keydown',event=>{
 async function publish(save){
  const pending=queue(save.key);
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({key:save.key,value:save.value}).toString()});
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
   for(const button of swatches(save.key)) button.dataset.savedColor=save.value;
  }catch(error){
-  // After a timeout the save can still finish, so the color stays. The next refresh shows the true color.
-  const unknown=saveTimeoutWords(error);
-  if(unknown){for(const button of swatches(save.key)) button.dataset.savedColor=save.value;}
-  else{
-   for(const button of swatches(save.key)) button.dataset.savedColor=save.oldColor;
-   paint(save.key,save.oldColor);
-   if(selected?.dataset.colorKey===save.key){picker.value=pickerColor(selected,save.oldColor);readHex();}
-  }
+  for(const button of swatches(save.key)) button.dataset.savedColor=save.oldColor;
+  paint(save.key,save.oldColor);
+  if(selected?.dataset.colorKey===save.key){picker.value=pickerColor(selected,save.oldColor);readHex();}
   showSaveFailure(message,'Accounts',error,save.name+': '+pageSaveLine(error));
  }finally{
   pending.shift();pendingSaves.delete(save);
@@ -4856,7 +4858,7 @@ document.addEventListener('click',async event=>{
  let saved=false;
  let live=previous;
  try{
-  const response=await fetch(location.pathname,{method:'POST',
+  const response=await heldFetch.setting(location.pathname,{method:'POST',
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({credit_account:creditAccount,credit_use:on ? 'on' : 'off'})});
   let result;
@@ -5210,7 +5212,7 @@ quotaClear.addEventListener('click',async()=>{
  for(const icon of icons) icon.hidden=true;
  if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
  try{
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+  const response=await heldFetch.setting(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset})});
   await pageSaveReply(response);

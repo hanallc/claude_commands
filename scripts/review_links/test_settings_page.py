@@ -39,7 +39,7 @@ UNLOCK_REFRESH_PROBE = b"""<script>
    }
    if(options?.method==='POST'){
     const choice=new URLSearchParams(options.body).get('value');
-    return {ok:true,json:async()=>({state:'saved',live_value:choice})};
+    return Response.json({state:'saved',live_value:choice});
    }
    return {ok:true,json:async()=>({token:'fixture-token'})};
   };
@@ -264,7 +264,7 @@ class TimeZoneMenuTests(TestCase):
    if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
    return new Promise(resolve=>{answer=resolve;});
   };
-  const refuse=()=>answer({ok:false,status:400,json:async()=>({reason:'Refused by the fixture.'})});
+  const refuse=()=>answer(Response.json({reason:'Refused by the fixture.'},{status:400}));
   const pressed=()=>document.querySelector('#theme button[aria-pressed=true]').value;
   const before=pressed(), wanted=before==='dark' ? 'light' : 'dark';
   document.querySelector('#theme button[value='+wanted+']').click();
@@ -275,7 +275,7 @@ class TimeZoneMenuTests(TestCase):
   await until(()=>pressed()===before && document.getElementById('theme-error').textContent,
    'The refused theme did not return to the saved theme.');
   if(pressed()!==before) failures.push('A refused theme save did not put the theme back.');
-  if(document.getElementById('theme-error').textContent!=='Not saved: Refused by the fixture.'){
+  if(document.getElementById('theme-error').textContent!=='Refused by the fixture.'){
    failures.push('A refused theme save did not show itself.');
   }
  }catch(error){failures.push(String(error));}
@@ -327,7 +327,7 @@ class TimeZoneMenuTests(TestCase):
   const seconds=Number(options.body.get('seconds'));
   posts.push(seconds);
   if(posts.length===2) await new Promise(resolve=>{release=resolve;});
-  return {ok:true,json:async()=>({seconds,previous:10,hold:'9'.repeat(24),remaining_seconds:8,processing_seconds:0})};
+  return Response.json({seconds,previous:10,hold:'9'.repeat(24),remaining_seconds:8,processing_seconds:0});
  };
  const move=value=>{
   input.value=value;
@@ -377,8 +377,8 @@ class TimeZoneMenuTests(TestCase):
    const previous=selected;
    await new Promise(resolve=>{release=resolve;});
    selected=new URLSearchParams(options.body).get('zone');
-   return {ok:true,json:async()=>({zone:selected,label:label(selected),previous,previous_label:label(previous),
-    hold,remaining_seconds:5,processing_seconds:0})};
+   return Response.json({zone:selected,label:label(selected),previous,previous_label:label(previous),
+    hold,remaining_seconds:5,processing_seconds:0});
   };
   picker.click();
   const search=document.getElementById('time-zone-search');

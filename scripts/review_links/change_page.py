@@ -2337,7 +2337,7 @@ def source_name(members: staff.StaffSnapshot, owner: staff.StaffId) -> str:
 
 def fallback_answer(page: ReviewPage, notice: AnswerNotice) -> bytes:
     feedback_rows = conf.read("review_links").whole("feedback_rows")
-    return document(page_frame.action_failure("change-save-failure", "Not saved: " + notice.reason)
+    return document(page_frame.action_failure("change-save-failure", notice.reason)
                     + answer_form(page, notice, feedback_rows))
 
 
@@ -2586,7 +2586,7 @@ def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO
         failed = review_question_failed(delivery, page, row["#"], question)
         warning = ""
         if notice.reason and notice.row == row["#"]:
-            warning = "Not saved: " + notice.reason
+            warning = notice.reason
         alert = page_frame.action_failure("change-save-failure", warning) if warning else ""
         if delivery_attempt and delivery_row == row["#"]:
             failure = delivery.failed_delivery(page, delivery_row)
@@ -2606,7 +2606,7 @@ def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO
 {change_details(row, validating=slots.validation_requested)}'''
         sections.append(f'<section id="{row_id}" data-change-card>' + change_content(row, content) + '</section>')
     if notice.reason and not notice.row:
-        sections.insert(0, page_frame.action_failure("change-save-failure", "Not saved: " + notice.reason))
+        sections.insert(0, page_frame.action_failure("change-save-failure", notice.reason))
     queue = next_item.change_queue(page.production)
     moved = urgency.ended(queue.name)
     if saved or any(queue_key(page, row) in moved for row in page.rows):

@@ -1220,9 +1220,8 @@ def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool
 
 
 def optional_feedback(words: str) -> str:
-    """Apply the Tell limit and trim the outside of the words."""
-    words = words.strip()
-    return _text(words, "Your words", 10000) if words else ""
+    """Trim the outside of the words."""
+    return words.strip()
 
 
 NATE_AUTHOR = "Nate"
@@ -1399,7 +1398,7 @@ def render_dialog(endpoint: str, *, studio_endpoint: str = "",
     </div>
     <p>You get a picture on the Mockups page before any build.</p>
    </fieldset>
-   <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
+   <textarea name="words" rows="4" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
    <p data-scheduled-help hidden>Enter the instruction. Then add <code>Start Mon Nov 30 09:00.</code>
     You can add <code>Repeat every 2 weeks on Monday and Thursday.</code></p>
@@ -2140,7 +2139,7 @@ function bindDraft(dialog, fresh = false) {
   }
   send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
     (scheduled && awaitingEarlierSend && !recovering) ||
-    (!pendingPayload() && (!recipient || !words.value.trim() || words.value.length > words.maxLength));
+    (!pendingPayload() && (!recipient || !words.value.trim()));
   renewButton.disabled = sending || !token || !canCapturePage();
   omitButton.disabled = sending || !token;
   producerHint.hidden = !assignees || !token || !!recipient || !!pendingPayload();
@@ -2401,9 +2400,9 @@ function bindDraft(dialog, fresh = false) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
-  const response = await (hold ? heldFetch(route, {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
-                                           requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
-                               : fetch(route, options));
+  const response = await heldFetch(route, {...options, holdRequestId, allowUndo: hold && allowUndo !== false,
+   itemName: payload.words?.split(/\r?\n/, 1)[0] || document.title, buttonName: send.textContent.trim(),
+   filedReceipt: hold ? listFilingReceipt : undefined, requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver);
   return responseData(response, 'Could not send this item.');
  }
 

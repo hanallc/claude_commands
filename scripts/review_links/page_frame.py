@@ -2010,6 +2010,7 @@ async function readHeldResult(hold,request,undo,
  if(typeof undo==='function') await undo(response);
  return response;
 }
+heldFetch.setting=(url,init)=>heldFetch(url,{...init,allowUndo:false,releaseOnPageHide:false});
 heldFetch.newId=newHoldId;
 heldFetch.showReceipt=showImmediateReceipt;
 heldFetch.resume=(id,limits)=>{

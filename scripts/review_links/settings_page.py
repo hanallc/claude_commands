@@ -208,7 +208,7 @@ def undo_seconds(root: Path, config: conf.ConfigRead) -> int:
     return _effective_seconds(choice, config)
 
 
-def _saved_time(receipt: UndoReceipt[int], bounds: UndoRange, config: conf.ConfigRead) -> SavedUndoTime:
+def saved_time(receipt: UndoReceipt[int], bounds: UndoRange, config: conf.ConfigRead) -> SavedUndoTime:
     previous = _effective_seconds(_allowed_choice(receipt.previous, bounds), config)
     return {"seconds": receipt.current, "hold": receipt.undo_id, "previous": previous,
             "remaining_seconds": receipt.remaining_seconds()}
@@ -242,8 +242,8 @@ def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
             else:
                 UNDO_TIME.write(root, receipt)
         except SettingsSyncUnconfirmed as error:
-            raise SaveSyncUnconfirmed(_saved_time(receipt, bounds, config)) from error
-        return _saved_time(receipt, bounds, config)
+            raise SaveSyncUnconfirmed(saved_time(receipt, bounds, config)) from error
+        return saved_time(receipt, bounds, config)
 
 
 def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
@@ -492,7 +492,9 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
                      + settings_zone.form(PAGE_PATH, token) + form
                      + _studio_closed_form(studio_shows_closed(root), token) + '</div>' + unlock_card(),
                      page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + THEME_SCRIPT
-                     + settings_zone.SCRIPT + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
+                     + "((fetch)=>{" + settings_zone.SCRIPT + "})(heldFetch.setting);"
+                     + setting_controls.SCRIPT.replace(setting_controls.REQUEST_SCRIPT, SETTING_REQUEST)
+                     + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
 
 
 def _document(content: str, script: str = "") -> bytes:
@@ -552,6 +554,15 @@ grid-template-columns:minmax(0,1fr)}
 :is([data-filter-row=theme],[data-filter-row=time-zone])>div{width:fit-content}}
 '''
 
+# Use the token in the form so an offline press needs no preliminary request.
+SETTING_REQUEST = r"""
+async function requestSettingSave(fields){
+ const token=document.querySelector('#studio-closed input[name=token]').value;
+ const response=await heldFetch.setting('/console/tune',{method:'POST',body:new URLSearchParams({...fields,token})});
+ return {response,result:await response.json()};
+}
+"""
+
 STUDIO_CLOSED_SCRIPT = r'''
 (() => {
  const form=document.getElementById('studio-closed'), error=document.getElementById('studio-closed-error');
@@ -567,7 +578,7 @@ STUDIO_CLOSED_SCRIPT = r'''
   form.dataset.saving='true';
   showActionFailure(error);
   try{
-   const response=await fetch(form.action,{method:'POST',body});
+   const response=await heldFetch.setting(form.action,{method:'POST',body});
    const result=await pageSaveReply(response);
    select(result.show_closed===true);noteSaveSuccess('Settings');
   }catch(failure){
@@ -602,7 +613,7 @@ THEME_SCRIPT = r'''
   send:async theme=>{
    const body=new URLSearchParams(new FormData(form));
    body.set('theme',theme);
-   const result=await pageSaveReply(await fetch(form.action,{method:'POST',body}));
+   const result=await pageSaveReply(await heldFetch.setting(form.action,{method:'POST',body}));
    noteSaveSuccess('Settings');
    return result.theme;
   },
@@ -649,7 +660,7 @@ function connectSettingsSlider(root){
   showActionFailure(error);
   try{
    const started=performance.now();
-   const response=await fetch(form.action,{method:'POST',body});
+   const response=await heldFetch.setting(form.action,{method:'POST',body});
    const result=await response.json();
    if(Number.isInteger(result.seconds)) select(result.seconds,!again);
    const reason=response.ok ? '' : result.reason || 'The Undo time could not be saved.';

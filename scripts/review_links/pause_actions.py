@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Literal, Required, TypedDict, cast
 from uuid import uuid4
 
 from scripts.agents.staff_record import valid_staff_id
+from scripts.review_links import send_hold
 
 PATH = "/console/pause-actions.json"
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -62,15 +64,34 @@ class PauseActions:
         self._current: str = ""
         self._jobs: dict[str, Status] = {}
 
+    def _reserve(self, identity: str) -> None:
+        if self._current:
+            raise PauseBusy("A pause or resume command is already active.")
+        self._current = identity
+        if len(self._jobs) >= 32:
+            del self._jobs[next(iter(self._jobs))]
+        self._jobs[identity] = {"state": "running", "progress": None, "members": {}}
+
+    def replay_with_progress(self, replay: send_hold.Replay) -> send_hold.Replay:
+        """Run the admitted command in the hold thread. Keep progress available during the command."""
+        def apply(path: str, headers: Mapping[str, str], body: bytes) -> send_hold.HoldReplayOutcome:
+            if path != PATH:
+                return replay(path, headers, body)
+            identity = headers[send_hold.REQUEST_HEADER]
+            request = Request.read(cast(object, json.loads(body)))
+            with self._lock:
+                self._reserve(identity)
+            self._run(identity, request)
+            with self._lock:
+                result = self._jobs[identity]
+            return send_hold.HeldResponse(200, "application/json", json.dumps(result).encode())
+
+        return apply
+
     def start(self, request: Request) -> str:
         with self._lock:
-            if self._current:
-                raise PauseBusy("A pause or resume command is already active.")
             identity = uuid4().hex
-            self._current = identity
-            if len(self._jobs) >= 32:
-                del self._jobs[next(iter(self._jobs))]
-            self._jobs[identity] = {"state": "running", "progress": None, "members": {}}
+            self._reserve(identity)
             worker = threading.Thread(target=self._run, args=(identity, request), name="Agents pause action", daemon=True)
             try:
                 worker.start()
@@ -129,15 +150,12 @@ async function pauseAction(fields,receive=()=>{}){
   if(!response.ok) throw new Error(data.reason || 'The agents command failed.');
   return data;
  };
- const {id}=await read(await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
-                                         body:JSON.stringify(fields),signal:AbortSignal.timeout(15000)}));
- for(;;){
-  const result=await read(await fetch(path+'?id='+encodeURIComponent(id),
-                                      {cache:'no-store',signal:AbortSignal.timeout(15000)}));
-  receive(result);
-  if(result.state==='failed') throw new Error(result.reason || 'The agents command failed.');
-  if(result.state==='done') return result;
-  await new Promise(resolve=>setTimeout(resolve,250));
- }
+ const response=await heldFetch.setting(path,{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(fields),buttonName:fields.verb,itemName:fields.target,
+  onPending:result=>{if(result.progress) receive(result);return false;}});
+ const result=await read(response);
+ receive(result);
+ if(result.state==='failed') throw new Error(result.reason || 'The agents command failed.');
+ return result;
 }
 """

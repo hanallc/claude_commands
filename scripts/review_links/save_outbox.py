@@ -54,7 +54,11 @@ SCRIPT = r'''window.saveOutbox || (() => {
     const response=await fetch(url,{...options,signal,keepalive:!attempt && Boolean(options.keepalive)});
     const state=response.headers.get('X-Send-Hold');
     if(stage==='confirm'){
-     if(response.ok && state!=='pending') return response;
+     if(response.status===404 || response.ok && state!=='pending') return response;
+     if(state==='pending'){
+      await retryAfter(delays[Math.min(attempt,delays.length-1)]);
+      continue;
+     }
     }else{
      // Fetch can resolve before the last byte arrives.
      const body=await response.clone().text();
@@ -96,6 +100,7 @@ SCRIPT = r'''window.saveOutbox || (() => {
   remove(entry);
  }
  async function result(entry,onPending){
+  let missing=0;
   for(;;){
    const headers=onPending ? {[requestHeader]:entry.hold} : {};
    const response=await exchange(entry,base+entry.hold,{cache:'no-store',headers},'result');
@@ -107,6 +112,8 @@ SCRIPT = r'''window.saveOutbox || (() => {
      remove(entry);
      return response;
     }
+    if(missing) await retryAfter(delays[Math.min(missing-1,delays.length-1)]);
+    missing++;
     const again=await post(entry);
     if(again.headers.get('X-Send-Hold')==='held') continue;
     await confirm(entry);

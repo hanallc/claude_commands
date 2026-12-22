@@ -1156,6 +1156,12 @@ window.fetch=(url,options)=>{
   field.value=words;field.dispatchEvent(new Event('input',{bubbles:true}));
   const button=form.querySelector('[value="'+action+'"]');
   if(!button) throw new Error('The action is missing.');
+  if(action==='answer'){
+   field.value='  ';field.dispatchEvent(new Event('input',{bubbles:true}));
+   if(!button.disabled) failures.push('Blank words must disable Answer.');
+   field.value=words;field.dispatchEvent(new Event('input',{bubbles:true}));
+   if(button.disabled) failures.push('Words must enable Answer.');
+  }
   form.requestSubmit(button);
   await until(()=>!form.dataset.sending,'The save did not finish.');
   const copy=()=>content.querySelector('[data-unsaved-review-key="'+CSS.escape(key)+'"] textarea');
@@ -1165,7 +1171,7 @@ window.fetch=(url,options)=>{
   if(expected==='retained' && copy()?.value!==words)
    failures.push('The acknowledgement leaves the words in the notice.');
   if(expected==='unconfirmed' && (!field.isConnected || field.value!==words ||
-    !form.querySelector('[data-send-status]').textContent.includes('The save outcome is not known yet.')))
+    form.querySelector('[data-send-status]').textContent))
    failures.push('A missing or invalid confirmation keeps the form and its words.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1174,6 +1180,7 @@ window.fetch=(url,options)=>{
             (investigation_key, 'read', 'The repair passed.', {'words_saved': True}, 'cleared'),
             (question, 'answer', 'marked read', {'words_saved': True}, 'cleared'),
             (change, 'read', 'Keep this draft.', {'words_saved': False, 'state': 'Open'}, 'retained'),
+            (question, 'answer', 'Keep this row.', {'applied': False, 'words_saved': True}, 'unconfirmed'),
             (question, 'answer', 'Keep this answer.', {'answer': 'Keep this answer.'}, 'unconfirmed'),
             (question, 'answer', 'Keep this reply.', {'answer': 'Keep this reply.', 'words_saved': 'true'}, 'unconfirmed'),
         ):
@@ -1263,6 +1270,8 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_shows_the_alert_on_the_card_line(self) -> None:
         self.check_not_saved_list(r"""
+  const pageFetch=window.fetch;
+  window.fetch=(url,options)=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) : pageFetch(url,options);
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   const failedAttempt='b'.repeat(32);
@@ -1270,7 +1279,7 @@ window.fetch=(url,options)=>{
   await until(()=>filings.length===1 && entry(key),'The refusal did not reach the list.');
   draftButton.click();
   const message=entry(key).querySelector('p'),title=entry(key).querySelector('strong');
-  check(message.textContent==='Not saved.','Show Not saved before the report.');
+  check(message.textContent==='','Keep the status empty before the report.');
   check(filings[0].body.get('failure_attempt')===failedAttempt,'Use the attempt from the refusal.');
   const text='Save failed at 7:30 AM; sent to save-holder';
   filings[0].respond(Response.json({outcome:'refused',save_fault:text}));
@@ -1283,6 +1292,8 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_shows_only_not_saved_when_the_alert_fails(self) -> None:
         self.check_not_saved_list(r"""
+  const pageFetch=window.fetch;
+  window.fetch=(url,options)=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) : pageFetch(url,options);
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   refuse(0,400,'The first save was refused.','b'.repeat(32));
@@ -1298,8 +1309,8 @@ window.fetch=(url,options)=>{
    'The card draft did not receive the new refusal.');
   filings[1].respond(Response.json({outcome:'refused',reason:'The retry was refused.'}));
   await until(()=>!reviewSaveReports.active,'The report did not finish.');
-  check(entry(key).querySelector('p').textContent==='Not saved.' && !entry(key).querySelector('a') &&
-   entry(key).querySelector('textarea').value===words && draftButton.textContent==='Not saved: 1',
+  check(entry(key).querySelector('p').textContent==='' && !entry(key).querySelector('a') &&
+   entry(key).querySelector('textarea').value===words && draftButton.textContent==='Your words: 1',
    'Keep the words when the alert fails.');
  """)
 
@@ -1309,6 +1320,7 @@ window.fetch=(url,options)=>{
   const fixtureFetch=window.fetch,attempts=[],reports=[];
   let finishAlert;
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(String(url)===reviewSaveFailurePath){
     reports.push(new URLSearchParams(options.body));
     if(reports.length===1)
@@ -1318,14 +1330,14 @@ window.fetch=(url,options)=>{
    }
    if(options?.method==='POST'){
     attempts.push(new Headers(options.headers).get(reviewSaveAttemptHeader));
-    throw new TypeError('The connection dropped.');
+    return Response.json({reason:'The connection dropped.',failure_attempt:attempts[0]},{status:400});
    }
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>finishAlert && entry(key),'The report did not retry the alert.');
   const message=entry(key).querySelector('p');
-  check(message.textContent==='Not saved.' && !message.querySelector('a'),'Show Not saved until the alert arrives.');
+  check(message.textContent==='' && !message.querySelector('a'),'Keep the status empty until the alert arrives.');
   finishAlert();
   await until(()=>message.textContent.includes('Save failed at 7:31'),'The next report did not supply an alert.');
   check(reports.length===2 && reports.every(report=>report.get('failure_attempt')===attempts[0]),
@@ -1340,6 +1352,7 @@ window.fetch=(url,options)=>{
   const fixtureFetch=window.fetch,realTimeout=window.setTimeout,reports=[];
   window.setTimeout=(callback,delay,...args)=>realTimeout(callback,delay>=1000 ? delay/10 : delay,...args);
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
    reports.push(new URLSearchParams(options.body));
    if(reports.length===1) return Response.json({outcome:'refused',reason:'Save refused.',alert_pending:true});
@@ -1367,6 +1380,7 @@ window.fetch=(url,options)=>{
   const fixtureFetch=window.fetch,blocked='a'.repeat(32),ready='b'.repeat(32);
   let finishBlocked,blockedReports=0,readyReports=0;
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
    const attempt=options.body.get('failure_attempt');
    if(attempt===blocked){
@@ -1394,6 +1408,8 @@ window.fetch=(url,options)=>{
   const fixtureFetch=window.fetch,counts=new Map();
   const wrong='a'.repeat(32),denied='b'.repeat(32),unfinished='c'.repeat(32);
   const reply=attempt=>({body:new URLSearchParams({row:key,failure_attempt:attempt})});
+  const timeout=window.setTimeout;
+  window.setTimeout=(callback,delay,...args)=>timeout(callback,delay>=1000 ? delay/10 : delay,...args);
   let stage=0;
   const replies=[
    ()=>Response.json({reason:'Try again.'},{status:503}),
@@ -1407,6 +1423,7 @@ window.fetch=(url,options)=>{
    ()=>Response.json({outcome:'missing',save_fault:'Save failed at 7:30 AM; sent to save-holder'}),
   ];
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Response.json({});
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
    const attempt=options.body.get('failure_attempt');
    counts.set(attempt,(counts.get(attempt) || 0)+1);
@@ -1431,7 +1448,8 @@ window.fetch=(url,options)=>{
    return realTimeout(callback,delay,...args);
   };
   window.clearTimeout=id=>{if(id<0) timers.delete(id);else realClear(id);};
-  window.fetch=(url,options)=>{
+  window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url!==reviewSaveFailurePath) return fixtureFetch(url,options);
    return new Promise(reply=>checks.push({body:options.body,reply}));
   };
@@ -1461,7 +1479,7 @@ window.fetch=(url,options)=>{
   check(checks.filter(check=>check.body.get('failure_attempt')===attempt).length===2,
    'Timer expiry and reconnect do not retry either terminal report.');
   check(checks.filter(check=>check.body.get('failure_attempt')===other).length===2,'The other report retries on time.');
-  check(entry(key).querySelector('p').textContent==='Not saved.' && entry(key).querySelector('textarea').value===words,
+  check(entry(key).querySelector('p').textContent==='' && entry(key).querySelector('textarea').value===words,
    'The terminal response keeps the failure line and the draft.');
  """)
 
@@ -1477,27 +1495,28 @@ window.fetch=(url,options)=>{
   const fixtureFetch=window.fetch,attempts=[],reports=[];
   let reachable=false;
   window.fetch=async(url,options)=>{
-   if(String(url)===reviewSaveFailurePath){
+   if(String(url).endsWith('/confirm')) return Response.json({});
+   if(url===reviewSaveFailurePath){
     reports.push(new URLSearchParams(options.body));
-    if(!reachable) throw new TypeError('Connection lost.');
     return Response.json({outcome:'missing',reason:'Connection lost.',save_fault:'Save failed at 7:31 AM; sent to save-holder'});
    }
    if(options?.method==='POST'){
     attempts.push(new Headers(options.headers).get(reviewSaveAttemptHeader));
-    throw new TypeError('Connection lost.');
+    if(!reachable) throw new TypeError('Connection lost.');
+    return Response.json({reason:'Connection lost.',failure_attempt:attempts.at(-1)},{status:400});
    }
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>reports.length>0 && !reviewSaveReports.active &&
-   reviewDrafts.get(key)?.message.includes('The save outcome is not known yet.'),
-   'The save did not fail before reconnect.');
-  const pending=reports.length;
+  await until(()=>attempts.length && entry(key),'The save did not start.');
+  check(!reports.length && !reviewDrafts.get(key).message && entry(key).querySelector('textarea').value===words,
+   'The pending send keeps the words without an error.');
   reachable=true;
-  await reviewFetch(location.pathname+'?version=1');
+  window.dispatchEvent(new Event('online'));
   await until(()=>entry(key).textContent.includes('Save failed at 7:31'),'The report did not return the alert text.');
+  check(attempts.length>=2 && attempts.every(id=>id===attempts[0]),'The retry keeps the attempt.');
   const report=reports.at(-1);
-  check(reports.length===pending+1 && report.get('failure_attempt')===attempts[0] && report.get('row')===key &&
+  check(reports.length===1 && report.get('failure_attempt')===attempts[0] && report.get('row')===key &&
    report.get('feedback')===words && report.get('reason')==='Connection lost.',
    'The report keeps the original attempt, card, words, and reason.');
  """)
@@ -1507,40 +1526,45 @@ window.fetch=(url,options)=>{
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch,reason='The card changed while the save was in progress.';
   let checks=0,refused=false;
-  window.fetch=(url,options)=>{
+  window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url===reviewSaveFailurePath){
     checks++;
     return Promise.resolve(refused ? Response.json({outcome:'refused',reason,save_fault:'Save failed at 7:30 AM; sent to save-holder'}) :
      Response.json({outcome:'pending'},{status:202}));
    }
    if(options?.method!=='POST') return fixtureFetch(url,options);
-   return Promise.reject(new TypeError('Connection lost.'));
+   return Response.json({});
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>checks>0 && entry(key) && !reviewSaveReports.active,'The outcome check did not finish.');
-  check(reviewDrafts.get(key).message.includes('The save outcome is not known yet.') &&
-   entry(key).querySelector('p').textContent==='Not saved.','The pending attempt keeps the draft.');
+  check(!reviewDrafts.get(key).message &&
+   entry(key).querySelector('p').textContent==='','The pending attempt keeps the draft.');
   refused=true;
   await reviewFetch(location.pathname+'?version=1');
   await until(()=>entry(key).textContent.includes('Save failed at 7:30'),'Review did not show the alert.');
   check(entry(key).querySelector('p').textContent==='Save failed at 7:30 AM; sent to save-holder' &&
-   reviewDrafts.get(key).message==='Not saved: '+reason &&
+   reviewDrafts.get(key).message===reason &&
    entry(key).querySelector('textarea').value===words,'The refusal replaces the unknown message and keeps the words.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_removes_a_lost_reply_that_the_server_saved(self) -> None:
         self.check_not_saved_list(r"""
-  const fixtureFetch=window.fetch;
-  window.fetch=(url,options)=>{
+  const fixtureFetch=window.fetch,ids=[];
+  let respond;
+  window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Response.json({});
    if(url===reviewSaveFailurePath || options?.method!=='POST') return fixtureFetch(url,options);
-   return Promise.reject(new TypeError('Connection lost.'));
+   ids.push(new Headers(options.headers).get('X-Undo-Request'));
+   if(ids.length===1) throw new TypeError('Connection lost.');
+   return new Promise(resolve=>{respond=resolve;});
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>filings.length===1 && entry(key),'The lost save was not reported.');
-  check(reviewDrafts.get(key).message.includes('The save outcome is not known yet.'),
-   'The draft keeps the unknown outcome.');
-  filings[0].respond(Response.json({outcome:'saved',words_saved:true}));
+  await until(()=>respond && entry(key),'The lost reply did not cause a retry.');
+  check(!filings.length && !reviewDrafts.get(key).message && ids[0] && ids[0]===ids[1] &&
+   entry(key).querySelector('textarea').value===words,'The retry keeps the ID and words without an error.');
+  respond(Response.json({answer:'got it',words_saved:true,detail_closed:true}));
   await until(()=>!entry(key),'A saved attempt stayed in the list.');
   check(!reviewDrafts.has(key) && !inline(key),'The draft and its inline copy are removed.');
  """)
@@ -1548,49 +1572,42 @@ window.fetch=(url,options)=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_checks_unknown_replay_until_the_save_finishes(self) -> None:
         self.check_not_saved_list(r"""
-  const fixtureFetch=window.fetch,hold='a'.repeat(24),reports=[];
-  let attempt,outcome='unknown';
-  window.fetch=(url,options)=>{
-   if(url===reviewSaveFailurePath){
-    reports.push(new URLSearchParams(options.body));
-    const result=outcome==='saved' ? {outcome,words_saved:true,hold} : {outcome};
-    return Promise.resolve(Response.json(result,{status:outcome==='pending' ? 202 : 200}));
-   }
+  const fixtureFetch=window.fetch,hold='a'.repeat(24),reads=[];
+  let attempt,finish;
+  window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Response.json({});
+   if(url===reviewSaveFailurePath) return fixtureFetch(url,options);
    if(options?.method==='POST'){
     attempt=new Headers(options.headers).get(reviewSaveAttemptHeader);
-    return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
+    check(new URLSearchParams(options.body).get('feedback')===words,'Send the original words.');
+    return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
    }
-   if(url==='/send-hold/'+hold)
-    return Promise.resolve(Response.json({reason:reviewSaveUnconfirmed},{status:503}));
+   if(url==='/send-hold/'+hold){
+    reads.push(url);
+    if(reads.length===1) return Response.json({},{status:503});
+    if(reads.length===2) return Response.json({},{status:202,headers:{'X-Send-Hold':'pending'}});
+    return new Promise(resolve=>{finish=resolve;});
+   }
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
-  await until(()=>reports.length && entry(key) && !reviewSaveReports.active,'The first status check did not finish.');
-  check(entry(key)?.querySelector('textarea').value===words,'The unknown outcome keeps the draft.');
-  const unknownChecks=reports.length;
-  outcome='pending';
+  await until(()=>finish && entry(key),'The pending save did not retry.');
+  check(attempt && !filings.length && reads.length===3 && entry(key).querySelector('textarea').value===words,
+   'The watch reads the same hold and keeps the draft.');
+  finish(Response.json({answer:'got it',words_saved:true,detail_closed:true}));
+  await until(()=>!entry(key),'The confirmed save did not clear the draft.');
   await reviewFetch(location.pathname+'?version=1');
-  if(reports.length<=unknownChecks) throw new Error('The refresh did not check the unknown outcome again.');
-  await until(()=>!reviewSaveReports.active,'The next status check did not finish.');
-  const pendingChecks=reports.length;
-  outcome='saved';
-  await reviewFetch(location.pathname+'?version=1');
-  if(reports.length<=pendingChecks) throw new Error('The refresh did not check the pending outcome again.');
-  await until(()=>!entry(key) && !reviewSaveReports.active,'The confirmed save did not clear the draft.');
-  check(reports.every(report=>report.get('failure_attempt')===attempt && report.get('feedback')===words),
-   'Each status check uses the original attempt and words.');
-  const finalChecks=reports.length;
-  await reviewFetch(location.pathname+'?version=1');
-  check(reports.length===finalChecks,'A confirmed save ends the status checks.');
+  check(reads.length===3,'A confirmed save ends the status checks.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_keeps_words_after_a_lost_mark_read_reply(self) -> None:
         self.check_not_saved_list(r"""
   const fixtureFetch=window.fetch;
-  window.fetch=(url,options)=>{
+  window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url===reviewSaveFailurePath || options?.method!=='POST') return fixtureFetch(url,options);
-   return Promise.reject(new TypeError('Connection lost.'));
+   return Response.json({});
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>filings.length===1 && entry(key),'The lost reply was not reported.');
@@ -1598,7 +1615,7 @@ window.fetch=(url,options)=>{
   await until(()=>!reviewSaveReports.active,'The outcome check did not finish.');
   check(entry(key)?.querySelector('textarea').value===words && form.elements.feedback.value===words,
    'Mark read leaves the draft in the list and the form.');
-  check(entry(key)?.querySelector('p').textContent==='Not saved.' &&
+  check(entry(key)?.querySelector('p').textContent==='' &&
    reviewDrafts.get(key).message==='Saved. Your words are still unsent.','The confirmed acknowledgement keeps the draft.');
  """, card_key=self.change_with_unread_answer())
 
@@ -1617,11 +1634,13 @@ function installCardTransport(view){
  view.fetch=async(url,options)=>{
   if(url==='/console/review-save-failure'){
    reports.push(new URLSearchParams(options.body));
-   if(!reachable) throw new TypeError('Connection lost.');
+   if(!reachable) return Response.json({outcome:'pending'},{status:202});
    return Response.json({outcome:'missing',reason:'Connection lost.',save_fault:'Save failed at 7:31 AM; sent to save-holder'});
   }
+  if(String(url).endsWith('/confirm')) return Response.json({});
   attempts.push(new Headers(options.headers).get('X-Review-Save-Attempt'));
-  throw new TypeError('Connection lost.');
+  if(attempts.length===1) throw new TypeError('Connection lost.');
+  return Response.json({});
  };
 }
 (async()=>{
@@ -1643,8 +1662,8 @@ function installCardTransport(view){
   form.elements.feedback.value=words;
   form.elements.feedback.dispatchEvent(new card.contentWindow.Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="works"]'));
-  await until(()=>reports.length && !card.hasAttribute('data-saving') &&
-   card.contentDocument.querySelector('[data-review-card-notice]').textContent.includes('The save outcome is not known yet.'),
+  await until(()=>reports.length && !drafts.pendingSaveReports?.values().next().value?.checking && !card.hasAttribute('data-saving') &&
+   !card.contentDocument.querySelector('[data-review-card-notice]').textContent,
    'The linked save failure did not show.');
   card.reviewDraft.release();
   card.remove();
@@ -1655,7 +1674,7 @@ function installCardTransport(view){
    failures.push('The reopened card lost the draft.');
   await until(()=>drafts.get('page-owner/C1')?.saveFault==='Save failed at 7:31 AM; sent to save-holder','The reopened card did not finish the report.');
   const report=reports.at(-1);
-  if(reports.length!==count+1 || report.get('feedback')!==words || report.get('failure_attempt')!==attempts[0])
+  if(attempts[0]!==attempts[1] || reports.length!==count+1 || report.get('feedback')!==words || report.get('failure_attempt')!==attempts[0])
    failures.push('The reopened card did not report the original attempt and words.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1669,6 +1688,7 @@ function installCardTransport(view){
   const fixtureFetch=window.fetch,reason='The send is empty or too large.';
   let attempt;
   window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url===reviewSaveFailurePath || options?.method!=='POST') return fixtureFetch(url,options);
    const headers=new Headers(options.headers);
    check(headers.get('X-Undo-Hold')==='1','The save requests Undo.');
@@ -1691,13 +1711,14 @@ function installCardTransport(view){
   const fixtureFetch=window.fetch,ids=[];
   const reason='The server could not record the hold.';
   window.fetch=(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url!==location.pathname || options?.method!=='POST') return fixtureFetch(url,options);
    ids.push(new Headers(options.headers).get('X-Undo-Request'));
    const headers=ids.length===2 ? {'X-Send-Hold':'refused'} : {};
-   return Promise.resolve(Response.json({reason},{status:503,headers}));
+   return Promise.resolve(Response.json({reason},{status:ids.length===1 ? 503 : 400,headers}));
   };
   const init={method:'POST',body:new URLSearchParams({feedback:words})};
-  for(let index=0;index<3;index++) await heldFetch(location.pathname,init);
+  for(let index=0;index<2;index++) await heldFetch(location.pathname,init);
   check(ids.length===3 && ids[0] && ids[0]===ids[1],
    'An unconfirmed server failure keeps the hold ID.');
   check(ids[2] && ids[2]!==ids[1],'A confirmed refusal gives the same words a new hold ID.');
@@ -1710,6 +1731,7 @@ function installCardTransport(view){
   const reason='This send was undone or its result expired.';
   let attempt;
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Response.json({});
    if(url===reviewSaveFailurePath){
     reports.push(new URLSearchParams(options.body));
     return Response.json({outcome:'missing',reason,save_fault:'Save failed at 07:44; sent to save-holder'});
@@ -1735,6 +1757,7 @@ function installCardTransport(view){
   const fixtureFetch=window.fetch,hold='a'.repeat(24);
   let resultRead=false;
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(url===reviewSaveFailurePath) return fixtureFetch(url,options);
    if(options?.method==='POST') return Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
    if(url==='/send-hold/'+hold){
@@ -1746,18 +1769,20 @@ function installCardTransport(view){
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>resultRead && entry(key) && !entry(key).querySelector('button').disabled,'Undo did not finish.');
   draftButton.click();
-  check(filings.length===0 && entry(key).querySelector('p').textContent==='Not saved.' && entry(key).querySelector('textarea').value===words,
+  check(filings.length===0 && entry(key).querySelector('p').textContent==='' && entry(key).querySelector('textarea').value===words,
    'A confirmed Undo keeps the words without a save failure or Bug report.');
  """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_not_saved_list_shows_the_new_400_after_the_card_reopens(self) -> None:
         self.check_not_saved_list(r"""
+  const pageFetch=window.fetch;
+  window.fetch=(url,options)=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) : pageFetch(url,options);
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   refuse(0,400,'The first save was refused.');
   draftButton.click();
-  await until(()=>reviewDrafts.get(key)?.message==='Not saved: The first save was refused.' &&
+  await until(()=>reviewDrafts.get(key)?.message==='The first save was refused.' &&
    !entry(key).querySelector('button').disabled,'The list did not show the first refusal.');
   entry(key).querySelector('button').click();
   await until(()=>requests.length===2,'The list did not retry.');
@@ -1774,21 +1799,23 @@ function installCardTransport(view){
   check(recordIsOpen(row(key)) && reopened.elements.feedback.value===words,'The reopened card shows the words.');
   refuse(1,400,'The retry was refused for a different reason.');
   await until(()=>!entry(key).querySelector('button').disabled,'The refusal did not settle.');
-  check(entry(key).querySelector('p').textContent==='Not saved.' &&
-   reviewDrafts.get(key).message==='Not saved: The retry was refused for a different reason.' &&
+  check(entry(key).querySelector('p').textContent==='' &&
+   reviewDrafts.get(key).message==='The retry was refused for a different reason.' &&
    entry(key).querySelector('textarea').value===words,'The list shows the new refusal and the same words.');
 """)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_inline_copy_shows_the_409_while_the_not_saved_list_stays_open(self) -> None:
         self.check_not_saved_list(r"""
+  const pageFetch=window.fetch;
+  window.fetch=(url,options)=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) : pageFetch(url,options);
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>requests.length===1,'Got it did not submit.');
   const other=content.querySelector('[data-list-item][data-type="change"]');
   const otherForm=await open(other);
   await until(()=>inline(key)?.getClientRects().length,'The first draft copy did not appear.');
   draftButton.click();
-  check(entry(key).querySelector('p').textContent==='Not saved.',
+  check(entry(key).querySelector('p').textContent==='',
    'The list entry starts without a Bug.');
   otherForm.requestSubmit(otherForm.querySelector('[value="works"]'));
   const clip=content.querySelector('[data-record-motion-key="'+CSS.escape(other.dataset.key)+'"] .record-motion-clip');
@@ -1797,9 +1824,9 @@ function installCardTransport(view){
   fade.pause();fade.currentTime=0;
   try{
    refuse(0,409,'this item changed while Review was open.');
-   const expected='Not saved: this item changed while Review was open.';
+   const expected='this item changed while Review was open.';
    await until(()=>inline(key).querySelector('p').textContent===expected,'The inline copy did not show the 409.');
-   check(clip.isConnected && fade.playState==='paused' && entry(key).querySelector('p').textContent==='Not saved.',
+   check(clip.isConnected && fade.playState==='paused' && entry(key).querySelector('p').textContent==='',
     'The inline copy shows the refusal while the list keeps its summary.');
   }finally{
    fade.finish();
@@ -1825,6 +1852,7 @@ function installCardTransport(view){
   const posts=[],fixtureFetch=window.fetch,revision=form.elements.revision.value;
   let fresh=false,bodyReads=0;
   window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
    if(options?.method==='POST') posts.push(new URLSearchParams(options.body));
    const response=await fixtureFetch(url,options);
    if(!fresh || new URL(url,location.href).searchParams.get('body')!==key) return response;
@@ -1838,7 +1866,7 @@ function installCardTransport(view){
   await open(other);
   refuse(0,409,'this item changed while Review was open.');
   draftButton.click();
-  await until(()=>reviewDrafts.get(key)?.message==='Not saved: this item changed while Review was open.' &&
+  await until(()=>reviewDrafts.get(key)?.message==='this item changed while Review was open.' &&
    !entry(key).querySelector('button').disabled,'The list did not show the 409.');
   await until(()=>row(key),'The response did not return.');
   const reopened=await open(row(key));
@@ -1858,6 +1886,7 @@ function installCardTransport(view){
   const change=content.querySelector('[data-list-item][data-type="change"]');
   const changeForm=await open(change),action=changeForm.querySelector('[value="'+outcome+'"]');
   changeForm.elements.feedback.value=words;
+  changeForm.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   changeForm.requestSubmit(action);
   await until(()=>requests.length===1,'The card action did not submit.');
   refuse(0,400,'The save was refused.');
@@ -1918,6 +1947,8 @@ function installCardTransport(view){
             _, fresh = self.browser_snapshot(records)
         self.assertNotEqual(initial['version'], fresh['version'])
         steps = r"""
+  const pageFetch=window.fetch;
+  window.fetch=(url,options)=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) : pageFetch(url,options);
   const key=KEY,words='Approve this proposal with these notes.',assignee=ASSIGNEE;
   const form=await open(key);
   check(form.elements.assignee.options[0].textContent==='page-owner decides','The original owner is the default recipient.');
@@ -1934,7 +1965,7 @@ function installCardTransport(view){
     'The same explicit recipient can receive the original approval.');
   }else{
    check(posts.length===1 && action.textContent==='Open the card' && !list.hidden &&
-    reviewDrafts.get(key)?.message==='Not saved: this item changed. Open the card to choose again.' &&
+    reviewDrafts.get(key)?.message==='this item changed. Open the card to choose again.' &&
     entry.querySelector('textarea').value===words,'A changed default recipient requires a new choice.');
    if(action.textContent==='Open the card'){
     action.click();
@@ -1993,7 +2024,7 @@ function installCardTransport(view){
             **initial_bodies, key: without_ask}}
         steps = r"""
   const fetchSnapshot=window.fetch,posts=[];
-  window.fetch=(url,options)=>options?.method==='POST'
+  window.fetch=(url,options)=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) : options?.method==='POST'
    ? new Promise(resolve=>posts.push(resolve))
    : fetchSnapshot(url,options);
   const card=key=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
@@ -2023,7 +2054,7 @@ function installCardTransport(view){
   await until(()=>posts.length>1 || (action.textContent==='Open the card' && !action.disabled),'the decision about the retry');
   check(posts.length===1,'The list sends nothing after the card changes.');
   check(!list.hidden && !notice.hidden && action.textContent==='Open the card' &&
-   notice.textContent==='Not saved: this item changed. Open the card to choose again.' &&
+   notice.textContent==='this item changed. Open the card to choose again.' &&
    entry.querySelector('textarea').value===words,'The list keeps the words and asks the user to choose again.');
   if(action.textContent==='Open the card'){
    action.click();
@@ -2057,6 +2088,7 @@ function installCardTransport(view){
  const posts=[];
  let version=content.dataset.version,completeSend,responseKey;
  window.fetch=async(url,options)=>{
+   if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
    posts.push(new URLSearchParams(options.body));
    return new Promise(resolve=>{completeSend=resolve;});
@@ -2104,7 +2136,7 @@ function installCardTransport(view){
    'The inline copy is above the viewport and uses the card label.');
   if(!area || !toggle || !list) throw new Error('The fixed draft area is missing.');
   const buttonBox=toggle.getBoundingClientRect();
-  check(!area.hidden && toggle.textContent==='Not saved: 1' && buttonBox.height>0 &&
+  check(!area.hidden && toggle.textContent==='Your words: 1' && buttonBox.height>0 &&
    Math.abs(buttonBox.right-document.documentElement.clientWidth+24)<1 &&
    Math.abs(buttonBox.bottom-innerHeight+24)<1,
    'The offscreen refusal has a fixed button at the bottom right.');
@@ -2112,13 +2144,13 @@ function installCardTransport(view){
   const entry=list.firstElementChild;
   const draft=entry.querySelector('textarea'),send=entry.querySelector('button');
   check(!list.hidden && document.activeElement===list && entry.querySelector('strong').textContent.includes('Check the question record') &&
-   entry.querySelector('p').textContent==='Not saved.' && entry.querySelector('label').textContent==='Your words' &&
+   entry.querySelector('p').textContent==='' && entry.querySelector('label').textContent==='Your words' &&
    draft.readOnly && draft.value===words && send.textContent===form.querySelector('[value="read"]').textContent &&
    entry.querySelectorAll('button').length===1 && !entry.querySelector('small'),
    'The list shows the card, the refusal, the exact words and one Got it button.');
   otherForm.elements.feedback.value='These words belong to another card.';
   otherForm.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
-  check(toggle.textContent==='Not saved: 2' && list.children.length===2,'The count includes both cards.');
+  check(toggle.textContent==='Your words: 2' && list.children.length===2,'The count includes both cards.');
   send.click();send.click();
   await until(()=>posts.length===2,'Send from the list did not submit.');
   check(posts[1].get('row')===posts[0].get('row') && posts[1].get('outcome')==='read' &&
@@ -2127,14 +2159,14 @@ function installCardTransport(view){
   refuse(laterRefusal);
   await until(()=>reviewDrafts.get(responseKey)?.message.includes(laterRefusal) && !send.disabled &&
    content.dataset.version===version,'The list did not show the new refusal.');
-  check(list.firstElementChild===entry && draft.value===words && toggle.textContent==='Not saved: 2',
+  check(list.firstElementChild===entry && draft.value===words && toggle.textContent==='Your words: 2',
    'A refused retry keeps the entry and its words.');
   send.click();
   await until(()=>posts.length===3,'The next retry did not submit.');
   check(posts[2].get('revision')==='after-2' && posts[2].get('feedback')===words,'The second retry uses the new revision.');
   completeSend(Response.json({answer:'feedback sent',words_saved:true,state:'Done',detail_closed:true}));
   await until(()=>!entry.isConnected,'The confirmed save did not remove the entry.');
-  check(toggle.textContent==='Not saved: 1' && list.children.length===1 &&
+  check(toggle.textContent==='Your words: 1' && list.children.length===1 &&
    list.querySelector('textarea').value==='These words belong to another card.' &&
    list.querySelector('button').textContent==='Open the card',
    'A confirmed retry removes only its own entry and lowers the count.');
@@ -2169,13 +2201,14 @@ function installCardTransport(view){
   response.querySelector('.list-toggle').click();
   const form=await readyReviewCard(response);
   form.elements.feedback.value='Please check the narrow layout.';
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="question"]'));
   const stack=()=>host.querySelector('[data-send-undo-stack]');
   await until(()=>stack()?.querySelector('button'),'Undo did not show.');
   await nextFrame(2);
   const undo=stack().querySelector('button'),before=stack().getBoundingClientRect();
   const toggle=document.querySelector('[data-review-draft-toggle]');
-  if(!toggle?.getClientRects().length) throw new Error('The Not saved button is missing.');
+  if(!toggle?.getClientRects().length) throw new Error('The Your words button is missing.');
   toggle.click();await nextFrame(2);
   const area=toggle.parentElement.getBoundingClientRect(),after=stack().getBoundingClientRect();
   check(stack().parentElement===host.body && area.bottom<=after.top &&
@@ -2191,7 +2224,7 @@ function installCardTransport(view){
   await until(()=>stack().parentElement===host.body,'Undo did not return directly to the page.');
   undo.click();
   await until(()=>!stack(),'Undo did not finish.');
-  check(toggle.textContent==='Not saved: 1','Undo keeps the draft in the list.');
+  check(toggle.textContent==='Your words: 1','Undo keeps the draft in the list.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""

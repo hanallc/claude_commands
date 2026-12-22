@@ -2326,8 +2326,7 @@ async function submit(event) {
       showSent();
       hold.restore();
     }
-    const message = undone ? error.message
-      : checkingSend ? saveTimeoutWords(error) || error.message : pageSaveLine(error);
+    const message = undone || checkingSend ? error.message : pageSaveLine(error);
     state.draftError = message;
     if (!checkingSend && (!retryable || undone) && !question && state.revision === revision) {
       state.draft.retryAction = undone ? retryAction : undefined;

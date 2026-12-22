@@ -8,12 +8,13 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import parse_qsl
 
 FILE = ".review-link-save-log.jsonl"
-type State = Literal["stored", "applied", "refused", "kept by rule 3", "undone"]
+type State = Literal["stored", "applied", "refused", "kept by rule 3", "undone", "confirmed"]
 
 
 @dataclass(frozen=True)
@@ -49,10 +50,29 @@ def target(path: str, body: bytes) -> Target:
     return Target(item, action)
 
 
-def record(folder: Path, request: str, target: Target, state: State, due: float) -> None:
+class NoBrowserDelay(Enum):
+    ABSENT = "The browser did not report a delay."
+
+
+@dataclass(frozen=True)
+class BrowserDelay:
+    pressed_ms: int
+    delay_ms: int
+
+    @classmethod
+    def read(cls, pressed: str, delay: str) -> BrowserDelay | NoBrowserDelay:
+        if re.fullmatch(r"[0-9]{1,16}", pressed) and re.fullmatch(r"[0-9]{1,16}", delay):
+            return cls(int(pressed), int(delay))
+        return NoBrowserDelay.ABSENT
+
+
+def record(folder: Path, request: str, target: Target, state: State, due: float,
+           browser: BrowserDelay | NoBrowserDelay = NoBrowserDelay.ABSENT) -> None:
     now = time.time()
-    entry = {"time": datetime.fromtimestamp(now, UTC).isoformat(), "request_id": request,
+    entry: dict[str, object] = {"time": datetime.fromtimestamp(now, UTC).isoformat(), "request_id": request,
              "item": target.item, "action": target.action, "state": state, "delay_seconds": max(0.0, now - due)}
+    if isinstance(browser, BrowserDelay):
+        entry.update(pressed_ms=browser.pressed_ms, delay_seconds=browser.delay_ms / 1000)
     try:
         descriptor = os.open(folder / FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(descriptor, "a", encoding="utf-8") as stream:

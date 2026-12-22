@@ -98,6 +98,8 @@ class ReleasedFile(TypedDict):
     body: str
     digest: NotRequired[str]
     released_at: float
+    item: NotRequired[str]
+    action: NotRequired[str]
     location: NotRequired[str]
 
 
@@ -889,6 +891,8 @@ class Holds:
     def _record_replay(self, hold_id: str, outcome: HeldResponse) -> None:
         response = self._record_outcome(hold_id, outcome)
         released = released_file(response)
+        target = self._targets[hold_id]
+        released.update(item=target.item, action=target.action)
         saved = self._active[hold_id]
         released["digest"] = saved.get("digest") or _digest(saved["path"], base64.b64decode(saved["body"]))
         try:
@@ -903,7 +907,7 @@ class Holds:
                                  "refused" if 400 <= response.status < 500 else "applied")
         save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
 
-    def confirm(self, hold_id: str) -> None:
+    def confirm(self, hold_id: str, browser: save_log.BrowserDelay | save_log.NoBrowserDelay = save_log.NoBrowserDelay.ABSENT) -> None:
         """Keep only the request digest after the page receives the result."""
         with self._lock:
             saved = self._unwritten.get(hold_id) or self._existing(hold_id)
@@ -911,6 +915,9 @@ class Holds:
                 return
             self._write(hold_id, {"state": "confirmed", "digest": saved.get("digest", ""),
                                   "confirmed_at": time.time()})
+            if isinstance(browser, save_log.BrowserDelay):
+                target = save_log.Target(saved.get("item", ""), saved.get("action", ""))
+                save_log.record(self._folder.parent, hold_id, target, "confirmed", saved["released_at"], browser)
             if hold_id in self._unwritten:
                 del self._unwritten[hold_id]
                 del self._failed[hold_id]

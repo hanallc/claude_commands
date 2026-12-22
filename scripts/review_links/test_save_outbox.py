@@ -50,6 +50,7 @@ class SaveOutboxTests(unittest.TestCase):
         self.release = threading.Event()
         self.second = threading.Event()
         self.outages = 0
+        self.faults = 0
         self.lose_answer = False
         self.lose_confirm = False
         self.undo = False
@@ -92,7 +93,11 @@ class SaveOutboxTests(unittest.TestCase):
                             return
                     else:
                         case.second.set()
-                    if len(case.posts) <= case.outages:
+                    if len(case.posts) <= case.faults:
+                        self.reply('{"reason":"Internal error"}', 500)
+                    elif case.faults:
+                        self.reply('{"reason":"Choose a value."}', 400)
+                    elif len(case.posts) <= case.outages:
                         self.reply('{"code":"console_down"}', 503)
                     else:
                         self.reply(json.dumps({"hold": request, "seconds": 30 if case.undo else 0}), 202, "held")
@@ -101,7 +106,7 @@ class SaveOutboxTests(unittest.TestCase):
                                                int(self.headers["X-Save-Delay-Ms"])))
                     if case.lose_confirm and len(case.confirmations) == 1:
                         return
-                    self.reply("{}")
+                    self.reply("{}", 404 if case.faults else 200)
                     case.confirmed.set()
                 elif self.path.endswith("/undo"):
                     self.reply('{"outcome":"undone"}')
@@ -158,6 +163,15 @@ check();
 const failures=JSON.parse(document.body.dataset.failures);
 return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failedAt && f.code==='console_down');
 """, []))
+
+    def test_repeated_server_faults_slow_down_and_a_refusal_ends_the_send(self) -> None:
+        self.faults = 6
+        self.open_sender(OUTAGE)
+        self.check_result()
+        self.assertEqual(len(self.posts), 7)
+        self.assertGreaterEqual(self.confirmations[0][2], 48000)
+        self.assertEqual(self.browser.script("return document.querySelector('textarea').value;", []),
+                         "These words must survive.")
 
     def test_lost_answers_keep_the_request_and_delay(self) -> None:
         self.lose_answer = self.lose_confirm = True

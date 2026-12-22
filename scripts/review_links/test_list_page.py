@@ -1688,6 +1688,18 @@ if(example.filterOn){
 }
 ''')
 
+    def test_stored_actions_show_no_save_error_while_they_wait(self) -> None:
+        from scripts.review_links import accounts_page, alerts_page, for_you_page, images, pause_actions, setting_controls
+
+        scripts = (list_page.SCRIPT, list_page.WORK_SCRIPT, review_page.SCRIPT, review_page.CARD_VIEW_SCRIPT,
+                   change_browser.SCRIPT, for_you_page.STOPS_SCRIPT, new_item_dialog.SCRIPT, images.SCRIPT,
+                   accounts_page.SCRIPT, alerts_page.SCRIPT, settings_page.SCRIPT, setting_controls.SCRIPT,
+                   pause_actions.SCRIPT, page_frame.PAGE_SAVE_SCRIPT, page_frame.HELD_SEND_SCRIPT)
+        for script in scripts:
+            for line in script.splitlines():
+                self.assertNotIn("Not saved", line)
+                self.assertNotIn("The save can still finish.", line)
+
     def test_script_version_includes_the_schedule_templates(self) -> None:
         self.assertEqual(list_page.SCRIPT_VERSION, page_version.script_version(
             change_page.DOCUMENT_ASSETS, list_page.STYLE, studio_page.STYLE,

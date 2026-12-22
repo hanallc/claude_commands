@@ -518,11 +518,8 @@ Pages write the duration in `data-request-timeout-seconds`.
 The Review card frame and the New item dialog read the duration from their own settings.
 A held save gives the result its own timeout and allows time for the server's Undo grace period.
 The New item screenshot request has no time limit.
-When a save fetch ends by its time limit, the result of the save is not known.
-The shared `saveTimeoutWords` then gives **No answer in N s. The save can still finish.**, with N from `page_request_timeout_seconds`.
-Accounts, Mockups, Investigations, the Changes and Questions pages and Review show these words in place of **Not saved**, **Not sent** or the Accounts failure words.
-An Accounts color save that ends by its time limit keeps the new color. The next refresh shows the true color.
-A held reload can follow a timed-out save at once. Then the words do not show, and the loaded page shows the true state.
+A request timeout ends one attempt. The browser keeps the same request ID and the pressed state.
+The browser sends the request again until the server replies. A refusal shows the reason.
 While the reload waits, the status shows no text about it. A hold never shows Failed or Late.
 When `reloadForNewScript` holds a reload, it records the hold. When the hold ends, the page reloads at once.
 The shared `reloadWhenHoldEnds` checks the hold on the 1 s status clock and on each `input`, `change`, `close` and `selectionchange` event.
@@ -4072,7 +4069,7 @@ The follow-up heading shows “Question from nate” and the time before and aft
 It closes Nate's own question with “Read by nate” or returns a question to Nate to **Working**.
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.
-If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
+Studio keeps the request while it waits for confirmation.
 Studio checks the save receipt. It reports a save fault when the server confirms that the save failed.
 After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
@@ -4187,7 +4184,7 @@ Old links to a filed Review answer open its Studio item.
 Use **Answer question** on a Studio item to answer an open staff question.
 If **Your words** is blank, **Answer** sends the selected choice.
 The Undo toast shows **Saving.** while the Question card waits for the save.
-If the server refuses the save, the card shows **Not saved: <reason>**.
+If the server refuses the save, the card shows the reason.
 The card keeps the notice, the words, and the selected choice when it reloads in the same Studio view.
 
 ### Mockups page
@@ -4450,7 +4447,7 @@ Other pictures can accept a request during this time.
 A send or Retry clears the matching draft only when HTTP 200 confirms completion and the draft has the same revision.
 A refresh keeps each Retry error with its saved attempt.
 The linked answer stays in the List log if delivery fails or the owner deletes the image.
-A timeout shows **No answer in N s. The save can still finish.**
+The browser retries a timed out save with the same picture and request ID.
 An agent deletes an image with this command:
 
 ```sh
@@ -4810,8 +4807,8 @@ The recorded action returns the change to Open.
 
 Each answer uses a background `fetch` POST.
 After the save, the row leaves the view without opening another card.
-A failed save keeps the row and typed text and shows **Not saved: <reason>**.
-A save that ends by its time limit shows **No answer in N s. The save can still finish.** in place of that line.
+A refusal keeps the row and typed text. The row shows the reason.
+The browser retries a lost request or reply.
 
 The fixed `console/` folder holds the all-list browser's private `.review-link-browser.json` and no HTML file.
 The first `change_page.page_url` call creates the folder and the manifest with a hard link, so two first requests keep one secret.
@@ -5037,7 +5034,7 @@ The pending question and its reply ID stay in the delivery record until the verd
 
 A failed POST keeps its 4xx or 503 status.
 The all-list page returns a short JSON reason and keeps the typed answer in the browser.
-The browser shows **Not saved: <reason>** and keeps the answer form for another submission.
+For a refusal, the browser shows the reason and keeps the answer form for another submission.
 The server writes full errors only to stderr and the existing showrunner failure message.
 Older selected-row forms retain their styled failure page and typed answer.
 A fallback form needs only the page manifest and notice when row or queue reads fail.
@@ -5246,7 +5243,7 @@ Review keeps the draft when the server saves the record and reports a delivery f
 Response sends report delivery failures when Undo is off.
 When Review hides or removes a card, the notice shows its unsaved words.
 The notice uses the current draft. A confirmed retry clears the refusal for that draft.
-The **Not saved** button opens the list of unsent words. Each entry offers the original card action.
+Each entry for unsent words offers the original card action.
 A change to the card state, action, or recipient stops the retry.
 The entry shows **Open the card** and asks the user to choose again.
 Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
@@ -5312,7 +5309,7 @@ A confirmed delivery updates the attempt record and clears the entry.
 A failed delivery can still retry with its original delivery ID.
 If the server has no record of the attempt, Review reports the connection error.
 The server does not accept a late request for an attempt it reported missing. A retry sends a new attempt.
-A saved attempt clears its Not saved entry when the outcome confirms that the server saved the words and reports no delivery failure.
+A saved attempt clears its entry when the outcome confirms that the server saved the words and reports no delivery failure.
 A recovered delivery failure keeps the draft and its retry action.
 **Got it** retries the saved feedback delivery, even after the closed Response leaves the index.
 The retry uses the original delivery ID. It clears the draft after delivery succeeds.
@@ -5349,7 +5346,21 @@ The toast still reads the result and shows any delivery failure.
 The page reads `GET /send-hold/<id>`, with the same Tailscale and origin checks as the New item options.
 The server answers 202 with `X-Send-Hold: pending` until the send ends.
 It then gives the saved response, so each page shows its normal result.
-A read that loses its connection tries again each second. After 30 failed reads, the page shows the error.
+Before the first POST, the browser writes a separate entry for each press in localStorage.
+The entry contains the request ID, path, query, headers, body, item, button and first press time.
+The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
+It also retries when the browser comes online, restores the page or shows it again.
+The outer console resumes the entries when a frame closes or the console reloads.
+A stored hold ID resumes the result read. A completed read resumes confirmation.
+The browser removes the entry after confirmation or Undo.
+When storage fails, the page sends at once and keeps the request in memory.
+The outer window receives the first failure time and any `console_down` code in the `console-save-failed` event.
+
+Settings, Alerts and Accounts settings use zero delay. The time zone and Undo time keep their own Undo controls.
+Account moves, move retries and login reads keep their own commands.
+Pause and Resume use zero delay after the operator check. The page reads progress from the pending hold.
+Recovery checks the affected staff tree before it starts the command again.
+A List stop does not delay these settings or commands.
 The server checks the address, page token and size before it stores a held request.
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
@@ -5387,7 +5398,11 @@ The message uses the request ID. It goes to the producer and leaves the item sta
 The server keeps one note per item in `<root>/.review-link-unapplied/`.
 The next answer removes the note. The words stay in the item.
 
-The log states are `stored`, `applied`, `refused`, `kept by rule 3` and `undone`.
+The log states are `stored`, `applied`, `refused`, `kept by rule 3`, `undone` and `confirmed`.
+The confirmation POST has an empty body. It carries `X-Undo-Request`, `X-Save-Pressed-Ms` and `X-Save-Delay-Ms`.
+The browser uses Unix milliseconds for the first press. It measures the delay through the final result read.
+Only the first confirmation of a released hold records `pressed_ms` and the browser delay in `delay_seconds`.
+The server accepts a confirmation for a missing hold without a log entry.
 A 4xx response records `refused`. The log excludes the words and the page token.
 If the server cannot write the Undo mark, Undo answers 503 and the send still leaves.
 The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
@@ -5709,6 +5724,18 @@ The check sends no message.
 | Mockups, `check` | The answer store uses the draft key and round or the retry key. | Check for missing recipients and confirmations. |
 | Mockups, `question` | A linked List question uses the picture key and a hash of `question_request`. Otherwise, match the words of an unanswered question. | Check the question delivery. |
 | For you, `Clear` | An action stores its status. A rebuild stores the occurrence receipt. A refusal stores the closed episode. | None |
+| Settings, theme | The theme file stores the choice. | None |
+| Settings, closed items | The Studio switch file stores the choice. | None |
+| Settings, Undo time | The time file stores seconds and the previous choice. | Return the remaining Undo time. |
+| Settings, time zone | The zone configuration stores the city. | Read the zone receipt for Undo. |
+| Alerts, switch | The alert configuration or its own setting stores the switch. | None |
+| Alerts, receiver | The staff record names the holder of the duty. | None |
+| Accounts, color | The statusline configuration stores the color by key. | None |
+| Accounts, credit use | The account configuration lists the accounts that can use credits. | None |
+| Accounts, max context | The model registry stores the window for the role. | None |
+| Accounts, clear quota | The quota file stores the account, level and reset time. | None |
+| Org chart, Pause | The staff records show the pause state of each member. | Finish an incomplete pause. |
+| Org chart, Resume | The staff records show which members can run. | Finish an incomplete resume. |
 | Tune, `Settings` | The live setting stores the value. | None |
 | Tune, `Builds` | The live setting stores the value. | None |
 

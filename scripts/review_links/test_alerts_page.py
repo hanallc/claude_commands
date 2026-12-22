@@ -300,7 +300,7 @@ class AlertsPageTests(unittest.TestCase):
   turn.click();
   check(turn.getAttribute('aria-checked')!==before && !turn.disabled,'Move the switch at the press.');
   await held;
-  check(turn.getAttribute('aria-checked')===before && pageFailure.textContent==='Not saved: The switch is held.',
+  check(turn.getAttribute('aria-checked')===before && pageFailure.textContent==='The switch is held.',
    'Move a refused switch back and show the refusal.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});

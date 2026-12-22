@@ -30,8 +30,8 @@ from scripts.production import list_exchange, list_records, list_settings, queue
 from scripts.production.staff_test_support import fixture_member
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_page, console_tune, for_you, for_you_page, go_ledger, image_store, images, list_page,
-    new_item, new_item_dialog, review_page, save_receipts, send_hold, serve, studio_page,
+    accounts_page, alerts_page, change_page, console_tune, for_you, for_you_page, go_ledger, image_store, images, list_page,
+    new_item, new_item_dialog, pause_actions, review_page, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER, DWIGHT
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
@@ -436,6 +436,60 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         self.assertEqual(status, 200, reply)
         self.assertIn(list_records.Tag("work"), list_records.load(keeper.id, item.id).tags)
         self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (status, reply))
+
+    def test_setting_confirmation_records_one_browser_delay_and_ends_for_missing_holds(self) -> None:
+        self.server.verified_tailscale_address = self.server.bound_address
+        key = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: key, "Content-Type": "application/x-www-form-urlencoded"}
+        body = urlencode({"theme": "dark", "token": self.server.new_item_token}).encode()
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root)):
+            self.assertEqual(save_receipts.check(settings_page.PAGE_PATH, {}, body, key), NotDone())
+            with patch.object(self.server.send_holds, "_write", side_effect=OSError("Full disk")):
+                status, _, failed = self.held_http("POST", settings_page.PAGE_PATH, body, headers=headers)
+            self.assertEqual((status, failed["code"]), (503, "console_down"))
+            self.assertIsInstance(settings_page.theme(self.root), settings_page.SystemTheme)
+            with self.list_stop():
+                status, _, reply = self.held_http("POST", settings_page.PAGE_PATH, body, headers=headers)
+            self.assertEqual((status, reply), (200, {"theme": "dark"}))
+            self.assertEqual(save_receipts.check(settings_page.PAGE_PATH, {}, body, key), Done(reply))
+        path = f"{send_hold.HOLD_PATH}/{key}"
+        self.assertEqual(self.held_http("GET", path)[::2], (200, reply))
+        for identity, delay in ((key, "1540"), (key, "9000"), (send_hold.new_hold_id(), "11")):
+            reported = {send_hold.REQUEST_HEADER: identity, "X-Save-Pressed-Ms": "1780000000000", "X-Save-Delay-Ms": delay}
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{identity}/confirm", headers=reported)[0], 200)
+        self.assertEqual(self.held_http("GET", path)[0], 404)
+        refused = send_hold.new_hold_id()
+        request = {**headers, send_hold.REQUEST_HEADER: refused}
+        code, _, _ = self.held_http("POST", settings_page.PAGE_PATH, b"theme=dark", headers=request)
+        self.assertEqual(code, 403)
+        self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{refused}/confirm", headers=request)[0], 200)
+        log = (self.root / save_log.FILE).read_text()
+        self.assertNotIn(self.server.new_item_token, log)
+        rows = [cast(dict[str, object], json.loads(line)) for line in log.splitlines()]
+        self.assertEqual([(row["request_id"], row["pressed_ms"], row["delay_seconds"]) for row in rows
+                          if row["state"] == "confirmed"], [(key, 1780000000000, 1.54)])
+
+    def test_recovery_reads_the_setting_and_pause_state(self) -> None:
+        key = send_hold.new_hold_id()
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root)):
+            _ = settings_page.save_studio_closed(self.root, "on")
+            _ = write_config_fixture(conf.path("statusline"), "account.claude1=#998877\n")
+            _ = write_config_fixture(conf.path("gate"), "nightly_result_push=off\n")
+            for path, body, reply in (
+                    (settings_page.PAGE_PATH, b"studio-closed=on", Done({"show_closed": True})),
+                    (settings_page.PAGE_PATH, b"studio-closed=off", NotDone()),
+                    (accounts_page.PAGE_PATH, b"key=account.claude1&value=%23998877", Done({"state": "saved"})),
+                    (accounts_page.PAGE_PATH, b"key=account.claude1&value=%23000000", NotDone()),
+                    (alerts_page.PAGE_PATH, b"alert=18&switch=off", Done({"switch": "off"})),
+                    (alerts_page.PAGE_PATH, b"alert=18&switch=on", NotDone())):
+                with self.subTest(path=path, body=body):
+                    self.assertEqual(save_receipts.check(path, {}, body, key), reply)
+            member = OWNER
+            with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
+                for verb in ("pause", "resume"):
+                    request = json.dumps({"verb": verb, "target": member.id}).encode()
+                    expected = Done({"state": "done", "members": {member.id: True}}) if verb == "resume" else NotDone()
+                    self.assertEqual(save_receipts.check(pause_actions.PATH, {}, request, key), expected)
 
     def test_review_attempts(self) -> None:
         case = self.review_fixture(changes=1)
