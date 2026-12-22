@@ -89,41 +89,28 @@ A start does not change `working_count`; `step_events.py` owns that count. When 
 
 ### Phase 3 — The unit queue commands act on the List (step 26A)  · status: done
 
-**Depends on:** Phase 1
+#### As-built
 
-#### Work Order
+`/unit:queue` acts on List items for an owner that has a queue map. Each other owner keeps its old queue file.
 
-**Goal:** `/unit:queue` acts on List items for an owner that has a queue map, and works as before for each other owner.
-
-**Spec:**
-Take the change of commit `ee42a7a875`. Do not take the draft commit `ff8cbbc762`. Main changed `unit_queue.py` after that commit (step 5B), so connect it by hand:
-
-1. `unit_queue_map.py` holds the map `<staff id>.list.json`. No map file means the old queue file.
-2. `unit_queue_list.py` does each command on the List. An add is three writes: the pending row, the item, its place. Each command first finishes a pending row.
-3. Keep `@admitted` for the code that runs under admission. Do not use `admission.operation()` directly in `unit_queue.py`: `@admitted` also permits a sandbox that cannot write the state folder.
-4. Read the work source only after the queue lock and the admission are held.
-5. `show` for an owner with no map file reads the queue with no lock and no admission, as on main. `show` for an owner with a map takes both, because it can finish a pending row.
-6. `rename_dependencies` passes over each `.list.json` file and each owner that has a map.
-7. In `docs/as-built/list-stop.md`, correct the sentence about `unit_queue show`.
+- `unit_queue_map.map_path(owner) -> Path` names the map `<staff id>.list.json`. `read(owner) -> tuple[QueueRow, ...] | WorkSource` gives the rows, or `WorkSource.OLD` with no map file. `save(owner, rows)` writes the map, and its first write moves the work source to the List.
+- `QueueRow.item` is a `NamedItem` (it existed before the row), a `MadeItem` (the row made it; it can be pending), or `NotMoved.DROPPED`.
+- `unit_queue_list.run(command, owner, rows, words, after) -> list[str]` does one command. An add that makes an item is three writes: the pending row, the item, its place. Each command first finishes a pending row and removes stale places from the queue order.
+- An add resolves its `--after` work before it reserves a number, so a reference that fails leaves no row.
+- `unit_queue.py` reads the work source after the queue lock and the List admission are held. `show` for an owner with no map takes neither. `rename_dependencies` passes over each map and each owner that has one.
 
 **Files:**
-- `scripts/production/unit_queue.py` — the connection
-- `scripts/production/unit_queue_map.py` — new module
-- `scripts/production/unit_queue_list.py` — new module
-- `scripts/production/test_unit_queue_list.py` — its tests
-- `scripts/production/test_unit_queue.py` — `show` with no map takes no lock
-- `commands/unit/queue.md` — the commands after the move
-- `docs/as-built/showrunner-automation.md` — the map file
-- `docs/as-built/list-stop.md` — admission of `show`
+- `scripts/production/unit_queue.py` — the command, and the choice of the work source
+- `scripts/production/unit_queue_map.py` — the map
+- `scripts/production/unit_queue_list.py` — the commands on the List
+- `scripts/production/test_unit_queue_list.py`, `scripts/production/test_unit_queue.py` — their tests
+- `commands/unit/queue.md`, `docs/as-built/showrunner-automation.md`, `docs/as-built/list-stop.md` — the commands, the map file and the admission of `show`
 
-**Workers:** 1 writer — the code and its tests exist; the work is one connection.
-- `impl` — all files of this phase
+**Binds later work:** A map file is the only sign that the work source is the List. `unit_queue_map.read` needs the queue lock and the List admission. The item of a phase of another unit comes from `work_record.read` on its work folder.
 
-**State:** the queue map file, List records, queue order files, and the item number reservation.
+**Gotchas:** The `phase_started` event has no item. `docs/as-built/staff-accessors.md` must name each new program that reads the staff file.
 
-**Constraints from prior phases:** Phase 1 gives `reserve_numbers`, `ReservedNumber`, `wait_after`, `end_queue_row` and `queue_row_ended`. A start does not change `working_count`. `wait_after` sets the Blocked mark for words, also on a Queued item with a link. A link alone sets no mark on a Queued item. `_make_item` of `unit_queue_list.py` already makes its items this way.
-
-**Acceptance gate:** `production/test_unit_queue_list.py`, `production/test_unit_queue.py` and `list_stop/test_list_stop.py` pass, and the affected gate of the Delegation Context passes. With no map file, each command writes the same file as on main.
+**Ruled out:** `admission.operation()` directly in `unit_queue.py`: `@admitted` also permits a sandbox that cannot write the state folder.
 
 ### Phase 4 — The plan tool and the plan commands (step 26A)  · status: todo
 
