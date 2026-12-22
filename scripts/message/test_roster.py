@@ -2871,6 +2871,27 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(result.entries, [first, last])
         self.assertEqual(result.problems, ["mac: roster snapshot entry 2: snapshot needs string status"])
 
+    def test_snapshot_keeps_waiting_codex_threads_for_older_peers(self) -> None:
+        attached = replace(self._entry("attached", "freestanding", "codex:attached"), kind="codex",
+                           session=roster.NoClaudeSession(), thread=roster.CodexThread("attached"))
+        waiting = replace(attached, name="waiting", thread=roster.CodexThread("waiting"),
+                          reach=roster.WaitingForCodexClient("codex:waiting"))
+        snapshot = roster.RosterSnapshot(roster.Roster([attached, waiting], []))
+        encoded = snapshot.encode()
+        document = cast(dict[str, object], json.loads(encoded))
+        rows = cast(list[roster.SnapshotEntry], document["entries"])
+        self.assertEqual(rows[1]["reach"], {"tag": "Messageable", "address": "codex:waiting"})
+        self.assertEqual(document.pop("waiting_for_codex_client"), [1])
+        older = roster.RosterSnapshot(roster.Roster([
+            attached, replace(waiting, reach=roster.Messageable("codex:waiting"))], []))
+        self.assertEqual(json.loads(older.encode()), document)
+        for decode in (roster.RosterSnapshot.decode, roster.RosterSnapshot.decode_peer):
+            self.assertEqual(decode(encoded), snapshot)
+            self.assertEqual(decode(json.dumps(document)), older)
+            for invalid in (1, [True], [-1], [2], ["1"]):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    _ = decode(json.dumps({**document, "waiting_for_codex_client": invalid}))
+
     def test_snapshot_round_trips_every_relationship_reach_thread_and_session_state(self) -> None:
         base = self._entry("base", "freestanding", "session:base")
         rows = [

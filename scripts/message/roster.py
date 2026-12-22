@@ -453,12 +453,12 @@ def unit_labels(entries: Iterable[RosterEntry]) -> dict[str, UnitLabels]:
     return labels
 
 
-TaggedSnapshotState = (MessageReach | ShowrunnerRelationship | DirectorRelationship | NotAWorker
+TaggedSnapshotState = (Messageable | CannotReceiveMessages | ShowrunnerRelationship | DirectorRelationship | NotAWorker
                        | CodexThread | NoCodexThread | ClaudeSession | NoClaudeSession | AccountAttribution
                        | RegistryName | NoRegistryName)
 SnapshotState = TaggedSnapshotState | WorkerAssignment
 _SNAPSHOT_STATES: tuple[type[TaggedSnapshotState], ...] = (
-    Messageable, WaitingForCodexClient, CannotReceiveMessages, UnderShowrunner, RunsProduction,
+    Messageable, CannotReceiveMessages, UnderShowrunner, RunsProduction,
     ProductionWithoutRunningShowrunner, NoShowrunner, UnderDirector, DirectsUnit,
     UnitWithoutRunningDirector, NoDirector, NotAWorker, CodexThread, NoCodexThread,
     ClaudeSession, NoClaudeSession, AccountLabel, AccountUnread, AccountAttributionUnavailable,
@@ -503,9 +503,10 @@ def _assignment_snapshot(assignment: Assignment) -> dict[str, object]:
 
 
 def _snapshot_entry(entry: RosterEntry) -> SnapshotEntry:
+    reach = Messageable(entry.reach.address) if isinstance(entry.reach, WaitingForCodexClient) else entry.reach
     snapshot = SnapshotEntry(
         machine=entry.machine, kind=entry.kind, role=entry.role, name=entry.name,
-        status=entry.status, cwd=entry.cwd, reach=_tagged_state(entry.reach),
+        status=entry.status, cwd=entry.cwd, reach=_tagged_state(reach),
         showrunner=_tagged_state(entry.showrunner), director=_tagged_state(entry.director),
         assignment=_assignment_snapshot(entry.assignment), thread=_tagged_state(entry.thread),
         session=_tagged_state(entry.session), account=_tagged_state(entry.account),
@@ -636,12 +637,14 @@ class RosterSnapshot:
     def encode(self) -> str:
         # Older peers accept extra snapshot keys but reject extra entry keys.
         closed_workers = [index for index, entry in enumerate(self.result.entries) if is_closed_worker(entry)]
+        waiting = [index for index, entry in enumerate(self.result.entries) if isinstance(entry.reach, WaitingForCodexClient)]
         unreadable_records = [index for index, problem in enumerate(self.result.problems)
                               if isinstance(problem, UnreadableSessionRecordProblem)]
         return json.dumps({"tag": "RosterSnapshot", "entries": [
             _snapshot_entry(entry) for entry in self.result.entries
         ], "problems": self.result.problems,
             **({"closed_workers": closed_workers} if closed_workers else {}),
+            **({"waiting_for_codex_client": waiting} if waiting else {}),
             **({"unreadable_session_record_problems": unreadable_records} if unreadable_records else {}),
             **({"warnings": self.result.warnings} if self.result.warnings else {})})
 
@@ -677,14 +680,20 @@ class RosterSnapshot:
             decoded_problems[index] = UnreadableSessionRecordProblem(decoded_problems[index])
         if not isinstance(warnings, list) or not all(isinstance(warning, str) for warning in cast(list[object], warnings)):
             raise ValueError("snapshot warnings must be strings")
-        closed_workers = values.get("closed_workers", [])
-        if not isinstance(closed_workers, list):
-            raise ValueError("snapshot closed workers must be a list")
-        closed_indices: set[int] = set()
-        for index in cast(list[object], closed_workers):
-            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
-                raise ValueError("snapshot closed worker index is invalid")
-            closed_indices.add(index)
+
+        def entry_indices(key: str, label: str) -> set[int]:
+            indices = values.get(key, [])
+            if not isinstance(indices, list):
+                raise ValueError(f"snapshot {label}s must be a list")
+            checked: set[int] = set()
+            for index in cast(list[object], indices):
+                if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(raw_entries):
+                    raise ValueError(f"snapshot {label} index is invalid")
+                checked.add(index)
+            return checked
+
+        closed_indices = entry_indices("closed_workers", "closed worker")
+        waiting = entry_indices("waiting_for_codex_client", "waiting Codex thread")
         rows: list[RosterEntry] = []
         for index, entry in enumerate(raw_entries):
             try:
@@ -693,6 +702,10 @@ class RosterSnapshot:
                     if row.role not in ("worker", "test_worker") or not isinstance(row.reach, CannotReceiveMessages):
                         raise ValueError("snapshot closure requires an unreachable worker")
                     row = replace(row, worker_closure=WorkerClosure.CONFIRMED)
+                if index in waiting:
+                    if row.kind != "codex" or not isinstance(row.reach, Messageable):
+                        raise ValueError("snapshot waiting state requires a messageable Codex entry")
+                    row = replace(row, reach=WaitingForCodexClient(row.reach.address))
             except ValueError as error:
                 if not keep_readable_entries:
                     raise
