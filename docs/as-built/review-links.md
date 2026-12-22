@@ -812,6 +812,10 @@ While the Rebuilds page is open, it posts an empty `open=`, which records no pag
 A window without focus also posts an empty `open=`.
 Linux browsers count a covered window as visible, so a second console window on a page does not clear that page's icon.
 It posts when it loads, at each page choice, when the window gets focus, and at each `page_refresh_seconds` interval while the browser tab is visible.
+The answer also names the version of the menu, a hash of the console document without the owner names of unavailable pages.
+An open console with another version loads again at its address, so the open page and its place stay.
+It waits while a page in a frame, or a frame in that page, holds typed words, an open dialog or a send without a result.
+It loads one time for each new version.
 The server shares one collection of item sets across news requests for `page_refresh_seconds` after the collection finishes.
 A change to the configured pages starts a new collection.
 Concurrent news requests wait for the same collection.
@@ -1788,6 +1792,12 @@ A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
+The first alert requires a continuous fault for `fault_bug.after_minutes` minutes.
+If the usage service is busy, refuses the read, or the read fails, the watch also requires a later failed attempt.
+A read in progress keeps the hold but does not confirm another failure.
+The watch sends the first alert on the first pass that meets both conditions.
+Other faults and usage failures without an attempt time require only the hold.
+If the fault clears before the first alert, the watch sends no message.
 The **Moves** card appears above Accounts during a move and after it ends.
 The card stays for `accounts_moves_shown_after_end_minutes` after the batch ends. Older records use the last result time. A value of 0 shows only running moves.
 The newest move shows its target, origin, cause and start time. An ended move shows **Ended** and its end time.
@@ -5249,8 +5259,11 @@ If the server cannot write the result after a replay, the page reads that result
 After a restart, that page reads "may have left".
 If the server cannot write the undone mark, the Undo answers 503 and the send still leaves.
 A page can read a result again until the sweep deletes it, 10 minutes after the send.
-A New item that waited through a restart gets the stale token answer. The Studio shows it.
-Other pages load a new token and send again, with a new Undo time.
+The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
+The token stays the same after a restart, so an open page can save and a held New item can leave.
+If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
+A page with an old token then gets the stale token answer. The Studio shows it.
+Other pages load the new token and send again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.

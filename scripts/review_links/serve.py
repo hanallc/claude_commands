@@ -23,6 +23,7 @@ import secrets
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,8 @@ SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
 GZIP_FILE_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".json", ".svg", ".txt"})
+# Each file read gives up the interpreter lock. With the default 5 ms, a page that reads many files waits for each busy thread.
+THREAD_SWITCH_SECONDS = 0.0005
 
 
 def _retry_failure_text(reason: str) -> str:
@@ -411,6 +414,8 @@ PAGE_CAPTURE_PREVIEW_SECONDS = 20
 PAGE_CAPTURE_FOLDER = ".review-link-page-captures"
 PAGE_CAPTURE_RENDER_PATH = "/console/capture-render/"
 REVIEW_SAVE_ATTEMPTS_FOLDER = ".review-link-save-attempts"
+PAGE_TOKEN_FILE = ".review-link-page-token"
+PAGE_TOKEN_LENGTH = len(secrets.token_urlsafe())
 PAGE_ATTACHMENT_RETRY_SECONDS = 5
 
 
@@ -1881,6 +1886,30 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
 
 
+def page_token(folder: Path) -> str:
+    """Read the token that each page sends with a save, or make it. It stays the same after a server restart.
+
+    Only the owner can read the file. A server that cannot use the file makes a token for its own life.
+    """
+    path = folder / PAGE_TOKEN_FILE
+    try:
+        with suppress(FileNotFoundError):
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, encoding="ascii") as stream:
+                status = os.fstat(stream.fileno())
+                token = stream.read(PAGE_TOKEN_LENGTH + 1) if stat.S_ISREG(status.st_mode) else ""
+                if stat.S_IMODE(status.st_mode) == 0o600 and re.fullmatch(r"[A-Za-z0-9_-]{%d}" % PAGE_TOKEN_LENGTH, token):
+                    return token
+            print("review-links page token: The file is not valid. The server makes a new token.", file=sys.stderr)
+            path.unlink()
+        token = secrets.token_urlsafe()
+        atomic_file.write_bytes_atomic(path, token.encode("ascii"), mode=0o600)
+        return token
+    except (OSError, ValueError) as error:
+        print(f"review-links page token: {type(error).__name__}. The token ends with this server.", file=sys.stderr)
+        return secrets.token_urlsafe()
+
+
 def with_saved_link(content: bytes, target: str) -> bytes:
     """Only the top window follows a saved link. A frame keeps the original content."""
     if not target:
@@ -1977,9 +2006,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             try:
                 with server.list_store_access(), server.staff_read_scope():
-                    rebuilds = (console.UnavailablePage() if server.mode is ServerMode.LIST_FIXTURE
-                                else console.read_rebuilds())
-                    content = with_saved_link(console.render(server.console_pages(), rebuilds), saved_link)
+                    content = with_saved_link(console.render(server.console_pages(), server.console_rebuilds()), saved_link)
             except (OSError, ValueError, ImportError) as error:
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
@@ -5817,13 +5844,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if identity and identity != "settings" and identity not in identities:
                     raise ValueError("name one console page or none")
                 fresh = server.news_items.report(pages, identity, read_items=read_items)
+                menu = console.menu_version(pages, server.console_rebuilds())
         except ValueError as error:
             self.browser_failure(400, "Name one console page.", error)
             return
         except (OSError, ImportError) as error:
             self.browser_failure(503, "The console is not available.", error)
             return
-        self.json_response(200, {"new": list(fresh)})
+        self.json_response(200, {"new": list(fresh), "menu": menu})
 
     def is_disks_endpoint(self, name: str) -> bool:
         """Match an endpoint beside the Disks page."""
@@ -5873,8 +5901,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             settings = conf.read("disks")
             report = server.disks_report.read(settings)
             if isinstance(report, report_health.UnavailableSizeReport):
-                saved = server.disks_samples.last_complete(settings) if report.fault else None
-                self.json_response(report.status, {"reason": report.reason, "size_report_fault": report.fault,
+                saved = None if report.state == "no_setting" else server.disks_samples.last_complete(settings)
+                self.json_response(report.status, {"reason": report.reason, "size_report_state": report.state,
                                                    "last_report": saved if isinstance(saved, dict) else None})
                 return
         except (OSError, ValueError) as error:
@@ -6591,7 +6619,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
-        self.new_item_token: str = secrets.token_urlsafe()
+        self.new_item_token: str = page_token(self.store_folder) if mode is ServerMode.LIVE else secrets.token_urlsafe()
         self.zone_delivery: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zone-delivery")
         self.last_zone_delivery: Future[None] | None = None
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
@@ -7290,6 +7318,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
             return console.read_pages(fixture_paths=FIXTURE_CONSOLE_PAGES)
         return console.read_pages()
 
+    def console_rebuilds(self) -> console.AvailablePage | console.UnavailablePage:
+        return console.UnavailablePage() if self.mode is ServerMode.LIST_FIXTURE else console.read_rebuilds()
+
     @override
     def server_bind(self) -> None:
         host, port = cast(tuple[str, int], self.server_address)
@@ -7451,6 +7482,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
 def main(arguments: list[str]) -> int:
     reap_children_from_previous_image()
+    sys.setswitchinterval(THREAD_SWITCH_SECONDS)
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--port", type=int, default=conf.read("review_links").whole("server_port"), help="override the configured server port")
     _ = parser.add_argument("--list-fixture", type=Path, help="serve a private List store and exit when its folder is removed")
