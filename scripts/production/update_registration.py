@@ -395,7 +395,8 @@ def parse_outstanding_entries(entries: object, path: Path) -> list[Outstanding]:
                                                               followups))
         elif isinstance(details, new_item_dialog.ReviewSubmission):
             identity = fields.get("review_id")
-            if not isinstance(identity, str) or not re.fullmatch(r"Q[1-9][0-9]*", identity) or not asked_by:
+            on_list = list_question_path(path) and path.stem == identity
+            if not isinstance(identity, str) or not (on_list or re.fullmatch(r"Q[1-9][0-9]*", identity)) or not asked_by:
                 raise InputError(f"{where}: a sent Question requires a native ID and recipient.")
             recipient = staff.StaffId(asked_by)
             key = new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION, recipient, identity,
@@ -1222,18 +1223,23 @@ def list_question_path(path: Path) -> bool:
 
 
 def question_link(record: QuestionRecord) -> Path:
-    return state_root() / "list-question-links" / record.owner / _numbered_question_id(record)
+    identity = _numbered_question_id(record) or record.path.stem
+    return state_root() / "list-question-links" / record.owner / identity
 
 
 def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None) -> Iterator[Path]:
     if not owner:
         return
-    for link in source_paths(state_root() / "list-question-links" / owner, "Q*", sources=sources):
+    folder = state_root() / "list-question-links" / owner
+    for link in source_paths(folder, "*", sources=sources):
+        identity = link.name.removeprefix(".wrap-")
+        if not re.fullmatch(r"[QL][1-9][0-9]*", identity):
+            continue
         if sources is not None:
             sources.append(link)
         keeper, _, name = link.read_text(encoding="utf-8").strip().partition("/")
-        if keeper == owner and name == link.name + ".md" and re.fullmatch(r"Q[1-9][0-9]*", link.name):
-            pending = list_records.UnallocatedQuestions(owner).path("L" + link.name[1:])
+        if name == identity + ".md" and identity.startswith("Q"):
+            pending = list_records.UnallocatedQuestions(staff.StaffId(keeper)).path("L" + identity[1:])
             if pending.is_file():
                 yield pending
             continue
@@ -1282,6 +1288,8 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
     if not row.question_registration or not row.conversation:
         return Issue(path, {})
     owner, status, fields = read_question_metadata(row.id, row.question_registration)
+    if "review_submission" in fields and path.stem.startswith("L"):
+        _ = fields.setdefault("review_id", path.stem)
     conversation = row.conversation
     fields["question"] = conversation.messages[0].words
     if conversation.turn is list_exchange.ConversationTurn.CLOSED:
