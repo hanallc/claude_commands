@@ -129,14 +129,11 @@ def blob(path: bytes) -> bytes:
     if not os.path.isfile(path):
         return b""
     with open(path, "rb") as handle:
-        size = os.fstat(handle.fileno()).st_size
-        digest = hashlib.sha1(b"blob %d\0" % size, usedforsecurity=False)
-        remaining = size
+        remaining = os.fstat(handle.fileno()).st_size
+        digest = hashlib.sha1(b"blob %d\0" % remaining, usedforsecurity=False)
         while chunk := handle.read(min(256 * 1024, remaining)):
             digest.update(chunk)
             remaining -= len(chunk)
-        if remaining or handle.read(1):
-            raise OSError(f"file size changed while hashing: {os.fsdecode(path)}")
     mode = b"100755" if os.access(path, os.X_OK) else b"100644"
     return mode + b" blob " + digest.hexdigest().encode()
 

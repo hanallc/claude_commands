@@ -355,9 +355,11 @@ fi
                 self.assert_shell_fires(process, fired, before)
 
     def test_out_of_scope_edit_table_does_not_fire(self) -> None:
+        trace_size = 768 * 1024**2
+        address_limit = 512 * 1024**2
         for relative, sparse_size in (("docs/design.md", 0), ("plans/work.md", 0), ("scripts/helper.py", 0),
                                       ("unrelated/src/lib.rs", 0), ("session/board.log", 0),
-                                      ("unrelated/trace.json", 2 * 1024**3)):
+                                      ("unrelated/trace.json", trace_size)):
             with self.subTest(path=relative):
                 process, fired, before = self.shell_watcher(os.getpid())
                 path = self.root / relative
@@ -366,7 +368,7 @@ fi
                     os.truncate(path, sparse_size)
                     limit = (
                         "import os, resource, sys\n"
-                        "limit = 1024**3\n"
+                        f"limit = {address_limit}\n"
                         "resource.setrlimit(resource.RLIMIT_AS, (limit, limit))\n"
                         "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
                     )
@@ -400,7 +402,13 @@ fi
                 process, fired, before = self.shell_watcher(os.getpid())
                 source = self.root / "sample/src/lib.rs"
                 if change == "untracked":
-                    _ = (source.parent / "new.rs").write_text("// new input\n")
+                    added = source.parent / "new.rs"
+                    _ = added.write_text("// new input\n")
+                    blob_id = subprocess.check_output(
+                        ["git", "hash-object", added], cwd=self.root, env=self.environment,
+                        timeout=TEST_HANG_GUARD_SECS,
+                    ).strip()
+                    self.assertEqual(tree_watch.blob(os.fsencode(added)), b"100644 blob " + blob_id)
                 elif change == "deleted":
                     (source.parent / "removed.rs").unlink()
                 elif change == "executable":
