@@ -121,7 +121,7 @@ class OldNumbersEndTests(unittest.TestCase):
                     fixture.setUp()
                     keeper = test_investigation.LIST_KEEPER.id
                     owner = staff_rows_test_support.OWNER.id
-                    _ = conf.path("producer_map").write_text(
+                    _ = (fixture.root / "config/producer_map.conf").write_text(
                         f"{staff_rows_test_support.RUNNER.id}={staff_rows_test_support.OTHER.id}\n")
                     list_settings.write_routes(list_records.folder(keeper), {Family.INVESTIGATIONS: route})
                     if route is Route.MOVED:
@@ -308,7 +308,7 @@ class OldNumbersEndTests(unittest.TestCase):
                     self.assertEqual((list_records.item_type(item), item.requested_by),
                                      (list_records.ItemType.ENHANCEMENT, owner))
                 self.assertEqual(list(folder.glob("*.md")), [])
-                self.assertEqual(list((record_store.state_root() / "record-ids").glob("proposal.*")), [])
+                self.assertEqual(list((list_records.folder(keeper).parents[1] / "record-ids").glob("proposal.*")), [])
 
     def form_proposal(self, owner: staff.StaffId) -> str:
         request = replace(test_review_submissions.request(new_item_dialog.SubmissionKind.PROPOSAL, recipient=owner),
@@ -382,7 +382,8 @@ class OldNumbersEndTests(unittest.TestCase):
                                "XDG_STATE_HOME": str(root / ".local/state")}
                 _ = cast(object, cleanup.enter_context(patch.dict(os.environ, environment)))
                 _ = write_config_fixture(conf.path("nightly_review"))
-                ledger = candidates.state_root() / "ledger.md"
+                ledger = root / ".local/state/nightly-review/ledger.md"
+                self.assertEqual(ledger.parent, candidates.state_root())
                 ledger.parent.mkdir(parents=True, exist_ok=True)
                 original = "# Improvements\n"
                 _ = ledger.write_text(original)

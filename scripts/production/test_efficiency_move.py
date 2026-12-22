@@ -49,7 +49,8 @@ class EfficiencyMoveTests(ListPageFixture):
         self.enterContext(accepting_console_text())
         _ = self.enterContext(patch.object(candidates, "now", return_value=NOW))
         _ = write_config_fixture(self.root / "config/nightly_review.conf")
-        self.ledger = candidates.state_root() / "ledger.md"
+        self.ledger = self.root / ".local/state/nightly-review/ledger.md"
+        self.assertEqual(self.ledger.parent, candidates.state_root())
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.document = self.root / "production.md"
         _ = self.document.write_text(f"- **Efficiency ledger:** {self.ledger}\n")

@@ -16,6 +16,7 @@ from unittest import mock
 from scripts.issue_score import apply_labels, records, score_issues, vault
 from scripts.issue_score.apply_labels import apply_labels as apply_approved_labels
 from scripts.issue_score.test_reassess import ReassessmentFixture
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import list_records, new_records, proposal_issue, test_proposal_move
 from scripts.review_links.list_page_test_support import MORTY, OWNER
 
@@ -41,14 +42,13 @@ class ApplyLabelsTests(ReassessmentFixture):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def proposal_fixture(self) -> test_proposal_move.ProposalMoveTests:
-        settings = (Path(os.environ["CONF_DIR"]) / "issue_score.conf").read_bytes()
         fixture = test_proposal_move.ProposalMoveTests()
         fixture.setUpClass()
         self.addCleanup(fixture.doClassCleanups)
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=fixture.root))
-        _ = (fixture.root / "config/issue_score.conf").write_bytes(settings)
+        _ = write_config_fixture(fixture.root / "config/issue_score.conf")
         self.issues: Path = fixture.folder
         return fixture
 
