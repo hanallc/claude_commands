@@ -304,6 +304,7 @@ class RuleCounts:
     awaiting_merge: int
     held: int
     input_scope: InputScope
+    _complete: bool | None = field(default=None, compare=False, repr=False)
 
     @property
     def total(self) -> int:
@@ -311,6 +312,8 @@ class RuleCounts:
 
     @property
     def complete(self) -> bool:
+        if self._complete is not None:
+            return self._complete
         return self.current == self.total
 
 
@@ -15297,7 +15300,8 @@ class Ledger:
             return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
                                     style_reader.json_integer(row["open"]), style_reader.json_integer(row["awaiting_merge"]),
-                                    style_reader.json_integer(row["held"]), input_scope=cast(InputScope, row["input_scope"]))
+                                    style_reader.json_integer(row["held"]), cast(InputScope, row["input_scope"]),
+                                    cast(bool, row["complete"]))
                          for row in cast(list[dict[str, object]], report["rules"]))
         return self._count_rows(self._coverage(rule_id, crate))
 
@@ -15307,7 +15311,7 @@ class Ledger:
             rules = [(rule.rule_id, rule.tier, rule.input_scope) for rule in self._catalog]
             result = _decision(self._ticket_writer, "coverage", {"counts": (rules, records)})
             return tuple(RuleCounts(*row) for row in cast(
-                list[tuple[str, Tier, int, int, int, int, int, InputScope]], result))
+                list[tuple[str, Tier, int, int, int, int, int, InputScope, bool]], result))
         states: dict[str, Counter[CellState]] = {}
         held: Counter[str] = Counter()
         for cell, verdict in coverage:
@@ -15766,6 +15770,34 @@ def _held_json(finding: HeldFinding) -> dict[str, object]:
 
 
 def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
+    writer = _inventory_writer() if style_config.ticket_source() is style_config.ReaderSource.RUST else None
+    if writer is not None:
+        try:
+            if not _decision(writer, "finding-reopen-check", held_state_name(finding.state),
+                             isinstance(finding.reading, ReadByPerson)):
+                return
+            tip = ledger.synced_commit()
+            check = ledger.applied_check(finding, tip)
+            match check:
+                case RenameNotApplied():
+                    proof = "not_applied"
+                case AppliedInCode():
+                    proof = "applied_in_code"
+                case NoAppliedCheck():
+                    proof = "no_applied_check"
+                case OuterBindingBlocked():
+                    proof = "blocked"
+                case OuterBindingUnproved():
+                    proof = "unproved"
+            proposal = cast(Built, finding.state).proposal
+            hint = _decision(writer, "finding-reopen-hint", proof, tip, str(proposal))
+        except GitReadFailed:
+            raise
+        except LedgerError:
+            return
+        if hint is not None:
+            print(hint, file=sys.stderr)
+        return
     # A repeated add leaves the built row unchanged. Reopen keeps a person's reading.
     # The add succeeded. Omit the hint if the ledger cannot check it.
     if not isinstance(finding.state, Built) or not isinstance(finding.reading, NotReadByPerson):
@@ -15785,16 +15817,34 @@ def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
 
 def _merge_command(ledger: Ledger, ticket: str) -> None:
     merged = ledger.ticket_merge(ticket)
-    if isinstance(merged, HeldReservationRelease):
-        print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
-        raise SystemExit(2)
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     pending_holder = ""
-    if isinstance(merged, MergedWithPendingHolderRelease):
-        pending_holder = merged.line
-        merged = merged.not_built
-    for item in merged:
-        print(not_built_line(ledger.repo, item))
-    releases = ledger.release_merged_reservations(ticket)
+    blocked = None
+    releases: tuple[HeldReservationRelease, ...] = ()
+    if isinstance(merged, HeldReservationRelease):
+        if not rust:
+            print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
+            raise SystemExit(2)
+        blocked = merged.line
+    else:
+        if isinstance(merged, MergedWithPendingHolderRelease):
+            pending_holder = merged.line
+            merged = merged.not_built
+        for item in merged:
+            print(not_built_line(ledger.repo, item))
+        releases = ledger.release_merged_reservations(ticket)
+    if rust:
+        wake, lines, error = cast(tuple[bool, list[tuple[str, str]], str], _decision(
+            _inventory_writer(), "pipeline-merge-output", blocked, pending_holder,
+            [(r.line, r.still_held, r.holder_claim) for r in releases],
+            0 if blocked is not None else len(ledger.sync_waits())))
+        if wake:
+            _wake_sync_waiters(ledger.repo, ticket)
+        for stream, line in lines:
+            print(line, file=sys.stderr if stream == "stderr" else sys.stdout)
+        if error:
+            raise LedgerError(error)
+        return
     if ledger.sync_waits():
         _wake_sync_waiters(ledger.repo, ticket)
     release_errors: list[str] = []
