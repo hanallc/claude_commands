@@ -78,7 +78,7 @@ DISKS_REPORT_CLEARS = "A fresh, valid size report arrives."
 
 @dataclass(frozen=True)
 class Alert:
-    # Reserve 12, 17 and 54 for unbuilt alerts. Add a row when its sender exists.
+    # Reserve 17 and 54 for unbuilt alerts. Add a row when its sender exists.
     number: int
     name: str
     starts: str | LinuxAlias

@@ -2171,8 +2171,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         config = self.root / "config/alerts.conf"
         gpu = ["--from", "gpu", "--need", "decision", "--text-id", "nixos.gpu_stopped",
                "--value", "xid=79", "--value", "meaning=GPU has fallen off the bus", "--value", "time=02:17 EDT"]
-        disk = ["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"]
-        for state, arguments, delivered in (("off", gpu, False), ("off", disk, True),
+        nightly = ["--text-id", "nightly.not_run", "--value", "branch=main", "--value", "time=02:17 EDT",
+                   "--value", "reason=GitHub credentials are cold", "--value", "action="]
+        for state, arguments, delivered in (("off", gpu, False), ("off", nightly, True),
                                             ("on", gpu, True), ("unreadable", gpu, True)):
             if state == "unreadable":
                 config.unlink()
