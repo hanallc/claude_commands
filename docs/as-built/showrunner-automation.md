@@ -104,7 +104,25 @@ With no remit, `recorded_plan` reads the mode from the unit worktree's `.unit.to
   The shared launch writes trust in the selected account before starting Claude.
   A failed trust write prints one anomaly and prevents the start.
 
-- **Steps**, each skipped when already done: the brief stub beside the production doc at `<its directory>/<branch>.md` (`## Source`, a zone stamp and the user's words); the unit staff row and its `.unit.toml`; commit `production(<showrunner name>): add unit <unit> (<plan|brief|standby|permanent>)` on the merge branch for a brief stub or a brief-to-plan switch, which is not pushed here and goes out with the next merge push (user, 2026-10-08); `git worktree add` from the local merge branch, with no push of the unit branch (the unit's first checkpoint push sets its upstream), plus `branch.<branch>.cargoBerthTarget` when the repo has `.claude/config/berth.toml`; the herdr session (Launch below); the wait for `/remote-control is active` (default 90 s, last 15 pane lines on timeout); one LOG line `added <unit> (<mode>), worktree <path>`. It prints `<unit> started: herdr session attach <name>`. Shutdown restart resumes the staff session directly.
+The command skips completed steps.
+
+1. Create the unit worktree from `origin/main` or the separate local merge branch and write `.unit.toml`.
+   The first checkpoint push sets the upstream for the unit branch.
+   A repository with `.claude/config/berth.toml` uses `branch.<branch>.cargoBerthTarget`.
+2. For a brief, write the `.md` file beside the production document. `unit_names.branch` and `unit_names.stem` give its name.
+   The `## Source` section contains the local date, time, time zone, and the user's words.
+3. Record the brief or the switch to a plan with `production(<showrunner name>): add unit <unit> (<mode>)`.
+   The switch to a plan uses an empty commit.
+   On a separate merge branch, the next merge pushes the local commit.
+   On `main`, the command builds the commit on `origin/main` with only the requested paths.
+   It pushes under the main push lock before it advances the live checkout.
+   If publication fails, the command stops before launch and prints the command to retry.
+4. Advance the unit worktree to the admission commit and start the herdr session.
+5. Wait for `/remote-control is active`. The default limit is 90 seconds.
+   On timeout, the command prints the last 15 pane lines.
+6. Record `added <unit> (<mode>), worktree <path>` in the log.
+   The command prints `<unit> started: herdr session attach <name>`.
+
 - **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
  A new unit takes its test status from the parent showrunner.
  The launcher uses the configured units account for a live unit and the saved test route for a test unit.

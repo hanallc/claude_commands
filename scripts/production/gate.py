@@ -3593,8 +3593,8 @@ def notify_style(repo: Path, branch: str, tip: str) -> None:
         print("style sync: " + str(error).replace("\n", "; "), flush=True)
 
 
-# add_unit.commit_paths commits a production doc change on the merge branch and leaves its push to
-# this gate (user, 2026-10-08: a push of its own starts CI). Its subjects start with this.
+# On a separate merge branch, add_unit.commit_paths leaves production commits for this gate to push.
+# One push with the merge avoids a separate CI run (user, 2026-10-08). Main publishes directly.
 DOC_COMMIT_HEAD = "production("
 
 
