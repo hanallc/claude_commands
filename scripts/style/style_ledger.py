@@ -3413,29 +3413,12 @@ def command_ticket_holder(reference: str, ledger: Ledger) -> staff.StaffRow:
     """Resolve a command name inside this ledger's style production."""
     record = ledger.staff_resolver().record
     row = record.by_id(staff.StaffId(reference))
-    writer = _command_writer(ledger)
-    if writer is None and row is not None:
+    if row is not None:
         return ticket_holder(reference, record)
     from scripts.agents import remote
 
-    context = record.by_worktree(remote.local_machine(), ledger.repo) if row is None else None
-    if writer is not None:
-        parent = record.parent_of(context) if context is not None else None
-        source = _decision(writer, "command", {"holder": {
-            "reference": reference, "fixed": row.kind if row else None,
-            "worktree": context.kind if context else None, "parent": parent.kind if parent else None}})
-        if source == "fixed":
-            assert row is not None
-            return row
-        if source == "bulk":
-            owner = ledger.bulk_holder()
-        elif source == "worktree":
-            assert context is not None
-            owner = context
-        else:
-            assert source == "parent" and parent is not None
-            owner = parent
-    elif context is None:
+    context = record.by_worktree(remote.local_machine(), ledger.repo)
+    if context is None:
         owner = ledger.bulk_holder()
     elif context.kind == "showrunner":
         owner = context
@@ -15414,50 +15397,26 @@ def _held_json(finding: HeldFinding) -> dict[str, object]:
     return result
 
 
-def _command_writer(ledger: Ledger) -> style_reader.TicketWriter | None:
-    return cast(style_reader.TicketWriter | None, getattr(ledger, "_ticket_writer"))
-
-
 def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
-    writer = _command_writer(ledger)
-    if writer is None:
-        if not isinstance(finding.state, Built) or not isinstance(finding.reading, NotReadByPerson):
-            return
-        try:
-            tip = ledger.synced_commit()
-            check = ledger.applied_check(finding, tip)
-        except GitReadFailed:
-            raise
-        except LedgerError:
-            return
-        if not isinstance(check, RenameNotApplied):
-            return
-    else:
-        plan = _decision(writer, "command", {"reopen": {
-            "state": held_state_name(finding.state), "person_read": isinstance(finding.reading, ReadByPerson)}})
-        if plan is None:
-            return
-        actions = json_object(plan)
-        try:
-            tip = ledger.synced_commit()
-            check = ledger.applied_check(finding, tip)
-        except LedgerError as error:
-            failure = "GitReadFailed" if isinstance(error, GitReadFailed) else "LedgerError"
-            if actions[failure] == "fail":
-                raise
-            return
-        if actions.get(type(check).__name__) != "hint":
-            return
-    proposal = cast(Built, finding.state).proposal
+    # A repeated add leaves the built row unchanged. Reopen keeps a person's reading.
+    # The add succeeded. Omit the hint if the ledger cannot check it.
+    if not isinstance(finding.state, Built) or not isinstance(finding.reading, NotReadByPerson):
+        return
+    try:
+        tip = ledger.synced_commit()
+        check = ledger.applied_check(finding, tip)
+    except GitReadFailed:
+        raise
+    except LedgerError:
+        return
+    if not isinstance(check, RenameNotApplied):
+        return
+    proposal = finding.state.proposal
     print(f"built, but not in the code at {tip[:7]}: run style_proposals.py reopen --all (issue {proposal})", file=sys.stderr)
 
 
 def _merge_command(ledger: Ledger, ticket: str) -> None:
     merged = ledger.ticket_merge(ticket)
-    writer = _command_writer(ledger)
-    if writer is not None:
-        _merge_actions(writer, ledger, ticket, merged)
-        return
     if isinstance(merged, HeldReservationRelease):
         print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
         raise SystemExit(2)
@@ -15482,41 +15441,6 @@ def _merge_command(ledger: Ledger, ticket: str) -> None:
             release_errors.append(f"{release.line}; rerun ticket merge")
     if release_errors:
         raise LedgerError("\n".join(release_errors))
-
-
-def _merge_actions(writer: style_reader.TicketWriter, ledger: Ledger, ticket: str, merged: TicketMergeResult) -> None:
-    pending = ""
-    findings: tuple[FindingNotBuilt, ...] = ()
-    outcome: object = "saved"
-    if isinstance(merged, HeldReservationRelease):
-        outcome = {"deferred": merged.line}
-    elif isinstance(merged, MergedWithPendingHolderRelease):
-        pending, findings = merged.line, merged.not_built
-    else:
-        findings = merged
-    actions = deque(json_list(_decision(writer, "command", {"merge": outcome})))
-    while actions:
-        action = actions.popleft()
-        if action == "report_findings":
-            for item in findings:
-                print(not_built_line(ledger.repo, item))
-        elif action == "release":
-            releases = ledger.release_merged_reservations(ticket)
-            result = {"pending": pending, "releases": [asdict(release) for release in releases]}
-            actions.extend(json_list(_decision(writer, "command", {"released": result})))
-        elif action == "wake":
-            _wake_sync_waiters(ledger.repo, ticket)
-        else:
-            notice = json_object(action)
-            if "retry_merge" in notice:
-                print(f"style_ledger: {notice['retry_merge']}; rerun ticket merge", file=sys.stderr)
-                raise SystemExit(2)
-            if "released" in notice:
-                print(notice["released"])
-            elif "holder_pending" in notice:
-                print(f"style_ledger: {notice['holder_pending']}", file=sys.stderr)
-            else:
-                raise LedgerError("\n".join(f"{line}; rerun ticket merge" for line in json_list(notice["retry_release"])))
 
 
 def _wake_sync_waiters(repo: Path, ticket_id: str) -> None:
