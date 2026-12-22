@@ -81,6 +81,7 @@ class ConsoleTests(unittest.TestCase):
         for stem in ("console", "review_links", "change_review"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
                                          self.configuration / f"{stem}.conf")
+        _ = write_config_fixture(self.configuration / "user_zone.conf")
         _ = write_config_fixture(self.configuration / "console.conf",
             "page.accounts.label=Accounts\npage.accounts.title=Accounts\npage.accounts.icon=users\n"
             + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
