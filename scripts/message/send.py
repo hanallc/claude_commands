@@ -10720,6 +10720,10 @@ def director_notice_recipients(messages: tuple[review_hold.ReviewMessage, ...], 
     return sorted(notices), complete
 
 
+def is_delivery_notice(key: str) -> bool:
+    return key.startswith(("group-delay:", "missing-recipient:"))
+
+
 def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     """Keep the group and use a separate receipt for each late message."""
     try:
@@ -10736,20 +10740,22 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
             row = membership.by_id(staff.StaffId(key.value))
             missing = (row is None and membership.completeness is staff.StaffCompleteness.COMPLETE
                        and membership.by_current_session(key.value) is None
-                       and state.wait is not review_hold.BatchWait.DIRECTOR
-                       and not any(item.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:"))
-                                   for item in state.messages))
+                       and state.wait is not review_hold.BatchWait.DIRECTOR)
         receiver = row.name if row else key.value
     except (OSError, ValueError, staff.StaffRefused):
         return
     waiting = {id(item) for item in state.messages}
     for message in messages:
         operation_deadline.check()
+        if is_delivery_notice(message.key):
+            continue
         recipients, _ = director_notice_recipients((message,), membership)
+        recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
         shown_sender = ""
-        if missing and message.message_id and id(message) in waiting:
+        if (missing and message.message_id and id(message) in waiting
+                and not message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:"))):
             shown_sender = message.sender or "unknown sender"
-            if not recipients or membership.by_id(recipients[0]) is None:
+            if not recipients:
                 try:
                     recipients = [staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES).id]
                 except staff.StaffRefused:
@@ -10769,7 +10775,8 @@ def delay_notice_attempted(state: KeyState) -> bool:
 def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender: str = "") -> str:
     preview = " ".join(text.split()[:10])[:120]
     if shown_sender:
-        return (f"“{preview}” {receiver} has no staff record. The message from {shown_sender} was not delivered. "
+        return (f"“{preview}” A removed staff member was the intended recipient. The recipient has no staff record. "
+                f"The message from {shown_sender} was not delivered. "
                 "It stays saved. The worker will send it if the recipient returns.")
     status = (f"The retry succeeded for {receiver}." if succeeded else
               f"Delivery to {receiver} missed the release time. The message entered recovery.")
@@ -10782,16 +10789,17 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
     if succeeded is None:
         # Ordinary notices have one attempt, even if the sender refuses delivery.
         with key_states(require_readable=True) as states:
-            state = states.setdefault(key, {"last": {}})
-            if delay_notice_attempted(state):
+            if key in states and delay_notice_attempted(states[key]):
                 return
-            state["delay_notice_attempted"] = True
+            if not shown_sender:
+                states.setdefault(key, {"last": {}})["delay_notice_attempted"] = True
     body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender)
-    summary = "Delivery retry succeeded" if succeeded else "Grouped message delivery failed"
+    summary = ("Recipient has no staff record" if shown_sender else
+               "Delivery retry succeeded" if succeeded else "Grouped message delivery failed")
     result = send(Options(RosterLookup(address), "send.py", summary,
                      key, None, LocalThenPeer(), timeout, "note", NoUserRecipient(),
                      body, None, once_per_key=True))
-    if succeeded is None:
+    if succeeded is None and not shown_sender:
         return
     if result.outcome not in ("sent", "queued", "kept") and not (
             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
@@ -11892,7 +11900,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
                 if ("unread_header" in entry or "initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
-                        or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:"))
+                        or isinstance(member, RemovedStaffMailbox) or is_delivery_notice(entry["key"] or "")
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
                     return 0, key
@@ -12113,7 +12121,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         return 0
     keys = [kept_attempt_key(item) for item in entries]
     owner = kept_owner(member)
-    notice = (entries[0]["key"] or "").startswith(("missing-recipient:", "group-delay:"))
+    notice = is_delivery_notice(entries[0]["key"] or "")
     handoff = (entries[0]["key"] or "").startswith("kept-handoff:")
     limit = 1 if handoff else delivery_copy_limit()
     copies = delivery_copies(keys, owner)
@@ -12444,7 +12452,7 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
             if row.message.get("after_stop"):
                 continue
             deadline = row.message.get("kept_notice_at")
-            if deadline is None or row.message.get("result_escalated") or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
+            if deadline is None or row.message.get("result_escalated") or is_delivery_notice(row.message["key"] or ""):
                 continue
             notices[identity] = min(notices.get(identity, deadline), deadline)
     return notices
@@ -12469,7 +12477,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
         if entry.get("after_stop"):
             continue
         deadline = entry.get("kept_notice_at")
-        if deadline is None or entry.get("result_escalated") or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
+        if deadline is None or entry.get("result_escalated") or is_delivery_notice(entry["key"] or ""):
             continue
         if time.monotonic() >= worker_lifecycle.effective_deadline():
             # The next worker reads the remaining deadlines from the queue.
