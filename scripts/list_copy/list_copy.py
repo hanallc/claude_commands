@@ -57,7 +57,16 @@ def leaks(marker: str, settings: manifest.CopySettings, started: str) -> list[Ch
 
 def mount_checks(copy: SealedCopy, writable: Sequence[str]) -> list[Check]:
     """Each writable place of the box must be a folder of this copy."""
-    outside = [mount for mount in writable if f"/{copy.folder.name}/" not in mount.partition(" at ")[0]]
+    outside: list[str] = []
+    for mount in writable:
+        if mount.endswith(" (overlay)"):
+            source = Path(mount.rpartition(" at ")[0])
+            inside = source.is_relative_to(copy.folder) and ".." not in source.parts
+        else:
+            # A bind mount shows the root relative to its file system.
+            inside = f"/{copy.folder.name}/" in mount.partition(" at ")[0]
+        if not inside:
+            outside.append(mount)
     return [{"name": "seal: only the copy is writable", "passed": bool(writable) and not outside,
              "detail": "; ".join(outside)}]
 
@@ -93,9 +102,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
     program = commands.add_parser("run", help="run one program on a fresh copy")
     _ = program.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     _ = program.add_argument("program", nargs="+", help="the program and its arguments, with their paths in the box")
+    for command in (program, proof):
+        _ = command.add_argument("--new-base", action="store_true",
+                                 help="Make a new base for this run. Always use this option for a live stop proof.")
     options = parser.parse_args(arguments)
     settings = manifest.read()
-    with fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent)) as copy:
+    with fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
+                    new_base=cast(bool, options.new_base)) as copy:
         if cast(str, options.command) == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
                                   check=False).returncode

@@ -1,14 +1,37 @@
 # Sealed copy of the List
 
-A sealed copy runs the List programs on a fresh copy of the List stores. Nothing from the copy goes back.
+A sealed copy gives each run a private view of the List stores. Nothing from the copy goes back.
 Use it to check List operations without a change to the real List and without a real message.
 The code is in `scripts/list_copy/`. The settings are in `config/list_copy.conf`.
 
 ## The copy
 
 `box.fresh_copy(settings)` makes the copy and removes it at the end of the block.
-The folder has two parts. `root` holds each store at its real path. `work` holds the outbox and the results.
 Each `store.<name>` row selects a file or folder.
+The run copies private stores into `root`. The folder `work` holds the outbox and the results.
+For each store in `shared_copy.stores`, the run makes empty write and work folders in `layers`.
+The box mounts these folders over a read-only copy of that store.
+Only programs in the box see the full view of a shared store.
+The run removes the layers before it releases the base.
+
+### The shared base
+
+The tool keeps bases in the private folder `shared_copy.folder` on the system disk.
+It locks the folder while it reads the record, removes unused bases and selects or makes a base.
+The record lists each base path, copy start time, store names, paths, patterns and completion status.
+The tool records an incomplete base before it copies the stores. It publishes the complete record in one atomic write.
+An unreadable record stops the run before any removal.
+Each run holds a shared lock on its base until cleanup ends.
+The tool removes a recorded base only with its exclusive lock. It skips busy bases until a later run.
+It replaces incomplete or expired bases and bases with different stores or patterns.
+
+`shared_copy.max_age_minutes` limits the age of a base when a run selects it.
+The run records, Git data and pictures can be older than the List by up to this limit.
+Both `run` and `prove` accept `--new-base` to copy the shared stores again.
+Always use `--new-base` for a proof of a live stop.
+
+### Staff and checkouts
+
 The copy reads its private staff file once. It includes each local showrunner's live document at its real path.
 Paused and exited showrunners count. The copy skips producer folders and documents on other machines.
 It skips documents that another store holds. A missing document or a nested store stops the copy.
@@ -67,9 +90,12 @@ Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py prove --r
 It makes a fresh copy and prints one line for each check. Exit 0 means that each check passed.
 The folder gets `report.json`, the outbox, the server log and the pictures.
 
-1. The scripted roles and the browser do each List operation. Each operation holds the marker of the run.
+1. The proof commits the marker in hanadocs and reads it with `git log`.
+   It publishes a picture with the marker and reads the picture and its record.
+   The scripted roles and the browser do each List operation with the marker.
 2. The escape checks try each way out of the box: the program files, a real socket, an ssh link, the scheduled job, the real server and the internet. Each one must fail.
 3. Each writable place of the box must be a folder of the copy.
+   For each writable overlay, the proof checks `upperdir` in the mount options. A missing write path fails the check.
 4. A search of the real stores, the send and alert records and the real server log must not find the marker.
 
 A failed check of parts 2 to 4 is a leak. Stop each use of the copy until the cause is repaired.

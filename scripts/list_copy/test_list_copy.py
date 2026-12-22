@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import override
@@ -14,7 +16,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.list_copy import inside, list_copy, manifest
+from scripts.list_copy import inside, list_copy, manifest, proof
 from scripts.list_copy.box import HOME, INSTALLED, OUTBOX, REAL_CODE, SealedCopy, copy_store
 from scripts.list_copy.manifest import Store
 from scripts.production import staff
@@ -39,6 +41,14 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(settings.checkouts, (manifest.EmptyCheckout(HOME / "main"),))
         with self.assertRaisesRegex(ValueError, "one main checkout"):
             _ = self.read("checkout.main=~/main one:~/work/one\n")
+
+    def test_shared_folder_settings(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rows = f"store.runs={folder}\nshared_copy.folder={folder.parent / 'bases'}\nshared_copy.max_age_minutes=15\n"
+        settings = self.read(rows + "shared_copy.stores=runs\n")
+        self.assertEqual(settings.base, manifest.BaseSettings(folder.parent / "bases", 15, settings.stores))
+        with self.assertRaisesRegex(ValueError, "no store row"):
+            _ = self.read(rows + "shared_copy.stores=missing\n")
 
     def test_a_store_inside_another_store_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "store list holds store orders"):
@@ -127,6 +137,32 @@ class CopyTests(unittest.TestCase):
         self.assertEqual((folder / "copy/private").stat().st_mode & 0o777, 0o700)
         self.assertEqual((folder / "copy/private/L1.md").read_text(encoding="utf-8"), "one")
 
+    def test_commit_during_object_copy(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        live, copied = folder / "live", folder / "copy"
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(live)], check=True)
+        initial = commit_repository(live, "Initial version", allow_empty=True)
+        history = live / ".git"
+        walk = os.walk
+
+        def objects_first(root: Path) -> Iterator[tuple[str, list[str], list[str]]]:
+            for current, folders, files in walk(root):
+                if Path(current) == history:
+                    folders.sort(key=lambda name: name != "objects")
+                elif Path(current) == history / "objects":
+                    folders.sort(key=lambda name: name == "pack")
+                elif Path(current) == history / "objects/pack":
+                    # The walk has listed every loose object. The new commit cannot enter the copy.
+                    _ = commit_repository(live, "Concurrent change", allow_empty=True)
+                yield current, folders, files
+
+        with patch.object(os, "walk", new=objects_first):
+            copy_store(Store("document_history", history), copied / ".git")
+        result = subprocess.run(["git", "-C", str(copied), "log", "-1", "--format=%H"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), initial)
+
     def test_a_missing_store_is_an_error(self) -> None:
         with self.assertRaisesRegex(FileNotFoundError, "store list is missing"):
             copy_store(Store("list", Path("/no/such/store")), Path("/no/such/copy"))
@@ -139,6 +175,17 @@ class SealTests(unittest.TestCase):
         self.assertTrue(list_copy.mount_checks(copy, [inside])[0]["passed"])
         self.assertFalse(list_copy.mount_checks(copy, [inside, "/home/one at /home/one"])[0]["passed"])
         self.assertFalse(list_copy.mount_checks(copy, [])[0]["passed"])
+        for target, options, accepted in (
+            ("/store", "upperdir=/copies/list-copy-1/layers/0/upper", True),
+            ("/store", "upperdir=/other/list-copy-1/upper", False),
+            ("/store", "lowerdir=/base", False),
+            ("/dev/shm/store", "upperdir=/other/upper", False),
+        ):
+            with self.subTest(target=target, options=options):
+                line = f"20 10 0:5 / {target} rw - overlay overlay rw,{options},workdir=/work"
+                with patch.object(Path, "read_text", return_value=line):
+                    writable = proof.writable_mounts()
+                self.assertEqual(list_copy.mount_checks(copy, [inside, *writable])[0]["passed"], accepted)
 
 
 @unittest.skipUnless(shutil.which("bwrap"), "this machine has no bwrap")
