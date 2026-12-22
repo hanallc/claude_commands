@@ -40,6 +40,7 @@ if __name__ == "__main__":
     # The CLI and decision recorder must use the same List classes.
     sys.modules["scripts.production.the_list"] = sys.modules[__name__]
 
+from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
@@ -2580,6 +2581,7 @@ def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Ca
     return found
 
 
+@admitted
 def rename_unit_references(identity: staff.StaffId, old: str, new: str, *, unique: bool) -> bool:
     """Change unit names and convert legacy owners to the fixed staff ID."""
     changed = False
@@ -7481,6 +7483,7 @@ def _send_unpause_notice(keeper: staff.StaffId, edit: ListEdit) -> None:
             deliver(keeper, edit.item.id, notice.request)
 
 
+@admitted
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
                        producer: staff.StaffId, *, source: str) -> ListItem:
     """Move an open item only while it belongs to the previous producer."""
@@ -11160,6 +11163,7 @@ def _refresh_goal(producer: staff.StaffId, *, note: tuple[str, str] | None = Non
         return goal.save(producer, saved, _goal_status(item))
 
 
+@admitted
 def goal_main(argv: list[str] | None = None) -> int:
     """Run the producer's main goal command."""
     parser = argparse.ArgumentParser(description=goal.__doc__)
@@ -11581,12 +11585,20 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     return notify_producer_assignment(item, keeper, keeper, caller=caller_id)
 
 
-@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = _parser(os.path.basename(sys.argv[0]))
     if argv is None:
         argv = sys.argv[1:]
     args = parser.parse_args(argv)
+    if cast(str, args.command) == "fire-scheduled":
+        with admission.operation(wait=False) as entered:
+            if entered is admission.Admission.STOPPED:
+                return 0
+            return _run_command(parser, argv, args)
+    return admitted(_run_command)(parser, argv, args)
+
+
+def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:
     name = cast(str, args.command)
     top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
     top_priority_words = cast(str | None, args.user_words) if name == "top-priority" else None

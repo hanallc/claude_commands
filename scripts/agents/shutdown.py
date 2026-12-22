@@ -5461,7 +5461,6 @@ def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
                       "pending": [str(member.id) for member in members]})
 
 
-@admitted
 def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
     """Repair saved unit names before clearing the rename notice."""
     from scripts.production import the_list, unit_queue

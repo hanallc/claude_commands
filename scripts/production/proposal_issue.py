@@ -852,12 +852,14 @@ def approver(issue: Issue) -> str:
     return SHOWRUNNER if issue.value("approved_by") == SHOWRUNNER else USER
 
 
+@admitted
 def approve(path: Path, fields: dict[str, str], by: str, approved_in: str, today: date) -> list[str]:
     """Record the approval and stage active. A showrunner approval keeps the approver of a user one."""
     with issue_lock(path):
         return _approve(path, fields, by, approved_in, today)
 
 
+@admitted
 def approve_from_review(path: Path, unit: staff.StaffId, today: date,
                         words: tuple[str, ...], *, check: Callable[[], object] | None = None) -> None:
     """Save the user's approval and Review answer in one write."""
@@ -876,6 +878,7 @@ def approve_from_review(path: Path, unit: staff.StaffId, today: date,
         _ = _write_approval(issue, read_issue(path), fields, today, review_words=words)
 
 
+@admitted
 def approve_unanswered(path: Path, fields: dict[str, str], by: str, approved_in: str, today: date) -> list[str]:
     """Approve as approve does, only while no answer is recorded, read under the same lock as the write."""
     with issue_lock(path):
@@ -893,7 +896,6 @@ def _approve(path: Path, fields: dict[str, str], by: str, approved_in: str, toda
     return _write_approval(issue, text, {"unit": unit, **actor}, today)
 
 
-@admitted
 def _write_approval(issue: Issue, text: str, fields: dict[str, str], today: date, *,
                     review_words: tuple[str, ...] = ()) -> list[str]:
     """Write the approval under the caller's issue lock."""

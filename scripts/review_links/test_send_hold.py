@@ -376,6 +376,42 @@ class HoldsTests(unittest.TestCase):
         self.assertEqual(replays.sent, [("/review", {}, b"words")])
         self.assertEqual(self.held_files(), [f"{waiting}.json", "not-a-hold.json"])
 
+    def test_a_list_stop_releases_sends_in_due_order_even_after_a_failure(self) -> None:
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                self.set_list_stop(admission.StopState.STOPPED)
+                folder = self.folder / str(restart)
+                started, finish = threading.Event(), threading.Event()
+                sent: list[bytes] = []
+
+                def replay(_path: str, _headers: Mapping[str, str], body: bytes) -> HeldResponse:
+                    sent.append(body)
+                    if body == b"first":
+                        started.set()
+                        _ = finish.wait(5)
+                        raise ConnectionError("The first send failed.")
+                    return OK
+
+                holds = Holds(folder, replay)
+                first = holds.hold("/review", {}, b"first", 0, request_id="f" * 24)["hold"]
+                second = holds.hold("/review", {}, b"second", 0, request_id="a" * 24)["hold"]
+                self.assertIs(holds.result(second, wait=0.4), HoldState.PENDING)
+                if restart:
+                    self.assertTrue(holds.stop_if_idle())
+                    holds = Holds(folder, replay)
+                    holds.recover()
+                    self.assertIs(holds.result(first, wait=0.4), HoldState.PENDING)
+                self.set_list_stop(admission.StopState.RELEASED)
+                try:
+                    self.assertTrue(started.wait(5))
+                    independent = holds.hold("/review", {}, b"new", 0)["hold"]
+                    self.assertEqual(holds.result(independent, wait=2), OK)
+                    self.assertIs(holds.result(second, wait=0.5), HoldState.PENDING)
+                finally:
+                    finish.set()
+                self.assertEqual(holds.result(second, wait=5), OK)
+                self.assertEqual(sent, [b"first", b"new", b"second"])
+
     def test_a_list_stop_keeps_each_hold_until_the_release_and_a_restart_sends_it_one_time(self) -> None:
         self.set_list_stop(admission.StopState.STOPPED)
         before = Replays()

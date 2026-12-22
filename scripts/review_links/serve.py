@@ -223,7 +223,7 @@ CONSOLE_NEWS_PATH = f"/{change_page.CONSOLE_FOLDER}/{console.NEWS_NAME}"
 FIXTURE_CONSOLE_PAGES = {"studio": studio_page.PAGE_PATH}
 # These sends change no List record, so a List stop does not hold them.
 OTHER_POST_PATHS = ATTACHMENT_PATHS | frozenset((
-    page_frame.PAGE_SAVE_REPORT_PATH, console_tune.PAGE_PATH, settings_page.PAGE_PATH, accounts_page.PAGE_PATH,
+    kill_action.PATH, page_frame.PAGE_SAVE_REPORT_PATH, console_tune.PAGE_PATH, settings_page.PAGE_PATH, accounts_page.PAGE_PATH,
     alerts_page.PAGE_PATH, QUOTA_AMOUNTS_PATH, AWS_IMAGE_READ_PATH, CONSOLE_NEWS_PATH))
 LIST_STOP_WAIT = "The server saved your action. It applies when the List is released."
 LEGACY_DELIVERED_PATH = f"/{change_page.CONSOLE_FOLDER}/delivered.html"
@@ -2080,7 +2080,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.pasted_image_read(route.query)
             return None
         if route.path == go_ledger.GO_CHECK_PATH:
-            self.go_check(route.query)
+            with list_admission.operation(wait=False) as entered:
+                if entered is list_admission.Admission.STOPPED:
+                    self.json_response(503, {"ok": False, "text": "The List is stopped. Check this Go again after the release."})
+                else:
+                    self.go_check(route.query)
             return None
         if route.path == console_tune.PAGE_PATH:
             self.tune_token(route.query)
@@ -6292,7 +6296,8 @@ class StudioSendHolds(send_hold.Holds):
     def __init__(self, folder: Path, replay: send_hold.Replay, *,
                  record_replay: send_hold.RecordHoldReplay = send_hold.replay_response,
                  tracked_paths: frozenset[str] = send_hold.NO_TRACKED_PATHS) -> None:
-        super().__init__(folder, replay, record_replay=record_replay, tracked_paths=tracked_paths)
+        super().__init__(folder, replay, record_replay=record_replay, tracked_paths=tracked_paths,
+                         other_paths=OTHER_POST_PATHS)
         self._held_unlinks: dict[str, list_page.HeldSequenceUnlink] = {}
 
     def picture_deletes(self) -> dict[str, send_hold.HeldFields]:
@@ -6528,14 +6533,19 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         self._studio_watch_staff: StudioWatchStaff | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
+        defer_moves = False
         if mode is ServerMode.LIVE:
+            list_admission.prepare()
             try:
                 console.remove_delivered_state(self.root)
             except Exception as error:
                 detail = " ".join(str(error).splitlines())
                 print(f"review-links Delivered cleanup: {detail}", file=sys.stderr)
             try:
-                tidy_wrapped.recover_review_moves(self.root)
+                with list_admission.operation(wait=False) as entered:
+                    defer_moves = entered is list_admission.Admission.STOPPED
+                    if not defer_moves:
+                        tidy_wrapped.recover_review_moves(self.root)
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
             try:
@@ -6589,8 +6599,6 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIST_FIXTURE:
             self.send_holds = FixtureSendHolds(self, replay)
         else:
-            # Each List operation of this server and of the List tools takes admission from now on.
-            list_admission.prepare()
             self.send_holds = StudioSendHolds(
                 self.root / send_hold.HOLD_FOLDER, replay, record_replay=self.review_attempts.record_hold_replay,
                 tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,
@@ -6627,6 +6635,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
             with reply_tokens.serving(self.store_folder):
                 try:
+                    if defer_moves:
+                        recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
                     recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
                     recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
                     recover("first message", partial(

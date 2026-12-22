@@ -7309,6 +7309,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
 }
 async function readTagResult(response){
  const result=await response.json();
+ if(response.status===202 && result.reason) return {held:result.reason};
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
@@ -7325,6 +7326,10 @@ async function saveListTag(key,edit,draft,undo){
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
+  if(result.held){
+   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
+   return true;
+  }
   saved=true;
  }catch(error){
   let message=error.message;

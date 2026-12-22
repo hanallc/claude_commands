@@ -1,18 +1,21 @@
 """Check admission, the drain, the backup, the restore and the recovery from each state."""
 from __future__ import annotations
 
+import io
 import os
 import signal
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, redirect_stderr
+from datetime import date
 from pathlib import Path
 from typing import IO, cast, override
 from unittest.mock import patch
 
+from scripts.lib import file_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_copy import manifest
 from scripts.list_stop import admission, backup, list_stop
@@ -161,6 +164,52 @@ class ListStopTest(unittest.TestCase):
         with patch.dict("os.environ", {"SHOWRUNNER_STATE_DIR": str(read_only)}):
             self.assertEqual(change(1), 2)
         self.assertEqual(list(read_only.iterdir()), [])
+
+    def test_list_writers_wait_before_the_first_record_read(self) -> None:
+        from scripts.production import proposal_issue, staff, the_list
+        from scripts.review_links import move_question_history
+
+        class AdmissionWait(Exception):
+            pass
+
+        class WaitNotice(io.StringIO):
+            @override
+            def write(self, text: str, /) -> int:
+                if "The List is stopped." in text:
+                    raise AdmissionWait
+                return super().write(text)
+
+        home = self.root.parent / "home"
+        home.mkdir()
+        admission.write(admission.StopRecord("test", StopState.SWITCHED, self.root.parent / "backup"))
+        keeper, unit = staff.StaffId("keeper"), staff.StaffId("unit")
+        issue, today = home / "proposal.md", date.today()
+        writers: dict[str, Callable[[], object]] = {
+            "goal": lambda: the_list.goal_main(["card"]),
+            "producer": lambda: the_list.move_open_producer(keeper, "L2", keeper, unit, source="test"),
+            "rename": lambda: the_list.rename_unit_references(unit, "old", "new", unique=True),
+            "history": move_question_history.main,
+            "approval": lambda: proposal_issue.approve(issue, {}, "user", "owner", today),
+            "review": lambda: proposal_issue.approve_from_review(issue, unit, today, ()),
+            "unanswered": lambda: proposal_issue.approve_unanswered(issue, {}, "user", "owner", today),
+        }
+        argv = ["move_question_history", "--live", "--root", str(home), "--output", str(home.parent / "output")]
+        with (patch.dict(os.environ, {"HOME": str(home), "STAFF_FILE": str(home / "staff.json")}),
+              patch.object(sys, "argv", argv), redirect_stderr(WaitNotice())):
+            for name, writer in writers.items():
+                with self.subTest(writer=name), self.assertRaises(AdmissionWait):
+                    _ = writer()
+
+    def test_fire_scheduled_skips_the_drain_and_the_stop(self) -> None:
+        command = [sys.executable, "-m", "scripts.production.the_list", "fire-scheduled", "--interval-seconds", "60"]
+        environment = dict(os.environ, HOME=str(self.root.parent), STAFF_FILE=str(self.root.parent / "staff.json"))
+        with file_lock.exclusive(self.root / admission.GATE_LOCK):
+            drain = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+        admission.write(admission.StopRecord("test", StopState.SWITCHED, self.root.parent / "backup"))
+        stopped = subprocess.run(command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+        for phase, result in (("drain", drain), ("stop", stopped)):
+            with self.subTest(phase=phase):
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_recovery_from_each_state_after_the_tool_dies(self) -> None:
         for state in StopState:

@@ -18,6 +18,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
+from scripts.list_stop.admission import admitted
 from scripts.production import change_review, change_routing, list_exchange as ex, list_records, staff, the_list, update_registration
 from scripts.review_links import answer_sources, image_store, new_item_dialog, question_record, review_events, review_items
 
@@ -519,6 +520,7 @@ def move(root: Path, output: Path, *, live: bool = False) -> Move:
         return result
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--root", type=Path, required=True)
