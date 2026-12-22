@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TypedDict, cast, override
 
 from scripts.lib import conf
+from scripts.lib.process_failure import failure_detail
 from scripts.list_copy import manifest
 from scripts.list_copy.box import BOX_ADDRESS, INSTALLED, LIBRARY, OUTBOX, REPORT, SEND_OUTCOME
 from scripts.production import staff
@@ -74,8 +75,7 @@ class ScriptedRole:
                                 env={**os.environ, "CLAUDE_CODE_SESSION_ID": self.row.current_session},
                                 text=True, timeout=120, check=False)
         if result.returncode:
-            words = result.stderr.strip() or result.stdout.strip()
-            raise RuntimeError(f"{program.name} {arguments[0]} ended with {result.returncode}: {words}")
+            raise RuntimeError(f"{program.name} {arguments[0]} ended with {result.returncode}: {failure_detail(result)}")
         return result
 
 

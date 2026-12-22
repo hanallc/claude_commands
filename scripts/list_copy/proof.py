@@ -22,7 +22,7 @@ from typing import TypedDict, cast
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from scripts.lib import conf
+from scripts.lib import conf, live_settings
 from scripts.list_copy import manifest
 from scripts.list_copy.box import HOME, INSTALLED, LIBRARY, REPORT
 from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox
@@ -201,17 +201,12 @@ class Operations:
             page.server.stop()
             try:
                 config = shutil.copytree(conf.directory(), Path(folder) / "config", copy_function=shutil.copyfile)
+                key, new = "states.queued.shown", f"Ready {self.marker[-4:]}"
                 with patch.dict(os.environ, CONF_DIR=str(config)):
                     page.server.start()
-                path = config / "workflow.conf"
-                original = path.read_text(encoding="utf-8")
-                key = "states.queued.shown"
-                old = conf.read(path).text(key)
-                new = f"Ready {self.marker[-4:]}"
-                page.workflow_picture(old, "workflow-before")
-                updated = re.sub(rf"^{re.escape(key)}=.*$", f"{key}={new}", original, flags=re.MULTILINE)
-                _ = path.write_text(updated, encoding="utf-8")
-                page.workflow_picture(new, "workflow-after")
+                    page.workflow_picture(conf.read("workflow").text(key), "workflow-before")
+                    _ = live_settings.write_live("workflow", key, new)
+                    page.workflow_picture(new, "workflow-after")
             finally:
                 page.server.stop()
                 page.server.start()
