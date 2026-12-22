@@ -3311,35 +3311,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         with ExitStack() as claims:
             self.review_item_post(server, fields, token, valid_token, claims, limits=limits, size=size)
 
-    def new_item_title_refusal(self, fields: dict[str, object], limits: new_item_dialog.NewItemLimits
-                               ) -> review_submissions.FreshTitleRefusal | None:
-        """Refuse a fresh title or let a pending draft recover its saved item."""
-        if "page_capture" in fields or "discard_capture" in fields:
-            return None
-        list_title = (new_item_dialog.is_list_submission_page(fields.get("page"))
-                      or fields.get("page_recipient") == new_item_dialog.PageRecipient.PRODUCER
-                      or fields.get("kind") in (new_item_dialog.SubmissionKind.BUG,
-                                                new_item_dialog.SubmissionKind.INVESTIGATION,
-                                                *new_item_dialog.LIST_KINDS))
-        if list_title and isinstance(words := fields.get("words"), str):
-            try:
-                new_item.require_submitted_title(words, fields.get("kind"))
-            except list_records.ListError as error:
-                draft = fields.get("request_id")
-                refusal = review_submissions.FreshTitleRefusal(str(error))
-                if (isinstance(draft, str) and review_submissions.is_draft_id(draft)
-                        and new_item.has_filing_record(draft, receipt_only=False)):
-                    return None if new_item.has_filing_record(draft, receipt_only=True) else refusal
-                try:
-                    request = new_item_dialog.read_request(fields, has_capture="capture_key" in fields, limits=limits)
-                    if (review_submissions.may_recover_legacy_draft(request, limits)
-                            or new_item.has_filing_record(request.request_id, receipt_only=True)):
-                        return refusal
-                except (ValueError, RecursionError):
-                    pass
-                raise refusal from error
-        return None
-
     def review_item_post(self, server: ReviewLinksServer, fields: dict[str, object], token: object,
                          valid_token: bool, claims: ExitStack, *, limits: new_item_dialog.NewItemLimits,
                          size: int) -> None:
@@ -3376,7 +3347,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 server.page_captures.discard(new_item_dialog.read_capture_key(fields["discard_capture"]))
                 self.json_response(200, {})
                 return
-            title_refusal = self.new_item_title_refusal(fields, limits) if valid_token else None
             has_capture_metadata = "defer_capture" in fields
             deferred: new_item_dialog.SubmissionCaptureIntent = new_item_dialog.NoDeferredCapture.ABSENT
             request: new_item_dialog.NewItemRequest | new_item_dialog.UnverifiedDraftRetry | None = None
@@ -3397,8 +3367,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
             if not list_draft_id:
                 try:
-                    if title_refusal is not None and browser_draft:
-                        raise title_refusal
                     if not valid_token:
                         raise new_item_dialog.SubmissionScreenshotExpired()
                     check_live_body_size()
@@ -3422,8 +3390,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                     and review_submissions.DRAFT_ID.fullmatch(draft))
                             or not new_item_dialog.capture_key_matches_draft(key, draft)):
                         raise record_store.SubmissionError("The screenshot belongs to another draft.")
-                    if (title_refusal is None and has_capture_metadata
-                            and isinstance(page, str) and page in page_frame.OWNER_PAGES):
+                    if has_capture_metadata and isinstance(page, str) and page in page_frame.OWNER_PAGES:
                         deferred = new_item_dialog.DeferredCaptureIntent(
                             key, draft, server.stage_page_capture(key, page, fields["defer_capture"], limits=limits))
             except record_store.SubmissionError as error:
@@ -3488,7 +3455,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
                     submission = review_submissions.ListDraftSend(
                         list_draft_id, prepare_list_draft, check_first_send=check_live_body_size, preview=preview,
-                        title_refusal=title_refusal,
                         verify_author=verify_author if "caller" in fields else review_submissions.NewItemAuthor.DECIDING_USER)
                     created = server.review_cache.create_submission(
                         submission, limits=limits, capture_intent=deferred, capture_target=capture_target,
@@ -3506,7 +3472,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                           if authorization is not None else nullcontext()):
                         created = server.review_cache.create_submission(
                             request, limits=limits, screenshot=screenshot, capture_requested=capture_requested,
-                            refusal=refusal or title_refusal,
+                            refusal=refusal,
                             capture_intent=deferred, capture_target=capture_target, initial_delivery=initial_delivery)
                 saved = created.saved
                 details = saved.details
@@ -6027,8 +5993,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if fields.get("kind") == new_item_dialog.SCHEDULED_KIND:
                             scheduled = new_item_dialog.read_scheduled_request(fields)
                             _ = new_item.check_scheduled_request(scheduled, live_words_limit=limits.words_chars)
-                        elif route.path == review_page.NEW_ITEM_PATH:
-                            _ = self.new_item_title_refusal(fields, limits)
                     except record_store.SubmissionError as error:
                         self.hold_admission_refusal(route.path, 400, str(error))
                         return
