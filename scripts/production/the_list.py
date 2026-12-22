@@ -4529,9 +4529,8 @@ def save_moved_investigations(keeper: staff.StaffId, identity: str, moved: Moved
         for name in INVESTIGATION_FIELDS:
             if getattr(item, name) != getattr(changed, name):
                 stored.fields[name] = encoded[name]
-        before = _folder_stamp(store.folder())
-        _publish_item(store, changed, stored)
-        _record_handoffs(store.owner, changed, before)
+        # The new file stamp invalidates the projection and the handoff index.
+        store.write(identity, stored.fields, stored.body)
 
 
 def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestion) -> None:
