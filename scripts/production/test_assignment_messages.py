@@ -73,7 +73,7 @@ class AssignmentMessagesTests(unittest.TestCase):
             _ = self.fixture.command("add", "--item-type", "Task", "--title", "Check the plan",
                                      "--owner", OWNER.id, "--source", MORTY.name)
 
-        commands: tuple[Callable[[], object], ...] = (self.add_item, update, self.scheduled, start)
+        commands: tuple[Callable[[], object], ...] = (self.add_item, update, self.scheduled, start, start)
         for number, command in enumerate(commands, 1):
             with self.subTest(command=command.__name__):
                 if number == 2:
@@ -85,10 +85,18 @@ class AssignmentMessagesTests(unittest.TestCase):
                 if command is start:
                     self.assertEqual(list(notices), [f"list-start:{MORTY.id}:{item.id}"])
                     self.assertIs(the_list.feedback_notice_time(item), list_records.NoTimestamp.UNSET)
+                    if number == 5:
+                        _ = the_list.close(MORTY.id, item.id, "Done.", source="nate")
+                        self.recover()
+                        self.assertFalse(self.attempts)
+                        self.assertFalse(the_list.feedback_requests(list_records.load(MORTY.id, item.id)))
+                        continue
                     self.recover()
                     self.recover()
                     self.assertEqual(self.attempts, list(notices))
                     self.assertEqual(self.delivered, [(OWNER.id, f"Start {item.id}: Check the plan", False)])
+                    self.attempts.clear()
+                    self.delivered.clear()
                     continue
                 self.assertEqual(len(notices), 2)
                 self.assertIs(the_list.feedback_notice_time(item), list_records.NoTimestamp.UNSET)

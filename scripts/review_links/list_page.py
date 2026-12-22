@@ -5069,7 +5069,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         question_id = fields["question_id"][0]
         changed_item = the_list.answer_question(keeper, identity, question_id, answer,
                                                 new_item_dialog.optional_feedback(words), request)
-        unapplied_saves.clear(root, keeper, identity)
+        unapplied_saves.clear(root, keeper, identity, question_id)
         saved_request = the_list.answer_request(changed_item, question_id)
         delivery = _notice_delivery(keeper, changed_item, saved_request, status or change_page.DeliveryStatus(root))
     elif action == "turn-into":
@@ -5235,6 +5235,8 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             if not (starts or retry):
                 raise
             deliver(notice)
+            if isinstance(error, (OSError, the_list.ActionChanged, conf.Unusable)):
+                raise
             raise list_records.ListError(f"{identity} started. The top priority save failed. {error}") from error
         if saved.notice.can_deliver():
             outcome = "saved" if isinstance(saved.notice.priority, list_records.PriorityWordsRequest) else "unknown"
@@ -5506,7 +5508,8 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *, go_id: str = ""
                 if _remove_unheld_go(ledger, keeper, identity, entry["go_id"]) is False:
                     raise GoSavedUnsent(str(error)) from error
                 raise
-    unapplied_saves.clear(ledger, keeper, identity)
+    if not previous:
+        unapplied_saves.clear(ledger, keeper, identity, ask_id)
     try:
         state = action_state(keeper, item, review_records=review_records, include_detail=True,
                              top_priority=TopPriority.SHOWN)
@@ -5533,12 +5536,11 @@ def save_go_no(root: Path, body: str, *, replay: bool = False) -> GoNo:
     if replay:
         for ask in item.asks:
             if ask.ask_id == ask_id and isinstance(ask.status, list_records.GoClosedNo):
-                unapplied_saves.clear(root, keeper, identity)
                 return GoNo(keeper, item, ask)
     if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
         raise the_list.ActionChanged("This request is no longer open.")
     closed = the_list.close_go_no(keeper, identity, ask_id, source="nate")
-    unapplied_saves.clear(root, keeper, identity)
+    unapplied_saves.clear(root, keeper, identity, ask_id)
     return GoNo(keeper, item, closed)
 
 
@@ -12789,6 +12791,11 @@ async function saveListTitle(key,signed,before,title){
  try{
   const result=await postListEdit(body,'The title could not be saved.',reason=>
    item?.dataset.key===key ? refreshRefusedListOverlay(item,view,{reason}) : undefined);
+  if(result.applied===false){
+   saved=true;
+   if(item?.dataset.key===key && view!==tableView) await refreshRefusedListOverlay(item,view);
+   return null;
+  }
   if(typeof result.title!=='string' || typeof result.title_sort!=='string')
    throw new Error('The saved title could not be read.');
   saved=true;
@@ -12982,6 +12989,13 @@ async function submitDescriptionEditor(form){
   const body=new URLSearchParams({keeper,id,request:freshListRequest(form.dataset.request),token:form.dataset.token,
    action:'edit-description',words:JSON.stringify([before,words]),until:''});
   const result=await postListEdit(body,'The description could not be saved.');
+  if(result.applied===false){
+   saved=true;
+   text.replaceChildren(...previous);
+   const card=activeListCard();
+   if(card?.item===item && card.view!==tableView) await refreshRefusedListOverlay(item,card.view);
+   return;
+  }
   if(typeof result.description!=='string' || typeof result.description_html!=='string')
    throw new Error('The saved description could not be read.');
   saved=true;

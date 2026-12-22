@@ -3609,8 +3609,10 @@ const until=async(test,message)=>{
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "set_producer_top_item", side_effect=name_top_item) as write):
             _ = the_list.close(morty.id, closed.id, "Done", source="nate")
+            _ = self.post_kept(studio_page.PAGE_PATH, urlencode(fields(closed)), "Make top priority", "")
+            self.assertEqual(list_records.load(morty.id, closed.id).state, list_records.ItemState.CLOSED)
             refusals = ((list_page.PAGE_PATH, {**fields(item), "token": "bad"}, "", 400),
-                        (studio_page.PAGE_PATH, fields(closed), "", 400),
+
                         (studio_page.PAGE_PATH, {**fields(item), "token": "bad"}, "", 400),
                         (studio_page.PAGE_PATH, fields(item), "https://elsewhere.invalid", 403))
             for path, body, origin, status in refusals:
@@ -3759,9 +3761,9 @@ const until=async(test,message)=>{
             fields = self.studio_clear_form(morty.id, item)
             _ = the_list.update(morty.id, item.id, {"producer": dwight.id}, source="nate")
             newer = staff.set_producer_top_item(dwight.id, staff.TopItem(item.number))
-            status, response = self.post(studio_page.PAGE_PATH, urlencode(fields))
-            self.assertEqual(status, 400, response)
-            self.assertIn(b"The producer changed", response)
+            kept = self.post_kept(studio_page.PAGE_PATH, urlencode(fields), "Clear top priority", fields["words"])
+            self.assertIn("The producer changed", kept.reason)
+            self.assertEqual(kept.producer, dwight.id)
         self.assertEqual(staff.by_id(dwight.id), newer)
 
     def test_studio_clear_priority_checks_the_signed_item_and_saves_without_delivery(self) -> None:
@@ -4379,24 +4381,30 @@ const until=async(test,message)=>{
             result = browser.command('Runtime.evaluate', {'awaitPromise': True, 'returnByValue': True,
                 'expression': r"""
 (async()=>{
- const notice=document.querySelector('[data-review-card-notice]');
+ const fetchBefore=window.fetch;
  const result=new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{
-   if(notice.hidden || !notice.textContent.startsWith('Not saved:')) return;
-   observer.disconnect();
-   resolve([notice.textContent,selectedForm.elements.feedback.value,selectedForm.isConnected]);
-  });
-  observer.observe(notice,{subtree:true,childList:true,characterData:true,attributes:true});
+  window.fetch=async(...args)=>{
+   const response=await fetchBefore(...args);
+   if(response.headers.get('Content-Type')?.includes('application/json')){
+    const reply=await response.clone().json();
+    if(reply.kept || !response.ok) resolve([response.status,reply.applied,reply.words_saved]);
+   }
+   return response;
+  };
  });
  selectedForm.querySelector('button[value="answer"]').click();
- return await result;
+ try {return await result;} finally {window.fetch=fetchBefore;}
 })()
 """}, browser.session)
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
-            self.assertEqual(value, [f'Not saved: {review_page.REVIEW_REVISION_CHANGED}', words, True])
+            self.assertEqual(value, [200, False, True])
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
-            sent.assert_not_called()
+            sent.assert_called_once()
+            saved = list_records.load(keeper, identity)
+            feedback, = (row for row in the_list.feedback_requests(saved).values() if row.action == "not-applied")
+            self.assertEqual((feedback.form_words, feedback.recipient), (words, saved.producer))
+            self.assertIn(words, str(sent.call_args))
 
     def test_studio_and_full_review_card_load_attachments_from_the_same_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
