@@ -53,7 +53,6 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               inline_modules, module_name)
 from scripts.style import _rule_request, rules, style_config, style_finding
 from scripts.style import style_ledger
-from scripts.style.style_ledger import _check_publication_source, _publication_command, _published_checkpoint
 from scripts.style import style_reader
 from scripts.style import style_next_adapter, style_stage_times
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
@@ -1376,6 +1375,40 @@ def approved_ticket(
     return ApprovedTicket(findings, reservation.moves, reservation.editable_paths)
 
 
+@contextmanager
+def _publication_command(repo: Path) -> Generator[style_ledger.Ledger]:
+    """Open the ticket reader before the command takes a publication lock."""
+    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+        with style_ledger.open_ledger(repo) as ledger:
+            yield ledger
+        return
+    try:
+        with _rule_request.session(), style_ledger.open_ledger(repo) as ledger:
+            yield ledger
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(str(error)) from error
+
+
+@contextmanager
+def _source_check() -> Generator[Callable[[dict[str, object]], bool] | None]:
+    """Use the ticket extension for immutable source facts outside the ledger transaction."""
+    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+        yield None
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        writer = style_reader.TicketWriter(connection)
+
+        def check(request: dict[str, object]) -> bool:
+            row = cast(tuple[str], writer.connection.execute(
+                "SELECT style_ticket_write('decide-checkpoint', ?)", (json.dumps([request]),)).fetchone())
+            reply = cast(dict[str, object], json.loads(row[0]))
+            if "refused" in reply:
+                raise style_ledger.LedgerError(str(reply["refused"]))
+            return bool(reply["result"])
+
+        yield check
+
+
 def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: str, *, session_dir: str = "") -> None:
     """Allow paths outside the findings of an approved proposal ticket, and print the ticket's widened paths."""
     with _publication_command(repo) as ledger:
@@ -1743,13 +1776,17 @@ def checkpoint_source(ledger: style_ledger.Ledger, repo: Path, ticket: style_led
 def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str, message: str) -> str:
     """Publish the gated candidate and release its reservation before another publication."""
     repo = repo.resolve()
-    with _publication_command(repo) as ledger:
+    with _publication_command(repo) as ledger, _source_check() as check:
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             ticket = ledger.ticket_get(ticket_id)
             ledger.check_blocked_needs(ticket)
             checked_plan = ledger.open_ticket_reservation(ticket)
-            if _published_checkpoint(ledger, ticket):
+            if check is not None:
+                published = check({"published": ticket["state"]})
+            else:
+                published = ticket["state"] == "checkpointed"
+            if published:
                 return ticket["checkpoint"]
             ledger.check_ticket_pipeline(ticket_id)
             isolated = isolated_ticket_source(ledger, ticket)
@@ -1772,11 +1809,11 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
             _ = recover_publication(repo, ledger)
             current = ticket_snapshot(ledger, ticket, repo) if isolated else style_footprint.worktree_commit(repo)
             head = git(repo, "rev-parse", "HEAD").strip()
-            if style_config.ticket_source() is style_config.ReaderSource.RUST:
-                _check_publication_source(ledger, parent, head)
+            if check is not None:
+                _ = check({"source": [parent, head]})
                 actual_tree = git(repo, "rev-parse", current + "^{tree}").strip()
                 tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
-                _check_publication_source(ledger, tree, actual_tree)
+                _ = check({"source": [tree, actual_tree]})
             else:
                 if (head != parent or git(repo, "rev-parse", current + "^{tree}").strip()
                         != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
