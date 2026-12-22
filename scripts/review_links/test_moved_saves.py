@@ -14,12 +14,13 @@ from urllib.parse import urlencode
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
+from scripts.production import family_move, investigation, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_exchange import ConversationAction, Nate
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
+from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, moved_saves, new_item_dialog
 from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_receipts, send_hold
@@ -535,6 +536,39 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(unread(), [])
         self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
         self.assertEqual(unread(), [])
+
+    def test_new_investigation_waits_on_its_item_for_a_producer(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        family_move.write_plan(family_move.Plan(Family.INVESTIGATIONS, row.keeper, ()))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.INVESTIGATIONS: Route.MOVED})
+        producer = fixture_member("producer", name="layout-owner")
+        unavailable = review_submissions.ListFilingUnavailable("Cannot read the producer map.")
+
+        def send() -> tuple[review_submissions.SavedSubmission, list_records.ListItem]:
+            request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, producer.id),
+                              page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+            saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+            record = saved.record
+            assert isinstance(record, investigation.Investigation)
+            assert isinstance(record.list_destination, ListDestination)
+            return saved, list_records.load(row.keeper, f"L{record.list_destination.number}")
+
+        with patch.object(review_submissions, "_list_filing_producer", return_value=unavailable):
+            saved, item = send()
+            self.assertEqual((item.owner, item.producer), (producer.id, row.keeper))
+            with self.assertRaisesRegex(OSError, "Cannot read the producer map"):
+                review_actions.ensure_submission_list_item(saved.address)
+            self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.ListFilingUnavailable)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for _ in range(2):
+                review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
+            sent.assert_called_once()
+        self.assertEqual(list_records.load(row.keeper, item.id).producer, producer.id)
+        self.assertIsInstance(review_submissions.list_filing_route(saved), dict)
+        before = {item.id for item in the_list.records(row.keeper)}
+        with patch.object(record_store, "list_keeper", return_value=None), self.assertRaisesRegex(OSError, "no active producer"):
+            _ = send()
+        self.assertEqual({item.id for item in the_list.records(row.keeper)}, before)
 
     def moved_submission(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
         """File one old question of nate, give it a List item and register it as the move does."""

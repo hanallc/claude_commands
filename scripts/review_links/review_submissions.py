@@ -1412,10 +1412,11 @@ class PendingSelectedFiling:
 
 @dataclass(frozen=True)
 class ListFilingUnavailable:
-    """The List row has no producer that can take it."""
+    """The List row has no producer that can take it. A new item can use item_route until the producer is known."""
 
     reason: str
     retry: PendingSelectedFiling | PendingProducerFiling = PendingSelectedFiling()
+    item_route: ListFilingRoute | NoListFiling = field(default=NoListFiling(), compare=False)
 
 
 def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
@@ -1475,13 +1476,14 @@ def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
             name = members.page_name(author, unavailable=author) if isinstance(author, str) else author.value
             source = f"{name} via /new_item"
     producer = _list_filing_producer(member, members)
-    if isinstance(producer, ListFilingUnavailable):
-        return replace(producer, retry=filing)
-    route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
+    producer_id = keeper.id if isinstance(producer, ListFilingUnavailable) else producer.id
+    route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer_id, unit="", source=source)
     if isinstance(author, str):
         route["author"] = author
     if base_kind(member.kind) == "unit":
         route["unit_id"] = member.id
+    if isinstance(producer, ListFilingUnavailable):
+        return replace(producer, retry=filing, item_route=route)
     return route
 
 
@@ -1570,8 +1572,12 @@ def retry_list_filing_route(saved: SavedSubmission, unavailable: ListFilingUnava
             return current
         raise OSError(f"Cannot read the reserved List route for {saved.id}.")
     route = resolve_filing_route(unavailable, saved.owner, saved.id, saved.details.notice, members)
-    _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
+    save_filing_route(saved, route)
     return route
+
+
+def save_filing_route(saved: SavedSubmission, route: ListFilingRoute) -> None:
+    _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
 
 
 def resolve_filing_route(unavailable: ListFilingUnavailable, owner: staff.StaffId, label: str,
@@ -2037,7 +2043,7 @@ def _file_question_in_owner_store(recipient: staff.StaffRow, title: str, members
 def _file(kind: SubmissionKind, recipient: staff.StaffRow, words: str, details: ReviewSubmission,
           members: staff.StaffSnapshot, folder: Path | NoNativeFolder,
           before_write: Callable[[str, Path], None],
-          route: ListFilingRoute | ListFilingUnavailable | NoListFiling,
+          route: ListFilingRoute | NoListFiling,
           *, moved_question: bool = False) -> NativeSubmittedRecord:
     title = title_for_kind(kind, words)
     why = f"{recipient.name} answers this"
@@ -2942,9 +2948,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
                 label = workflow.read().word(list_records.ItemType.PROPOSAL)
                 raise SubmissionError(f"Cannot file the {label} on the List: {route.reason}")
+            item_route = route.item_route if isinstance(route, ListFilingUnavailable) else route
             if (_is_investigation(address) and isinstance(route, ListFilingUnavailable)
-                    and list_settings.is_moved(list_settings.Family.INVESTIGATIONS)):
-                route = resolve_filing_route(route, recipient.id, request_id, notice, current)
+                    and isinstance(item_route, NoListFiling) and list_settings.is_moved(list_settings.Family.INVESTIGATIONS)):
+                # The kept save holds the words and pictures. The server repeats it until the List has a keeper.
+                raise OSError(f"Cannot file {request_id} on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
@@ -3007,7 +3015,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     new_item_dialog.log_page_send(request.page, request_id)
                 if browser_draft and (not isinstance(hint, NoRequestFile) or (folder / "images").exists()):
                     _discard_unfiled_send(folder)
-                record = _file(kind, recipient, words, details, current, destination, before_write, route,
+                record = _file(kind, recipient, words, details, current, destination, before_write, item_route,
                                moved_question=moved_question)
             except Exception:
                 if not browser_draft or not staging_started:
