@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.list_stop.admission import admitted
 from scripts.lib import build_folders
 from scripts.direct import plan_history
 from scripts.agents import remote
@@ -756,6 +757,7 @@ def write_manifest(page: BranchPage) -> None:
     atomic_file.write_bytes_atomic(page.folder / MANIFEST, json.dumps(manifest).encode("utf-8"), mode=0o600)
 
 
+@admitted
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--list", action="store_true", help="print names and count without publishing a page")

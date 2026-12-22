@@ -308,7 +308,8 @@ Loop/verbose only:
    `Checkpoint <short hash> — phase N: <title>.` with its push note, if any.
    This report follows successful release when the phase was active.
 10. In a production unit, run
-   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id>`.
+   `~/.claude/scripts/lib/py ~/.claude/scripts/direct/progress_history.py review-trial --session-dir "${SESSION_DIR}" --phase-id <phase id> --started <start time of this work, ISO with zone>`.
+   Use the same time that the checkpoint notice sends as `Started`.
    Keep the line for <ProductionUnit/> item 3's checkpoint notice.
 </CheckpointCommit>
 

@@ -19,7 +19,7 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.agents import worker_lifecycle
 from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lib import conf, free_space, test_hang_guard
@@ -97,7 +97,7 @@ class FloorSweepTests(unittest.TestCase):
 
         settings = eligibility.probe_settings(conf.read(self.settings))
         old, new, absent, malformed = (
-            offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
+            offload.MacClaimProbe(name, offload_folder_record.SavedOffloadFolder(self.root / (name + ".folder")))
             for name in ("old", "new", "absent", "malformed")
         )
         _ = malformed.folder.path.write_text("relative/path\n")
@@ -146,7 +146,7 @@ class FloorSweepTests(unittest.TestCase):
         _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
         settings = eligibility.probe_settings(conf.read(self.settings))
         record = self.root / "hana.folder"
-        claim = offload.MacClaimProbe("hana", offload.SavedOffloadFolder(record))
+        claim = offload.MacClaimProbe("hana", offload_folder_record.SavedOffloadFolder(record))
         commands = (
             "osascript() { printf '176093659136\\n'; }\n"
             + "hostname() { printf 'fixture-mac\\n'; }\n"
@@ -352,7 +352,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
             _ = write_config_fixture(self.settings, f"mirror_root={root}\n")
             relative = root.removeprefix("~/")
             near = relative.replace(".", "X", 1) if "." in relative else relative.replace("-", "X", 1)
-            for scope in (offload.ALL_MIRRORS, self.repository):
+            for scope in (offload_folder_record.ALL_MIRRORS, self.repository):
                 with self.subTest(root=root, scope=type(scope).__name__):
                     script = offload.mirror_selector_script(scope)
                     suffix = "/hana" if isinstance(scope, eligibility.KnownRepository) else ""
@@ -442,7 +442,7 @@ select_leftovers
         _ = write_config_fixture(self.settings,
             f"mirror_root={root}\nsweep_floor_roots=/tmp ~/rust {root}\n")
         self.assertEqual(offload.mac_mirror_root().relative, "fixture-mirrors")
-        self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload.ALL_MIRRORS))
+        self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload_folder_record.ALL_MIRRORS))
         _, roots = sweep.mac_floor_settings(conf.read(self.settings))
         self.assertIn(root, roots)
 
