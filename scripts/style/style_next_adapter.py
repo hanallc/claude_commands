@@ -27,7 +27,9 @@ from scripts.lib import berth_board
 from scripts.production import record_store
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.proposal_issue import Refusal, require_generated_body
-from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
+from scripts.style import declarations, rules, style_config, style_ledger, style_proposals, style_stage_times
+from scripts.style.refill_findings import encode_proof
+from scripts.style.style_ledger import _decision, _inventory_writer
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
 
@@ -217,7 +219,23 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
                        pins, NoLedgerRevision() if revision is None else _revision_number(revision))
 
 
+def _selection_check(action: str, *inputs: object) -> dict[str, object]:
+    reply = json_object(_decision(_inventory_writer(), "follow-" + action, *inputs))
+    if "stale" in reply:
+        raise StaleSelection("stale selection: " + json_text(reply["stale"]))
+    return reply
+
+
 def check_current(observed: Observation, live: Observation) -> None:
+    if style_config.ticket_source() == style_config.ReaderSource.RUST:
+        def fields(state: Observation) -> dict[str, object]:
+            revision = state.ledger_revision
+            return {"main tip": state.main_tip, "synced tip": state.synced_tip, "unit tip": state.unit_tip,
+                    "rule pins": dict(state.rule_pins),
+                    "ledger revision": revision.value if isinstance(revision, PresentLedgerRevision) else None}
+
+        _ = _selection_check("current", fields(observed), fields(live))
+        return
     """Refuse the write when any observed field moved after the reply was computed."""
     for name, before, after in (("main tip", observed.main_tip, live.main_tip),
                                 ("synced tip", observed.synced_tip, live.synced_tip),
@@ -477,16 +495,35 @@ def _follow_matches(claim: Mapping[str, object], outcome: style_ledger.Declarati
 
 def _follow_claimed_mutations(ledger: style_ledger.Ledger, identities: tuple[str, ...], tip: str,
                               claims: Sequence[Mapping[str, object]]) -> None:
-    if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
-            or len(set(identities)) != len(identities)):
-        raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
-    if ledger.synced_commit() != tip:
-        raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
-    mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
+    rust = style_config.ticket_source() == style_config.ReaderSource.RUST
+    if rust:
+        selected = _selection_check("candidates", identities, tip, ledger.synced_commit(), claims)
+        mutations = {identities[index]: claims[index] for index in map(json_integer, json_list(selected["mutations"]))}
+    else:
+        if (tuple(json_text(claim["finding_id"]) for claim in claims) != identities
+                or len(set(identities)) != len(identities)):
+            raise StaleSelection("stale selection: the follow outcomes do not match the candidate IDs")
+        if ledger.synced_commit() != tip:
+            raise StaleSelection(f"stale selection: the synced tip moved from {tip} before follow")
+        mutations = {json_text(claim["finding_id"]): claim for claim in claims if _follow_mutates_finding(claim)}
     if not mutations:
         return
 
     def validate(reading: style_ledger.DeclarationReading) -> None:
+        if rust:
+            anchors = {outcome.finding.finding_id: {"commit": anchor.commit, "path": anchor.path, "line": anchor.line}
+                       for outcome in reading.outcomes
+                       if isinstance(anchor := ledger.finding_anchor(outcome.finding), style_ledger.FindingAnchor)}
+            checked = _selection_check("proof", tip, tuple(mutations.values()), encode_proof(reading), anchors)
+            for path in json_list(checked["issues"]):
+                issue = Path(json_text(path))
+                if style_proposals.open_decision(issue):
+                    try:
+                        require_generated_body(issue)
+                        _ = style_proposals.decision_parent(issue)
+                    except (style_ledger.LedgerError, Refusal) as error:
+                        raise StaleSelection(f"stale selection: {error}") from error
+            return
         if reading.tip != tip or tuple(outcome.finding.finding_id for outcome in reading.outcomes) != tuple(mutations):
             raise StaleSelection("stale selection: the ledger read different follow candidates or a different tip")
         for outcome in reading.outcomes:

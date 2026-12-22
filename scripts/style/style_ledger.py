@@ -12589,7 +12589,7 @@ class Ledger:
             if reply.get("status") == "changed":
                 raise ChangedBeforeLock(text(reply["message"]))
             if changes is not None:
-                for key in ("moves", "renames", "removals", "reservations"):
+                for key in ("moves", "renames", "removals", "reservations", "changed", "renamed"):
                     changes[key] = reply[key]
             return reply
 
@@ -12647,7 +12647,11 @@ class Ledger:
         validate checks the plan against a selection reply before each write attempt.
         """
         ids = tuple(finding_ids)
-        if reading is not None and (reading.tip != at
+        writer = self._ticket_writer
+        if reading is not None and writer is not None:
+            _ = _decision(writer, "follow-reading", at, ids, reading.tip,
+                          [item.finding.finding_id for item in reading.outcomes])
+        elif reading is not None and (reading.tip != at
                                     or tuple(item.finding.finding_id for item in reading.outcomes) != ids):
             raise LedgerError("the follow reading does not match the requested findings and tip")
 
@@ -12679,16 +12683,31 @@ class Ledger:
             else:
                 plan, reading = reading, None
             validate(plan)
-            moves = [item for item in plan.outcomes if isinstance(item, DeclarationMoved)]
-            sites = [item for item in plan.outcomes if isinstance(item, FindingSite)]
-            follows = [(item.finding, item.evidence) for item in sites if isinstance(item.evidence, UnchangedSite)]
-            renames = [item for item in plan.outcomes if isinstance(item, DeclarationRenamed)]
-            removals = [item for item in plan.outcomes if isinstance(item, DeclarationRemoved)]
-            if not moves and not renames and not removals and not follows:
-                return plan
-            changed = tuple(item for item in plan.outcomes
-                            if isinstance(item, DeclarationMoved | DeclarationRenamed | DeclarationRemoved)
-                            or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
+            moves: list[DeclarationMoved] = []
+            follows: list[tuple[HeldFinding, UnchangedSite]] = []
+            renames: list[DeclarationRenamed] = []
+            removals: list[DeclarationRemoved] = []
+            if writer is not None:
+                if not changes:
+                    commits = {item.finding.finding_id: anchor.commit for item in plan.outcomes
+                               if isinstance(anchor := self._finding_anchors.get(item.finding), FindingAnchor)}
+                    changes = json_object(_decision(writer, "follow-effects", encode_proof(plan.outcomes), commits))
+                changed = tuple(plan.outcomes[number(index)] for index in json_list(changes["changed"]))
+                renamed = tuple(plan.outcomes[number(index)].finding for index in json_list(changes["renamed"]))
+                if not changed:
+                    return plan
+            else:
+                moves = [item for item in plan.outcomes if isinstance(item, DeclarationMoved)]
+                sites = [item for item in plan.outcomes if isinstance(item, FindingSite)]
+                follows = [(item.finding, item.evidence) for item in sites if isinstance(item.evidence, UnchangedSite)]
+                renames = [item for item in plan.outcomes if isinstance(item, DeclarationRenamed)]
+                removals = [item for item in plan.outcomes if isinstance(item, DeclarationRemoved)]
+                if not moves and not renames and not removals and not follows:
+                    return plan
+                changed = tuple(item for item in plan.outcomes
+                                if isinstance(item, DeclarationMoved | DeclarationRenamed | DeclarationRemoved)
+                                or isinstance(item, FindingSite) and isinstance(item.evidence, UnchangedSite))
+                renamed = ()
             with self._write_transaction(immediate=True):
                 if self.synced_commit() != at:
                     raise moved_tip()
@@ -12700,10 +12719,10 @@ class Ledger:
                         raise ChangedBeforeLock("the proposal decisions changed during follow; rerun")
                     current = DeclarationReading(at, changed)
                     anchors = {}
-                elif tip is None or ticket_read:
+                elif tip is None or writer is not None:
                     current, anchors = self._proposal_declarations(
                         changed_ids, at, approved, changes=changes,
-                        renamed=tuple(item.finding for item in renames) if ticket_read else ())
+                        renamed=renamed if ticket_read else ())
                 else:
                     current = self._declaration_reading(changed_ids, tip, approved)
                     anchors = {}
@@ -12712,6 +12731,7 @@ class Ledger:
                     raise ChangedBeforeLock("the findings or their decisions changed while their declarations were read; rerun")
                 if changes:
                     affected = tuple(map(text, json_list(changes.pop("reservations"))))
+                    del changes["changed"], changes["renamed"]
                 else:
                     affected = tuple(sorted({finding.build_ticket.ticket
                                              for finding in (*(item.finding for item in moves), *(finding for finding, _ in follows))
@@ -12727,18 +12747,6 @@ class Ledger:
 
                 if changes:
                     self._apply_rust_ticket("follow", {"revision": self.revision(), "recorded_at": now, "tip": at, **changes})
-                elif self._ticket_source is style_config.ReaderSource.RUST:
-                    def relocation(original: HeldFinding, path: str, line: int) -> dict[str, object]:
-                        return {"identity": original.finding_id, "path": path, "line": line, "from_path": original.path,
-                                "from_line": original.line, "from_commit": coordinate_commit(original)}
-
-                    self._apply_rust_ticket("follow", {
-                        "revision": self.revision(), "recorded_at": now, "tip": at,
-                        "moves": [relocation(item.finding, item.path, item.line) for item in moves]
-                        + [relocation(finding, site.path, site.line) for finding, site in follows],
-                        "renames": [relocation(item.finding, item.path, item.line) for item in renames],
-                        "removals": [item.finding.finding_id for item in removals],
-                    })
                 else:
                     _ = self._connection.executemany(
                         "UPDATE held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
