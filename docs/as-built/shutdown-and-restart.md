@@ -630,6 +630,12 @@ Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
 
+For a test unit, the journal saves the checked build output path before checkout removal.
+If retirement keeps no work, it checks the path again and removes the empty output folder, then the empty unit folder.
+Retirement reports a nonempty folder and keeps it and its parent.
+A system error leaves the journal and staff receipt for another `agents retire STAFF_ID` attempt.
+A live unit keeps its build output.
+
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
