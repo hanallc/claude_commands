@@ -8,7 +8,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from scripts.production import list_records
+from scripts.production import list_records, workflow
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import delivery_state, list_destination, list_exchange, the_list, staff, update_registration
 from scripts.review_links import change_page, list_draft, page_question, question_record
@@ -145,7 +145,8 @@ def ask_question(
                     return claim_saved_question(keeper, item, original, status, retry=back)
         if (item.question_kind is not list_records.NoQuestionItem.ORDINARY
                 and item.state is not list_records.ItemState.WORKING and not followup):
-            raise list_records.ListError("Ask the question while the item is Working.")
+            working = workflow.read().word(list_records.ItemState.WORKING)
+            raise list_records.ListError(f"Ask the question while the item is {working}.")
         for pending in item.questions:
             if pending.answer is not None or pending.words != request.words:
                 continue

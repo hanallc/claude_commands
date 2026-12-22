@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import staff, the_list
+from scripts.production import list_records, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -874,7 +874,7 @@ def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.Staf
     return PageOwnerControl(shown, recipient)
 
 
-def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
+def _unavailable_owner_controls(pages: tuple[str, ...], definition: workflow.Definition) -> str:
     """Use the configured owners in the console's unavailable view."""
     if not pages:
         return ""
@@ -897,7 +897,7 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     if not controls:
         return ""
     try:
-        dialog = new_item_dialog.render_unavailable_page() if show_dialog else ""
+        dialog = new_item_dialog.render_unavailable_page(definition) if show_dialog else ""
     except conf.Unusable as error:
         print(f"review-links New item limits: {error}", file=sys.stderr)
         return ""
@@ -906,12 +906,13 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
 
 def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
     """Render the navigation entries and page frames, with the version of the menu."""
-    menu = _menu_document(pages, rebuilds)
+    definition = workflow.read()
+    menu = _menu_document(pages, rebuilds, definition)
     content = menu.replace(MENU_VERSION, _document_version(menu), 1)
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
-    controls = _unavailable_owner_controls(unavailable)
+    controls = _unavailable_owner_controls(unavailable, definition)
     content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
     if controls:
         content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
@@ -920,14 +921,15 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
 
 def menu_version(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
     """Name the menu that the server shows now. An open console with another version loads again."""
-    return _document_version(_menu_document(pages, rebuilds))
+    return _document_version(_menu_document(pages, rebuilds, workflow.read()))
 
 
 def _document_version(menu: str) -> str:
     return hashlib.sha256(menu.encode("utf-8")).hexdigest()[:16]
 
 
-def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
+def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage,
+                   definition: workflow.Definition) -> str:
     """Render the menu without the owner names, which can change while the menu stays the same."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
@@ -980,7 +982,8 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
     content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
-    return content.replace("/* Phone query */", PHONE_QUERY)
+    content = content.replace("/* Phone query */", PHONE_QUERY)
+    return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
 
 
 NAV_BADGES_SCRIPT = r'''
@@ -1180,7 +1183,7 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
 aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
 <a class="mobile-needs-me" href="<!-- NEEDS ME -->" data-mobile-page="studio" hidden>
-<span>Needs me</span><b data-studio-count></b></a></header>
+<span><!-- NEEDS ME LABEL --></span><b data-studio-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>

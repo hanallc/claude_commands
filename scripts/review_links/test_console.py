@@ -1,6 +1,7 @@
 """Test the console with private configuration and pages."""
 from __future__ import annotations
 
+from html import escape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import redirect_stderr
@@ -28,7 +29,7 @@ from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, producer_map, record_store, staff, the_list
+from scripts.production import investigation, producer_map, record_store, staff, the_list, workflow
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -103,6 +104,18 @@ class ConsoleTests(unittest.TestCase):
             "CONF_DIR": str(self.configuration), "REVIEW_LINKS_ROOT": str(self.root / "snapshots"),
             "REVIEW_LINKS_HOST": "127.0.0.1", "STAFF_FILE": str(self.root / "staff.json"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state")})))
+
+    def test_phone_link_uses_the_workflow_mark(self) -> None:
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        text = text.replace("marks.needs_me.shown=Needs me", "marks.needs_me.shown=Read & decide")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            source = console.render((studio,), console.AvailablePage("/rebuilds")).decode()
+        reads.assert_called_once()
+        link = source.split('<a class="mobile-needs-me"', 1)[1].split("</a>", 1)[0]
+        self.assertIn(f'href="{escape(FOR_YOU_QUERY)}"', link)
+        self.assertIn("<span>Read &amp; decide</span>", link)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the action badge.")
     def test_failed_mac_probe_shows_one_natedev_request_without_stale_text(self) -> None:
