@@ -4179,12 +4179,14 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             starts.append(row.id)
             return "w1:p0"
 
-        for refused, unreadable in ((owner, False), (child, False), (owner, True)):
+        for refused, unreadable, has_target in (
+                (owner, False, True), (child, False, True), (owner, True, True), (owner, False, False)):
             starts.clear()
             def stop(identity: str, *, on_target: Callable[[staff.SessionProcessGeneration], None],
                      **_options: object) -> stop_resume.Stopped | stop_resume.StopFailed:
                 if identity == refused.current_session:
-                    on_target(staff.SessionProcessGeneration(990100 if refused == owner else 990101, "fixture-start"))
+                    if has_target:
+                        on_target(staff.SessionProcessGeneration(990100 if refused == owner else 990101, "fixture-start"))
                     return stop_resume.StopFailed(identity, "fixture refusal")
                 return stop_resume.Stopped(identity, 990100)
 
@@ -4192,7 +4194,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 report.restored.add(child.id)
                 return worker.ExitCode.OK
 
-            with (self.subTest(refused=refused.name, unreadable=unreadable), patch.object(staff, "initial_snapshot", return_value=record),
+            with (self.subTest(refused=refused.name, unreadable=unreadable, has_target=has_target),
+                  patch.object(staff, "initial_snapshot", return_value=record),
                   patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([child, owner])),
                   patch.object(stop_resume, "stop", side_effect=stop),
                   patch.object(sessions, "process_liveness", return_value=(

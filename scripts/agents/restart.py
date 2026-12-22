@@ -3563,17 +3563,21 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     reason = f"{issue.reason.rstrip('.')}. " if issue is not None else ""
                     target = report.stop_targets.get(current.id)
                     try:
-                        state = (sessions.process_liveness(target.pid, target.start) if target is not None
-                                 else sessions.SessionLivenessUnknown("No confirmed stop target"))
+                        state = sessions.process_liveness(target.pid, target.start) if target is not None else None
                         if isinstance(state, sessions.LiveSessionProcess):
-                            report.failure(current.id, current.name,
-                                reason + "The session did not stop, so this command did not restart it")
-                            remove_started(current, blocked_workers)
-                            return RestartDisposition.DID_NOT_STOP
-                        fresh = (_after_unconfirmed_stop(current, pre_stop_codex)
-                                 if isinstance(state, sessions.SessionNotLive) else herdr.UnknownConversation(state.reason))
+                            fresh = state
+                        elif isinstance(state, sessions.SessionLivenessUnknown):
+                            fresh = herdr.UnknownConversation(state.reason)
+                        else:
+                            fresh = _after_unconfirmed_stop(current, pre_stop_codex)
                     except errors as error:
                         fresh = herdr.UnknownConversation(str(error))
+                    if (isinstance(fresh, sessions.LiveSessionProcess) or
+                            target is None and isinstance(fresh, herdr.LiveConversation) and fresh.pids):
+                        report.failure(current.id, current.name,
+                            reason + "The session did not stop, so this command did not restart it")
+                        remove_started(current, blocked_workers)
+                        return RestartDisposition.DID_NOT_STOP
                     if (isinstance(fresh, herdr.UnknownConversation) or
                             isinstance(fresh, herdr.LiveConversation) and (fresh.kind != "claude" or not fresh.pids)):
                         report.failure(current.id, current.name, reason + "Could not confirm the restart")

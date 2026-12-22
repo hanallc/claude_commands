@@ -1222,14 +1222,17 @@ The parent resolves session IDs to staff IDs before it waits for upkeep.
 If upkeep changes the session ID, the command still selects the same staff row.
 The child uses the selected IDs and the reasons from the parent.
 The child does not include sessions that ACCOUNT excludes.
-After a failed named stop, restart first checks the target PID and start time from the stop.
+If a named stop refuses to select a target, it sends no signal. Restart checks the conversation once.
+If Claude or Codex still runs with a process ID, the report keeps the refusal reason.
+The session does not count as back. Its selected workers restart.
+If the stop selected a target, restart first checks its PID and start time.
 If the process still runs, the report keeps the stop reason. The session does not count as back.
 The selected workers of a live director can restart even if the command cannot read the director's launch details.
-Only after the target exits does restart check the conversation. It uses one fresh check.
+After the target exits, restart checks the conversation once.
 A stopped conversation goes through the normal start.
-A live Claude conversation with a process counts as back.
+After the target exits, a live Claude conversation with a process counts as back.
 A new Codex client cannot prove that the thread stopped.
-For a live Codex thread or missing evidence, the report says `Could not confirm the restart`.
+The report says `Could not confirm the restart` if a Codex thread still runs after the target exits or if evidence is missing.
 The command keeps the saved entry and returns a nonzero status in these cases.
 Plain `--all` counts a session that still runs after a failed stop as back.
 `--only` without `--all` starts a stopped session and restarts no live one.
