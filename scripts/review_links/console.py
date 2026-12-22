@@ -39,12 +39,23 @@ PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
 MENU_VERSION = "__MENU_VERSION__"
-REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
+REVIEW_PLACE_SCRIPT = (review_legacy.SCRIPT
+    + f"const actionCardKey=new RegExp({json.dumps('^(?:' + for_you.CARD_KEY.pattern + ')$')});"
+    + r"""function legacyReviewPlace(params, legacy=''){
+ if(params.get('type')==='for-you'){
+  params.delete('type');
+  for(const name of ['item','jump','row','key','filter-key']){
+   for(const key of params.getAll(name)) if(actionCardKey.test(key)) params.delete(name,key);
+  }
+  if(!params.has('item')) params.delete('item-kind');
+  history.replaceState(null,'',location.pathname+'#'+params);
+  if(parent!==window) parent.postMessage('console-place',location.origin);
+ }
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
  reviewPlace(params,legacy);
 }
-"""
+""")
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
                         "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
@@ -793,7 +804,6 @@ class StudioCount(TypedDict):
     partial: NotRequired[bool]
     kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
     unavailable: NotRequired[list[str]]
-
 
 
 class UnavailableStudioCount(TypedDict):

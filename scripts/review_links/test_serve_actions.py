@@ -2786,7 +2786,7 @@ const until=async(test,message)=>{
 
     def test_for_you_count_view_sends_no_command_text(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Long command", "x" * 70000,
-                               "mac", "/fixture", "sdlc", "Login", "Release", "", "open", "manual", "")
+                               "mac", "/fixture", "sdlc", "Login", "Release", "", "open", "manual")
         rebuild = replace(row, key="rebuild/mac", kind="rebuild", title="Rebuild mac", command="rebuild")
         reasons = {"mac": "Update the editor +2"}
         snapshot = for_you.ForYouSnapshot((row, rebuild), (), ("mac",), rebuild_reasons=reasons)
@@ -2975,6 +2975,10 @@ const until=async(test,message)=>{
               patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command."))):
             reply = self.request("/console/for-you.json")
             snapshot = for_you.read_for_console()
+            page = self.request(for_you_page.PAGE_PATH)
+        self.assertEqual(page.status, 200)
+        self.assertIn(b"Rebuild mac", page.body)
+        self.assertIn(b"Restore access", page.body)
         self.assertEqual(reply.status, 200)
         payload = cast(dict[str, object], json.loads(reply.body))
         keys = {row.key for row in snapshot.open_rows}

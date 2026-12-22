@@ -172,14 +172,15 @@ The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
 It groups rebuild needs into one row per machine.
-Each rebuild card shows the reasons and each distinct requester.
+Each Needs me row shows the distinct requesters and each distinct nonempty reason.
+If all reasons are empty, the row shows the comparison summary when available.
+The row shows the rebuild command, its location, Copy and Clear.
 A comparison without a request shows **Found by the system check**.
 An old time without a UTC offset uses UTC.
-An old request with no reason shows `No reason given`.
+The Rebuilds page shows `No reason given` for a request without a reason.
 The card uses the oldest open request for its age.
 Without a request, the card uses the time when the system check first found the rebuild need.
 A new comparison card gets a new time.
-The card reports an unknown running revision when neither embedded metadata nor an active switch confirms it.
 The requests stay open until the background refresh or the clear command confirms completion.
 Completed requests appear on Rebuild details in order of completion, newest first.
 Staff names replace known staff IDs for display.
@@ -195,7 +196,6 @@ The cache records each machine's probe outcome, last running path, and last eval
 A cache without the per-machine fields adds no rebuilds and becomes due for refresh.
 Each evaluated path includes its revision.
 An older revision's path gives an unknown comparison and preserves any saved rebuild need.
-The card says `The running revision is unknown.` when it cannot identify the running revision.
 `UnavailableSource` identifies each failed source.
 `KnownOpenCount` counts each open machine row and each open agent action once.
 `UnavailableOpenCount` has no count.
@@ -208,7 +208,10 @@ See the Studio count rules in `review-links.md`.
 A row that stops work now leaves the count at the press, and stays out until a new read confirms the result.
 The collapsed desktop rail keeps the icon and badge.
 The phone header link opens the Studio at `#show=needs-me`.
-An old `?page=for-you` link opens the same place and keeps the saved locations of other pages.
+A `?page=for-you` link opens Needs me and keeps the saved locations of other pages.
+Links to individual action and rebuild cards open Needs me.
+A Review link with `type=for-you` opens Review with Type All and the requested state.
+The default state is Open.
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.
 The group names unavailable sources and shows Retry.

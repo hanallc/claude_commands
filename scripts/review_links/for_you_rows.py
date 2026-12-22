@@ -27,7 +27,6 @@ class RebuildRequest:
     machine: str
     reason: str
     requested_by: str
-    concerns: str
     created_at: str
     waits: str
     requester_reference: str
@@ -158,7 +157,6 @@ class ForYouRow:
     created_at: str
     status: Literal["open", "done", "withdrawn", "unknown"]
     completion: Literal["manual", "automatic"]
-    evidence: str
     requests: tuple[RebuildRequest, ...] = ()
     requester_reference: str = ""
     running_revision: str = ""

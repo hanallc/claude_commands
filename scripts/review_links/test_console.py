@@ -1319,7 +1319,7 @@ class ForYouNotifierTests(unittest.TestCase):
     def action(key: str = "action/fixture", status: Literal["open", "done", "withdrawn", "unknown"] = "open") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore GitHub access", "github-warmup", "natedev",
                                  "/fixture", "sdlc", "Login needs your browser.", "Release check", "",
-                                 status, "manual", "")
+                                 status, "manual")
 
     def test_notifier_counts_each_open_row_without_a_preview(self) -> None:
         rows = (self.action(), replace(self.action("rebuild/mac"), kind="rebuild", machine="mac"),

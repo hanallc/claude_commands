@@ -760,7 +760,7 @@ Lock failures include errors when the reader releases a lock.
 The reader logs the failure and keeps the count from the facts it can read.
 A refresh publishes the comparison cache before it reads or updates any observation file.
 A failed observation update leaves the published comparison available and the refresh continues with the other machine.
-Each card uses its machine’s current comparison and matching changes record for the running revision.
+The reader uses the current comparison and matching changes record to identify the running revision.
 The status views and Needs me count the requests that the reader can read.
 A folder read failure can use the request records from the last complete read for those views.
 Needs me skips unreadable records and shows a warning.
@@ -897,7 +897,10 @@ The open row's log scrolls in its own area, like the List log, with the same `li
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
 The question cards show at the top of the open item, above the fields (List 1087).
 
-Old Review links with `type=for-you` and links to action cards open Needs me in the Studio.
+A Review link with `type=for-you` opens Review with Type All.
+Review keeps the requested state or selects Open if the link gives no state.
+It removes the unused type and any action or rebuild key from the address.
+A direct action or rebuild card link opens Needs me in the Studio.
 The Review snapshot reads the action files to report a Bug for each unreadable file.
 The Review index excludes action records. It keeps saved questions about refused actions.
 If the frame shows an error, the console reloads Review at the requested place.
@@ -1017,7 +1020,9 @@ A page never shows a staff id code.
 These questions have the state Open and retain their previous count totals.
 They have no answer control until an owner becomes available.
 
-The Type row has All, Investigations, Proposals and Efficiencies.
+The Type row shows All.
+A link that selects Questions, Answers or Bugs also shows that chip.
+Answers also appears when an answer waits.
 Review omits Changes from the table and its counts.
 Change links by key open standalone cards. The saved records and links remain available to Studio and List items.
 The Studio shows filed questions and answers. Review retains unresolved legacy replies under All.

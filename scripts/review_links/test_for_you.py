@@ -606,10 +606,10 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(rows[first].command, "github-warmup")
         self.assertEqual((rows[first].decision, rows[first].tab), (None, ""))
         self.assertEqual(rows[second].status, "done")
-        self.assertEqual(rows[second].evidence, "Confirmed by the user.")
+        self.assertEqual(self.store.get(second).evidence, "Confirmed by the user.")
         self.assertEqual((rows[second].decision, rows[second].tab), (decision, "release"))
         self.assertEqual(rows[third].status, "withdrawn")
-        self.assertIn("cancelled", rows[third].evidence)
+        self.assertIn("cancelled", self.store.get(third).withdraw_reason)
         self.assertEqual((rows[service.key].decision, rows[service.key].tab), (None, ""))
         self.assertEqual(rows[service.key].reason, service.reason)
         self.assertEqual(self.read().open_count, for_you.KnownOpenCount(1))
@@ -846,7 +846,6 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(row.requested_by, "")
         self.assertEqual(row.reason, "Update the editor · Update the shell")
         self.assertEqual(row.requests, ())
-        self.assertEqual(row.evidence, "")
 
     def test_comparison_names_known_revisions_when_commit_history_is_unavailable(self) -> None:
         self.refresh_with_revision_history("")

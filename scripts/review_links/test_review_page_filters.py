@@ -73,7 +73,7 @@ class ReviewPageTests(ReviewPageFixture):
             ('', '', 'Not recorded'),
         )
         rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
-            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            'natedev', '/fixture', name, 'Confirm the folder.', '', '', 'open', 'manual',
             requester_reference=reference) for reference, name, _ in cases)
         with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
               patch.object(review_items, 'read', return_value=[])):
@@ -97,7 +97,7 @@ class ReviewPageTests(ReviewPageFixture):
         _ = write_config_fixture(self.fixture.temporary / 'config' / 'producer_map.conf',
                                  f'{unit.id}={producer.id}\n')
         rows = tuple(for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
-            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual', '',
+            'natedev', '/fixture', worker.name, 'Confirm the folder.', '', '', 'open', 'manual',
             requester_reference=worker.current_session) for worker in workers)
         with (patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot(rows, (), members=members)),
               patch.object(review_items, 'read', return_value=[])):
@@ -190,7 +190,7 @@ class ReviewPageTests(ReviewPageFixture):
         _ = self.question()
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore GitHub access', 'cd /tmp\ngithub-warmup',
                                    'natedev', '/tmp', 'builder-unit', 'The login needs your browser.',
-                                   'The release check', '2026-11-17T15:00:00+00:00', 'open', 'manual', '')
+                                   'The release check', '2026-11-17T15:00:00+00:00', 'open', 'manual')
         completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
         withdrawn = replace(opened, key=f'action/{uuid4()}', title='Withdrawn action', status='withdrawn')
         rebuild = replace(opened, key='rebuild/natedev', kind='rebuild', title='Rebuild natedev', completion='automatic')
@@ -1695,7 +1695,7 @@ window.fetch=async(url,options)=>{
         _ = self.file_response(self.ready_submission_recipient().id)
         opened = for_you.ForYouRow(f'action/{uuid4()}', 'action', 'Restore access', '', 'natedev',
                                   '/tmp', 'builder-unit', '', '', '2026-11-17T15:00:00+00:00',
-                                  'open', 'manual', '')
+                                  'open', 'manual')
         completed = replace(opened, key=f'action/{uuid4()}', title='Completed action', status='done')
         other = fixture_member('showrunner', name='other-owner')
         records = [replace(item, owner=other.id)
@@ -1712,8 +1712,8 @@ window.fetch=async(url,options)=>{
  const chip=(group,value)=>review.querySelector('[data-filter-row="'+group+'"] [data-filter-value="'+
   CSS.escape(group==='owner' ? staffChipValue(value) : value)+'"]');
  const question=QUESTION,owner=question.split('/')[1];
- const place=(type='question',show='all')=>{
-  history.replaceState({recordTable:{opened:[]}},'','#'+new URLSearchParams({show,type,owner}));
+ const place=(type='question',show='all',selectedOwner=owner)=>{
+  history.replaceState({recordTable:{opened:[]}},'','#'+new URLSearchParams({show,type,owner:selectedOwner}));
   dispatchEvent(new HashChangeEvent('hashchange'));
  };
  const clickAndCheck=button=>{
@@ -1738,7 +1738,9 @@ window.fetch=async(url,options)=>{
   const buttons=[...review.querySelectorAll('[data-filter-row] [data-filter-value]')].filter(button=>!button.hidden);
   for(const button of buttons){place();clickAndCheck(button);}
   place('investigations');clickAndCheck(chip('type','investigations'));
-  place();
+  place('','all','');
+  for(const group of ['type','owner'])
+   check(review.querySelector('#filter-'+group+'-all').getAttribute('aria-pressed')==='true',group+' selects All.');
   check(!chip('type','for-you') && !rows().some(row=>row.dataset.type==='for-you'),'Review excludes actions.');
   place('response','Validating');
   clickAndCheck(chip('type','response'));

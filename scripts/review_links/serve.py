@@ -2142,8 +2142,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == review_page.PAGE_PATH:
             fields = parse_qs(route.query)
-            if fields.get('type') == ['for-you'] or any(
-                    fields.get(name, [''])[0].startswith(('action/', 'rebuild/')) for name in ('item', 'body', 'jump', 'row')):
+            if fields.get('type', [''])[0] == 'for-you':
+                for name in ('item', 'jump', 'row', 'key', 'filter-key'):
+                    if name in fields:
+                        fields[name] = [value for value in fields[name] if not for_you.is_action_card(value)]
+                        if not fields[name]:
+                            del fields[name]
+            if any(for_you.is_action_card(fields[name][0]) for name in ('item', 'body', 'jump', 'row') if name in fields):
                 self.redirect('/console/' + FOR_YOU_QUERY)
                 return None
             if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:

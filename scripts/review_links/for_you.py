@@ -33,10 +33,19 @@ from scripts.rebuild import need
 from scripts.review_links import page_frame, refusal_answer_index
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
-    CardKind, ForYouRow as ForYouRow, RebuildRequest, Requesters, requester_chain as requester_chain,
+    CardKind, ForYouRow as ForYouRow, RebuildRequest, Requesters,
 )
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
+
+# Use the same canonical action and rebuild keys in Review and the Studio.
+CARD_KEY = re.compile(r"action/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|rebuild/(?:" +
+                      "|".join(map(re.escape, rebuild_row.MACHINES)) + ")")
+
+
+def is_action_card(key: str) -> bool:
+    return CARD_KEY.fullmatch(key) is not None
+
 
 if TYPE_CHECKING:
     from scripts.review_links.change_page import DeliveryStatus
@@ -220,7 +229,7 @@ def _request(value: Mapping[str, object], names: Mapping[str, str], waiting_work
     requester = fields["requested_by"]
     concerns = fields["concerns"]
     return RebuildRequest(fields["machine"], fields["reason"].strip(), names.get(requester, requester),
-                          names.get(concerns, concerns), created_at, waiting_work(concerns), requester)
+                          created_at, waiting_work(concerns), requester)
 
 
 def _watch_completed_requests(watch: need.SourceWatch) -> None:
@@ -244,7 +253,6 @@ def action_row(record: UserAction, requester: str, *, requesters: Requesters | N
     service = bool(kind.check)
     return ForYouRow(record.key, "action", record.title, record.command, record.machine, record.cwd,
                      requester, record.reason, record.waits, record.created_at, record.status, record.completion,
-                     record.evidence or record.withdraw_reason,
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
                      decision=None if service else record.decision, tab="" if service else record.tab,
@@ -483,7 +491,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
                                else UnavailableSource("Studio", "The question link could not be read."))
         rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
                               names.get(question.asker, question.asker), question.item.get("question", ""),
-                              "", question.item["since"], "open", "automatic", "",
+                              "", question.item["since"], "open", "automatic",
                               requesters=requesters, requester_reference=question.asker, question_href=href,
                               studio_filing_error=reason,
                               refusal=update_registration.refusal_card(question.item), refusal_episode=episode,
@@ -493,7 +501,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             question = closed[path]
             rows.append(ForYouRow(update_registration.staff_question_source_key(question), "action", question.item["text"],
                                   "", "", "", names.get(question.asker, question.asker), question.item.get("question", ""),
-                                  "", question.item["since"], "open", "automatic", "", requester_reference=question.asker,
+                                  "", question.item["since"], "open", "automatic", requester_reference=question.asker,
                                   requesters=requesters, refusal=update_registration.refusal_card(question.item),
                                   refusal_delivery=delivery))
     return rows
@@ -894,7 +902,7 @@ def read(config: Path | None = None, *,
             f"rebuild/{machine}", "rebuild", f"Rebuild {machine}", "rebuild", machine, working_directories.get(machine, ""),
             ", ".join(dict.fromkeys(request.requested_by for request in active if request.requested_by)),
             reason, "; ".join(dict.fromkeys(request.waits for request in active)) or "Not recorded",
-            active[0].created_at if active else occurrence.found_at, "open", "automatic", "", active,
+            active[0].created_at if active else occurrence.found_at, "open", "automatic", active,
             requester_reference=next(iter(requesters)) if len(requesters) == 1 else "",
             requesters=senders, running_revision=running_revision, card_kind=REBUILD_CARD,
             occurrence=occurrence.card_id))

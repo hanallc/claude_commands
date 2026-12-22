@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from scripts.production.list_destination import ListDestination
 from scripts.production import list_records
 from scripts.lib import conf
-from scripts.for_you.action import ActionStore, FOR_YOU_QUERY, REVIEW_PATH
+from scripts.for_you.action import ActionStore, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
@@ -3418,9 +3418,6 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
     owner_chips = [record_table.Chip(f'staff:{owner}', markup or html.escape(name), owner_name=name)
                    for owner, (name, markup) in sorted(owners.items(), key=lambda pair: pair[1][0].casefold())]
     content = (record_table.STYLE+record_table.DATE_TIME_STYLE+STYLE
-        +'<script>{const place=new URLSearchParams(location.hash.slice(1));'
-        +"if(place.get('type')==='for-you' || ['item','row','key'].some(name=>/^(action|rebuild)[/]/.test(place.get(name))))"
-        +f'top.location.replace({json.dumps("/console/" + FOR_YOU_QUERY)});}}</script>'
         +f'<div data-review data-version="{snapshot.version}" data-show="{show}" data-refresh-seconds="{snapshot.refresh_seconds}" '
         +f'data-request-timeout-seconds="{snapshot.request_timeout_seconds}" '
         +f'data-delivery-window-seconds="{snapshot.delivery_window_seconds}" '

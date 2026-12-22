@@ -1423,6 +1423,50 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertIn(b'data-filter-value="open" aria-pressed="true"', reply.body)
                     self.assertNotIn(f'data-filter-value="{show}" aria-pressed="true"'.encode(), reply.body)
 
+    def test_review_opens_old_action_filters_without_a_missing_card(self) -> None:
+        snapshot = review_page.build_snapshot(self.review_fixture().root)
+        with patch.object(self.server.review_cache, "get", return_value=snapshot):
+            for field in ("", "item", "jump", "row", "key", "filter-key"):
+                with self.subTest(field=field):
+                    fields = {"type": "for-you"}
+                    if field:
+                        fields.update({field: "rebuild/mac", "show": "all"})
+                    reply = self.request(review_page.PAGE_PATH + "?" + urlencode(fields))
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(b'data-review data-version=', reply.body)
+                    self.assertIn(b'id="filter-type-all" data-filter-value="all" aria-pressed="true"', reply.body)
+                    self.assertIn(b'data-show="all"' if field else b'data-show="open"', reply.body)
+                    self.assertIn(b'<p data-review-notice role="status" hidden></p>', reply.body)
+            for key in ("action/C1", "rebuild/C1"):
+                link = self.request(review_page.PAGE_PATH + "?" + urlencode({"item": key}))
+                self.assertEqual((link.status, link.headers["location"]), (303, review_page.card_url(key)))
+
+    def test_browser_old_action_filters_open_review(self) -> None:
+        case = self.review_fixture()
+        _ = case.question()
+        origin = f"http://127.0.0.1:{self.port}"
+        review = origin + review_page.PAGE_PATH
+        saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
+        check = r"""
+const frame=document.querySelector('iframe[data-console-page="review"]');
+const doc=frame ? frame.contentDocument : document;
+return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribute('aria-pressed'),
+ doc.querySelector('[data-review]')?.dataset.show,doc.querySelector('[data-review-notice]')?.textContent,
+ !decodeURIComponent(location.href+doc.location.href).match(/for-you|rebuild\/mac|action\//),
+ !frame || !frame.hidden];
+"""
+        with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
+            with browser.page(review + "#type=for-you&jump=rebuild%2Fmac", 1440, 900, dark=True):
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
+                for script, show in (("location.hash='type=for-you&filter-key=rebuild%2Fmac&show=all'", "all"),
+                                     ("window.consoleNavigate('?type=for-you&item=action%2F" + str(uuid4()) + "')", "open")):
+                    _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                        "script": "const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});" + script,
+                        "args": []})
+                    self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", show, "", True, True])
+            with browser.page(saved, 1440, 900, dark=True):
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
+
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()
         key=case.question()
@@ -1446,7 +1490,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
             self.assertIn(key, {entry['key'] for entry in rows})
             self.assertNotIn(action.key, {entry['key'] for entry in rows})
-            for query in ('?type=for-you&show=open', '?' + urlencode({'item': action.key}),
+            for query in ('?' + urlencode({'item': action.key}),
                           '?' + urlencode({'body': action.key, 'view': 'card'})):
                 with self.subTest(query=query):
                     link = self.request(review_page.PAGE_PATH + query)

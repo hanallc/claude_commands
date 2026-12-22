@@ -229,7 +229,7 @@ class ColorTests(unittest.TestCase):
 class ForYouStatusTests(unittest.TestCase):
     def test_global_count_uses_the_shared_reader_and_refuses_incomplete_sources(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore access", "github-warmup", "mac",
-                                "/fixture", "sdlc", "Login", "Release", "", "open", "manual", "")
+                                "/fixture", "sdlc", "Login", "Release", "", "open", "manual")
         for rows, failures, expected in (((row,), (), "1"), ((), (), "0"),
                                           ((row,), (for_you.UnavailableSource("fixture", "Failed."),), "unavailable")):
             with self.subTest(expected=expected), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, failures)) as read:
