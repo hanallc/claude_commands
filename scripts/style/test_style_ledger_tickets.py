@@ -564,6 +564,32 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         split = style_ledger.RecordedSplit(3, 2, 1, 0, "2026-12-20T00:00:00+00:00")
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            style_ledger.require_split_table(copy.database)
+            state = self.root / "run-references" / copy.database.stem
+            database = state / "old" / "ledger.sqlite"
+            database.parent.mkdir(parents=True)
+            run = self.root / "run_100%"
+            with closing(sqlite3.connect(database)) as db, db:
+                _ = db.executescript("""
+                    CREATE TABLE tickets(id TEXT, reservation_session_dir TEXT);
+                    CREATE TABLE ticket_publications(ticket TEXT, session_dir TEXT);
+                    CREATE TABLE pending_ticket_drops(ticket TEXT, run TEXT, phase_run TEXT);
+                    CREATE TABLE ticket_berth_claims(ticket TEXT, reservation TEXT, released INTEGER);
+                    CREATE TABLE ticket_berth_claim_work(reservation TEXT, directory TEXT);
+                """)
+                _ = db.executemany("INSERT INTO tickets VALUES (?,?)", [("3", str(run)), ("4", f"{run}-other")])
+                _ = db.execute("INSERT INTO ticket_publications VALUES ('1',?)", (str(run),))
+                _ = db.execute("INSERT INTO pending_ticket_drops VALUES ('3','',?)", (str(run / "phase"),))
+                _ = db.executemany("INSERT INTO ticket_berth_claims VALUES (?,?,?)", [("2", "open", 0), ("5", "done", 1)])
+                _ = db.executemany("INSERT INTO ticket_berth_claim_work VALUES (?,?)",
+                                   [(claim, str(run / "phase")) for claim in ("open", "done")])
+            before = database.read_bytes()
+            with self.assertRaisesRegex(style_ledger.LedgerError, "schema below 25"):
+                style_ledger.require_split_table(database)
+            with mock.patch.dict(os.environ, {"STYLE_LEDGER_STATE_DIR": str(state)}):
+                self.assertEqual(style_ledger.tickets_naming_run(run), ["1", "2", "3"])
+                self.assertEqual(style_ledger.tickets_naming_run(run / "phase"), ["2", "3"])
+            self.assertEqual(database.read_bytes(), before)
             self.assertIsInstance(copy.tip_seen(self.initial_tip), style_ledger.UnseenTip)
             copy.tip_done(self.initial_tip, "own hand-off")
             copy.tip_done(self.initial_tip)

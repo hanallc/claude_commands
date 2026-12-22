@@ -14226,6 +14226,10 @@ def tickets_naming_run(run: Path) -> list[str]:
     for database in sorted(_state_directory().glob("*/ledger.sqlite")):
         with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
                                      timeout=BUSY_TIMEOUT_SECONDS)) as connection:
+            if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                writer = style_reader.TicketWriter(connection)
+                tickets.update(cast(list[str], _decision(writer, "shared", {"run_references": str(run)})))
+                continue
             tables = {name for (name,) in cast(list[tuple[str]], connection.execute(
                 "SELECT name FROM sqlite_schema WHERE type='table'").fetchall())}
             for needed, query in _SAVED_RUN_PATHS:
@@ -14290,6 +14294,9 @@ def require_split_table(database: Path) -> None:
     """Refuse an old stored schema before a split scans its backup."""
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection:
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+            _ = _decision(style_reader.TicketWriter(connection), "shared", "require_split_table")
+            return
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
             raise LedgerError("ledger has no refill_results (schema below 25)")
 
