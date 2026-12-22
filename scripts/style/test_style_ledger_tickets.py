@@ -3343,6 +3343,41 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 replies.append(self._held_output(copy))
                 self.assertEqual(replies[-1][0], 0)
 
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("INSERT INTO sync_waits VALUES ('unit','now','token')")
+            events: list[str] = []
+            release = style_ledger.HeldReservationRelease
+
+            def cleanup(ticket: str) -> tuple[style_ledger.HeldReservationRelease, ...]:
+                events.append(f"release {ticket}")
+                return (release("done", False), release("pending", True, True),
+                        release("busy", True), release("locked", True))
+
+            def wake(repo: Path, ticket: str) -> None:
+                events.append(f"wake {ticket}")
+                self.assertEqual(repo, copy.repo)
+
+            with (mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)),
+                  mock.patch.object(copy, "release_merged_reservations", side_effect=cleanup),
+                  mock.patch.object(style_ledger, "_wake_sync_waiters", side_effect=wake)):
+                for _ in range(2):
+                    result = self.cli("ticket", "merge", "--id", "1", success=False)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (
+                        2, "done\n", "style_ledger: pending\nstyle_ledger: busy; rerun ticket merge\nlocked; rerun ticket merge\n"))
+                    self.assertEqual(copy.ticket_get("1")["state"], "merged")
+                self.assertEqual(events, ["release 1", "wake 1"] * 2)
+                for outcome, code, errors in (
+                    (release("held", True), 2, "style_ledger: held; rerun ticket merge\n"),
+                    (style_ledger.MergedWithPendingHolderRelease((), "pending"), 2,
+                     "style_ledger: pending\nstyle_ledger: busy; rerun ticket merge\nlocked; rerun ticket merge\n"),
+                ):
+                    events.clear()
+                    with mock.patch.object(copy, "ticket_merge", return_value=outcome):
+                        result = self.cli("ticket", "merge", "--id", "1", success=False)
+                    self.assertEqual((result.returncode, result.stderr), (code, errors))
+                    self.assertEqual(events, [] if isinstance(outcome, style_ledger.HeldReservationRelease)
+                                     else ["release 1", "wake 1"])
+
         self.compare_ticket_writers(ledger, ("merge", "merge"), exercise)
         self.assertEqual(replies[:2], replies[2:])
 

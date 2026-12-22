@@ -15397,6 +15397,77 @@ def _held_json(finding: HeldFinding) -> dict[str, object]:
     return result
 
 
+def _command_writer(ledger: Ledger) -> style_reader.TicketWriter | None:
+    return cast(style_reader.TicketWriter | None, getattr(ledger, "_ticket_writer"))
+
+
+def _merge_command(ledger: Ledger, ticket: str) -> None:
+    merged = ledger.ticket_merge(ticket)
+    writer = _command_writer(ledger)
+    if writer is not None:
+        _merge_actions(writer, ledger, ticket, merged)
+        return
+    if isinstance(merged, HeldReservationRelease):
+        print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
+        raise SystemExit(2)
+    pending_holder = ""
+    if isinstance(merged, MergedWithPendingHolderRelease):
+        pending_holder = merged.line
+        merged = merged.not_built
+    for item in merged:
+        print(not_built_line(ledger.repo, item))
+    releases = ledger.release_merged_reservations(ticket)
+    if ledger.sync_waits():
+        _wake_sync_waiters(ledger.repo, ticket)
+    release_errors: list[str] = []
+    if pending_holder and all(release.line != pending_holder for release in releases):
+        print(f"style_ledger: {pending_holder}", file=sys.stderr)
+    for release in releases:
+        if not release.still_held:
+            print(release.line)
+        elif release.holder_claim:
+            print(f"style_ledger: {release.line}", file=sys.stderr)
+        else:
+            release_errors.append(f"{release.line}; rerun ticket merge")
+    if release_errors:
+        raise LedgerError("\n".join(release_errors))
+
+
+def _merge_actions(writer: style_reader.TicketWriter, ledger: Ledger, ticket: str, merged: TicketMergeResult) -> None:
+    pending = ""
+    findings: tuple[FindingNotBuilt, ...] = ()
+    outcome: object = "saved"
+    if isinstance(merged, HeldReservationRelease):
+        outcome = {"deferred": merged.line}
+    elif isinstance(merged, MergedWithPendingHolderRelease):
+        pending, findings = merged.line, merged.not_built
+    else:
+        findings = merged
+    actions = deque(json_list(_decision(writer, "command", {"merge": outcome})))
+    while actions:
+        action = actions.popleft()
+        if action == "report_findings":
+            for item in findings:
+                print(not_built_line(ledger.repo, item))
+        elif action == "release":
+            releases = ledger.release_merged_reservations(ticket)
+            result = {"pending": pending, "releases": [asdict(release) for release in releases]}
+            actions.extend(json_list(_decision(writer, "command", {"released": result})))
+        elif action == "wake":
+            _wake_sync_waiters(ledger.repo, ticket)
+        else:
+            notice = json_object(action)
+            if "retry_merge" in notice:
+                print(f"style_ledger: {notice['retry_merge']}; rerun ticket merge", file=sys.stderr)
+                raise SystemExit(2)
+            if "released" in notice:
+                print(notice["released"])
+            elif "holder_pending" in notice:
+                print(f"style_ledger: {notice['holder_pending']}", file=sys.stderr)
+            else:
+                raise LedgerError("\n".join(f"{line}; rerun ticket merge" for line in json_list(notice["retry_release"])))
+
+
 def _wake_sync_waiters(repo: Path, ticket_id: str) -> None:
     scripts = Path(__file__).resolve().parents[1]
     try:
@@ -15611,31 +15682,7 @@ def main() -> None:
                 elif args.action == "restore-checkpoint":
                     ledger.ticket_restore_checkpoint(args.id)
                 elif args.action == "merge":
-                    merged = ledger.ticket_merge(args.id)
-                    if isinstance(merged, HeldReservationRelease):
-                        print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
-                        raise SystemExit(2)
-                    pending_holder = ""
-                    if isinstance(merged, MergedWithPendingHolderRelease):
-                        pending_holder = merged.line
-                        merged = merged.not_built
-                    for item in merged:
-                        print(not_built_line(ledger.repo, item))
-                    releases = ledger.release_merged_reservations(args.id)
-                    if ledger.sync_waits():
-                        _wake_sync_waiters(ledger.repo, args.id)
-                    release_errors: list[str] = []
-                    if pending_holder and all(release.line != pending_holder for release in releases):
-                        print(f"style_ledger: {pending_holder}", file=sys.stderr)
-                    for release in releases:
-                        if not release.still_held:
-                            print(release.line)
-                        elif release.holder_claim:
-                            print(f"style_ledger: {release.line}", file=sys.stderr)
-                        else:
-                            release_errors.append(f"{release.line}; rerun ticket merge")
-                    if release_errors:
-                        raise LedgerError("\n".join(release_errors))
+                    _merge_command(ledger, args.id)
                 elif args.action == "drop":
                     ledger.ticket_drop(args.id)
                 elif args.action == "yield":
